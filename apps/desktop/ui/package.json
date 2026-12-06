@@ -1,6 +1,6 @@
 {
   "name": "@vortex/desktop-ui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Vortex Desktop UI (React 19 + TS strict + Calm OKLCH + TanStack Virtual + i18next ICU RTL)",
   "license": "GPL-3.0-or-later",

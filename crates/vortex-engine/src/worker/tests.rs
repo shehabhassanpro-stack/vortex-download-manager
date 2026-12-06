@@ -1,0 +1,490 @@
+//! Unit tests for the modular `worker` subsystem (`P1.7-T07`, `P1.8-T06`..`T08`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+use vortex_application::{
+    AppResult, ByteSource, ByteStream, FileSink, ProbeOutcome, ResourceRequest, TransportMetrics,
+};
+use vortex_domain::{ByteRange, RangeSet, RttEwma, SegmentMap, SegmentationPolicy, WorkerId};
+use vortex_error::{ErrorCode, TraceId, VortexError};
+
+use super::checkpoint::resolve_checkpoint_join;
+use super::io_pipeline::{SinglePrefixStream, drain_inflight_writes, enqueue_coalesced_slab};
+use super::range_loop::{PrefetchedStreamHandle, fail_worker_cleanly, run_worker_loop};
+use super::scaling::{
+    WorkerLiveTracker, compute_median_speed, run_hedged_race_worker, update_rtt_bounds,
+};
+use super::session::{SharedWorkerEnv, WorkerReport};
+use super::{TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES, compute_jittered_backoff};
+
+struct DummyStopStream {
+    stop_seen: Arc<AtomicU64>,
+    tail: Option<Bytes>,
+}
+
+#[async_trait::async_trait]
+impl ByteStream for DummyStopStream {
+    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+        Ok(self.tail.take())
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            rtt_us: Some(15_000),
+            min_rtt_us: Some(12_000),
+            is_proxied: false,
+            reused_connection: true,
+            is_http2: true,
+            remote_ip: None,
+        }
+    }
+
+    fn set_stop_offset(&self, stop_offset: u64) {
+        self.stop_seen.store(stop_offset, Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn helper_telemetry_prefix_stream_and_backoff_cover_all_edge_branches() {
+    // 1. WorkerLiveTracker lifecycle
+    let tracker = WorkerLiveTracker::default();
+    assert!(tracker.snapshot(1_000).is_none());
+    tracker.reset_lease(0, 2_097_152, 1_000);
+    tracker.record_rx(1_048_576);
+    tracker.advance_cursor(1_048_576);
+    let (cur, end, spd) = tracker.snapshot(2_000).unwrap();
+    assert_eq!(cur, 1_048_576);
+    assert_eq!(end, 2_097_152);
+    assert!(spd > 500_000.0);
+    tracker.clear_lease();
+    assert!(tracker.snapshot(3_000).is_none());
+
+    // 2. Median speed & RTT bounds
+    let mut speeds = BTreeMap::new();
+    assert!(compute_median_speed(&speeds).abs() < f64::EPSILON);
+    speeds.insert(WorkerId::new(1), 4_000_000.0);
+    speeds.insert(WorkerId::new(2), 1_000_000.0);
+    speeds.insert(WorkerId::new(3), 8_000_000.0);
+    assert!((compute_median_speed(&speeds) - 4_000_000.0).abs() < 1.0);
+
+    let mut latest = None;
+    let mut min_r = None;
+    let mut rtt_ewma = RttEwma::default();
+    update_rtt_bounds(
+        &mut latest,
+        &mut min_r,
+        &mut rtt_ewma,
+        Some(30_000),
+        Some(20_000),
+    );
+    assert_eq!(latest, Some(30_000));
+    assert_eq!(min_r, Some(20_000));
+    update_rtt_bounds(&mut latest, &mut min_r, &mut rtt_ewma, Some(15_000), None);
+    assert_eq!(latest, Some(26_250));
+    assert_eq!(min_r, Some(15_000));
+
+    // 3. SinglePrefixStream forwards prefix, tail, metrics, and `set_stop_offset`
+    let stop_seen = Arc::new(AtomicU64::new(u64::MAX));
+    let mut wrapped = SinglePrefixStream {
+        prefix: Some(Bytes::from_static(b"head-")),
+        inner: Box::new(DummyStopStream {
+            stop_seen: Arc::clone(&stop_seen),
+            tail: Some(Bytes::from_static(b"tail")),
+        }),
+    };
+    wrapped.set_stop_offset(65_536);
+    assert_eq!(stop_seen.load(Ordering::Acquire), 65_536);
+    assert!(wrapped.transport_metrics().is_http2);
+    assert_eq!(
+        wrapped.next_chunk().await.unwrap(),
+        Some(Bytes::from_static(b"head-"))
+    );
+    assert_eq!(
+        wrapped.next_chunk().await.unwrap(),
+        Some(Bytes::from_static(b"tail"))
+    );
+    assert_eq!(wrapped.next_chunk().await.unwrap(), None);
+
+    // 4. Backoff respects explicit `Retry-After` and clamps jitter cleanly
+    assert_eq!(compute_jittered_backoff(1, Some(4_200), 99), 4_200);
+    assert_eq!(compute_jittered_backoff(1, Some(10), 99), 50);
+    let j = compute_jittered_backoff(3, None, 12345);
+    assert!((50..=4_000).contains(&j));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branches() {
+    let tracker = WorkerLiveTracker::default();
+    tracker.record_rtt(Some(28_000), Some(20_000));
+    tracker.record_rtt(Some(24_000), Some(18_000));
+    assert_eq!(tracker.rtt_snapshot(), (Some(24_000), Some(18_000)));
+
+    let trace = TraceId::new();
+    assert!(resolve_checkpoint_join(Ok(Ok(RangeSet::new())), trace).is_ok());
+    assert!(
+        resolve_checkpoint_join(
+            Ok(Err(VortexError::coded(
+                ErrorCode::DiskInsufficientSpace,
+                trace,
+                "enospc",
+            ))),
+            trace,
+        )
+        .is_err()
+    );
+    let aborted_handle: tokio::task::JoinHandle<AppResult<RangeSet>> = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Ok(RangeSet::new())
+    });
+    aborted_handle.abort();
+    let join_err = aborted_handle.await;
+    assert!(resolve_checkpoint_join(join_err, trace).is_err());
+
+    let (rtx, mut rrx) = mpsc::channel(8);
+    let mut seg_map = SegmentMap::new(Some(16 * 1024 * 1024));
+    let wid = WorkerId::new(2);
+    let _ = SegmentationPolicy::acquire_next_lease_with_span(
+        &mut seg_map,
+        wid,
+        4 * 1024 * 1024,
+        2_000_000.0,
+        0.02,
+        true,
+    );
+    let pf_range =
+        SegmentationPolicy::advance_active_lease(&mut seg_map, wid, 4 * 1024 * 1024, 2_000_000.0)
+            .unwrap();
+    let test_env = SharedWorkerEnv {
+        req: ResourceRequest::new(
+            vortex_domain::DownloadId::new(),
+            "http://127.0.0.1/x",
+            trace,
+        ),
+        byte_source: Arc::new(FailingOrShortSource { fail_open: true }),
+        sink: Arc::new(NoopSink { fail_write: false }),
+        write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+        shared_map: Arc::new(AsyncMutex::new(seg_map)),
+        report_tx: rtx,
+        cancel: CancellationToken::new(),
+        preopened_holder: Arc::new(AsyncMutex::new(None)),
+        first_stream_taken: Arc::new(AtomicBool::new(false)),
+        probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
+        session_live_bytes: Arc::new(AtomicU64::new(0)),
+        worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
+        target_workers_atomic: Arc::new(AtomicU16::new(2)),
+        active_worker_count: Arc::new(AtomicU16::new(2)),
+        hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
+        clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
+        supports_range: true,
+        known_total: Some(16 * 1024 * 1024),
+        trace_id: trace,
+    };
+    let pf_handle: PrefetchedStreamHandle = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Err(VortexError::coded(
+            ErrorCode::NetConnectionLost,
+            TraceId::new(),
+            "never",
+        ))
+    });
+    let mut pf_opt = Some((pf_range, pf_handle));
+    let mut inflight = VecDeque::new();
+    let mut slab = BytesMut::from(&b"hello-world"[..]);
+    enqueue_coalesced_slab(
+        wid,
+        0,
+        &mut slab,
+        1_000_000.0,
+        true,
+        &mut inflight,
+        &test_env,
+    )
+    .await
+    .unwrap();
+    fail_worker_cleanly(
+        wid,
+        VortexError::coded(ErrorCode::NetConnectionLost, trace, "simulated fail"),
+        &mut pf_opt,
+        &mut inflight,
+        &tracker,
+        &test_env,
+    )
+    .await;
+    assert!(pf_opt.is_none());
+    assert!(inflight.is_empty());
+    let snap_map = test_env.shared_map.lock().await;
+    assert_eq!(
+        snap_map.active.first().unwrap().active_lease_end,
+        4 * 1024 * 1024
+    );
+    assert!(rrx.try_recv().is_ok());
+    assert!(rrx.try_recv().is_ok());
+
+    // Closed semaphore error branch in `enqueue_coalesced_slab` + empty buf fast-path
+    let mut empty_slab = BytesMut::new();
+    enqueue_coalesced_slab(
+        wid,
+        0,
+        &mut empty_slab,
+        1_000_000.0,
+        false,
+        &mut inflight,
+        &test_env,
+    )
+    .await
+    .unwrap();
+    test_env.write_permits.close();
+    let mut blocked_slab = BytesMut::from(&b"fail-sem"[..]);
+    assert!(
+        enqueue_coalesced_slab(
+            wid,
+            0,
+            &mut blocked_slab,
+            1_000_000.0,
+            false,
+            &mut inflight,
+            &test_env,
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn async_write_pipeline_and_unknown_size_worker_propagate_disk_and_cancel_paths() {
+    let trace = TraceId::new();
+    let (rtx, mut rrx) = mpsc::channel(16);
+    let wid = WorkerId::new(1);
+    let failing_env = SharedWorkerEnv {
+        req: ResourceRequest::new(
+            vortex_domain::DownloadId::new(),
+            "http://127.0.0.1/diskfail",
+            trace,
+        ),
+        byte_source: Arc::new(FailingOrShortSource { fail_open: true }),
+        sink: Arc::new(NoopSink { fail_write: true }),
+        write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+        shared_map: Arc::new(AsyncMutex::new(SegmentMap::new(None))),
+        report_tx: rtx,
+        cancel: CancellationToken::new(),
+        preopened_holder: Arc::new(AsyncMutex::new(Some(Box::new(DummyStopStream {
+            stop_seen: Arc::new(AtomicU64::new(u64::MAX)),
+            tail: Some(Bytes::from(vec![9_u8; WORKER_COALESCE_BYTES])),
+        })))),
+        first_stream_taken: Arc::new(AtomicBool::new(false)),
+        probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
+        session_live_bytes: Arc::new(AtomicU64::new(0)),
+        worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
+        target_workers_atomic: Arc::new(AtomicU16::new(1)),
+        active_worker_count: Arc::new(AtomicU16::new(1)),
+        hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
+        clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
+        supports_range: false,
+        known_total: None,
+        trace_id: trace,
+    };
+
+    // 1. Direct `drain_inflight_writes` propagates async disk write errors cleanly!
+    let mut inflight = VecDeque::new();
+    let mut s1 = BytesMut::from(&b"aaaa"[..]);
+    let mut s2 = BytesMut::from(&b"bbbb"[..]);
+    enqueue_coalesced_slab(wid, 0, &mut s1, 0.0, false, &mut inflight, &failing_env)
+        .await
+        .unwrap();
+    enqueue_coalesced_slab(wid, 4, &mut s2, 0.0, false, &mut inflight, &failing_env)
+        .await
+        .unwrap();
+    let drain_err = drain_inflight_writes(wid, &mut inflight, &failing_env).await;
+    assert!(drain_err.is_err());
+
+    // 2. Unknown-size `run_worker_loop` catches failing write on EOF drain & emits `WorkerError`!
+    let tracker = Arc::new(WorkerLiveTracker::default());
+    run_worker_loop(wid, Arc::clone(&tracker), failing_env.clone()).await;
+    let mut saw_disk_err = false;
+    while let Ok(rep) = rrx.try_recv() {
+        if matches!(rep, WorkerReport::WorkerError { .. }) {
+            saw_disk_err = true;
+        }
+    }
+    assert!(saw_disk_err);
+
+    // 3. Unknown-size `run_worker_loop` exits immediately when `worker_id != 1` or preopened is None
+    run_worker_loop(WorkerId::new(2), Arc::clone(&tracker), failing_env.clone()).await;
+    run_worker_loop(wid, Arc::clone(&tracker), failing_env.clone()).await;
+    assert!(rrx.try_recv().is_ok());
+    assert!(rrx.try_recv().is_ok());
+
+    // 4. Graceful BBRv3 step-down retirement on range-capable worker (`active > desired`)
+    let mut retire_env = failing_env;
+    retire_env.supports_range = true;
+    retire_env.known_total = Some(16 * 1024 * 1024);
+    retire_env.shared_map = Arc::new(AsyncMutex::new(SegmentMap::new(Some(16 * 1024 * 1024))));
+    retire_env.target_workers_atomic = Arc::new(AtomicU16::new(2));
+    retire_env.active_worker_count = Arc::new(AtomicU16::new(3));
+    run_worker_loop(WorkerId::new(3), Arc::clone(&tracker), retire_env).await;
+    assert!(matches!(
+        rrx.try_recv(),
+        Ok(WorkerReport::WorkerExited { .. })
+    ));
+}
+
+struct FailingOrShortSource {
+    fail_open: bool,
+}
+
+#[async_trait::async_trait]
+impl ByteSource for FailingOrShortSource {
+    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        Err(VortexError::coded(
+            ErrorCode::NetConnectionLost,
+            req.trace_id,
+            "unused",
+        ))
+    }
+
+    async fn open_range(
+        &self,
+        req: &ResourceRequest,
+        _range: ByteRange,
+    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
+        if self.fail_open {
+            return Err(VortexError::coded(
+                ErrorCode::NetConnectionLost,
+                req.trace_id,
+                "simulated hedge open error",
+            ));
+        }
+        Ok((
+            Box::new(DummyStopStream {
+                stop_seen: Arc::new(AtomicU64::new(u64::MAX)),
+                tail: Some(Bytes::from(vec![7_u8; 64])),
+            }),
+            TransportMetrics::default(),
+        ))
+    }
+}
+
+struct NoopSink {
+    fail_write: bool,
+}
+
+#[async_trait::async_trait]
+impl FileSink for NoopSink {
+    async fn prepare(&self, _total_size: Option<u64>, _trace_id: TraceId) -> AppResult<bool> {
+        Ok(true)
+    }
+    async fn write_at(&self, _offset: u64, _data: Bytes, trace_id: TraceId) -> AppResult<()> {
+        if self.fail_write {
+            return Err(VortexError::coded(
+                ErrorCode::DiskInsufficientSpace,
+                trace_id,
+                "simulated async write ENOSPC",
+            ));
+        }
+        Ok(())
+    }
+    async fn read_at(&self, _offset: u64, _len: usize, _trace_id: TraceId) -> AppResult<Bytes> {
+        Ok(Bytes::new())
+    }
+    async fn flush_durable(
+        &self,
+        _sidecar: &vortex_application::SidecarMetadata,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+    async fn verify_hash(
+        &self,
+        _algorithm: vortex_domain::HashAlgorithm,
+        _trace_id: TraceId,
+    ) -> AppResult<String> {
+        Ok(String::new())
+    }
+    async fn finalize(&self, _final_path: &std::path::Path, _trace_id: TraceId) -> AppResult<u64> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn hedged_race_worker_handles_open_failure_cancel_and_short_eof_cleanly() {
+    let trace = TraceId::new();
+    let make_env = |fail_open: bool, cancel: CancellationToken| {
+        let (report_tx, report_rx) = mpsc::channel(16);
+        let env = SharedWorkerEnv {
+            req: ResourceRequest::new(
+                vortex_domain::DownloadId::new(),
+                "http://127.0.0.1/test",
+                trace,
+            ),
+            byte_source: Arc::new(FailingOrShortSource { fail_open }),
+            sink: Arc::new(NoopSink { fail_write: false }),
+            write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+            shared_map: Arc::new(AsyncMutex::new(SegmentMap::new(Some(1024)))),
+            report_tx,
+            cancel,
+            preopened_holder: Arc::new(AsyncMutex::new(None)),
+            first_stream_taken: Arc::new(AtomicBool::new(false)),
+            probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
+            session_live_bytes: Arc::new(AtomicU64::new(0)),
+            worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
+            target_workers_atomic: Arc::new(AtomicU16::new(2)),
+            active_worker_count: Arc::new(AtomicU16::new(2)),
+            hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
+            clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
+            supports_range: true,
+            known_total: Some(1024),
+            trace_id: trace,
+        };
+        (env, report_rx)
+    };
+
+    let range = ByteRange::new(0, 512).unwrap();
+
+    // 1. Pre-cancelled token exits immediately with `succeeded: false`
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let (env1, mut rx1) = make_env(false, cancelled);
+    run_hedged_race_worker(WorkerId::new(2), range, env1).await;
+    assert!(matches!(
+        rx1.recv().await,
+        Some(WorkerReport::HedgeFinished {
+            succeeded: false,
+            ..
+        })
+    ));
+
+    // 2. `open_range` failure emits `HedgeFinished { succeeded: false }`
+    let (env2, mut rx2) = make_env(true, CancellationToken::new());
+    run_hedged_race_worker(WorkerId::new(2), range, env2).await;
+    assert!(matches!(
+        rx2.recv().await,
+        Some(WorkerReport::HedgeFinished {
+            succeeded: false,
+            ..
+        })
+    ));
+
+    // 3. Premature short EOF (`64 < 512`) flushes partial coalesced slab and emits `succeeded: false`
+    let (env3, mut rx3) = make_env(false, CancellationToken::new());
+    run_hedged_race_worker(WorkerId::new(2), range, env3).await;
+    let mut saw_finished = false;
+    while let Some(ev) = rx3.recv().await {
+        if matches!(
+            ev,
+            WorkerReport::HedgeFinished {
+                succeeded: false,
+                ..
+            }
+        ) {
+            saw_finished = true;
+        }
+    }
+    assert!(saw_finished);
+}

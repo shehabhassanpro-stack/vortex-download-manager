@@ -1,6 +1,6 @@
 # ADR-021: محرك السرعة القصوى — التجميع المستقل لكل عامل بـ Overlapped IOCP، النقل الهجين HTTP/2 عالي الـ BDP، والتوسع التكيّفي الذكي
 
-- **Status:** Accepted (Implemented & Verified ✅ — Phase 1.7)
+- **Status:** Accepted (Implemented & Verified ✅ — Phase 1.7; extended by [ADR-022](./0022-zero-stall-pipelined-io-and-steady-line-rate.md) in Phase 1.8 for zero-stall steady line-rate)
 - **Date:** 2026-11-27
 - **Extends:** ADR-007, ADR-009
 

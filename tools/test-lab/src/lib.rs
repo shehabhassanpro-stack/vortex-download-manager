@@ -72,10 +72,21 @@ pub struct LabTelemetrySnapshot {
     pub tail_straggler_slow_hits: u64,
     /// Count of fast hedged rescue streams on `/tail-straggler/{size}` (`P1.7-T10`).
     pub tail_straggler_fast_rescues: u64,
+    /// Peak simultaneous active streams observed on `/aggregate-cap/{bps}/{size}` (`P1.8-T09`).
+    pub aggregate_cap_peak_streams: u64,
+    /// Total requests served on `/aggregate-cap/{bps}/{size}` (`P1.8-T09`).
+    pub aggregate_cap_requests: u64,
+    /// Peak simultaneous active streams observed on the HTTP/2 test server (`P1.8-T09`).
+    pub h2_peak_streams: u64,
     /// Per-token counters for `/single-use/{token}/{size}`.
     pub single_use: HashMap<String, TokenEndpointStats>,
     /// Per-id counters for `/browser-ja4/{id}/{size}`.
     pub browser_ja4: HashMap<String, TokenEndpointStats>,
+}
+
+/// Shared pacing bucket simulating a fixed-bandwidth ISP pipe across all concurrent streams (`P1.8-T09`).
+struct SharedPipePacer {
+    next_release: Instant,
 }
 
 /// Shared mutable state tracking single-use tokens, rate-limit counters, and expiring/mutating URLs.
@@ -91,6 +102,12 @@ struct LabState {
     per_conn_cap_active: AtomicU64,
     per_conn_cap_peak_streams: AtomicU64,
     per_conn_cap_requests: AtomicU64,
+    aggregate_cap_active: AtomicU64,
+    aggregate_cap_peak_streams: AtomicU64,
+    aggregate_cap_requests: AtomicU64,
+    aggregate_pacers: Mutex<HashMap<String, Arc<Mutex<SharedPipePacer>>>>,
+    h2_active_streams: AtomicU64,
+    h2_peak_streams: AtomicU64,
     transient_reset_seen: Mutex<HashMap<String, u64>>,
     transient_reset_drops: AtomicU64,
     transient_reset_recoveries: AtomicU64,
@@ -146,6 +163,7 @@ impl TestLabServer {
         let state = Arc::new(LabState::default());
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+        let h2_state = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -155,6 +173,7 @@ impl TestLabServer {
                             break;
                         };
                         let _ = stream.set_nodelay(true);
+                        let conn_state = Arc::clone(&h2_state);
                         tokio::spawn(async move {
                             let io = hyper_util::rt::TokioIo::new(stream);
                             let mut builder = hyper::server::conn::http2::Builder::new(
@@ -165,7 +184,9 @@ impl TestLabServer {
                                 .initial_connection_window_size(Some(64 * 1024 * 1024))
                                 .max_frame_size(Some(256 * 1024))
                                 .max_concurrent_streams(Some(128));
-                            let service = hyper::service::service_fn(handle_h2_request);
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_h2_request(Arc::clone(&conn_state), req)
+                            });
                             let _ = builder.serve_connection(io, service).await;
                         });
                     }
@@ -329,6 +350,7 @@ fn build_router(state: Arc<LabState>) -> Router {
         .route("/header-bomb", get(serve_header_bomb))
         .route("/over-deliver/{size}", get(serve_over_deliver))
         .route("/per-conn-cap/{bps}/{size}", get(serve_per_conn_cap))
+        .route("/aggregate-cap/{bps}/{size}", get(serve_aggregate_cap))
         .route(
             "/transient-reset-once/{size}",
             get(serve_transient_reset_once),
@@ -349,6 +371,9 @@ fn snapshot_from_state(state: &LabState) -> LabTelemetrySnapshot {
         transient_reset_recoveries: state.transient_reset_recoveries.load(Ordering::Relaxed),
         tail_straggler_slow_hits: state.tail_straggler_slow_hits.load(Ordering::Relaxed),
         tail_straggler_fast_rescues: state.tail_straggler_fast_rescues.load(Ordering::Relaxed),
+        aggregate_cap_peak_streams: state.aggregate_cap_peak_streams.load(Ordering::Relaxed),
+        aggregate_cap_requests: state.aggregate_cap_requests.load(Ordering::Relaxed),
+        h2_peak_streams: state.h2_peak_streams.load(Ordering::Relaxed),
         single_use,
         browser_ja4,
     }
@@ -1330,7 +1355,152 @@ async fn serve_tail_straggler(
     make_range_response(&headers, size, seed, &etag, bps, false)
 }
 
+struct AggregateCapGuard {
+    state: Arc<LabState>,
+}
+
+impl Drop for AggregateCapGuard {
+    fn drop(&mut self) {
+        self.state
+            .aggregate_cap_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct H2StreamGuard {
+    state: Arc<LabState>,
+}
+
+impl Drop for H2StreamGuard {
+    fn drop(&mut self) {
+        self.state.h2_active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn build_aggregate_paced_stream(
+    seed: u64,
+    start: u64,
+    len: u64,
+    bps: u64,
+    pacer: Arc<Mutex<SharedPipePacer>>,
+    guard: AggregateCapGuard,
+) -> Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let safe_bps = bps.max(64 * 1024);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut written = 0_u64;
+        while written < len {
+            let chunk_size =
+                usize::try_from((len - written).min(STREAM_CHUNK_SIZE as u64)).unwrap_or(0);
+            if chunk_size == 0 {
+                break;
+            }
+            let chunk_micros = (chunk_size as u64)
+                .saturating_mul(1_000_000)
+                .checked_div(safe_bps)
+                .unwrap_or(1)
+                .max(1);
+            let slot_opt = pacer.lock().ok().map(|mut p| {
+                let now = Instant::now();
+                let slot = p.next_release.max(now);
+                p.next_release = slot + Duration::from_micros(chunk_micros);
+                slot
+            });
+            if let Some(slot) = slot_opt
+                && let Some(wait) = slot.checked_duration_since(Instant::now())
+                && !wait.is_zero()
+            {
+                tokio::time::sleep(wait).await;
+            }
+            let data = deterministic_bytes(seed, start.saturating_add(written), chunk_size);
+            if tx.send(Ok(Bytes::from(data))).await.is_err() {
+                break;
+            }
+            written = written.saturating_add(chunk_size as u64);
+        }
+    });
+    Body::from_stream(ReceiverStream { rx })
+}
+
+/// Simulates a fixed-bandwidth shared ISP pipe (`bps` aggregate bytes/sec across ALL concurrent
+/// connections) — ideal for proving `CV < 8%` steady line-rate and `BBRv3` saturation rollback (`P1.8-T09`).
+async fn serve_aggregate_cap(
+    State(state): State<Arc<LabState>>,
+    Path((bps, size)): Path<(u64, u64)>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let opts = parse_query(&q);
+    let seed = opts.seed.unwrap_or(42);
+    let bucket_key = q
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| format!("agg-{bps}-{size}"));
+    state.aggregate_cap_requests.fetch_add(1, Ordering::Relaxed);
+    let now_active = state.aggregate_cap_active.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = state
+        .aggregate_cap_peak_streams
+        .fetch_max(now_active, Ordering::Relaxed);
+    let guard = AggregateCapGuard {
+        state: Arc::clone(&state),
+    };
+    let pacer = state.aggregate_pacers.lock().map_or_else(
+        |_| {
+            Arc::new(Mutex::new(SharedPipePacer {
+                next_release: Instant::now(),
+            }))
+        },
+        |mut map| {
+            Arc::clone(map.entry(bucket_key).or_insert_with(|| {
+                Arc::new(Mutex::new(SharedPipePacer {
+                    next_release: Instant::now(),
+                }))
+            }))
+        },
+    );
+
+    let etag = format!("\"vtx-aggcap-{seed}-{size}\"");
+    let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, len) = if let Some(raw_range) = range_header
+        && let Some((s, e)) = parse_byte_range(raw_range, size)
+    {
+        (StatusCode::PARTIAL_CONTENT, s, e - s + 1)
+    } else {
+        (StatusCode::OK, 0, size)
+    };
+
+    let mut resp = Response::new(build_aggregate_paced_stream(
+        seed, start, len, bps, pacer, guard,
+    ));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        h.insert(CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT
+        && len > 0
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{}/{size}", start + len - 1))
+    {
+        h.insert(CONTENT_RANGE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(ETAG, v);
+    }
+    h.insert(
+        LAST_MODIFIED,
+        HeaderValue::from_static(DEFAULT_LAST_MODIFIED),
+    );
+    resp
+}
+
 async fn handle_h2_request(
+    state: Arc<LabState>,
     req: hyper::Request<hyper::body::Incoming>,
 ) -> Result<Response, std::convert::Infallible> {
     let path = req.uri().path();
@@ -1351,15 +1521,76 @@ async fn handle_h2_request(
     if let Some(size_str) = path.strip_prefix("/files/")
         && let Ok(size) = size_str.parse::<u64>()
     {
+        let active = state.h2_active_streams.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = state.h2_peak_streams.fetch_max(active, Ordering::Relaxed);
+        let guard = H2StreamGuard { state };
         let etag = format!("\"vtx-h2-{seed}-{size}\"");
-        return Ok(make_range_response(
-            req.headers(),
-            size,
-            seed,
-            &etag,
-            opts.bps,
-            false,
-        ));
+        let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
+        let (status, start, len) = if let Some(raw_range) = range_header
+            && let Some((s, e)) = parse_byte_range(raw_range, size)
+        {
+            (StatusCode::PARTIAL_CONTENT, s, e - s + 1)
+        } else {
+            (StatusCode::OK, 0, size)
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let bps = opts.bps;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let stream_start = Instant::now();
+            let mut written = 0_u64;
+            while written < len {
+                let chunk_size =
+                    usize::try_from((len - written).min(STREAM_CHUNK_SIZE as u64)).unwrap_or(0);
+                if chunk_size == 0 {
+                    break;
+                }
+                let data = deterministic_bytes(seed, start.saturating_add(written), chunk_size);
+                let next_written = written.saturating_add(chunk_size as u64);
+                if let Some(rate) = bps.filter(|&r| r > 0) {
+                    let target_micros = next_written
+                        .saturating_mul(1_000_000)
+                        .checked_div(rate)
+                        .unwrap_or(0);
+                    let target_dur = Duration::from_micros(target_micros);
+                    if let Some(wait_dur) = target_dur.checked_sub(stream_start.elapsed())
+                        && !wait_dur.is_zero()
+                    {
+                        tokio::time::sleep(wait_dur).await;
+                    }
+                }
+                if tx.send(Ok(Bytes::from(data))).await.is_err() {
+                    break;
+                }
+                written = next_written;
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(ReceiverStream { rx }));
+        *resp.status_mut() = status;
+        let h = resp.headers_mut();
+        h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(CONTENT_LENGTH, v);
+        }
+        if status == StatusCode::PARTIAL_CONTENT
+            && len > 0
+            && let Ok(v) =
+                HeaderValue::from_str(&format!("bytes {start}-{}/{size}", start + len - 1))
+        {
+            h.insert(CONTENT_RANGE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(ETAG, v);
+        }
+        h.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static(DEFAULT_LAST_MODIFIED),
+        );
+        return Ok(resp);
     }
     Ok((StatusCode::NOT_FOUND, "not found").into_response())
 }

@@ -79,7 +79,7 @@ export class NativeBridgeClient {
       const port = this.openPort();
       const helloEnv = this.makeEnvelope("hello", traceId, {
         clientKind: "extension-brave",
-        clientVersion: "0.1.0",
+        clientVersion: "0.1.1",
         minSupportedV: PROTOCOL_VERSION,
         maxSupportedV: PROTOCOL_VERSION,
         capabilities: ["handoff", "diag-dump", "health-check"],

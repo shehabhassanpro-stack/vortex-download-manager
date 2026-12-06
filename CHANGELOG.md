@@ -4,6 +4,24 @@ All notable changes to **Vortex Download Manager** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-06
+
+Phase 1.8 stabilization release delivering steady line-rate throughput (`CV < 8%`), zero-stall pipelined I/O, modular engine architecture, child-worker panic isolation, and default English (`LTR`) UI.
+
+### Added
+
+- **Steady Line-Rate & Zero-Stall Engine (Phase 1.8 / `ADR-022`)**
+  - **Non-Blocking Checkpointer:** Epoch-snapshot background checkpoints (`10s` or `128 MiB / 4s`) execute `FlushFileBuffers` under a shared `RwLock::read()` (`0.0 ms` worker stall) before `.vortex.meta` and SQLite WAL commit, with strict in-flight barrier joins before `Pause`, `Graceful Shutdown`, `Cancel`, and `Finalize`.
+  - **Double-Buffered Async Disk I/O:** Per-worker `depth = 2` async `2 MiB` slab write pipeline decouples network reads from disk flushes while preserving the `32 MiB` byte-weighted backpressure semaphore.
+  - **BBRv3 `PROBE_CRUISE` & Live Kernel RTT:** Added `PROBE_CRUISE` saturation rollback driven by live `500ms` smoothed `WSAIoctl(SIO_TCP_INFO)` RTT telemetry, slow-edge IP quarantine, protocol-aware `12s/25s` staggered leases, HTTP/2 `85%` lookahead stream prefetch, and a `2.5s` ring-buffer `SlidingWindowSpeed` meter (`CV < 8%`).
+- **Modular `worker/` Engine & Child-Worker Bulkhead (`P1.8-T10`, `P1.8-T11`)**
+  - Split monolithic `worker.rs` into 6 focused production modules (`mod.rs`, `session.rs`, `scaling.rs`, `range_loop.rs`, `checkpoint.rs`, `io_pipeline.rs`) plus `tests.rs` with zero behavior regressions.
+  - Isolated child range-worker and End-Game hedge panics via guarded `worker_joins.join_next()` polling and post-loop drain, terminating only the affected session immediately with `VTX-BUG-001` (`BugInternalIsolated`) and zero impact on concurrent healthy downloads.
+
+### Changed
+
+- **Default UI Locale (`en` LTR):** Switched the default desktop UI locale to English (`"en"` LTR) across `AppConfig::default()`, `index.html`, `i18next`, and demo bindings while preserving full bilingual English (`LTR`) / Arabic (`RTL`) translations and live switching.
+
 ## [0.1.0] - 2026-11-27
 
 Initial public Windows x64 milestone completing Phases 0, 1, 1.5, 1.6, and 1.7.

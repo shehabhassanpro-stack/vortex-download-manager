@@ -12,11 +12,20 @@ pub const LEASE_ALIGN_BYTES: u64 = 64 * 1024;
 /// Minimum HTTP/1.1 bounded chunk lease (`2 MiB` — `P1.7-T01` / `ADR-021`).
 pub const MIN_CHUNK_LEASE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum HTTP/1.1 bounded chunk lease (`64 MiB` for high-speed 200 Mbps–10 Gbps links — `P1.7-T01`).
+/// Minimum HTTP/2 bounded chunk lease on large files (`4 MiB` — `P1.8-T01` / `ADR-022`).
+pub const HTTP2_MIN_CHUNK_LEASE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum bounded chunk lease (`64 MiB` for high-speed 200 Mbps–10 Gbps links — `P1.7-T01`).
 pub const MAX_CHUNK_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Target HTTP/1.1 chunk transfer duration (`3.0s`).
-pub const TARGET_CHUNK_DURATION_SECS: f64 = 3.0;
+/// Target HTTP/1.1 chunk transfer duration (`12.0s` — `P1.8-T01` / `ADR-022`, cuts renewal dips by 75%).
+pub const TARGET_CHUNK_DURATION_SECS: f64 = 12.0;
+
+/// Target HTTP/2 chunk transfer duration (`25.0s` — `P1.8-T01` / `ADR-022`, cleanly cancellable via `RST_STREAM`).
+pub const HTTP2_TARGET_CHUNK_DURATION_SECS: f64 = 25.0;
+
+/// Fixed bucket count (`50` × `50ms` = `2.5s`) for [`SlidingWindowSpeed`] (`P1.8-T01` / `ADR-022`).
+pub const SLIDING_SPEED_BUCKETS: usize = 50;
 
 /// Minimum remaining unleased bytes required to split an active worker (`2 MiB` — `§8.3.4`).
 pub const MIN_SPLIT_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
@@ -24,7 +33,7 @@ pub const MIN_SPLIT_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
 /// Minimum net time saved (`0.5s`) required to justify splitting an active segment (`§8.3.4`).
 pub const MIN_SPLIT_TIME_SAVING_SECS: f64 = 0.5;
 
-/// Fast EWMA horizon (`1.5s`) for responsive live speed display (`§8.6.1`).
+/// Fast EWMA horizon (`1.5s`) for legacy/fast EWMA callers (`§8.6.1`).
 pub const EWMA_TAU_FAST_SECS: f64 = 1.5;
 
 /// Slow EWMA horizon (`8.0s`) for jitter-free ETA estimation (`§8.6.1`).
@@ -43,9 +52,17 @@ pub const fn align_down_64kib(bytes: u64) -> u64 {
     bytes & !(LEASE_ALIGN_BYTES - 1)
 }
 
-/// Computes the adaptive HTTP/1.1 bounded chunk lease size (`§8.3.2`):
+/// Deterministic per-worker phase desynchronization factor in `[0.72, 1.28]` applied on Lease #1
+/// so parallel workers never hit HTTP/1.1 lease renewal boundaries in lockstep (`P1.8-T01` / `ADR-022`).
+#[must_use]
+pub fn worker_phase_stagger(worker_id: WorkerId) -> f64 {
+    let slot = f64::from((worker_id.get().saturating_sub(1)) % 8);
+    0.72 + 0.08 * slot
+}
+
+/// Computes the adaptive HTTP/1.1 bounded chunk lease size (`§8.3.3` / `ADR-022`):
 ///
-/// $$C = \operatorname{clamp}\!\big(\operatorname{align}_{64\text{KiB}}(\hat{v}_{\text{worker}} \cdot 3\text{s}),\; 1\text{ MiB},\; 32\text{ MiB}\big)$$
+/// $$C = \operatorname{clamp}\!\big(\operatorname{align}_{64\text{KiB}}(\hat{v}_{\text{worker}} \cdot 12\text{s}),\; 2\text{ MiB},\; 64\text{ MiB}\big)$$
 #[must_use]
 pub fn compute_chunk_lease_bytes(worker_speed_bps: f64) -> u64 {
     if !worker_speed_bps.is_finite() || worker_speed_bps <= 0.0 {
@@ -61,6 +78,57 @@ pub fn compute_chunk_lease_bytes(worker_speed_bps: f64) -> u64 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let raw_bytes = target as u64;
     align_up_64kib(raw_bytes).clamp(MIN_CHUNK_LEASE_BYTES, MAX_CHUNK_LEASE_BYTES)
+}
+
+/// Protocol-aware, phase-staggered bounded chunk lease sizing (`P1.8-T01` / `ADR-022`):
+/// - HTTP/1.1 targets `12.0s` (`[2 MiB, 64 MiB]`); HTTP/2 targets `25.0s` (`[4 MiB, 64 MiB]` on files `>= 32 MiB`).
+/// - Applies deterministic [`worker_phase_stagger`] on Lease #1 for files `>= 16 MiB` to desynchronize renewals.
+/// - Caps Lease #1 to `max(2 MiB, total_size / 8)` so medium files (`8–64 MiB`) split immediately across all workers!
+#[must_use]
+pub fn compute_chunk_lease_bytes_for_protocol(
+    worker_speed_bps: f64,
+    is_http2: bool,
+    worker_id: WorkerId,
+    is_first_lease: bool,
+    total_size: Option<u64>,
+) -> u64 {
+    let min_lease = if is_http2 && total_size.is_none_or(|sz| sz >= 32 * 1024 * 1024) {
+        HTTP2_MIN_CHUNK_LEASE_BYTES
+    } else {
+        MIN_CHUNK_LEASE_BYTES
+    };
+    let duration_secs = if is_http2 {
+        HTTP2_TARGET_CHUNK_DURATION_SECS
+    } else {
+        TARGET_CHUNK_DURATION_SECS
+    };
+
+    let mut max_lease = MAX_CHUNK_LEASE_BYTES;
+    if is_first_lease && let Some(sz) = total_size {
+        let fair_share = align_up_64kib((sz / 8).max(MIN_CHUNK_LEASE_BYTES));
+        max_lease = max_lease.min(fair_share.max(MIN_CHUNK_LEASE_BYTES));
+    }
+    let effective_min = min_lease.min(max_lease);
+
+    if !worker_speed_bps.is_finite() || worker_speed_bps <= 0.0 {
+        return effective_min;
+    }
+
+    let stagger = if is_first_lease && total_size.is_none_or(|sz| sz >= 16 * 1024 * 1024) {
+        worker_phase_stagger(worker_id)
+    } else {
+        1.0
+    };
+    let target = worker_speed_bps * duration_secs * stagger;
+    if target <= effective_min as f64 {
+        return effective_min;
+    }
+    if target >= max_lease as f64 {
+        return max_lease;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let raw_bytes = target as u64;
+    align_up_64kib(raw_bytes).clamp(effective_min, max_lease)
 }
 
 /// Evaluates the Split Worthiness Inequality (`Vortex-Architecture-Design.md` §8.3.4):
@@ -151,8 +219,16 @@ fn compute_equal_work_split_point(
     let equal_work_mid = victim.cursor + (old_end.saturating_sub(victim.cursor) / 2);
     let target_mid = equal_work_mid.max(unleased.start());
     let aligned_mid = align_down_64kib(target_mid);
-    if aligned_mid > unleased.start() && aligned_mid < unleased.end() {
+    if aligned_mid >= unleased.start()
+        && aligned_mid < unleased.end()
+        && aligned_mid > victim.assigned_range.start()
+    {
         aligned_mid
+    } else if target_mid == unleased.start()
+        && unleased.start() > victim.assigned_range.start()
+        && unleased.start() < unleased.end()
+    {
+        unleased.start()
     } else {
         let aligned_fallback = align_down_64kib(fallback_mid);
         if aligned_fallback > unleased.start() && aligned_fallback < unleased.end() {
@@ -174,6 +250,27 @@ impl SegmentationPolicy {
         warm_connection: bool,
     ) -> LeaseDecision {
         let lease_span = compute_chunk_lease_bytes(worker_speed_bps);
+        Self::acquire_next_lease_with_span(
+            map,
+            worker_id,
+            lease_span,
+            worker_speed_bps,
+            rtt_secs,
+            warm_connection,
+        )
+    }
+
+    /// Allocates the next bounded chunk lease using an explicit protocol-aware `lease_span`
+    /// (`P1.8-T01` / `ADR-022`).
+    pub fn acquire_next_lease_with_span(
+        map: &mut SegmentMap,
+        worker_id: WorkerId,
+        lease_span: u64,
+        worker_speed_bps: f64,
+        rtt_secs: f64,
+        warm_connection: bool,
+    ) -> LeaseDecision {
+        let lease_span = lease_span.clamp(LEASE_ALIGN_BYTES, MAX_CHUNK_LEASE_BYTES);
 
         // 1. If this worker already holds an active assignment with unleased bytes after `active_lease_end`
         //    (and its previous lease has completed: `cursor >= active_lease_end`), advance its lease!
@@ -285,6 +382,118 @@ impl SegmentationPolicy {
         }
 
         LeaseDecision::NoWorkAvailable
+    }
+
+    /// Advances `worker_id`'s active HTTP lease forward from `active_lease_end` without waiting for
+    /// in-flight async disk writes to catch `ActiveSegment::cursor` up to `active_lease_end`
+    /// (`P1.8-T01` / `ADR-022` — prevents re-fetching the last `2 MiB` slab & powers H2 `85%` prefetch!).
+    ///
+    /// Returns `None` once the worker's `assigned_range` has no unleased tail remaining (in which case
+    /// the caller drains in-flight writes and invokes [`Self::acquire_next_lease_with_span`]).
+    #[must_use]
+    pub fn advance_active_lease(
+        map: &mut SegmentMap,
+        worker_id: WorkerId,
+        lease_span: u64,
+        worker_speed_bps: f64,
+    ) -> Option<ByteRange> {
+        let lease_span = lease_span.clamp(LEASE_ALIGN_BYTES, MAX_CHUNK_LEASE_BYTES);
+        let existing = map.active.iter_mut().find(|s| s.worker_id == worker_id)?;
+        existing.speed_bps = worker_speed_bps.max(0.0);
+        if existing.active_lease_end < existing.assigned_range.end() {
+            let next_start = existing.active_lease_end;
+            let next_end = next_start
+                .saturating_add(lease_span)
+                .min(existing.assigned_range.end());
+            existing.active_lease_end = next_end;
+            ByteRange::new(next_start, next_end).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Rolls back an unused lookahead-prefetched lease tail if the prefetch was cancelled before
+    /// reading any bytes from it, making the tail immediately available again (`P1.8-T01` / `ADR-022`).
+    pub fn rollback_prefetched_lease(
+        map: &mut SegmentMap,
+        worker_id: WorkerId,
+        prefetched: ByteRange,
+    ) {
+        if let Some(existing) = map.active.iter_mut().find(|s| s.worker_id == worker_id)
+            && existing.active_lease_end == prefetched.end()
+            && existing.cursor <= prefetched.start()
+        {
+            existing.active_lease_end = prefetched.start();
+        }
+    }
+}
+
+/// Zero-allocation fixed `2.5s` rolling ring-buffer throughput estimator (`50 × 50ms` buckets,
+/// `O(1)` update, drift-free sum — `P1.8-T01` / `ADR-022`).
+///
+/// Delivers a rock-steady IDM-style display readout and clean `BBRv3` throughput signal without
+/// hiding genuine speed drops (returns cleanly to `0 B/s` within `2.5s` of stall).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlidingWindowSpeed {
+    buckets: [(u64, f64); SLIDING_SPEED_BUCKETS],
+    head: usize,
+    count: usize,
+}
+
+impl SlidingWindowSpeed {
+    /// Creates an empty [`SlidingWindowSpeed`] estimator at `0 B/s`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets: [(0, 0.0); SLIDING_SPEED_BUCKETS],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    /// Pushes `delta_bytes` observed over `dt_secs` into the rolling ring buffer (`O(1)`).
+    pub fn observe(&mut self, delta_bytes: u64, dt_secs: f64) {
+        if !dt_secs.is_finite() || dt_secs <= 1e-6 {
+            return;
+        }
+        if let Some(slot) = self.buckets.get_mut(self.head) {
+            *slot = (delta_bytes, dt_secs);
+        }
+        self.head = (self.head + 1) % SLIDING_SPEED_BUCKETS;
+        if self.count < SLIDING_SPEED_BUCKETS {
+            self.count += 1;
+        }
+    }
+
+    /// Returns the truthful sliding-window throughput in bytes/sec (`0.0` if empty or stalled).
+    #[must_use]
+    pub fn bytes_per_sec(&self) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let mut total_bytes: u64 = 0;
+        let mut total_secs: f64 = 0.0;
+        for &(b, dt) in self.buckets.iter().take(self.count) {
+            total_bytes = total_bytes.saturating_add(b);
+            total_secs += dt;
+        }
+        if total_secs <= 1e-6 {
+            0.0
+        } else {
+            (total_bytes as f64) / total_secs
+        }
+    }
+
+    /// Returns `true` once at least one sample has been recorded.
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.count > 0
+    }
+}
+
+impl Default for SlidingWindowSpeed {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -422,6 +631,89 @@ mod tests {
         assert!((ewma.speed_fast_bps() - 10_000_000.0).abs() < 1.0);
         assert_eq!(ewma.eta_secs(Some(25_000_000)), Some(3));
         assert_eq!(ewma.eta_secs(Some(0)), Some(0));
+    }
+
+    #[test]
+    fn sliding_window_speed_is_smooth_and_drops_to_zero_on_stall() {
+        let mut sw = SlidingWindowSpeed::new();
+        assert!(!sw.is_initialized());
+        assert!((sw.bytes_per_sec() - 0.0).abs() < f64::EPSILON);
+
+        // Simulate bursty 50ms TCP ACK ticks alternating 0.5 MB and 1.5 MB around 20 MB/s
+        for i in 0..SLIDING_SPEED_BUCKETS {
+            let bytes = if i % 2 == 0 { 500_000 } else { 1_500_000 };
+            sw.observe(bytes, 0.05);
+        }
+        assert!(sw.is_initialized());
+        let steady = sw.bytes_per_sec();
+        assert!((steady - 20_000_000.0).abs() < 10_000.0);
+
+        // Full 2.5s stall brings speed truthfully to 0.0
+        for _ in 0..SLIDING_SPEED_BUCKETS {
+            sw.observe(0, 0.05);
+        }
+        assert!((sw.bytes_per_sec() - 0.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn protocol_lease_staggers_workers_and_advances_without_waiting_for_disk_cursor() {
+        let total = 256 * 1024 * 1024;
+        let l1 = compute_chunk_lease_bytes_for_protocol(
+            2_500_000.0,
+            false,
+            WorkerId::new(1),
+            true,
+            Some(total),
+        );
+        let l5 = compute_chunk_lease_bytes_for_protocol(
+            2_500_000.0,
+            false,
+            WorkerId::new(5),
+            true,
+            Some(total),
+        );
+        assert!(
+            l5 > l1,
+            "worker 5 stagger ({l5}) should exceed worker 1 ({l1})"
+        );
+
+        let h2_l = compute_chunk_lease_bytes_for_protocol(
+            2_097_152.0,
+            true,
+            WorkerId::new(2),
+            false,
+            Some(total),
+        );
+        assert!(h2_l >= 48 * 1024 * 1024);
+
+        // Advance active lease cleanly while disk cursor lags behind active_lease_end!
+        let mut map = SegmentMap::new(Some(64 * 1024 * 1024));
+        let w1 = WorkerId::new(1);
+        let d1 = SegmentationPolicy::acquire_next_lease_with_span(
+            &mut map,
+            w1,
+            8 * 1024 * 1024,
+            2_000_000.0,
+            0.02,
+            true,
+        );
+        assert!(matches!(d1, LeaseDecision::ClaimedUnassigned { .. }));
+        // Suppose 6 MiB written to disk, 2 MiB still in-flight async write!
+        assert!(
+            map.record_written(w1, ByteRange::new(0, 6 * 1024 * 1024).unwrap())
+                .is_ok()
+        );
+        let next =
+            SegmentationPolicy::advance_active_lease(&mut map, w1, 8 * 1024 * 1024, 2_000_000.0)
+                .expect("should advance from active_lease_end=8MiB");
+        assert_eq!(
+            next,
+            ByteRange::new(8 * 1024 * 1024, 16 * 1024 * 1024).unwrap()
+        );
+
+        // Rollback unused prefetched tail shrinks active_lease_end cleanly back to 8 MiB
+        SegmentationPolicy::rollback_prefetched_lease(&mut map, w1, next);
+        assert_eq!(map.active[0].active_lease_end, 8 * 1024 * 1024);
     }
 
     proptest! {

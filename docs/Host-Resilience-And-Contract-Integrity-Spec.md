@@ -19,7 +19,7 @@
 ### 1.1 الجذر الأول: هجوم القطيع المفاجئ (`8-Socket Cold Burst`) وقتل التحميل بسبب فشل اتصال فرعي واحد
 بمراجعة الطوابع الزمنية بالميلي ثانية في `core-flight-recorder.jsonl` عند `23:55:07.100Z`:
 1. **نجاح الاستكشاف الأول (`Worker #1`):** طلب `probe_and_stream` نجح فعلاً بحالة `206 Partial Content` وحجم `1,117,448,674` بايت مع دعم `Accept-Ranges: bytes`، وكان الاتصال الأول مفتوحاً وسليماً وجاهزاً لضخ البيانات!
-2. **اندفاع `7` اتصالات باردة في نفس الميلي ثانية (`Simultaneous Cold Dial Burst`):** فور ضغط المستخدم على تأكيد التحميل، أطلق `DownloadActor` في `crates/vortex-engine/src/worker.rs` سبعة اتصالات إضافية (`worker_id: 2..8`) **دفعة واحدة في اللحظة الزمنية ذاتها (`t = 0ms`)**!
+2. **اندفاع `7` اتصالات باردة في نفس الميلي ثانية (`Simultaneous Cold Dial Burst`):** فور ضغط المستخدم على تأكيد التحميل، أطلق `DownloadActor` (تاريخياً في `worker.rs` — now split under `worker/session.rs`) سبعة اتصالات إضافية (`worker_id: 2..8`) **دفعة واحدة في اللحظة الزمنية ذاتها (`t = 0ms`)**!
 3. **فشل استئناف جلسات TLS 1.3 وبصمة `ALPN: None`:**
    - أظهر سجل `rustls` داخل الصندوق الأسود حرفياً: `Not resuming` و`ALPN protocol is None` على جميع المقابس السبعة!
    - **لماذا `Not resuming`؟** لأن فتح `7` اتصالات متزامنة قبل اكتمال أول مصافحة واستلام تذكرة `TLS 1.3 NewSessionTicket` (أو عدم مشاركة نفس مثيل مخزن الجلسات بين `probe` و`workers`) يجبر كل اتصال على مصافحة تشفيرية كاملة باردة في نفس اللحظة.
@@ -28,7 +28,7 @@
    - مواقع استضافة الملفات الشهيرة (`Pixeldrain`, `MediaFire`, `GoFile`, `1Fichier`, `Google Drive`, `HuggingFace`, `Mega`, وبوابات `Cloudflare WAF`) تحدّ صراحةً عدد الاتصالات المتزامنة لكل عنوان IP في الحسابات المجانية (عادةً اتصال واحد أو اتصالان كحد أقصى، أو ترفض فتح 8 مقابس في 1ms).
    - لذلك ردّ `pixeldrain.com` على `worker_id: 4` بكود **`HTTP 403 Forbidden`**.
 5. **الخطأ القاتل في آلة إدارة العمال (`Single-Worker 403 Assassinating Healthy Download`):**
-   - في `crates/vortex-engine/src/worker.rs`، صُنِّف أي رد `403` من أي عامل كخطأ قاتل على مستوى التحميل بالكامل (`fatal_worker_err = Some(error); workers_cancel.cancel(); break;`)!
+   - تاريخياً في `worker.rs` (now split under `worker/session.rs` & `worker/scaling.rs`)، صُنِّف أي رد `403` من أي عامل كخطأ قاتل على مستوى التحميل بالكامل (`fatal_worker_err = Some(error); workers_cancel.cancel(); break;`)!
    - النتيجة الكارثية: فشل العامل رقم `#4` (الزائد عن حاجة الخادم أصلاً!) قام **بقتل العامل رقم `#1` السليم المفتوح** وإجهاض ملف الـ `1.12 GB` بالكامل بدلاً من الاكتفاء بعدد الاتصالات التي قبلها الخادم!
 6. **تجاهل جسم رسالة الخطأ (`Blind 403 Mapping`):**
    - في `crates/vortex-net/src/client.rs`، حُوِّل كل كود `403` أو `410` أعمى إلى `FetchError::LinkExpired` دون قراءة أول بضع مئات من البايتات من جسم الرد (حيث يرسل Pixeldrain مثلاً JSON صريحاً مثل `{"success":false,"value":"file_rate_limited_captcha_required"}` أو رسالة تجاوز عدد الاتصالات!).

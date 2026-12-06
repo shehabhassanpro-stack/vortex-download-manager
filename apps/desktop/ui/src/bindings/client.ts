@@ -420,7 +420,7 @@ let demoSettings: AppConfigDto = {
   prevent_sleep_while_active: true,
   clipboard_monitor_enabled: true,
   theme: "dark",
-  language: "ar",
+  language: "en",
   global_speed_limit_bps: null,
   auto_scale_connections: true,
   enable_http2: true,

@@ -535,7 +535,7 @@ export function ensureI18n(): I18nInstance {
     .use(ICU)
     .use(initReactI18next)
     .init({
-      lng: "ar",
+      lng: "en",
       fallbackLng: "en",
       resources,
       initImmediate: false,

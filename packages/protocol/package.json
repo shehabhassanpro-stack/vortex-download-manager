@@ -1,6 +1,6 @@
 {
   "name": "@vortex/protocol",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Shared TypeScript IPC & Native Messaging v1 contract types matching proto/vortex_ipc.proto",
   "license": "GPL-3.0-or-later",

@@ -18,7 +18,7 @@
 3. **عدم استدعاء `FlushFileBuffers` إطلاقاً** — يعرّض الملف للتلف الصامت عند انقطاع الكهرباء المفاجئ.
 
 ## Decision
-اعتماد **نموذج المتانة ثنائي المستوى بدورة Checkpoint كل 20 ثانية** (وعند الإيقاف والإغلاق والاكتمال)، مع خوارزمية `If-Range` المتوافقة مع RFC 9110 (رفض إرسال Weak ETag `W/"..."` في `If-Range`).
+اعتماد **نموذج المتانة ثنائي المستوى** بقاعدة `FlushFileBuffers` الصارمة قبل `SQLite COMMIT` و`.vortex.meta`، مع خوارزمية `If-Range` المتوافقة مع RFC 9110 (رفض إرسال Weak ETag `W/"..."` في `If-Range`). وفي `Phase 1.8` ([ADR-022](./0022-zero-stall-pipelined-io-and-steady-line-rate.md) و[Steady-Line-Rate-And-Zero-Stall-Spec.md](../Steady-Line-Rate-And-Zero-Stall-Spec.md))، تُنفَّذ نقاط التثبيت الدورية عبر **لقطة زمنية خلفية غير حاجبة (`Epoch-Snapshot Non-Blocking Background Checkpointer`)** باستخدام قفل قراءة مشترك `inner.read()` في `SparseFileSink::flush_durable_concurrent` وإيقاع تفريغ مكيّف (`10s` أو `128 MiB` بفاصل أدنى `4s`) لإلغاء توقفات الـ `20s` مع الحفاظ على `100%` من ترتيب المتانة الصارم، بينما تبقى نقاط `Pause` و`Graceful Shutdown` و`Finalize (100%)` متزامنة بحاجز تفريغ حصري.
 
 ## Consequences
 - **إيجابيات:** أقصى سرعة قرص ممكنة، حماية عمر SSD، وصحة ملفات مضمونة 100% (أقصى ما يُعاد تحميله عند انقطاع الكهرباء هو آخر ≤ 20 ثانية).

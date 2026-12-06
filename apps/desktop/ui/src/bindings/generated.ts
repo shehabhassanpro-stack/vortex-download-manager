@@ -257,7 +257,7 @@ export type AppConfig_Deserialize = {
 	clipboard_monitor_enabled?: boolean,
 	/**  Active UI theme. */
 	theme?: ThemePreference,
-	/**  UI language (`"ar"` or `"en"`). */
+	/**  UI language (`"en"` or `"ar"`, default `"en"`). */
 	language?: string,
 	/**  Optional global bandwidth cap in bytes/sec (`None` = unlimited). */
 	global_speed_limit_bps?: number | null,
@@ -304,7 +304,7 @@ export type AppConfig_Serialize = {
 	clipboard_monitor_enabled: boolean,
 	/**  Active UI theme. */
 	theme: ThemePreference,
-	/**  UI language (`"ar"` or `"en"`). */
+	/**  UI language (`"en"` or `"ar"`, default `"en"`). */
 	language: string,
 	/**  Optional global bandwidth cap in bytes/sec (`None` = unlimited). */
 	global_speed_limit_bps: number | null,

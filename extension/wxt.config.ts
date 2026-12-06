@@ -19,7 +19,7 @@ export default defineConfig({
     name: "Vortex Download Manager",
     description:
       "Seamless high-speed download capture for Vortex Download Manager (Live-Stream Hold + CHIPS + Zero-Lost-Downloads).",
-    version: "0.1.0",
+    version: "0.1.1",
     key: VORTEX_EXTENSION_PUBLIC_KEY,
     icons: {
       16: "icon/16.png",

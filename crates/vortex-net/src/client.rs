@@ -566,6 +566,10 @@ impl ByteSource for HttpByteSource {
             WatchdogByteStream::new(live_stream, self.cfg.idle_read_timeout, req.trace_id);
         Ok((Box::new(guarded), initial_metrics))
     }
+
+    fn report_slow_peer(&self, ip: std::net::IpAddr) {
+        self.pool.quarantine_ip(ip);
+    }
 }
 
 struct EmptyByteStream {

@@ -11,20 +11,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
     DownloadRepository, EngineControlPort, EventBus, PlatformIntegration, ProbeOutcome,
-    ResourceRequest, SleepInhibitorGuard, TransportMetrics,
+    ResourceInfo, ResourceRequest, SleepInhibitorGuard, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,
-    HashAlgorithm, Priority, QueueId, Resource, SystemClock,
+    HashAlgorithm, Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
 use vortex_engine::{
     BroadcastEventBus, EngineSupervisor, MidCheckpointHook, PriorityQueueScheduler,
@@ -597,5 +598,344 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
         sha256_file_hex(&dl_dir.join("kill9-real.bin")),
         expected_sha
     );
+    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+}
+
+/// Stream that yields one clean `64 KiB` chunk and then panics inside the spawned range worker task.
+struct MidTransferPanicStream {
+    yielded_first: bool,
+    panicked_flag: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ByteStream for MidTransferPanicStream {
+    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+        if !self.yielded_first {
+            self.yielded_first = true;
+            return Ok(Some(Bytes::from(vec![0xAB_u8; 64 * 1024])));
+        }
+        self.panicked_flag.store(true, Ordering::SeqCst);
+        panic!("Simulated mid-transfer panic inside range worker task!");
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            rtt_us: Some(5_000),
+            min_rtt_us: Some(5_000),
+            ..TransportMetrics::default()
+        }
+    }
+}
+
+/// Mock `ByteSource` that probes cleanly for `"/worker-panic"` and then panics inside the spawned
+/// child range worker task, while forwarding all healthy sibling URLs to `HttpByteSource`.
+struct WorkerPanicByteSource {
+    inner: HttpByteSource,
+    worker_panicked: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ByteSource for WorkerPanicByteSource {
+    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        if req.url.contains("/worker-panic") {
+            let info = ResourceInfo {
+                final_url: req.url.clone(),
+                total_size: Some(4 * 1024 * 1024),
+                supports_range: true,
+                suggested_filename: Some("worker-panic.bin".to_owned()),
+                raw_suggested_filename: Some("worker-panic.bin".to_owned()),
+                mime_type: Some("application/octet-stream".to_owned()),
+                server_checksum: None,
+                validators: ResumeValidators::default(),
+                transport_metrics: TransportMetrics {
+                    rtt_us: Some(5_000),
+                    min_rtt_us: Some(5_000),
+                    ..TransportMetrics::default()
+                },
+            };
+            let stream: Box<dyn ByteStream> = Box::new(MidTransferPanicStream {
+                yielded_first: false,
+                panicked_flag: Arc::clone(&self.worker_panicked),
+            });
+            return Ok(ProbeOutcome::Transferable {
+                info: Box::new(info),
+                initial_stream: stream,
+            });
+        }
+        self.inner.probe_and_stream(req).await
+    }
+
+    async fn open_range(
+        &self,
+        req: &ResourceRequest,
+        range: ByteRange,
+    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
+        if req.url.contains("/worker-panic") {
+            let stream: Box<dyn ByteStream> = Box::new(MidTransferPanicStream {
+                yielded_first: false,
+                panicked_flag: Arc::clone(&self.worker_panicked),
+            });
+            return Ok((stream, TransportMetrics::default()));
+        }
+        self.inner.open_range(req, range).await
+    }
+}
+
+/// Stream that yields one `64 KiB` chunk (letting Wave 1 launch peers) and then stalls indefinitely
+/// so `End-Game Mode` launches a hedged race worker to rescue it.
+struct StragglerStallStream {
+    yielded_first: bool,
+}
+
+#[async_trait]
+impl ByteStream for StragglerStallStream {
+    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+        if !self.yielded_first {
+            self.yielded_first = true;
+            return Ok(Some(Bytes::from(vec![0xCD_u8; 64 * 1024])));
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(None)
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            rtt_us: Some(10_000),
+            min_rtt_us: Some(10_000),
+            ..TransportMetrics::default()
+        }
+    }
+}
+
+/// Fast in-memory range stream so peer workers finish the tail quickly and trigger `End-Game Mode`.
+struct FastInMemoryRangeStream {
+    remaining: u64,
+}
+
+#[async_trait]
+impl ByteStream for FastInMemoryRangeStream {
+    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let take = self.remaining.min(256 * 1024);
+        self.remaining -= take;
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(Some(Bytes::from(vec![0xEF_u8; take as usize])))
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            rtt_us: Some(2_000),
+            min_rtt_us: Some(2_000),
+            ..TransportMetrics::default()
+        }
+    }
+}
+
+/// Mock `ByteSource` whose Worker #1 stalls at byte `65_536` while peer workers complete the tail
+/// rapidly; when `End-Game Mode` spawns a hedged race worker at `start == 65_536`, it panics!
+struct HedgePanicByteSource {
+    total_size: u64,
+    hedge_panicked: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ByteSource for HedgePanicByteSource {
+    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        let info = ResourceInfo {
+            final_url: req.url.clone(),
+            total_size: Some(self.total_size),
+            supports_range: true,
+            suggested_filename: Some("hedge-panic.bin".to_owned()),
+            raw_suggested_filename: Some("hedge-panic.bin".to_owned()),
+            mime_type: Some("application/octet-stream".to_owned()),
+            server_checksum: None,
+            validators: ResumeValidators::default(),
+            transport_metrics: TransportMetrics {
+                rtt_us: Some(5_000),
+                min_rtt_us: Some(5_000),
+                ..TransportMetrics::default()
+            },
+        };
+        Ok(ProbeOutcome::Transferable {
+            info: Box::new(info),
+            initial_stream: Box::new(StragglerStallStream {
+                yielded_first: false,
+            }),
+        })
+    }
+
+    async fn open_range(
+        &self,
+        _req: &ResourceRequest,
+        range: ByteRange,
+    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
+        // Worker #1 owns `[0, lease_end)` and stalls after `64 KiB`; ONLY the End-Game hedged race
+        // worker requests `range.start() == 65_536`!
+        if range.start() == 64 * 1024 {
+            self.hedge_panicked.store(true, Ordering::SeqCst);
+            panic!("Simulated panic inside End-Game hedged race worker!");
+        }
+        Ok((
+            Box::new(FastInMemoryRangeStream {
+                remaining: range.len(),
+            }),
+            TransportMetrics {
+                rtt_us: Some(2_000),
+                min_rtt_us: Some(2_000),
+                ..TransportMetrics::default()
+            },
+        ))
+    }
+}
+
+/// Shift #3 Bulkhead Test 1: A panic inside a spawned child range worker (`state.worker_joins`)
+/// must immediately isolate the download to `Failed(VTX-BUG-001)` without stalling at `0 B/s`
+/// and without harming a concurrent healthy sibling download.
+#[tokio::test]
+async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_sibling() {
+    let lab = TestLabServer::spawn().await.unwrap();
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let trace = TraceId::new();
+
+    let http = HttpByteSource::new(
+        Arc::new(SystemClock::new()),
+        HttpClientConfig::for_local_testing(),
+    )
+    .unwrap();
+    let worker_panicked = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(WorkerPanicByteSource {
+        inner: http,
+        worker_panicked: Arc::clone(&worker_panicked),
+    });
+    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source), None).await;
+
+    let (panic_dl, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(format!("{}/worker-panic", lab.base_url())),
+        format!("{}/worker-panic", lab.base_url()),
+        dl_dir.clone(),
+        "worker-panic.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_000,
+        trace,
+    );
+    let panic_id = panic_dl.id;
+    h.dl_repo.save(&panic_dl, trace).await.unwrap();
+
+    let four_mib: u64 = 4 * 1024 * 1024;
+    let expected_hex = deterministic_sha256(42, four_mib);
+    let expected_cs = Checksum::new(HashAlgorithm::Sha256, &expected_hex).unwrap();
+    let (healthy_dl, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(format!("{}/files/{four_mib}?seed=42", lab.base_url())),
+        format!("{}/files/{four_mib}?seed=42", lab.base_url()),
+        dl_dir.clone(),
+        "healthy-sibling.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::High,
+        Some(expected_cs),
+        1_001,
+        trace,
+    );
+    let healthy_id = healthy_dl.id;
+    h.dl_repo.save(&healthy_dl, trace).await.unwrap();
+
+    h.supervisor
+        .start_download(panic_dl, None, trace)
+        .await
+        .unwrap();
+    h.supervisor
+        .start_download(healthy_dl, None, trace)
+        .await
+        .unwrap();
+
+    let (panic_final, healthy_final) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            wait_for_terminal_state(&h.dl_repo, panic_id, Duration::from_secs(5)),
+            wait_for_terminal_state(&h.dl_repo, healthy_id, Duration::from_secs(5)),
+        )
+    })
+    .await
+    .expect("Both panicking worker download and healthy sibling must terminate within 5s");
+
+    assert!(
+        worker_panicked.load(Ordering::SeqCst),
+        "Mock worker stream must have triggered its mid-transfer panic"
+    );
+    match panic_final.state {
+        DownloadState::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::BugInternalIsolated);
+        }
+        other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
+    }
+    assert_eq!(healthy_final.state.as_slug(), "completed");
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("healthy-sibling.bin")),
+        expected_hex
+    );
+    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+}
+
+/// Shift #3 Bulkhead Test 2: A panic inside an `End-Game Mode` hedged race worker must immediately
+/// isolate the download to `Failed(VTX-BUG-001)` without hanging on `active_hedges > 0`.
+#[tokio::test]
+async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let trace = TraceId::new();
+
+    let hedge_panicked = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(HedgePanicByteSource {
+        total_size: 4 * 1024 * 1024,
+        hedge_panicked: Arc::clone(&hedge_panicked),
+    });
+    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source), None).await;
+
+    let (dl, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new("https://edge.vortex.test/hedge-panic.bin".to_owned()),
+        "https://edge.vortex.test/hedge-panic.bin".to_owned(),
+        dl_dir.clone(),
+        "hedge-panic.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_000,
+        trace,
+    );
+    let dl_id = dl.id;
+    h.dl_repo.save(&dl, trace).await.unwrap();
+
+    h.supervisor.start_download(dl, None, trace).await.unwrap();
+
+    let final_dl = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal_state(&h.dl_repo, dl_id, Duration::from_secs(5)),
+    )
+    .await
+    .expect("End-Game hedged worker panic must terminate promptly within 5s");
+
+    assert!(
+        hedge_panicked.load(Ordering::SeqCst),
+        "End-Game hedged race worker must have triggered its panic"
+    );
+    match final_dl.state {
+        DownloadState::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::BugInternalIsolated);
+        }
+        other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
+    }
     h.supervisor.shutdown_gracefully(trace).await.unwrap();
 }

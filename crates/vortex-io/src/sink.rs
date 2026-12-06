@@ -318,6 +318,61 @@ impl FileSink for SparseFileSink {
         })?
     }
 
+    async fn flush_durable_concurrent(
+        &self,
+        sidecar: &SidecarMetadata,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        check_failpoint("io.before_flush", trace_id)?;
+        let inner = Arc::clone(&self.inner);
+        let temp_path = self.temp_path.clone();
+        let meta_path = self.meta_path.clone();
+        let sidecar_json = serde_json::to_vec_pretty(sidecar).map_err(|e| {
+            VortexError::coded(
+                ErrorCode::DbCorruptOrIncompatible,
+                trace_id,
+                format!("Failed serializing .vortex.meta: {e}"),
+            )
+        })?;
+
+        tokio::task::spawn_blocking(move || {
+            {
+                // SHARED read lock (`P1.8-T04` / `ADR-022`): keeps the OS `HANDLE` valid during
+                // `FlushFileBuffers` while allowing parallel overlapped `WriteFile` (`inner.read()`)
+                // calls to proceed without blocking in user space! Every range in `sidecar` already
+                // entered OS Page Cache BEFORE this flush started, preserving `ADR-008` 100%!
+                let guard = inner.read().map_err(|_| {
+                    VortexError::coded(
+                        ErrorCode::BugInternalIsolated,
+                        trace_id,
+                        "FileSink rwlock poisoned",
+                    )
+                })?;
+                let Some(file) = guard.file.as_ref() else {
+                    return Err(VortexError::coded(
+                        ErrorCode::BugInternalIsolated,
+                        trace_id,
+                        "FileSink handle already closed",
+                    ));
+                };
+                file.sync_data()
+                    .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))?;
+            }
+
+            check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+            write_sidecar_atomic(&meta_path, &sidecar_json, trace_id)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                format!("flush_durable_concurrent blocking task panicked: {e}"),
+            )
+        })?
+    }
+
     async fn read_at(&self, offset: u64, len: usize, trace_id: TraceId) -> AppResult<Bytes> {
         let inner = Arc::clone(&self.inner);
         let temp_path = self.temp_path.clone();

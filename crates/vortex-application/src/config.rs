@@ -142,7 +142,7 @@ pub struct AppConfig {
     pub clipboard_monitor_enabled: bool,
     /// Active UI theme.
     pub theme: ThemePreference,
-    /// UI language (`"ar"` or `"en"`).
+    /// UI language (`"en"` or `"ar"`, default `"en"`).
     pub language: String,
     /// Optional global bandwidth cap in bytes/sec (`None` = unlimited).
     #[cfg_attr(feature = "specta", specta(type = Option<f64>))]
@@ -181,7 +181,7 @@ impl Default for AppConfig {
             prevent_sleep_while_active: true,
             clipboard_monitor_enabled: true,
             theme: ThemePreference::System,
-            language: "ar".to_owned(),
+            language: "en".to_owned(),
             global_speed_limit_bps: None,
             allow_private_network: false,
             capture_rules: CaptureRulesConfig::default(),

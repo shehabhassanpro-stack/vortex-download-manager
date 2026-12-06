@@ -31,6 +31,7 @@
 | ADR-019 | **الحماية من SSRF / UNC NTLM Leak وخصوصية مراقبة الحافظة** | ✅ Accepted | [0019-ssrf-unc-clipboard-privacy.md](./0019-ssrf-unc-clipboard-privacy.md) |
 | ADR-020 | **محرك YouTube والوسائط الهجين (v1.0 First-Class Media Pipeline)** | ✅ Accepted | [0020-youtube-hybrid-media-engine.md](./0020-youtube-hybrid-media-engine.md) |
 | ADR-021 | **محرك السرعة القصوى (`Per-Worker IOCP` + `High-BDP HTTP/2` + `BBR/Gradient2` + `Multi-IP`)** | ✅ Accepted | [0021-ultra-high-throughput-iocp-and-adaptive-transport.md](./0021-ultra-high-throughput-iocp-and-adaptive-transport.md) |
+| ADR-022 | **استقرار السرعة القصوى (`Non-Blocking Checkpoint` + `Double-Buffered Async I/O` + `12s/25s H2 Prefetch` + `BBRv3 PROBE_CRUISE`)** | ✅ Accepted | [0022-zero-stall-pipelined-io-and-steady-line-rate.md](./0022-zero-stall-pipelined-io-and-steady-line-rate.md) |
 
 ---
 

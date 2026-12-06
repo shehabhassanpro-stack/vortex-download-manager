@@ -30,33 +30,34 @@ Vortex is a free, open-source download manager engineered for full line-rate tra
 
 Most desktop download managers either rely on closed-source native hooks that trigger antivirus heuristics, stall when writing parallel segments to disk, or break on modern CDNs and single-stream hosts (Cloudflare JA4 checks, single-use links, strict concurrency caps). Vortex addresses these at the transport, engine, and filesystem layers:
 
-- **Concurrent Overlapped Disk I/O (`FILE_FLAG_OVERLAPPED` + `FSCTL_SET_SPARSE`)** — Each worker coalesces contiguous reads into `2 MiB` slabs written directly to their final offsets in parallel under a `32 MiB` byte-weighted backpressure semaphore. There is no post-download file assembly step and no NTFS zero-fill freeze.
-- **High-BDP Adaptive Transport** — Supports `HTTP/2` (`ALPN: h2, http/1.1` with `16 MiB` stream / `64 MiB` connection windows and multi-connection pooling), `512 KiB` HTTP/1.1 read buffering, Multi-IP CDN round-robin striping with 60-second slow-IP quarantine, and `BBR / Gradient2 + AIMD` dynamic worker scaling (`1..32` connections driven by kernel `WSAIoctl(SIO_TCP_INFO)` RTT telemetry).
+- **Concurrent Overlapped Disk I/O (`FILE_FLAG_OVERLAPPED` + `FSCTL_SET_SPARSE`)** — Each worker coalesces contiguous reads into `2 MiB` slabs dispatched through a per-worker double-buffered async write pipeline (`depth = 2`) under a `32 MiB` byte-weighted backpressure semaphore. There is no post-download file assembly step and no NTFS zero-fill freeze.
+- **High-BDP Adaptive Transport & Steady Line-Rate** — Supports `HTTP/2` (`ALPN: h2, http/1.1` with `16 MiB` stream / `64 MiB` connection windows, multi-connection pooling, and `85%` lookahead stream prefetch), `512 KiB` HTTP/1.1 read buffering, Multi-IP CDN round-robin striping with live `60s` slow-edge IP quarantine, and `BBRv3 PROBE_CRUISE / Gradient2 + AIMD` dynamic worker scaling (`1..32` connections driven by live `500ms` kernel `WSAIoctl(SIO_TCP_INFO)` RTT telemetry and `2.5s` ring-buffer speed smoothing for `CV < 8%`).
 - **End-Game Tail Hedging & Host Resilience** — Launches hedged requests on the final `≤ min(2%, 16 MiB)` whenever a straggler falls below `30%` of peer median throughput. On strict single-stream hosts (e.g., Pixeldrain), Vortex detects `403`/`429`/`503` rejections, steps down non-fatally, keeps Worker #1's byte-0 stream open uninterrupted, and caches per-host profiles with a 5-minute half-open recovery probe.
 - **Confirmation-First Browser Capture (Brave / Chrome / Edge)** — Intercepts browser downloads through an official MV3 extension and a `< 1 MiB` Native Messaging bridge (`vortex-bridge.exe`) over Owner-SID Named Pipes (zero local TCP ports). Uses a `1,400 ms` Probe-Before-Commit budget so WAF-gated (`403`) or single-use (`410`) downloads seamlessly fall back to the browser's original open TCP socket.
 - **Defense-in-Depth Security (`TH-01` – `TH-33`)** — Lossless `512-byte` magic-byte verification (flags HTML ad traps, disguised executables, RTLO spoofing, `.lnk`/`.chm`/scripted `.svg`), SSRF & anti-DNS-rebinding `VerifiedIpConnector`, `64 KiB` / `100`-header response limits, origin-pinned Windows DPAPI credentials, NTFS reparse-point TOCTOU protection, Mark-of-the-Web + `IAttachmentExecute` AV scanning, and strict WebView2 origin locking.
-- **Crash-Safe Durability (`ADR-008`)** — Periodic 20-second and pause/shutdown checkpoints enforce `FlushFileBuffers` through an exclusive flush barrier *before* committing completed byte ranges to SQLite WAL and an atomic `.vortex.meta` sidecar.
-- **Bilingual RTL/LTR Desktop UI** — Full Arabic (`RTL`) and English (`LTR`) interface with calm dark/light OKLCH themes, virtualized download list, live 512-bin segment map, 60-second speed chart, active protocol/concurrency telemetry, and WCAG 2.2 AA contrast compliance.
+- **Crash-Safe Non-Blocking Durability (`ADR-008` + `ADR-022`)** — Adaptive dirty-page background checkpoints (`10s` or `128 MiB / 4s`) execute `FlushFileBuffers` via a shared `RwLock::read()` (`0.0 ms` worker stall) *before* committing `.vortex.meta` and SQLite WAL; `Pause`, `Graceful Shutdown`, and `Finalize` strictly await any in-flight background checkpoint and run an exclusive flush barrier.
+- **Bilingual English & Arabic Desktop UI** — Bilingual English (`LTR`) and Arabic (`RTL`) interface with calm dark/light OKLCH themes, virtualized download list, live 512-bin segment map, 60-second speed chart, active protocol/concurrency telemetry, and WCAG 2.2 AA contrast compliance.
 
 ---
 
 ## Verified Budgets & Benchmarks
 
-All figures below are enforced in automated CI and benchmark suites on Windows x64 (`v0.1.0` / post-Phase 1.7):
+All figures below are enforced in automated CI and benchmark suites on Windows x64 (`v0.1.1` / Phase 1.8 verified ✅):
 
-| Metric | Target Budget | Measured (`v0.1.0`) |
+| Metric | Target Budget | Measured (`v0.1.1`) |
 |---|---|---|
 | Thin Native Messaging bridge (`vortex-bridge.exe`) | `< 1 MB` | **`882.50 KiB`** |
-| Desktop UI production bundle (gzip) | `< 200 KB` | **`155.67 kB`** |
+| Desktop UI production bundle (gzip) | `< 200 KB` | **`155.68 kB`** |
 | Browser MV3 extension bundle | `< 200 KB` | **`70.6 kB`** |
-| Windows Per-User NSIS installer (no UAC) | `< 15 MB` | **`6.03 MiB`** |
-| Windows Per-User WiX MSI installer (no UAC) | `< 15 MB` | **`8.62 MiB`** |
+| Windows Per-User NSIS installer (no UAC) | `< 15 MB` | **`6.07 MiB`** |
+| Windows Per-User WiX MSI installer (no UAC) | `< 15 MB` | **`8.68 MiB`** |
 | 20 GiB sparse file tail write | `< 50 ms` | **`~47–50 ms`** |
 | 64 MiB download across 8 workers (`WriteFile` syscalls) | `≤ 64` (`≥ 1.5 MiB/write`) | **`≤ 64` syscalls** (`99%+` reduction) |
+| Steady line-rate variance (`10 MiB/s` aggregate cap) | `CV < 8%` (`p10/p50 ≥ 0.88`) | **`CV < 8%`** (`0.0 ms` checkpoint stall) |
 | Headless Core cold start (`spawn` → Named Pipe health) | `< 300 ms` | **`< 170 ms`** (steady-state) |
 | Idle background Core memory (WebView2 closed) | `< 60 MiB` | **`< 60 MiB`** |
-| Line coverage (`vortex-error` / `vortex-domain` / `vortex-engine`) | `≥ 90%` each | **`100%` / `92.69%` / `90.40%`** |
-| Line coverage (6 core crates combined) | `≥ 75%` | **`77.63%`** |
+| Line coverage (`vortex-error` / `vortex-domain` / `vortex-engine`) | `≥ 90%` each | **`100%` / `92.55%` / `90.05%`** |
+| Line coverage (6 core crates combined) | `≥ 75%` | **`79.02%`** |
 
 ---
 
@@ -136,8 +137,8 @@ just build-installer
 ```
 
 Built installers are written to:
-- `target/release/bundle/nsis/Vortex Download Manager_0.1.0_x64-setup.exe`
-- `target/release/bundle/msi/Vortex Download Manager_0.1.0_x64_en-US.msi`
+- `target/release/bundle/nsis/Vortex Download Manager_0.1.1_x64-setup.exe`
+- `target/release/bundle/msi/Vortex Download Manager_0.1.1_x64_en-US.msi`
 
 To load the browser extension in **Brave / Chrome / Edge**:
 1. Open `brave://extensions` (or `chrome://extensions`) and enable **Developer mode**.
@@ -172,13 +173,15 @@ Engineering design specifications and Architecture Decision Records live in [`do
 - [`docs/Protocol-Spec.md`](docs/Protocol-Spec.md) — Channel A / B / C IPC specification (`Protobuf v3` + `tauri-specta`)
 - [`docs/Threat-Model.md`](docs/Threat-Model.md) — Microsoft SDL STRIDE threat matrix (`TH-01` – `TH-33`)
 - [`docs/Ultra-High-Throughput-Engine-Spec.md`](docs/Ultra-High-Throughput-Engine-Spec.md) — Phase 1.7 Overlapped IOCP, High-BDP HTTP/2, and BBR/Gradient2 design
-- [`docs/adr/README.md`](docs/adr/README.md) — Architecture Decision Records (`ADR-001` – `ADR-021`)
+- [`docs/Steady-Line-Rate-And-Zero-Stall-Spec.md`](docs/Steady-Line-Rate-And-Zero-Stall-Spec.md) — Phase 1.8 (`v0.1.1`) zero-stall pipelined I/O, non-blocking checkpoints, H2 lookahead prefetch, and BBRv3 cruise design
+- [`docs/adr/README.md`](docs/adr/README.md) — Architecture Decision Records (`ADR-001` – `ADR-022`, including [`ADR-022`](docs/adr/0022-zero-stall-pipelined-io-and-steady-line-rate.md))
+- [`docs/HANDOFF.md`](docs/HANDOFF.md) — Shift handoff ledger, invariants, and active pre-Phase 2 blueprints
 
 ---
 
 ## Roadmap
 
-- **Phases 0 – 1.7 (`v0.1.0` — Completed):** Core engine, overlapped sparse disk I/O, High-BDP HTTP/2 & Multi-IP transport, BBR/Gradient2 auto-scaling (`1..32`), End-Game hedging, strict-host step-down, confirmation-first Brave/Chrome/Edge capture, 5-layer security hardening, and per-user Windows installers.
+- **Phases 0 – 1.8 (`v0.1.0` – `v0.1.1` — Completed):** Core engine, overlapped sparse disk I/O, High-BDP HTTP/2 & Multi-IP transport, non-blocking epoch-snapshot background checkpoints (`RwLock::read()`), per-worker double-buffered async write pipeline (`depth = 2`), protocol-aware `12s/25s` staggered leases + HTTP/2 `85%` lookahead prefetch, BBRv3 `PROBE_CRUISE` saturation rollback with live `500ms` smoothed RTT & slow-edge IP quarantine, `2.5s` ring-buffer speedometer (`CV < 8%`), End-Game hedging, strict-host step-down, confirmation-first Brave/Chrome/Edge capture, 5-layer security hardening, and per-user Windows installers (`6.07 MiB` NSIS / `8.68 MiB` MSI).
 - **Phase 2 (`v1.0` — Next):** Hybrid YouTube / HLS / DASH media pipeline (`4K 60fps` / `MP3` with on-demand signed `yt-dlp` & `ffmpeg-min`), FTP/FTPS, multi-queue scheduler & hierarchical rate limiter, `BLAKE3` / `Repr-Digest` verification, link refresh, Firefox MV3 support, fuzzing, and signed auto-updates.
 - **Phase 3 (`v1.x`):** HTTP/3 (QUIC), SFTP, Metalink 4, `vortex-cli`, sandboxed WASM plugins (`wasmtime`), safe auto-extract, portable mode.
 - **Phase 4 (`v2.0`):** Native BitTorrent (`librqbit`), macOS & Linux support, LEDBAT++ polite mode, `io_uring` / Windows `IoRing`.

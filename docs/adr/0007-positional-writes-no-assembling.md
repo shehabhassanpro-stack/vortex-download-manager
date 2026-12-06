@@ -17,7 +17,7 @@
 3. **ملفات أجزاء مؤقتة + تجميع نهائي دائماً** — أبطأ، مساحة مضاعفة، استهلاك SSD مضاعف.
 
 ## Decision
-اعتماد **الكتابة الموضعية المتناثرة الذكية (`FSCTL_SET_SPARSE` + `VolumeSpaceManager`)** مع البديل التلقائي لـ exFAT/FAT32، ومعززة في `Phase 1.6` بدرع **`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`** ضد هجمات `Symlink/Junction TOCTOU` (`TH-29`) وفحص سقف ملفات `FAT32` (`4 GiB - 1 B`) المسبق (`UX-M02`) والتحقق من وجود `.vortex` عند الاستئناف (`UX-M03`)، ومُطوّرة في `Phase 1.7` (`ADR-021`) إلى **تجميع مستقل لكل عامل (`Per-Worker 2–4 MiB Aligned Coalescing`) + كتابة موضعية متوازية عبر `FILE_FLAG_OVERLAPPED` (IOCP)** لرفع نسبة نجاح التجميع إلى `~100%` وخفض استدعاءات `WriteFile` وفحص `WdFilter.sys` بأكثر من `99%`!
+اعتماد **الكتابة الموضعية المتناثرة الذكية (`FSCTL_SET_SPARSE` + `VolumeSpaceManager`)** مع البديل التلقائي لـ exFAT/FAT32، ومعززة في `Phase 1.6` بدرع **`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`** ضد هجمات `Symlink/Junction TOCTOU` (`TH-29`) وفحص سقف ملفات `FAT32` (`4 GiB - 1 B`) المسبق (`UX-M02`) والتحقق من وجود `.vortex` عند الاستئناف (`UX-M03`)، ومُطوّرة في `Phase 1.7` (`ADR-021`) إلى **تجميع مستقل لكل عامل (`Per-Worker 2–4 MiB Aligned Coalescing`) + كتابة موضعية متوازية عبر `FILE_FLAG_OVERLAPPED` (IOCP)** لرفع نسبة نجاح التجميع إلى `~100%` وخفض استدعاءات `WriteFile` وفحص `WdFilter.sys` بأكثر من `99%`، ومُستكمَلة في `Phase 1.8` ([ADR-022](./0022-zero-stall-pipelined-io-and-steady-line-rate.md)) بـ **أنبوب كتابة غير متزامن مزدوج المخازن لكل عامل (`depth = 2`)** يفصل قراءة الشبكة تماماً عن زمن استجابة القرص و`WdFilter.sys`!
 
 ## Consequences
 - **إيجابيات:** بدء فوري حتى لملف 100GB بدون تجميد وبدون Admin، صفر وقت تجميع، وحماية صارمة من امتلاء القرص.

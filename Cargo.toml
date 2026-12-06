@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -54,17 +54,17 @@ large_futures = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-vortex-error = { version = "0.1.0", path = "crates/vortex-error" }
-vortex-observability = { version = "0.1.0", path = "crates/vortex-observability" }
-vortex-domain = { version = "0.1.0", path = "crates/vortex-domain" }
-vortex-application = { version = "0.1.0", path = "crates/vortex-application" }
-vortex-engine = { version = "0.1.0", path = "crates/vortex-engine" }
-vortex-net = { version = "0.1.0", path = "crates/vortex-net" }
-vortex-storage = { version = "0.1.0", path = "crates/vortex-storage" }
-vortex-io = { version = "0.1.0", path = "crates/vortex-io" }
-vortex-ipc = { version = "0.1.0", path = "crates/vortex-ipc", default-features = false }
-vortex-platform = { version = "0.1.0", path = "crates/vortex-platform" }
-vortex-test-lab = { version = "0.1.0", path = "tools/test-lab" }
+vortex-error = { version = "0.1.1", path = "crates/vortex-error" }
+vortex-observability = { version = "0.1.1", path = "crates/vortex-observability" }
+vortex-domain = { version = "0.1.1", path = "crates/vortex-domain" }
+vortex-application = { version = "0.1.1", path = "crates/vortex-application" }
+vortex-engine = { version = "0.1.1", path = "crates/vortex-engine" }
+vortex-net = { version = "0.1.1", path = "crates/vortex-net" }
+vortex-storage = { version = "0.1.1", path = "crates/vortex-storage" }
+vortex-io = { version = "0.1.1", path = "crates/vortex-io" }
+vortex-ipc = { version = "0.1.1", path = "crates/vortex-ipc", default-features = false }
+vortex-platform = { version = "0.1.1", path = "crates/vortex-platform" }
+vortex-test-lab = { version = "0.1.1", path = "tools/test-lab" }
 
 # Core serialization, errors, IDs & secrets
 serde = { version = "1.0", features = ["derive"] }

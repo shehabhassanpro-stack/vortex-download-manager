@@ -63,6 +63,7 @@ impl ByteStream for OneShotStream {
             is_proxied: false,
             reused_connection: true,
             is_http2: false,
+            remote_ip: None,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Kernel TCP RTT reader (`WSAIoctl(SIO_TCP_INFO)` `v1` -> `v0` fallback) and BBR-style
 //! 60-second `WindowedMinFilter` (`P1-T14` / `Vortex-Architecture-Design.md` §8.5).
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::TcpStream;
@@ -98,6 +99,7 @@ impl WindowedMinFilter {
 pub struct SocketMetricsProbe {
     #[cfg(windows)]
     raw_socket: u64,
+    remote_ip: Option<IpAddr>,
     is_proxied: bool,
     reused: bool,
     is_http2: bool,
@@ -115,17 +117,17 @@ impl SocketMetricsProbe {
         min_filter: Arc<Mutex<WindowedMinFilter>>,
         fallback_header_rtt_us: Option<u64>,
     ) -> Self {
+        let remote_ip = stream.peer_addr().ok().map(|sa| sa.ip());
         #[cfg(windows)]
         let raw_socket = {
             use std::os::windows::io::AsRawSocket;
             stream.as_raw_socket()
         };
-        #[cfg(not(windows))]
-        let _ = stream;
 
         Self {
             #[cfg(windows)]
             raw_socket,
+            remote_ip,
             is_proxied,
             reused,
             is_http2: false,
@@ -174,6 +176,7 @@ impl SocketMetricsProbe {
                 is_proxied: false,
                 reused_connection: self.reused,
                 is_http2: self.is_http2,
+                remote_ip: self.remote_ip,
             };
         }
 
@@ -190,6 +193,7 @@ impl SocketMetricsProbe {
                 is_proxied: self.is_proxied,
                 reused_connection: self.reused,
                 is_http2: self.is_http2,
+                remote_ip: self.remote_ip,
             };
         }
 
@@ -199,6 +203,7 @@ impl SocketMetricsProbe {
             is_proxied: self.is_proxied,
             reused_connection: self.reused,
             is_http2: self.is_http2,
+            remote_ip: self.remote_ip,
         }
     }
 

@@ -1,18 +1,20 @@
 # ✅ Vortex Download Manager — خطة التنفيذ وشجرة البناء المتسلسلة (Master Topological Execution Plan)
 
 > **المراجع الهندسية المعتمدة:**
-> - [Vortex-Architecture-Design.md](./Vortex-Architecture-Design.md) (الإصدار `0.6 — Post-Phase 1.7 Verified ✅ Ultra-High-Throughput Architecture`)
-> - [Engineering-Standards.md](./Engineering-Standards.md) · [Protocol-Spec.md](./Protocol-Spec.md) · [Threat-Model.md](./Threat-Model.md) (`TH-01` → `TH-33`) · [Design-System.md](./Design-System.md) · [ADRs](./adr/README.md) (`ADR-001` → `ADR-021`)
+> - [Vortex-Architecture-Design.md](./Vortex-Architecture-Design.md) (الإصدار `0.8 — Post-Phase 1.8 Verified ✅ Steady Line-Rate & Zero-Stall Architecture`)
+> - [Engineering-Standards.md](./Engineering-Standards.md) · [Protocol-Spec.md](./Protocol-Spec.md) · [Threat-Model.md](./Threat-Model.md) (`TH-01` → `TH-33`) · [Design-System.md](./Design-System.md) · [ADRs](./adr/README.md) (`ADR-001` → `ADR-022`)
 > - **مراجع Phase 1.5 المنجزة ✅:** [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) · [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md)
 > - **مراجع Phase 1.6 المنجزة ✅:** [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) · [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md)
 > - **مراجع Phase 1.7 المنجزة ✅:** [Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) · [ADR-021](./adr/0021-ultra-high-throughput-iocp-and-adaptive-transport.md)
+> - **مراجع Phase 1.8 المنجزة ✅ (`v0.1.1`):** [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md) · [ADR-022](./adr/0022-zero-stall-pipelined-io-and-steady-line-rate.md)
 >
-> **📊 ملخص الحالة الراهنة (تحديث اكتمال Phase 1.7 بالكامل — جاهز لـ Phase 2):**
+> **📊 ملخص الحالة الراهنة (تحديث اكتمال Phase 1.8 بالكامل ✅ — جاهز لـ Phase 2):**
 > - ✅ **ما أُنجز بالكامل ومُتحقَّق منه آلياً وعملياً:**
 >   1. **Phase 0** (`P0-T01` → `P0-T18`) + **Phase 1 MVP** (`P1-T01` → `P1-T37`: النطاق النقي، SQLite WAL، DPAPI، الملفات المتناثرة `FSCTL_SET_SPARSE`، محرك HTTP/TLS و`WSAIoctl`، شجرة الـ Actors وتعذيب `100×`، الوسيط `vortex-bridge.exe` بـ `FILE_FLAG_OVERLAPPED`).
 >   2. **Phase 1.5** (`P1.5-T01` → `P1.5-T12`: تأكيد التحميل الذكي، الفاحص السحري لأول `512` بايت بدون فقد بايتات عبر `PrependByteStream`، حارس عواصف الإعلانات `Burst Quarantine`، نافذة الـ Tray المدمجة `580×520`، تكامل Win32 COM الأصلي، شعار Vortex الشعاعي وحزمة الأيقونات، ومساحة العمل المكتبية `Edge-to-Edge Mica`).
 >   3. **Phase 1.6** (`P1.6-T01` → `P1.6-T14`: التدرج البطيء الموزون + الخفض السلس غير القاتل للتوازي واسترداد العقود + الحفاظ المستمر على دفق `Worker #1` + `HostCapabilityCache`، توحيد عقد `ApiError` بصيغة `camelCase` وتوليد `tauri-specta` الآلي في `generated.ts` + فحص الانحراف في CI، الطبقات الأمنية الخمس `TH-26` → `TH-33` ومنظومة منع أخطاء الاستخدام `UX-M01` → `UX-M12`).
->   4. **Phase 1.7** (`P1.7-T01` → `P1.7-T12`: تجميع مستقل لكل عامل `Per-Worker 2 MiB Coalescing` + كتابة موضعية متوازية بـ `FILE_FLAG_OVERLAPPED` IOCP + `Byte-Weighted Semaphore (32 MiB)` مع تخفيض استدعاءات `WriteFile` لـ `≤ 64` لملف `64 MiB`، فصل حد ترويسات `TH-27` (`≤ 64 KiB` / `≤ 100`) ورفع مخزن قراءة HTTP/1.1 لـ `512 KiB`، دعم **`HTTP/2` عالي الـ BDP (`ALPN: h2, http/1.1` · `16/64 MiB` نوافذ · `Multi-Connection H2`)**، توزيع **`Multi-IP CDN Round-Robin Striping`** مع عزل العناوين الفاشلة `60s`، إزالة `NetConnectionLost` من خفض التوازي الدائم + **`SmartHostProfileCache`** بـ `Half-Open Probe` وانطلاق متوازٍ فوري `0ms` للمضيفين المثبتين + إيقاف دفق `probe_and_stream` بلا هدر عند نقطة التقسيم، متحكم **`BBR/Gradient2 + AIMD Auto-Scaler (1..32)`**، وضع نهاية اللعبة **`End-Game Hedged Requests`**، وبث البروتوكول ووضع التوازي حياً في `LiveInspectorDrawer` و`SettingsModal`؛ تغطية `vortex-error 100%` و`vortex-domain 92.69%` و`vortex-engine 90.40%` و6 حزم أساسية `77.63%`؛ `121+` اختبار Rust + `3/3` ميزانيات `mvp_budgets` + `22/22` اختبار TS + `5/5` اختبار **Brave E2E** حقيقية بما فيها `Pixeldrain 8 MiB` في `2.30s`؛ أحجام النسخ النهائية: `vortex-bridge.exe 882.50 KiB`، حزمة الواجهة `155.67 kB` مضغوط، الإضافة `70.6 kB`، ومُثبّتا `NSIS 6.03 MiB` و`MSI 8.62 MiB` بدون Admin).
+>   4. **Phase 1.7** (`P1.7-T01` → `P1.7-T12`: `Per-Worker 2 MiB Coalescing` + `FILE_FLAG_OVERLAPPED` IOCP + `32 MiB` Semaphore، `512 KiB` HTTP/1.1 Read Buf، `High-BDP HTTP/2 (16/64 MiB)`، `Multi-IP CDN Striping`، `SmartHostProfileCache`، `BBR/Gradient2 + AIMD Auto-Scaler (1..32)`، `End-Game Hedged Requests`، وبث البروتوكول ووضع التوازي حياً في الواجهة).
+>   5. **Phase 1.8 (`v0.1.1`)** (`P1.8-T01` → `P1.8-T09`: تثبيت خلفي غير حاجب باللقطة الزمنية `Epoch-Snapshot` عبر `FileSink::flush_durable_concurrent (RwLock::read())` + إيقاع تفريغ مكيّف `10s / 128 MiB (min 4s)`، أنبوب الكتابة المزدوج غير المتزامن `depth = 2` بترتيب FIFO صارم مع `advance_active_lease`، عقود طويلة مُزاحة الطور `12s` H1.1 / `25s` H2 + استباق `HTTP/2` عند `85%` بفجوة `0.0 ms`، متحكم `Google BBRv3 PROBE_CRUISE` بالتراجع عند الإشباع + مسح `WSAIoctl` حي كل `500ms` و`RttEwma` + عزل الـ Edge IP البطيء، عدّاد `2.5s SlidingWindowSpeed`، وإصلاح حد تقسيم `compute_equal_work_split_point`؛ اجتياز `6/6` اختبارات `steady_line_rate` (`CV < 8%` و`0ms` checkpoint stall) + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets` + تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%` + `22/22` TS + أحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.07 MiB` / `MSI 8.67 MiB`).
 > - 🚀 **المرحلة القادمة الجاهزة للتنفيذ:** **Phase 2** (`v1.0` — YouTube 4K/MP3 + FTP + Queues + Link Refresh + Firefox + Signing) وما يليها.
 >
 > **الترخيص الرسمي:** `GPL-3.0-or-later` للمحرك والتطبيق، و`MPL-2.0 OR GPL-3.0-or-later` لغلاف الإضافة (انظر `ADR-013`).
@@ -70,9 +72,14 @@ flowchart LR
         H2 --> H3["1.6.3 IPC Rate-Limit + WebView2 Nav Lock + Misuse Guards + E2E Gate"]
     end
 
-    subgraph P17["Phase 1.7: Ultra-High-Throughput Engine & Zero-Bottleneck I/O"]
+    subgraph P17["Phase 1.7: Ultra-High-Throughput Engine (Done)"]
         S1["1.7.1 Per-Worker 2-4MiB Coalescing + Concurrent Overlapped IOCP + 32-64MiB Backpressure"] --> S2["1.7.2 Decoupled 512KiB Read Buf + High-BDP HTTP/2 (16/64MiB) + Multi-IP Striping"]
         S2 --> S3["1.7.3 Smart Host Profile + BBR/Gradient2 Auto-Scale (1..32) + Lock-Free + End-Game"]
+    end
+
+    subgraph P18["Phase 1.8: Steady Line-Rate & Zero-Stall I/O (v0.1.1 — Done)"]
+        L1["1.8.1 12s/25s Staggered Leases + SlidingWindowSpeed + BBRv3 PROBE_CRUISE"] --> L2["1.8.2 Non-Blocking Epoch Checkpointer (RwLock::read) + Double-Buffered Async Writes (depth=2)"]
+        L2 --> L3["1.8.3 H2 85% Lookahead Prefetch + Live 500ms RTT EWMA + Slow-IP Quarantine + CV<8% Gate"]
     end
 
     subgraph P2["Phase 2: v1.0 Public"]
@@ -81,7 +88,7 @@ flowchart LR
         V3 --> V4["2.5 Fuzzing + Signing + Auto-Updater + Stores"]
     end
 
-    P0 --> P1 --> P15 --> P16 --> P17 --> P2 --> P3["Phase 3: v1.x (HTTP/3, SFTP, Metalink, CLI, WASM Plugins, Portable)"] --> P4["Phase 4: v2.0 (BitTorrent, macOS/Linux, Safari, LEDBAT++, IoRing)"]
+    P0 --> P1 --> P15 --> P16 --> P17 --> P18 --> P2 --> P3["Phase 3: v1.x (HTTP/3, SFTP, Metalink, CLI, WASM Plugins, Portable)"] --> P4["Phase 4: v2.0 (BitTorrent, macOS/Linux, Safari, LEDBAT++, IoRing)"]
 ```
 
 ---
@@ -445,6 +452,64 @@ flowchart LR
 
 ---
 
+# 📈⚡ Phase 1.8 — استقرار السرعة القصوى ومنع التذبذب وتوقفات القرص
+**(Steady Line-Rate, Zero-Stall Pipelined I/O, Non-Blocking Checkpoints & BBRv3 Cruise — `v0.1.1` إلزامية قبل Phase 2)**
+
+> **الهدف:** القضاء النهائي على التذبذب الدوري للسرعة (`Sawtooth Oscillation: 12 → 21 → 18 → 12 MB/s`) الذي رُصد ميدانياً في `v0.1.0` وتحويل التدفق إلى **خط مستقيم ثابت عند السقف الفيزيائي الكامل (`CV < 8%`)** مع **صفر تجميد لـ `DownloadActor` أو العمال أثناء الـ Checkpoint**، والحفاظ الكامل على متانة `ADR-008` وحماية `Pixeldrain` وجميع الطبقات الأمنية `TH-01` → `TH-33`، استناداً إلى:
+> 1. [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md)
+> 2. [ADR-022](./adr/0022-zero-stall-pipelined-io-and-steady-line-rate.md)
+
+## 1.8.1 المستوى 1: الرياضيات النقية للعقود الطويلة، `BBRv3 PROBE_CRUISE`، و`SlidingWindowSpeed` (`crates/vortex-domain`)
+- [x] **`P1.8-T01`** ترقية سياسات العقود وتقدير السرعة في `crates/vortex-domain/src/segmentation.rs` (بصفر I/O ومع `proptest`):
+  - رفع مدة العقد المستهدفة في HTTP/1.1 (`TARGET_CHUNK_DURATION_SECS`) من `3.0s` إلى **`12.0s`**، وإضافة `HTTP2_TARGET_CHUNK_DURATION_SECS = 25.0s` ودالة `compute_chunk_lease_bytes_for_protocol(speed_bps, is_http2, worker_id, is_first_lease, total_size)` مع **معامل إزاحة الطور الحتمي** $\phi(w) = 0.72 + 0.08 \cdot ((w - 1) \bmod 8)$ على العقد الأول (`≥ 16 MiB`) لمنع تجديد العقود في نفس اللحظة، وتصحيح حد `compute_equal_work_split_point` (`>= unleased.start()`) لتوزيع الأجزاء بتوازن تام.
+  - إضافة **`SegmentationPolicy::advance_active_lease`** و`rollback_prefetched_lease` للتقدم من `active_lease_end` إلى العقد التالي دون انتظار تحديث `ActiveSegment::cursor` (الذي يظل مؤشراً صارماً لما كُتب على القرص فقط حفاظاً على استرداد `abort_and_reclaim_worker`!).
+  - إضافة هيكل **`SlidingWindowSpeed`** (`50` دلو × `50ms` = `2.5s` Ring Buffer، تعقيد `O(1)` وصفر تخصيص Heap) مع الإبقاء التام على `DualHorizonEwma` (`τ_slow = 8.0s` لحساب ETA) واختبارات Unit + `proptest`.
+- [x] **`P1.8-T02`** ترقية `AdaptiveConcurrencyController` إلى **`Google BBRv3 PROBE_CRUISE`** + إضافة `RttEwma` في `crates/vortex-domain/src/concurrency.rs`:
+  - إضافة `StepDownReason::ProbeSaturationRollback` وحالة استكشاف `WarmupSettle (1 tick = 1.5s)` ← `EvaluateProbe`: إذا فشل التوسع (`N_prev → N_new`) في تحقيق مكسب سرعة فعلي **`≥ +5%`** مع منفعة صحية (`≥ +2%` و`g ≥ 0.80`)، يتراجع فوراً إلى `N_prev` ويدخل **`SteadyCruise` لمدة `20` نبضة (`30s`)** بلا مطاردة اتصالات، مع خروج مبكر حصراً عند `hard_cap` أو `429/503` أو Bufferbloat (`g < 0.72`) أو هبوط سرعة مستدام `> 18%` لنبضتين متتاليتين.
+  - إضافة مرشّح **`RttEwma`** ($\alpha = 0.25$) النقي لتنعيم قراءات `WSAIoctl` المجمّعة، وتغطية كامل آلة الحالات بـ Unit + `proptest`.
+
+## 1.8.2 المستوى 2 و3 (أ/ب): عقود الـ Ports، التثبيت المتزامن في `vortex-io`، والقياس الحي + عزل الـ IP البطيء في `vortex-net`
+- [x] **`P1.8-T03`** تحديث السمات المعمارية في `crates/vortex-application/src/ports.rs` (بتوافق خلفي 100%):
+  - إضافة **`FileSink::flush_durable_concurrent(&self, sidecar, trace_id)`** (تستدعي افتراضياً `flush_durable` للمحاكيات).
+  - إضافة **`TransportMetrics::remote_ip: Option<IpAddr>`** ودالة **`ByteSource::report_slow_peer(&self, _ip: IpAddr) {}`** (افتراضياً no-op).
+- [x] **`P1.8-T04`** تنفيذ **`SparseFileSink::flush_durable_concurrent`** في `crates/vortex-io/src/sink.rs`:
+  - استخدام قفل القراءة المشترك **`inner.read()`** بدلاً من القفل الحصري `inner.write()` أثناء استدعاء `file.sync_data()` (`FlushFileBuffers`) وكتابة `.vortex.meta` الذرية حتى تستمر كتابات العمال المتوازية (`write_at`) بدون حجب في فضاء المستخدم، مع الإبقاء الحصري لـ `inner.write()` في `prepare` و`flush_durable` (`Pause`/`Shutdown`/`Finalize`) و`read_at` و`verify_hash` و`finalize`!
+  - اختبار تكامل يثبت تنفيذ `write_at` متوازياً أثناء `flush_durable_concurrent` مع سلامة `ADR-008` و`TH-29`.
+- [x] **`P1.8-T05`** تفعيل قياس `WSAIoctl` الحي وتمرير `remote_ip` وعزل الـ Edge IP البطيء في `crates/vortex-net`:
+  - حفظ `remote_ip: Option<IpAddr>` من `TcpStream::peer_addr()` داخل `SocketMetricsProbe` (`metrics.rs`) وتضمينه في `TransportMetrics`.
+  - التحقق من أن `HyperBodyStream::transport_metrics()` و`BufferedProbeStream::transport_metrics()` يسحبان قراءة حية فورية من `SocketMetricsProbe::sample(now_ms)` (`WSAIoctl(SIO_TCP_INFO)`).
+  - ربط `HttpByteSource::report_slow_peer(ip)` بدالة `TransportPool::quarantine_ip(ip)` (`60s` TTL) مع اختبار وحدة وتكامل.
+
+## 1.8.3 المستوى 3 (ج): المحرك غير الحاجب، أنبوب الكتابة المزدوج، استباق `HTTP/2`، والقياس الحي (`crates/vortex-engine`)
+- [x] **`P1.8-T06`** تنفيذ **نقطة التثبيت الخلفية غير الحاجبة باللقطة الزمنية (`Epoch-Snapshot Non-Blocking Background Checkpointer`)** في `crates/vortex-engine/src/worker/checkpoint.rs` و`crates/vortex-engine/src/worker/session.rs`:
+  - استبدال `execute_durable_checkpoint(...).await` الحاجب داخل حلقة `DownloadActor` بمهمة خلفية منفردة الطيران (`CheckpointCoordinator` / `in_flight: Option<JoinHandle<AppResult<RangeSet>>>`) تنفّذ `flush_durable_concurrent` ← `mid_checkpoint_hook` ← `persistence.commit_checkpoint` على اللقطة `candidate = download.segments.completed.clone()` المأخوذة قبل `T0`.
+  - تطبيق **إيقاع تفريغ الصفحات المتسخة (`Adaptive Dirty-Page Pacing`)**: تشغيل التثبيت الخلفي عند `(elapsed >= min(cfg, 10s) && dirty > 0)` أو `(dirty >= 128 MiB && elapsed >= 4s)`.
+  - ضمان حاجز التفريغ الأحادي قبل `Pause` / `Graceful Shutdown` / `Cancel` / `Finalize`: انتظار اكتمال أي `checkpoint_task` طائر أولاً ثم تنفيذ التثبيت الحصري المتزامن — متانة `ADR-008` مضمونة `100%`!
+- [x] **`P1.8-T07`** تنفيذ **أنبوب الكتابة غير المتزامن مزدوج المخازن (`depth = 2`)** + **استباق تيار `HTTP/2` عند `85%`** في `crates/vortex-engine/src/worker/io_pipeline.rs` و`crates/vortex-engine/src/worker/range_loop.rs`:
+  - تزويد كل عامل بطابور `inflight_writes: VecDeque<PendingDiskWrite>` (`MAX_INFLIGHT_WRITES_PER_WORKER = 2`, محكوم بالـ Semaphore العالمي `32 MiB`) يطلق `sink.write_at` بالتوازي ويُثبّت `record_written` بترتيب FIFO صارم مع حمل الكتابات الطائرة عبر حدود العقود المتتالية باستخدام `advance_active_lease`, وتفريغ حتمي `drain_inflight_writes` عند استبدال النطاق أو `Pause`/`Cancel`/الأخطاء.
+  - إضافة **الاستباق التنبؤي لـ `HTTP/2` (`85% Lookahead Stream Prefetch`)**: عند وصول عامل H2 (ليس `continuous_probe` وليس على مضيف مقفول `hard_cap == Some(1)`) إلى `85%` من عقده مع بقاء ذيل غير مؤجّر، يحجز العقد التالي ذرياً ويطلق `open_range` مسبقاً على نفس اتصال H2 (`0.0 ms` فجوة RTT)، مع إلغاء واسترداد نظيف عند أي `Pause`/`Cancel`/خطأ!
+- [x] **`P1.8-T08`** دمج **مسح `RTT` الحي كل `500ms` + `BBRv3 PROBE_CRUISE` + عزل الـ Edge IP البطيء + عدّاد `2.5s SlidingWindowSpeed`** في `crates/vortex-engine/src/worker/scaling.rs` و`crates/vortex-engine/src/worker/session.rs`:
+  - إضافة `latest_rtt_us` و`min_rtt_us` (`AtomicU64`) في `WorkerLiveTracker` تُحدَّث كل `500ms` من `stream.transport_metrics()` بصفر أقفال، وحساب الوسيط عبر العمال + `RttEwma` لتغذية `AdaptiveConcurrencyController`.
+  - إضافة مراقبة **عزل الـ Edge IP البطيء** كل `500ms`: إذا بقي عامل `< 25%` من وسيط الأقران لمدة `≥ 4s` (مع `active >= 3` ووسيط `≥ 512 KiB/s` و`hard_cap != Some(1)`) يُستدعى `byte_source.report_slow_peer(ip)`.
+  - تغذية `ProgressSnapshotDto.speed_fast_bps` و`DownloadState::Downloading.speed_fast_bps` و`bbr_ticker` من `SlidingWindowSpeed` (`2.5s`) مع إبقاء `DualHorizonEwma` (`8.0s`) لحساب `eta_secs`.
+
+## 1.8.4 الاختبارات الآلية لثبات السرعة وبوابة التحقق الشاملة (`tools/test-lab`, `vortex-engine`, `v0.1.1`)
+- [x] **`P1.8-T09`** توسيع `tools/test-lab` بمسار محاكاة سقف الخط الإجمالي `/aggregate-cap/{bps}/{size}` وعداد `h2_peak_streams` وبناء حزمة اختبارات **`crates/vortex-engine/tests/steady_line_rate.rs` (`6/6` ✅)** وتمرير بوابة `v0.1.1`:
+  - إثبات آلي لجميع الشروط **`V1` → `V6`**: ثبات السرعة `CV < 8%` (`p10 / p50 ≥ 0.88`)، صفر توقف خلال `400ms` `FlushFileBuffers` مع الحفاظ الكامل على `ADR-008`، تداخل الكتابة المزدوجة (`peak_inflight == 2`)، استباق `HTTP/2 85%` (`h2_peak_streams >= 3`)، عزل Edge IP البطيء، واستئناف `Pause` وسط الـ Checkpoint الخلفي.
+  - اجتياز بوابة عدم التراجع الكاملة **`V7`**: `cargo fmt --check`, `cargo clippy -D warnings`, `vortex-arch-check`, `cargo deny`, `cargo audit`, `pnpm audit`, `prettier`, `tsc`, `eslint`, `specta` zero-drift، تغطية `vortex-error 100%` / `vortex-domain 92.55%` / `vortex-engine 90.05%` / 6-core `79.02%`، `100× kill -9`، `mvp_budgets 3/3`، `throughput_and_bbr 5/5`، `22/22` TS، ونجاح مُثبّتي `NSIS 6.07 MiB` و`MSI 8.67 MiB` (`< 15 MB`) و`vortex-bridge.exe 882.50 KiB` (`< 1 MB`)!
+- [x] **`P1.8-T10`** تفكيك معياري بدون أي تغيير سلوكي (`Zero-Behavior-Change Modularization`) لوحدة العمال الأحادية إلى **`crates/vortex-engine/src/worker/`** (`7` ملفات: `mod.rs`, `session.rs`, `scaling.rs`, `checkpoint.rs`, `io_pipeline.rs`, `range_loop.rs`, `tests.rs`):
+  - إبقاء جميع الوحدات الإنتاجية الست ضمن سقف `300–650` سطر لكل ملف، إزالة جميع استثناءات `too_many_lines` و`too_many_arguments` الإنتاجية، والحفاظ بنسبة `100%` على الواجهة العامة (`WORKER_COALESCE_BYTES`, `MAX_INFLIGHT_WRITES_PER_WORKER`, `MidCheckpointHook`, `ActorControlMsg`, `EngineContext`, `run_download_actor`) بصفر تعديلات في `lib.rs` أو `supervisor.rs`، مع مزامنة شاملة لكل ملفات التوثيق (`docs/` و`README.md`).
+- [x] **`P1.8-T11`** Child Worker & End-Game Hedge Panic Isolation (`VTX-BUG-001`) + Default English (`"en"` LTR) Bilingual UI Policy:
+  - Polled `state.worker_joins.join_next()` inside `worker/session.rs` `biased;` `tokio::select!` loop and inspected `JoinError::is_panic()` in `worker/checkpoint.rs` post-loop drain, isolating child range-worker and End-Game hedge panics immediately to `DownloadState::Failed { error: VTX-BUG-001 }` with zero retries and zero sibling impact (verified via 2 deterministic bulkhead tests in `torture_and_bulkhead.rs`).
+  - Switched default UI locale to English (`"en"` LTR) in `AppConfig::default()`, `apps/desktop/ui/index.html`, `apps/desktop/ui/src/shared/i18n/index.ts`, and `apps/desktop/ui/src/bindings/client.ts` while preserving 100% Bilingual `en` <-> `ar` RTL support.
+
+### 🚦 بوابة الخروج من Phase 1.8 (Mandatory Steady Line-Rate Gate Before Phase 2 — `v0.1.1` — مكتملة 100% ✅)
+- [x] منحنى سرعة التحميل على خط مُشبع (`10 MiB/s` في `test-lab` عبر `/aggregate-cap`) مستقر أفقياً بمعامل تباين **`CV < 8%`** (`p10 / p50 ≥ 0.88`) بدون هبوطات دورية عند `3s` أو `20s`.
+- [x] نقطة التثبيت الدورية (`Epoch-Snapshot Non-Blocking Checkpointer`) تعمل بزمن توقف **`0.0 ms`** للعمال ولـ `DownloadActor`، مع نجاح `100%` لاختبارات `Failpoints` و`100× kill -9` وتطابق `SHA-256` (`ADR-008` محفوظة بالكامل).
+- [x] استباق `HTTP/2 85%`، وتراجع `BBRv3 PROBE_CRUISE`، وعزل Edge IP البطيء، وحماية `Pixeldrain` 1-stream (`2.30s` في Brave E2E)، وكافة الطبقات الأمنية `TH-01` → `TH-33`، وميزانيات الحجم (`882.50 KiB < 1 MB` / `155.67 kB < 200 KB` / `6.07 MiB NSIS` & `8.67 MiB MSI < 15 MB`) كلها خضراء `100%`!
+
+---
+
 # 🌟 Phase 2 — الإصدار العام الكامل (v1.0 — YouTube 4K + Full IDM Superiority)
 
 > **الهدف:** التفوّق الساحق على IDM في كل الميزات اليومية — وعلى رأسها تحميل فيديوهات وقوائم تشغيل **YouTube** بجودات `4K/8K 60fps` والترجمات والصوت النقي — مع الجدولة، وتحديث الروابط المنتهية، ودعم Firefox، والتحصين الأمني الكامل وتوقيع الكود.
@@ -537,7 +602,8 @@ flowchart LR
 | **Phase 1.5: التأكيد الذكي والهوية الإبداعية** | 12 مهمة (`P1.5-T01` → `P1.5-T12`) — **مكتملة 100% ✅** | Smart Confirm + Magic-Byte/Burst Shield + Kinetic Vortex UI + Brave E2E |
 | **Phase 1.6: مرونة الخوادم، تكامل العقود، والأمن المتعمق** | 14 مهمة (`P1.6-T01` → `P1.6-T14`) — **مكتملة 100% ✅** | Slow-Start & Non-Fatal 403 Step-Down + Specta CI Gate + `TH-26..TH-33` + `UX-M01..M12` |
 | **Phase 1.7: محرك السرعة القصوى ونزع اختناقات I/O والشبكة** | 12 مهمة (`P1.7-T01` → `P1.7-T12`) — **مكتملة 100% ✅** | Per-Worker IOCP (`≤ 64` Syscalls لـ `64 MiB`) + High-BDP HTTP/2 + Multi-IP + BBR/Gradient2 (`1..32`) + End-Game |
+| **Phase 1.8: استقرار السرعة القصوى ومنع التذبذب (`v0.1.1`)** | 11 مهمة (`P1.8-T01` → `P1.8-T11`) — **مكتملة 100% ✅** | `CV < 8%` خط ثابت + Non-Blocking Checkpoint (`0ms` stall) + Async Write Pipeline (`depth=2`) + H2 `85%` Prefetch + `BBRv3 PROBE_CRUISE` + Modular `worker/` + Bulkhead `worker_joins` `VTX-BUG-001` |
 | **Phase 2: v1.0** | 20 مهمة متبقية (`P2-T03`, `P2-T04`, `P2-T06` → `P2-T23`؛ مع ترقية `T01/T02/T05` لـ `Phase 1.7`) | YouTube 4K/MP3 + FTP + Queues + Link Refresh + Firefox + Beta 100+ مستخدم + توقيع |
 | **Phase 3: v1.x** | 8 مهام (`P3-T01` → `P3-T08`) | HTTP/3 + WASM Plugins + CLI + Portable |
 | **Phase 4: v2.0** | 8 مهام (`P4-T01` → `P4-T08`) | BitTorrent + macOS + Linux + Safari + LEDBAT++ + `IoRing` |
-| **الإجمالي** | **129 مهمة هندسية متسلسلة بالكامل (دون أي تكرار)** | — |
+| **الإجمالي** | **140 مهمة هندسية متسلسلة بالكامل (دون أي تكرار)** | — |

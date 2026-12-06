@@ -35,7 +35,8 @@ pub use concurrency::{
     AdaptiveConcurrencyConfig, AdaptiveConcurrencyController, ConcurrencyDecision,
     ConcurrencyObservation, ENDGAME_MAX_REMAINING_BYTES, ENDGAME_MIN_STRAGGLER_ETA_SECS,
     ENDGAME_MIN_WORKER_REMAINING_BYTES, ENDGAME_REMAINING_FRACTION, ENDGAME_STRAGGLER_SPEED_RATIO,
-    StepDownReason, compute_delay_gradient, compute_utility, worth_hedging,
+    RTT_EWMA_ALPHA, RttEwma, STEADY_CRUISE_TICKS, StepDownReason, compute_delay_gradient,
+    compute_utility, worth_hedging,
 };
 pub use download::{Download, DownloadCommand, DownloadState, Resource};
 pub use events::{DomainEvent, DomainEventEnvelope, PostProcessStage};
@@ -51,10 +52,12 @@ pub use security::{
     extract_url_host, is_cross_origin_host, is_high_risk_executable_extension,
 };
 pub use segmentation::{
-    DualHorizonEwma, EWMA_TAU_FAST_SECS, EWMA_TAU_SLOW_SECS, LEASE_ALIGN_BYTES, LeaseDecision,
-    MAX_CHUNK_LEASE_BYTES, MIN_CHUNK_LEASE_BYTES, MIN_SPLIT_REMAINING_BYTES,
-    MIN_SPLIT_TIME_SAVING_SECS, SegmentationPolicy, TARGET_CHUNK_DURATION_SECS, align_down_64kib,
-    align_up_64kib, compute_chunk_lease_bytes, worth_splitting,
+    DualHorizonEwma, EWMA_TAU_FAST_SECS, EWMA_TAU_SLOW_SECS, HTTP2_MIN_CHUNK_LEASE_BYTES,
+    HTTP2_TARGET_CHUNK_DURATION_SECS, LEASE_ALIGN_BYTES, LeaseDecision, MAX_CHUNK_LEASE_BYTES,
+    MIN_CHUNK_LEASE_BYTES, MIN_SPLIT_REMAINING_BYTES, MIN_SPLIT_TIME_SAVING_SECS,
+    SLIDING_SPEED_BUCKETS, SegmentationPolicy, SlidingWindowSpeed, TARGET_CHUNK_DURATION_SECS,
+    align_down_64kib, align_up_64kib, compute_chunk_lease_bytes,
+    compute_chunk_lease_bytes_for_protocol, worker_phase_stagger, worth_splitting,
 };
 pub use url_canonicalizer::{CanonicalUrlResult, UrlCanonicalizer};
 pub use value_objects::{

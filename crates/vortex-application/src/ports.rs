@@ -1,6 +1,7 @@
 //! Hexagonal Ports (Traits) isolating Core Domain & Application from Level 3 Adapters (`P1-T06`).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ use crate::dto::{
 // 1. Network / ByteSource Port (`vortex-net`)
 // ============================================================================
 
-/// Kernel- or protocol-level RTT telemetry feeding BBR/Gradient2 concurrency (`§8.5` & `P1-T14` / `P1.7-T04`).
+/// Kernel- or protocol-level RTT telemetry feeding BBR/Gradient2 concurrency (`§8.5` & `P1-T14` / `P1.7-T04` / `P1.8-T03`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportMetrics {
     /// Smoothed or latest RTT in microseconds (`WSAIoctl(SIO_TCP_INFO)` or protocol ping).
@@ -39,6 +40,9 @@ pub struct TransportMetrics {
     pub reused_connection: bool,
     /// `true` when the active stream negotiated `HTTP/2` over `ALPN: h2` (`P1.7-T04`).
     pub is_http2: bool,
+    /// Connected remote peer IP address (`Multi-IP CDN Slow-Edge Quarantine` — `P1.8-T03` / `ADR-022`).
+    #[serde(default)]
+    pub remote_ip: Option<IpAddr>,
 }
 
 /// Reason why `probe_and_stream` declined takeover so the browser continues seamlessly via `suggest()`.
@@ -212,6 +216,10 @@ pub trait ByteSource: Send + Sync {
         req: &ResourceRequest,
         range: ByteRange,
     ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)>;
+
+    /// Reports a persistently slow CDN Edge IP (`< 25%` of peer median for `>= 4s`) so the
+    /// transport pool temporarily quarantines it for `60s` (`P1.8-T03` / `ADR-022`).
+    fn report_slow_peer(&self, _ip: IpAddr) {}
 }
 
 // ============================================================================
@@ -303,9 +311,22 @@ pub trait FileSink: Send + Sync {
     /// Writes `data` at exact byte `offset` (coalescing aligned blocks internally).
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()>;
 
-    /// Executes Two-Tier Durable Checkpoint Step 1: flushes internal buffers + calls OS
-    /// `FlushFileBuffers` (`sync_data`), and atomically writes `sidecar` to `.vortex.meta`.
+    /// Executes Two-Tier Durable Checkpoint Step 1 with an exclusive Flush Barrier: drains all
+    /// in-flight writes, calls OS `FlushFileBuffers` (`sync_data`), and atomically writes `sidecar`
+    /// to `.vortex.meta` (mandatory on `Pause` / `Shutdown` / `Finalize` — `ADR-008`).
     async fn flush_durable(&self, sidecar: &SidecarMetadata, trace_id: TraceId) -> AppResult<()>;
+
+    /// Executes a non-blocking periodic checkpoint flush while concurrent overlapped `write_at`
+    /// operations proceed unhindered (`RwLock::read()` in `SparseFileSink` — `P1.8-T03` / `ADR-022`).
+    ///
+    /// Defaults to [`Self::flush_durable`] for simple/mock implementations.
+    async fn flush_durable_concurrent(
+        &self,
+        sidecar: &SidecarMetadata,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        self.flush_durable(sidecar, trace_id).await
+    }
 
     /// Reads up to `len` bytes from `offset` (used for 64 KiB Link Refresh prefix sanity check).
     async fn read_at(&self, offset: u64, len: usize, trace_id: TraceId) -> AppResult<Bytes>;

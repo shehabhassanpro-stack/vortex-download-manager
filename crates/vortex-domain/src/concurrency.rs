@@ -20,6 +20,13 @@ pub const ENDGAME_STRAGGLER_SPEED_RATIO: f64 = 0.30;
 /// Minimum projected straggler stall time (`1.5s`) before issuing a hedged request.
 pub const ENDGAME_MIN_STRAGGLER_ETA_SECS: f64 = 1.5;
 
+/// Default EWMA smoothing factor (`alpha = 0.25`) for live kernel RTT telemetry (`P1.8-T02` / `ADR-022`).
+pub const RTT_EWMA_ALPHA: f64 = 0.25;
+
+/// Number of `1.5s` BBR evaluation ticks held in `SteadyCruise` (`20 × 1.5s = 30s`) after a
+/// saturation rollback or plateau (`P1.8-T02` / `ADR-022`).
+pub const STEADY_CRUISE_TICKS: u8 = 20;
+
 /// Reason why [`AdaptiveConcurrencyController`] reduced the active worker target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepDownReason {
@@ -29,6 +36,63 @@ pub enum StepDownReason {
     AimdRateLimit,
     /// Clamped to an explicit host concurrency ceiling (`SmartHostProfileCache::hard_cap`).
     HostHardCap,
+    /// `BBRv3 PROBE_CRUISE` rollback: `ScaleUp` yielded `< +5%` aggregate gain on a saturated pipe,
+    /// so concurrency rolls back cleanly to `N_prev` and locks into `30s` `SteadyCruise` (`P1.8-T02`).
+    ProbeSaturationRollback,
+}
+
+/// Pure exponential moving average filter for live kernel RTT (`WSAIoctl(SIO_TCP_INFO)` — `P1.8-T02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RttEwma {
+    alpha: f64,
+    smoothed_us: Option<f64>,
+}
+
+impl RttEwma {
+    /// Creates a new [`RttEwma`] with smoothing weight `alpha` (clamped to `(0.05, 1.0]`).
+    #[must_use]
+    pub const fn new(alpha: f64) -> Self {
+        let clean = if alpha > 0.05 && alpha <= 1.0 {
+            alpha
+        } else {
+            RTT_EWMA_ALPHA
+        };
+        Self {
+            alpha: clean,
+            smoothed_us: None,
+        }
+    }
+
+    /// Incorporates a fresh RTT sample in microseconds (`0` ignored) and returns the smoothed RTT.
+    pub fn observe(&mut self, sample_us: u64) -> Option<u64> {
+        if sample_us == 0 {
+            return self.current_us();
+        }
+        let s = sample_us as f64;
+        let next = match self.smoothed_us {
+            None => s,
+            Some(prev) => self.alpha * s + (1.0 - self.alpha) * prev,
+        };
+        self.smoothed_us = Some(next);
+        self.current_us()
+    }
+
+    /// Current smoothed RTT in microseconds (`None` before first valid sample).
+    #[must_use]
+    pub fn current_us(&self) -> Option<u64> {
+        let v = self.smoothed_us?;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some((v.round() as u64).max(1))
+    }
+}
+
+impl Default for RttEwma {
+    fn default() -> Self {
+        Self::new(RTT_EWMA_ALPHA)
+    }
 }
 
 /// Action returned by [`AdaptiveConcurrencyController::evaluate`].
@@ -86,6 +150,11 @@ pub struct AdaptiveConcurrencyConfig {
     pub scale_up_gradient_min: f64,
     /// Minimum fractional throughput improvement (`0.08` = `+8%`) required to keep scaling up.
     pub min_throughput_gain_ratio: f64,
+    /// Minimum fractional throughput gain (`0.05` = `+5%`) required to keep a `ScaleUp` probe
+    /// instead of rolling back to `prev_workers` (`BBRv3 PROBE_CRUISE` — `P1.8-T02`).
+    pub probe_rollback_gain_min: f64,
+    /// Sustained fractional throughput drop (`0.18` = `-18%` for 2 ticks) that exits `SteadyCruise` early.
+    pub cruise_early_exit_drop_ratio: f64,
 }
 
 impl Default for AdaptiveConcurrencyConfig {
@@ -96,6 +165,8 @@ impl Default for AdaptiveConcurrencyConfig {
             bufferbloat_gradient_floor: 0.72,
             scale_up_gradient_min: 0.80,
             min_throughput_gain_ratio: 0.08,
+            probe_rollback_gain_min: 0.05,
+            cruise_early_exit_drop_ratio: 0.18,
         }
     }
 }
@@ -154,7 +225,15 @@ pub fn compute_utility(throughput_bps: f64, gradient: f64) -> f64 {
     throughput_bps * g.sqrt()
 }
 
-/// Pure `BBR / Gradient2 + AIMD` concurrency controller (`P1.7-T01` / `ADR-021`).
+#[derive(Debug, Clone, Copy)]
+struct PendingScaleProbe {
+    prev_workers: u16,
+    prev_throughput_bps: f64,
+    prev_utility: f64,
+    settle_ticks_left: u8,
+}
+
+/// Pure `Google BBRv3 PROBE_CRUISE / Gradient2 + AIMD` concurrency controller (`P1.7-T01`, `P1.8-T02` / `ADR-021`, `ADR-022`).
 #[derive(Debug, Clone)]
 pub struct AdaptiveConcurrencyController {
     cfg: AdaptiveConcurrencyConfig,
@@ -162,8 +241,11 @@ pub struct AdaptiveConcurrencyController {
     baseline_throughput_bps: f64,
     baseline_utility: f64,
     has_probed_scale_up: bool,
+    pending_probe: Option<PendingScaleProbe>,
     plateau_ticks: u8,
     cruise_remaining_ticks: u8,
+    cruise_baseline_bps: f64,
+    cruise_drop_ticks: u8,
 }
 
 impl AdaptiveConcurrencyController {
@@ -183,8 +265,11 @@ impl AdaptiveConcurrencyController {
             baseline_throughput_bps: 0.0,
             baseline_utility: 0.0,
             has_probed_scale_up: false,
+            pending_probe: None,
             plateau_ticks: 0,
             cruise_remaining_ticks: 0,
+            cruise_baseline_bps: 0.0,
+            cruise_drop_ticks: 0,
         }
     }
 
@@ -192,6 +277,12 @@ impl AdaptiveConcurrencyController {
     #[must_use]
     pub const fn current_target(&self) -> u16 {
         self.current_target
+    }
+
+    /// Returns `true` while the controller is locked in `SteadyCruise` (`BBRv3 PROBE_CRUISE`).
+    #[must_use]
+    pub const fn is_cruising(&self) -> bool {
+        self.cruise_remaining_ticks > 0
     }
 
     /// Evaluates one periodic telemetry window and returns the next [`ConcurrencyDecision`].
@@ -204,7 +295,9 @@ impl AdaptiveConcurrencyController {
         // 1. Respect explicit host hard ceiling unconditionally (e.g. Pixeldrain `hard_cap = 1`)
         if self.current_target > ceiling {
             self.current_target = ceiling;
+            self.pending_probe = None;
             self.cruise_remaining_ticks = 8;
+            self.cruise_drop_ticks = 0;
             return ConcurrencyDecision::StepDown {
                 target_workers: ceiling,
                 reason: StepDownReason::HostHardCap,
@@ -215,7 +308,9 @@ impl AdaptiveConcurrencyController {
         if obs.rate_limited {
             let reduced = (self.current_target / 2).max(self.cfg.min_workers);
             self.current_target = reduced;
+            self.pending_probe = None;
             self.cruise_remaining_ticks = 6;
+            self.cruise_drop_ticks = 0;
             self.plateau_ticks = 0;
             return ConcurrencyDecision::StepDown {
                 target_workers: reduced,
@@ -242,27 +337,120 @@ impl AdaptiveConcurrencyController {
                 .current_target
                 .saturating_sub(1)
                 .max(self.cfg.min_workers);
+            self.pending_probe = None;
             self.baseline_throughput_bps = throughput;
             self.baseline_utility = utility;
             self.cruise_remaining_ticks = 4;
+            self.cruise_baseline_bps = throughput;
+            self.cruise_drop_ticks = 0;
             return ConcurrencyDecision::StepDown {
                 target_workers: self.current_target,
                 reason: StepDownReason::Bufferbloat,
             };
         }
 
-        if self.cruise_remaining_ticks > 0 {
-            self.cruise_remaining_ticks -= 1;
-            self.baseline_throughput_bps = self.baseline_throughput_bps.max(throughput);
-            self.baseline_utility = self.baseline_utility.max(utility);
-            return ConcurrencyDecision::Hold {
-                target_workers: self.current_target,
-                utility,
-                gradient,
+        // 4. Judge any in-flight `BBRv3` ScaleUp probe (`WarmupSettle` -> `Rollback` or `Keep`)!
+        if let Some(mut probe) = self.pending_probe {
+            let gain_ratio = if probe.prev_throughput_bps > 0.0 {
+                (throughput - probe.prev_throughput_bps) / probe.prev_throughput_bps
+            } else {
+                0.0
             };
+            let utility_improved =
+                probe.prev_utility <= 0.0 || utility >= probe.prev_utility * 1.02;
+
+            // Fast-path win: new workers are active AND already beat `min_throughput_gain_ratio`!
+            if obs.active_workers >= self.current_target
+                && throughput > 0.0
+                && gain_ratio >= self.cfg.min_throughput_gain_ratio
+                && utility_improved
+                && gradient >= self.cfg.scale_up_gradient_min
+            {
+                self.pending_probe = None;
+            } else if probe.settle_ticks_left > 0 {
+                // Allow one full `1.5s` settle tick for TCP Slow-Start / H2 ramp before judging!
+                probe.settle_ticks_left -= 1;
+                self.pending_probe = Some(probe);
+                return ConcurrencyDecision::Hold {
+                    target_workers: self.current_target,
+                    utility,
+                    gradient,
+                };
+            } else {
+                self.pending_probe = None;
+                let kept_gain = gain_ratio >= self.cfg.probe_rollback_gain_min
+                    && (probe.prev_utility <= 0.0 || utility >= probe.prev_utility * 1.01);
+                if !kept_gain && probe.prev_workers < self.current_target {
+                    // Pipe is already saturated at `prev_workers`: roll back immediately & cruise 30s!
+                    self.current_target = probe.prev_workers.clamp(self.cfg.min_workers, ceiling);
+                    self.baseline_throughput_bps = probe.prev_throughput_bps.max(throughput);
+                    self.baseline_utility = probe.prev_utility.max(utility);
+                    self.cruise_remaining_ticks = STEADY_CRUISE_TICKS;
+                    self.cruise_baseline_bps = self.baseline_throughput_bps;
+                    self.cruise_drop_ticks = 0;
+                    self.plateau_ticks = 0;
+                    return ConcurrencyDecision::StepDown {
+                        target_workers: self.current_target,
+                        reason: StepDownReason::ProbeSaturationRollback,
+                    };
+                }
+                // Marginal healthy gain (`5%..8%`): keep `current_target` and enter `SteadyCruise`
+                self.baseline_throughput_bps = throughput;
+                self.baseline_utility = utility;
+                self.cruise_remaining_ticks = STEADY_CRUISE_TICKS;
+                self.cruise_baseline_bps = throughput;
+                self.cruise_drop_ticks = 0;
+                return ConcurrencyDecision::Hold {
+                    target_workers: self.current_target,
+                    utility,
+                    gradient,
+                };
+            }
         }
 
-        // 4. Additive/progressive auto-scale up when host is uncapped, line has headroom, and speed grows!
+        // 5. `SteadyCruise` lock (`30s` zero-hunting hold, exiting early only on sustained `> 18%` drop!)
+        if self.cruise_remaining_ticks > 0 {
+            let early_exit_floor =
+                self.cruise_baseline_bps * (1.0 - self.cfg.cruise_early_exit_drop_ratio);
+            if throughput > 0.0 && self.cruise_baseline_bps > 0.0 && throughput < early_exit_floor {
+                self.cruise_drop_ticks = self.cruise_drop_ticks.saturating_add(1);
+                if self.cruise_drop_ticks >= 2 {
+                    // Sustained drop: exit cruise early and re-baseline for fresh probing!
+                    self.cruise_remaining_ticks = 0;
+                    self.cruise_drop_ticks = 0;
+                    self.baseline_throughput_bps = throughput;
+                    self.baseline_utility = utility;
+                    self.has_probed_scale_up = false;
+                } else {
+                    self.cruise_remaining_ticks -= 1;
+                    return ConcurrencyDecision::Hold {
+                        target_workers: self.current_target,
+                        utility,
+                        gradient,
+                    };
+                }
+            } else {
+                self.cruise_drop_ticks = 0;
+                self.cruise_remaining_ticks -= 1;
+                if throughput > 0.0 {
+                    if self.cruise_baseline_bps <= 0.0 {
+                        self.cruise_baseline_bps = throughput;
+                    } else {
+                        self.cruise_baseline_bps =
+                            0.9 * self.cruise_baseline_bps + 0.1 * throughput;
+                    }
+                    self.baseline_throughput_bps = self.baseline_throughput_bps.max(throughput);
+                    self.baseline_utility = self.baseline_utility.max(utility);
+                }
+                return ConcurrencyDecision::Hold {
+                    target_workers: self.current_target,
+                    utility,
+                    gradient,
+                };
+            }
+        }
+
+        // 6. Additive/progressive auto-scale up when host is uncapped, line has headroom, and speed grows!
         if obs.auto_scale_enabled
             && obs.hard_cap.is_none()
             && self.current_target < ceiling
@@ -282,6 +470,7 @@ impl AdaptiveConcurrencyController {
                 || (gain_ratio >= self.cfg.min_throughput_gain_ratio && utility_improved);
 
             if should_probe {
+                let prev_workers = self.current_target;
                 let step: u16 = if self.current_target < 8 {
                     2
                 } else if self.current_target < 16 {
@@ -295,6 +484,12 @@ impl AdaptiveConcurrencyController {
                 self.baseline_utility = utility;
                 self.has_probed_scale_up = true;
                 self.plateau_ticks = 0;
+                self.pending_probe = Some(PendingScaleProbe {
+                    prev_workers,
+                    prev_throughput_bps: throughput,
+                    prev_utility: utility,
+                    settle_ticks_left: 1,
+                });
                 return ConcurrencyDecision::ScaleUp {
                     target_workers: next_target,
                     utility,
@@ -302,10 +497,12 @@ impl AdaptiveConcurrencyController {
                 };
             }
 
-            // Throughput plateaued: enter steady cruise for ~20-30s instead of thrashing connections
+            // Throughput plateaued: enter `SteadyCruise` for `30s` instead of thrashing connections
             self.plateau_ticks = self.plateau_ticks.saturating_add(1);
             if self.plateau_ticks >= 2 {
-                self.cruise_remaining_ticks = 12;
+                self.cruise_remaining_ticks = STEADY_CRUISE_TICKS;
+                self.cruise_baseline_bps = throughput;
+                self.cruise_drop_ticks = 0;
                 self.plateau_ticks = 0;
             }
         }
@@ -544,6 +741,126 @@ mod tests {
             0.03,
             None,
         ));
+    }
+
+    #[test]
+    fn bbrv3_probe_rolls_back_on_saturated_line_and_holds_steady_cruise() {
+        let mut ctrl = AdaptiveConcurrencyController::new(8, AdaptiveConcurrencyConfig::default());
+
+        // 1. Initial probe scales 8 -> 12 at 21 MB/s
+        let d1 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 8,
+            throughput_bps: 21_000_000.0,
+            rtt_us: Some(25_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+        });
+        assert!(matches!(
+            d1,
+            ConcurrencyDecision::ScaleUp {
+                target_workers: 12,
+                ..
+            }
+        ));
+
+        // 2. Tick 1: warmup settle tick holds at 12 while new sockets ramp TCP
+        let d2 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 12,
+            throughput_bps: 21_100_000.0,
+            rtt_us: Some(26_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+        });
+        assert!(matches!(
+            d2,
+            ConcurrencyDecision::Hold {
+                target_workers: 12,
+                ..
+            }
+        ));
+
+        // 3. Tick 2: still only +1% gain (< +5%) -> rolls back immediately to 8 & locks 30s SteadyCruise!
+        let d3 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 12,
+            throughput_bps: 21_200_000.0,
+            rtt_us: Some(26_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+        });
+        assert_eq!(
+            d3,
+            ConcurrencyDecision::StepDown {
+                target_workers: 8,
+                reason: StepDownReason::ProbeSaturationRollback,
+            }
+        );
+        assert!(ctrl.is_cruising());
+
+        // 4. SteadyCruise holds rock-steady at 8 without hunting
+        for _ in 0..10 {
+            let hold = ctrl.evaluate(ConcurrencyObservation {
+                active_workers: 8,
+                throughput_bps: 20_800_000.0,
+                rtt_us: Some(25_000),
+                min_rtt_us: Some(25_000),
+                rate_limited: false,
+                hard_cap: None,
+                auto_scale_enabled: true,
+            });
+            assert!(matches!(
+                hold,
+                ConcurrencyDecision::Hold {
+                    target_workers: 8,
+                    ..
+                }
+            ));
+        }
+
+        // 5. Sustained > 18% drop for 2 ticks exits SteadyCruise early so controller can re-adapt!
+        let drop1 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 8,
+            throughput_bps: 14_000_000.0,
+            rtt_us: Some(25_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+        });
+        assert!(matches!(drop1, ConcurrencyDecision::Hold { .. }));
+        let drop2 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 8,
+            throughput_bps: 14_000_000.0,
+            rtt_us: Some(25_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+        });
+        assert!(matches!(
+            drop2,
+            ConcurrencyDecision::ScaleUp {
+                target_workers: 12,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rtt_ewma_smooths_outliers_without_overreacting() {
+        let mut ewma = RttEwma::default();
+        assert_eq!(ewma.current_us(), None);
+        assert_eq!(ewma.observe(0), None);
+        assert_eq!(ewma.observe(20_000), Some(20_000));
+        // Single 100ms spike smoothed with alpha=0.25 -> 40ms, not raw 100ms!
+        assert_eq!(ewma.observe(100_000), Some(40_000));
+        // Next normal 20ms sample decays cleanly -> 35ms
+        assert_eq!(ewma.observe(20_000), Some(35_000));
     }
 
     proptest! {

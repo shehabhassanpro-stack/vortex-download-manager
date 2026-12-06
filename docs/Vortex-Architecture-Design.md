@@ -1,11 +1,11 @@
 # 🌀 Vortex Download Manager — وثيقة التصميم المعماري الشاملة
 
 > **Software Architecture & Technical Design Document (SADD)**
-> الإصدار: `0.6 (Post-Phase 1.7 Verified ✅ Ultra-High-Throughput Architecture)` — التاريخ: نوفمبر 2026
-> الحالة: **`Phase 0` و`Phase 1` و`Phase 1.5` و`Phase 1.6` و`Phase 1.7` مكتملة ومحققة بالكامل ✅ — جاهز لبدء `Phase 2`** — الترخيص الرسمي: **`GPL-3.0-or-later`**.
+> الإصدار: `0.8 (Post-Phase 1.8 Verified ✅ Steady Line-Rate & Zero-Stall Architecture)` — التاريخ: نوفمبر 2026
+> الحالة: **`Phase 0` → `Phase 1.8` مكتملة ومحققة بالكامل ✅ (`v0.1.1`) — جاهز لبدء `Phase 2`** — الترخيص الرسمي: **`GPL-3.0-or-later`**.
 > النطاق: محرك التحميل فائق السرعة (Core Engine) + محرك وسائط YouTube/HLS/DASH + تطبيق سطح المكتب (Desktop App) + إضافة المتصفح (Browser Extension) + معالجة الأخطاء والمراقبة ودورة الحياة + أدوات التوزيع والتحديث.
 > **الوثائق الهندسية المكملة:**
-> - [Tasks.md](./Tasks.md) — خطة التنفيذ التفصيلية المحدثة (`Phase 0` → `Phase 1` → `Phase 1.5` → `Phase 1.6` → `Phase 1.7` → `Phase 2..4`)
+> - [Tasks.md](./Tasks.md) — خطة التنفيذ التفصيلية المحدثة (`Phase 0` → `Phase 1` → `Phase 1.5` → `Phase 1.6` → `Phase 1.7` → `Phase 1.8` → `Phase 2..4`)
 > - [Engineering-Standards.md](./Engineering-Standards.md) — دستور الكود ومعايير Rust / TypeScript / بوابة العقود / الأداء / Review
 > - [Protocol-Spec.md](./Protocol-Spec.md) — مواصفة بروتوكول الاتصال الداخلي v1 (Contract-First + Probe-Before-Commit + Specta Channel C)
 > - [Threat-Model.md](./Threat-Model.md) — نموذج التهديدات الأمني الكامل (`TH-01` → `TH-33`)
@@ -13,7 +13,8 @@
 > - [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) & [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md) — مواصفاتي `Phase 1.5` المنفذتين ✅
 > - [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) & [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md) — مواصفاتي `Phase 1.6` المنفذتين ✅
 > - [Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) — مواصفة `Phase 1.7` المنفذة والمحققة ✅ لمحرك السرعة القصوى (`Per-Worker IOCP` + `High-BDP HTTP/2` + `BBR/Gradient2 Auto-Scaling` + `Multi-IP Striping` + `End-Game`)
-> - [adr/README.md](./adr/README.md) — سجل القرارات المعمارية الرسمية (`ADR-001` → `ADR-021`)
+> - [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md) — مواصفة `Phase 1.8` (`v0.1.1`) الحالية 🛠️ لاستقرار السرعة القصوى ومنع التذبذب (`Non-Blocking Epoch Checkpointer` + `Double-Buffered Async Write Pipeline` + `12s/25s H2 Prefetch` + `BBRv3 PROBE_CRUISE` + `2.5s SlidingWindowSpeed`)
+> - [adr/README.md](./adr/README.md) — سجل القرارات المعمارية الرسمية (`ADR-001` → `ADR-022`)
 
 ---
 
@@ -350,7 +351,7 @@ crates/
 ├── vortex-observability # Structured tracing, flight recorder, dynamic reload, redaction, metrics.
 ├── vortex-domain        # Pure domain: entities, FSM, policies, lease reclamation, Magic-Byte/RTLO/LNK security, Clock port.
 ├── vortex-application   # Use cases, ports (traits), staged pull queue, burst quarantine, scheduler, event bus, config.
-├── vortex-engine        # Actors, Lock-Free Hot Path, SmartHostProfileCache, BBR/Gradient2 Auto-Scaler, End-Game Hedging.
+├── vortex-engine        # Actors, modular worker/ subsystem (mod, session, scaling, checkpoint, io_pipeline, range_loop), SmartHostProfileCache, BBRv3/Gradient2 Auto-Scaler, End-Game Hedging.
 ├── vortex-net           # HTTP/1.1 + High-BDP HTTP/2 (hyper, rustls+ring), Multi-IP Striping, VerifiedIpConnector (TH-26/27).
 ├── vortex-proto-ftp     # (Phase 2) FTP/FTPS/SFTP adapters.
 ├── vortex-media         # (Phase 2) YouTube/HLS/DASH orchestrator & ffmpeg-min muxing.
@@ -552,7 +553,7 @@ Cookie: <كوكيز المتصفح العادية + المقسّمة CHIPS>
 1. **خسارة Keep-Alive بالتنصيف المفتوح:** لو أرسل كل Worker طلباً مفتوحاً `Range: bytes=start-` ثم قلّصنا نهايته إلى `mid` عند التقسيم، فإن بروتوكول **HTTP/1.1 (RFC 9112)** لا يسمح بإيقاف استجابة جارية في منتصفها مع إبقاء الـ Socket حياً؛ الحل الوحيد هو إغلاق مقبس TCP وخسارة **Keep-Alive** وإعادة دفع تكلفة TCP + TLS Handshake!
 2. **هجوم القطيع المفاجئ (`N-Socket Burst`) وموت التحميل بسبب رفض اتصال فرعي واحد:** على مواقع استضافة الملفات الشهيرة (مثل `Pixeldrain`، `MediaFire`، `GoFile`، `1Fichier`، وبوابات `Cloudflare`)، فتح `8` اتصالات باردة في نفس الميلي ثانية يمنع استئناف تذكرة `TLS 1.3` ويفعّل حظر التوازي (`HTTP 403` أو `429`) على الاتصال الرابع أو الخامس؛ ولو عومل فشل هذا الاتصال الإضافي كخطأ قاتل على مستوى التحميل فسيقتل الاتصال الأول السليم ويُفشل الملف بالكامل!
 
-**حل Vortex المتفوق (انظر التفاصيل الكاملة في [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) و[Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md)):**
+**حل Vortex المتفوق (انظر التفاصيل الكاملة في [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) و[Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) و[Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md)):**
 
 1. **الإطلاق الذكي وتذخير تذاكر الجلسة (`Smart Staggered Launch` + `SmartHostProfileCache`):**
    - يشترك `probe_and_stream` وجميع العمال في مخزن جلسات `TLS 1.3` واحد مع تفاوض **`ALPN: ["h2", "http/1.1"]`** (`Phase 1.7`).
@@ -560,13 +561,13 @@ Cookie: <كوكيز المتصفح العادية + المقسّمة CHIPS>
 2. **الخفض السلس غير القاتل للتوازي واسترداد العقود (`Non-Fatal Concurrency Step-Down & Lease Reclamation`):**
    - **البديهية الذهبية:** طالما يوجد اتصال نشط واحد على الأقل يحقق تقدماً فعلياً في كتابة البايتات، لا يُلغى التحميل أبداً إذا واجه اتصال ثانوي (`worker_id > 1`) رد رفض صريحاً (`403` / `429` / `503`)! *(مع استبعاد الأخطاء العابرة `NetConnectionLost` في `Phase 1.7` حتى لا يتسمم الكاش بسبب تذبذب شبكة عابر).*
    - يسترد `SegmentMap::abort_and_reclaim_worker` المدى غير المكتوب $[\text{cursor}, \text{end})$ ذرياً، ويُقفل سقف التوازي عند العدد السليم مع حفظه في **`SmartHostProfileCache`** (LRU `512` نطاقاً، `TTL = 30 min` مع `Half-Open Probe` بعد `5 min`) وتسجيل حدث `SelfHealed (VTX-RES-005)`، فيكتمل التحميل بنسبة `100%` بلا انقطاع!
-3. **في HTTP/1.1 — نظام العقود المحدودة التكيّفية الفورية (Instant Adaptive Bounded Chunk Leases):**
-   كل Worker إضافي يحجز "قطعة عمل" من أكبر فجوة متبقية، ويطلب عبر الشبكة **نافذة محددة الطول $C$** (`Range: bytes=a-(a+C-1)`) تتكيّف فوراً بعد أول `250–500ms` بحيث يستغرق كل طلب نحو $\tau_{\text{chunk}} = 3\text{ s}$:
-   $$C = \text{clamp}\!\Big(\text{align}_{64\text{KiB}}\big(\hat{v}_{\text{worker}} \cdot \tau_{\text{chunk}}\big),\; 2\text{ MiB},\; 64\text{ MiB}\Big)$$
+3. **في HTTP/1.1 — العقود الطويلة مُزاحة الطور (`Desynchronized 12s Bounded Chunk Leases` — `ADR-022`):**
+   كل Worker إضافي يحجز "قطعة عمل" من أكبر فجوة متبقية، ويطلب عبر الشبكة **نافذة محددة الطول $C$** (`Range: bytes=a-(a+C-1)`) تتكيّف فوراً بعد أول `250–500ms` بحيث يستغرق كل طلب نحو $\tau_{\text{chunk}} = 12\text{ s}$ (مرفوعة من `3s` في `Phase 1.8` لخفض هبوطات التجديد بنسبة `75%` إلى `< 0.3%`!) مع معامل إزاحة طور حتمي $\phi(w) = 0.72 + 0.08\cdot((w-1)\bmod 8)$ على العقد الأول حتى لا يصطدم العمال بنهاية عقودهم في نفس الميلي ثانية:
+   $$C = \text{clamp}\!\Big(\text{align}_{64\text{KiB}}\big(\hat{v}_{\text{worker}} \cdot \tau_{\text{chunk}} \cdot \phi(w)\big),\; 2\text{ MiB},\; 64\text{ MiB}\Big)$$
    - ينتهي الطلب نظيفاً عند حدود $C$ ← **يبقى اتصال HTTP/1.1 Keep-Alive حياً 100%** ويطلب الـ Chunk التالي فوراً بصفر مصافحات TLS إضافية!
    - **سرقة العمل (Work Stealing) تصبح مجانية تماماً:** الفجوات غير المحجوزة بعد $a+C$ متاحة فوراً لأي Worker سريع ينهي قطعته، وإذا تبقى جزء واحد كبير لدى Worker بطيء نقسّم الجزء غير المحجوز منه بالتنصيف!
-4. **في HTTP/2 وHTTP/3 — التدفق المباشر مع الإلغاء النظيف:**
-   يمكن للـ Worker طلب المدى كاملاً، وعند تقليصه نرسل إطار `RST_STREAM` (في HTTP/2) أو `STOP_SENDING` (في QUIC/HTTP/3) لإلغاء الذيل الزائد **دون إغلاق الاتصال الأساسي**!
+4. **في HTTP/2 وHTTP/3 — العقود الطويلة (`25s`) مع الاستباق التنبؤي عند `85%` والإلغاء النظيف (`RST_STREAM`):**
+   تصل مدة العقد على `HTTP/2` إلى **$\tau_{\text{h2}} = 25\text{ s}$** (`4–64 MiB`)، وعند عبور **`85%`** من العقد الحالي يفتح العامل تيار العقد التالي مسبقاً على **نفس اتصال H2 المُضاعَف** (`85% Lookahead Stream Prefetch`) لتحقيق فجوة تجديد **`0.0 ms`**، وعند تقليص أي ذيل نرسل إطار `RST_STREAM` (في HTTP/2) أو `STOP_SENDING` (في QUIC/HTTP/3) **دون إغلاق الاتصال الأساسي**!
 5. **معادلة جدوى التقسيم (Split Worthiness Inequality):**
    لا نقسم جزءاً متبقياً بحجم $B_{\text{rem}}$ لدى اتصال سرعته $\hat{v}_{\text{slow}}$ لصالح عامل سرعته المتوقعة $\hat{v}_{\text{new}}$ إلا إذا كان الوفر الزمني أكبر من زمن التأسيس $T_{\text{overhead}}$ بهامش أمان:
    $$\frac{B_{\text{rem}}}{\hat{v}_{\text{slow}}} - \left(T_{\text{overhead}} + \frac{B_{\text{rem}}}{\hat{v}_{\text{slow}} + \hat{v}_{\text{new}}}\right) > \Delta t_{\min} \quad (\Delta t_{\min} = 0.5\text{ s},\; B_{\text{rem}} \ge 2\text{ MiB})$$
@@ -606,21 +607,19 @@ $$g_t = \frac{\text{RTT}_{\min}}{\text{RTT}_{\text{ewma}, t}} \in (0, 1], \qquad
 - **اتصالات HTTP/3 (QUIC):** مباشرة من `quinn::Connection::rtt()`.
 - **الاتصالات خلف بروكسي محلي/خارجي:** لأن مقبس TCP يقيس المسافة للبروكسي فقط (`127.0.0.1`)، ننتقل تلقائياً لقياس زمن `HTTP/2 PING` أو زمن مصافحة الاستجابة عبر **Windowed Min-Filter** (أسلوب BBR لعزل قفزات معالجة الخادم).
 
-يعمل المتحكم كل $2\text{ s}$:
+يعمل المتحكم كل `1.5s` مستنداً إلى **مسح حي كل `500ms`** لـ `WSAIoctl(SIO_TCP_INFO)` عبر العمال ملسّى بـ **`RttEwma` ($\alpha = 0.25$)** وسرعة **`2.5s SlidingWindowSpeed`** (`ADR-022` — نمط **Google BBRv3 `PROBE_CRUISE`**):
 1. **نقصان ضربي عند الإشباع القسري (AIMD Multiplicative Decrease):** عند ظهور `429` أو `503` أو ارتفاع مفاجئ في قطع الاتصالات:
    $$N_{t+1} = \max\!\big(1,\; \lfloor 0.5 \cdot N_t \rfloor\big)$$
-2. **حماية ضد Bufferbloat:** إذا تدهور التدرّج $g_t < 0.65$ (أي تضخم الـ RTT بأكثر من $1.53\times$) دون مكسب سرعة يبرره:
+2. **حماية ضد Bufferbloat:** إذا تدهور التدرّج $g_t < 0.72$ (مع عتبة ضوضاء جدولة `5 ms` للخطوط المحلية/الألياف) دون مكسب سرعة يبرره:
    $$N_{t+1} = \max(1,\; N_t - 1)$$
-3. **زيادة جمعية ذكية (Additive Increase):** إذا حققت الزيادة السابقة نمواً في دالة المنفعة $\frac{U(N_t) - U(N_{t-1})}{U(N_{t-1})} > 0.05$:
-   $$N_{t+1} = \min(N_{\max},\; N_t + 1)$$
-4. **استقرار (Cruise):** غير ذلك نثبت عند $N_t$ لمدة 30 ثانية ونحفظ أفضل $N$ لهذا النطاق في **Host Profile Cache** (LRU مع TTL).
+3. **استكشاف توسّعي مضبوط مع تراجع فوري عند الإشباع (`BBRv3 Saturation Rollback & SteadyCruise`):** بعد أي `ScaleUp` (`N_prev → N_new`)، يمنح المتحكم دورة تسخين واحدة (`1.5s`) ثم يقيّم النتيجة: إذا حقق التوسع مكسباً حقيقياً $\ge +5\%$ مع منفعة صحية يثبته ويسمح بمواصلة التوسع حتى `32`؛ أما إذا كان خط الإنترنت مُشبعاً فعلاً (`مكسب < +5%`) فيتراجع فوراً إلى `N_prev` (`ProbeSaturationRollback`) ويدخل **`SteadyCruise` لمدة `30 ثانية`** بلا مطاردة اتصالات (مع خروج مبكر فقط عند هبوط `> 18%` أو Bufferbloat أو `429`), بالإضافة إلى **عزل عناوين CDN Edge البطيئة (`< 25%` من الوسيط لمدة `≥ 4s`) لمدة `60s`**!
 
 ### 8.6 التقدير الرياضي للسرعة والـ ETA، إعادة المحاولة، وقاعدة `If-Range` الصارمة
 
-1. **مقدّر السرعة المزدوج الحساس للزمن (Dual-Horizon Time-Continuous EWMA):**
-   لأن فواصل القياس $\Delta t$ قد تتفاوت، نستخدم معامل الاضمحلال الأُسّي المستمر زمنياً (وليس ثابتاً ساذجاً):
+1. **مقدّر السرعة الهجين (`2.5s SlidingWindowSpeed` للعرض المستقر + `Dual-Horizon EWMA` للـ ETA — `ADR-022`):**
+   - **عرض السرعة الحية وإشارة BBR:** مصفوفة حلقية صفرية التخصيص **`SlidingWindowSpeed`** (`50` دلو × `50ms` = **`2.5 ثانية`**، تعقيد `O(1)`) تمنع ارتجاف الأرقام اللحظي وتعطي قراءة ناعمة وصادقة كـ IDM.
+   - **حساب الوقت المتبقي (ETA) عبر `Dual-Horizon Time-Continuous EWMA`:**
    $$\alpha(\Delta t, \tau) = 1 - e^{-\Delta t / \tau}, \qquad \hat{v}_t = \alpha(\Delta t, \tau)\cdot \frac{\Delta B}{\Delta t} + \big(1 - \alpha(\Delta t, \tau)\big)\cdot \hat{v}_{t-1}$$
-   - **أفق سريع لعرض السرعة الحية:** $\tau_{\text{fast}} = 1.5\text{ s}$ (استجابة فورية لعين المستخدم).
    - **أفق مستقر لحساب الوقت المتبقي (ETA):** $\tau_{\text{slow}} = 8.0\text{ s}$ لمنع تذبذب الوقت المتبقي:
      $$\text{ETA} = \frac{B_{\text{remaining}}}{\max(\hat{v}_{\text{slow}},\; 1\text{ B/s})}$$
 
@@ -717,7 +716,7 @@ flowchart LR
 | الأجزاء النشطة وعقود الـ Chunks | `SmallVec<[ActiveSegment; 32]>` | `O(N)` مسح، N ≤ 32 | بيانات متجاورة في الذاكرة (Cache-friendly)، صفر تخصيص Heap للحالات الشائعة. |
 | طابور التحميلات بالأولوية | **Binary Heap** (`BinaryHeap<(Priority, Reverse<Seq>)>`) | `O(log n)` | اختيار التحميل التالي بأعلى أولوية ثم الأقدم (FIFO عادل). |
 | الأحداث الزمنية (جدولة، Backoff، Timeouts) | **Hierarchical Timing Wheel** (داخل Tokio) | `O(1)` إدراج/إلغاء | نفس الهيكل المستخدم في Kafka وNetty وLinux Kernel لملايين المؤقتات. |
-| قياس السرعة والـ ETA | **Dual-Horizon Continuous EWMA** + Ring Buffer | `O(1)` | سرعة لحظية سريعة (`τ=1.5s`) + تقدير ETA فائق الاستقرار (`τ=8s`) مقاوم لتفاوت الزمن. |
+| قياس السرعة والـ ETA | **`2.5s SlidingWindowSpeed`** (50 × 50ms Ring Buffer) + **Dual-Horizon Continuous EWMA** (`τ_slow = 8s`) | `O(1)` | سرعة معروضة ناعمة وصادقة كـ IDM بصفر تخصيص + تقدير ETA فائق الاستقرار (`τ=8s`) وإشارة نظيفة لـ `BBRv3`. |
 | تحديد السرعة | **Token Bucket** هرمي (شجرة) | `O(depth)` | دقيق، يسمح بـ Bursts محسوبة (`0.25s`)، معيار صناعي. |
 | مطابقة النطاقات المستثناة في الإضافة | **Reversed-Label Radix Trie** (`com → google → drive`) | `O(labels)` | مطابقة `*.example.com` بسرعة ثابتة تقريباً. |
 | الجداول الداخلية مقابل المدخلات الخارجية | **`FxHashMap`** للمعرّفات الداخلية الموثوقة + **`AHashMap`** (AES-NI) للنصوص الخارجية | `O(1)` | أقصى سرعة للمفاتيح الرقمية، ومقاومة كاملة لهجمات **HashDoS** على الروابط والهيدرز. |
@@ -758,8 +757,8 @@ flowchart TB
 | **Supervisor** | يراقب الـ Actors ويعيد تشغيل الفاشل منها مع سياسة (Restart / Escalate). |
 | **Scheduler Actor** | يملك الطوابير ويقرر متى يبدأ كل تحميل. |
 | **Download Actor** | يملك حالة تحميل واحد بالكامل (المصدر الوحيد للحقيقة — Single Writer Principle) ويدير الـ Workers. |
-| **Worker** | مهمة async خفيفة تقرأ من الشبكة بـ `256–512 KiB` Read Buffer، تجمّع `2–4 MiB` متجاورة محلياً في شريحة `4 KiB`-aligned مستقلة (`Per-Worker Coalescing`) وتحدّث `AtomicU64` بدون أقفال. |
-| **File Writer / Overlapped IOCP Sink** | ينفّذ كتابات موضعية متوازية (`FILE_FLAG_OVERLAPPED` لـ `4–8` عمليات متزامنة غير متداخلة) مع حاجز تفريغ (`Flush Barrier`) عند دورة `20s`. |
+| **Worker** | مهمة async خفيفة تقرأ من الشبكة بـ `256–512 KiB` Read Buffer، تجمّع `2 MiB` متجاورة محلياً في شريحة `4 KiB`-aligned مستقلة وتطلق الكتابة عبر **أنبوب مزدوج المخازن غير متزامن (`depth = 2`)** دون انتظار القرص، مع مسح حي لـ `WSAIoctl` كل `500ms` وتحديث `AtomicU64` بدون أقفال. |
+| **File Writer / Overlapped IOCP Sink** | ينفّذ كتابات موضعية متوازية (`FILE_FLAG_OVERLAPPED` غير متداخلة) مع **تثبيت خلفي غير حاجب باللقطة الزمنية (`flush_durable_concurrent` عبر `RwLock::read()` كل `10s` أو `128 MiB`)** وحاجز تفريغ حصري عند `Pause`/`Shutdown`/`Finalize` (`ADR-008` + `ADR-022`). |
 | **Persistence Actor** | الكاتب الوحيد لـ SQLite (SQLite يدعم كاتباً واحداً — نحترم ذلك بدلاً من محاربته). |
 
 ### 10.2 قواعد صارمة
@@ -830,29 +829,31 @@ IDM يحمّل كل جزء في ملف مؤقت منفصل ثم **يجمّعها
    - عند اكتمال الملف 100% (تغطية `RangeSet` لكامل `[0, S)` ونجاح التحقق)، نحاول إلغاء علم الـ Sparse (`FILE_SET_SPARSE_BUFFER { SetSparse: FALSE }`) قبل إعادة التسمية الذرية؛ وإذا رفض نظام NTFS إلغاء العلم لأي سبب (مثل بقاء نطاق صفري)، يسجّل `vortex-io` تحذيراً غير قاتل (`WARN`) ويكمل الـ `rename` الذري بأمان دون إفشال التحميل المكتمل!
    - **توافق exFAT / FAT32 وفحص حد الـ `4 GiB` المسبق (`UX-M02`):** إذا كان نظام الملفات لا يدعم Sparse، ينتقل `vortex-io` تلقائياً لوضع التمديد المتتابع الآمن؛ وإذا كان القرص **`FAT32`** وحجم الملف **`> 4 GiB - 1 B`** يُمنع البدء فوراً قبل إهدار وقت المستخدم بكود واضح (`VTX-DISK-005`).
 2. **حجز المساحة المنطقي (`VolumeSpaceManager`):** لأن الـ Sparse لا يحجز القطاعات مسبقاً على القرص، نتحقق من `GetDiskFreeSpaceExW` مطروحاً منه مجموع البايتات المتبقية لكل التحميلات النشطة على نفس القرص في الذاكرة — يستحيل أن تبدأ 3 تحميلات معاً بأحجام تتجاوز المساحة الفعلية!
-3. **التجميع المستقل لكل عامل بمحاذاة `4 KiB` + الكتابة الموضعية المتوازية (`Per-Worker 2–4 MiB Aligned Coalescing` + `Concurrent Overlapped IOCP` — `ADR-021`):** كل عامل يجمّع بياناته المتتالية محلياً في شريحة `2–4 MiB` محاذية لـ `4 KiB` (تجنباً لتدمير التجميع عند تداخل 8–32 عاملاً!) ثم يكتبها مباشرةً في إزاحتها النهائية بالتوازي عبر مقبض `FILE_FLAG_OVERLAPPED` — يخفض نداءات `WriteFile` وفحص `WdFilter.sys` بأكثر من **`99%`**، ويمنع عقوبة Read-Modify-Write، ويطيل عمر SSD.
+3. **التجميع المستقل لكل عامل بمحاذاة `4 KiB` + أنبوب الكتابة المزدوج غير المتزامن (`depth = 2`) عبر `Concurrent Overlapped IOCP` (`ADR-021` + `ADR-022`):** كل عامل يجمّع بياناته المتتالية محلياً في شريحة `2 MiB` محاذية لـ `4 KiB` ثم يرسلها بشكل غير متزامن عبر مقبض `FILE_FLAG_OVERLAPPED` (بعمق طابور `2` لكل عامل تحت `32 MiB` Semaphore عالمي) ويواصل فوراً قراءة الشبكة في الشريحة التالية — يخفض نداءات `WriteFile` وفحص `WdFilter.sys` بأكثر من **`99%`** ويمتص تماماً أي نبضات تأخير للقرص.
 4. **درع `Anti-TOCTOU NTFS Reparse-Point` وحارس حذف `.vortex` الخارجي (`TH-29` & `UX-M03`):** تُفتح ملفات `.vortex` و`.vortex.meta` مع التحقق من عدم كونها روابط رمزية أو نقاط وصل (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`) وتُنفّذ التسمية الذرية بدون استبدال صامت، كما يتحقق المحرك عند `Resume` من وجود ملف `.vortex` فعلياً على القرص لمنع فجوات الأصفار التالفة (`VTX-DISK-006`).
 5. **Mark-of-the-Web + فحص AV:** كتابة `:Zone.Identifier` واستدعاء `IAttachmentExecute` لتفعيل Windows SmartScreen وDefender.
 6. **مستقبلاً (v2.0):** `io_uring` على Linux و**Windows 11 `IoRing`** خلف نفس سمة `FileSink`.
 
-### 12.2 الاستكمال الآمن من الأعطال ثنائي المستوى (Two-Tier Crash-Safe Durability)
+### 12.2 الاستكمال الآمن من الأعطال ثنائي المستوى والتثبيت الخلفي غير الحاجب (`ADR-008` + `ADR-022`)
 
 **القاعدة الذهبية:** *قاعدة البيانات يجب ألا تدّعي أبداً امتلاك بايتات لم تُثبَّت فعلياً على القرص.*
-ولتحقيق **أقصى سرعة قرص (10 Gbps) وأطول عمر للـ SSD** دون التضحية بالأمان، نفصل علمياً بين مستويين من المتانة:
+ولتحقيق **أقصى سرعة قرص مستقرة بلا توقفات (`0.0 ms` stall) وأطول عمر للـ SSD** دون التضحية بالأمان، نفصل علمياً بين مستويين من المتانة:
 
 | المستوى | ما يحمي منه | كيف يعمل وتكلفته |
 |---|---|---|
 | **المستوى 1: ضد تعطل البرنامج أو `kill -9`** | انهيار العملية أو إغلاقها قسراً بينما نظام التشغيل يعمل | بمجرد عودة `WriteFile`، تكون البايتات محفوظة في **OS Kernel Page Cache** الذي يعيش في نواة النظام حتى لو قُتلت العملية! |
-| **المستوى 2: ضد انقطاع الكهرباء أو الشاشة الزرقاء (BSOD)** | فقدان ذاكرة النظام بالكامل | دورة **Durable Checkpoint** كل **20 ثانية** (قابلة للضبط 15–30s) **وإلزامياً** عند `Pause`، و`Graceful Shutdown` (`WM_QUERYENDSESSION`)، وعند الاكتمال `100%`. |
+| **المستوى 2: ضد انقطاع الكهرباء أو الشاشة الزرقاء (BSOD)** | فقدان ذاكرة النظام بالكامل | **تثبيت خلفي غير حاجب باللقطة الزمنية (`Epoch-Snapshot Background Checkpointer`):** يُطلق في مهمة خلفية منفردة الطيران عند `10s` أو `128 MiB` متسخة (بفاصل أدنى `4s`) عبر `flush_durable_concurrent` (**قفل قراءة مشترك `RwLock::read()`** لا يعطّل `write_at`!) **وإلزامياً وبشكل حصري متزامن** عند `Pause`، و`Graceful Shutdown` (`WM_QUERYENDSESSION`)، والاكتمال `100%`. |
 
 ```text
-DURABLE CHECKPOINT PROTOCOL (every 20s, and on Pause / Shutdown / Complete):
-  1. Writer: FlushFileBuffers(file)           // flushes OS Page Cache + drive cache to physical media
-  2. Writer → Persistence: "durable up to SegmentMap snapshot S"
-  3. Persistence: BEGIN; UPDATE segments = S; COMMIT;   (SQLite WAL) + atomic write .vortex.meta
+NON-BLOCKING EPOCH-SNAPSHOT CHECKPOINT (detached background task — 0ms actor/worker stall):
+  0. Actor (t = T0): clone S_cand = completed_ranges   // mathematically ONLY ranges whose WriteFile returned Ok < T0
+  1. BG Task: FlushFileBuffers(file) under RwLock::read()  // concurrent overlapped WriteFile proceeds unhindered!
+  2. BG Task: atomic write .vortex.meta(S_cand)
+  3. BG Task → Persistence: BEGIN; UPDATE segments = S_cand; COMMIT; (SQLite WAL)
+  (Pause / Shutdown / Complete: await any in-flight BG Task, drain workers, then run exclusive Flush Barrier!)
 ```
 
-- **لماذا كل 20 ثانية وليس كل 32 MiB؟** على خط 1 Gbps، التثبيت كل 32 MiB يستدعي `FlushFileBuffers` أربع مرات في الثانية فيخنق القرص ويهلك الـ SSD! التثبيت كل 20 ثانية يمنح القرص سرعة قصوى، وفي أسوأ انقطاع كهرباء مفاجئ نعيد تحميل آخر ≤ 20 ثانية فقط، بينما **يستحيل تلف الملف بنسبة 100%** لأن SQLite لا يسجل أبداً بايتاً لم يسبقه `FlushFileBuffers`!
+- **لماذا التثبيت الخلفي بإيقاع `10s / 128 MiB` (`min 4s`) أفضل من `20s` الحاجب؟** يزيل تماماً توقف `200ms–1.5s` الذي كان يحدث عند تفريغ `420 MiB` بقفل حصري، ويبقي الصفحات المتسخة صغيرة (`≤ 160 MiB`) فلا يضرب كاش SLC للقرص، ويقلّص أسوأ إعادة تحميل بعد انقطاع الكهرباء إلى `≤ 10s`، مع بقاء **استحالة تلف الملف `100%`** لأن اللقطة `S_cand` لا تُسجَّل في SQLite أو `.vortex.meta` أبداً قبل عودة `FlushFileBuffers`!
 - عند الاستئناف: نطبّق خوارزمية `If-Range` المتوافقة مع RFC 9110 (§8.6) للتحقق من عدم تغيّر الملف على الخادم.
 - **ملف جانبي احتياطي** (`.vortex.meta`) بجوار الملف المؤقت يُحدَّث ذرياً في كل Checkpoint — يسمح بالاستكمال حتى لو فُقدت قاعدة البيانات أو نُقل الملف لجهاز آخر.
 
@@ -1436,7 +1437,7 @@ vortex/
 │   ├── vortex-observability/
 │   ├── vortex-domain/
 │   ├── vortex-application/
-│   ├── vortex-engine/
+│   ├── vortex-engine/             # actors.rs, host_capability.rs, supervisor.rs, worker/{mod,session,scaling,checkpoint,io_pipeline,range_loop,tests}.rs
 │   ├── vortex-net/
 │   ├── vortex-proto-ftp/
 │   ├── vortex-media/
@@ -1470,14 +1471,16 @@ vortex/
 │   └── ffmpeg-min-build/          # (Phase 2) Reproducible GPLv3-only minimal FFmpeg build recipe
 ├── installer/                     # WiX v4 (per-user MSI) + NSIS scripts, native-host manifests
 ├── docs/
-│   ├── adr/                                               # Architecture Decision Records (ADR-001..0021 + README.md)
+│   ├── adr/                                               # Architecture Decision Records (ADR-001..0022 + README.md)
 │   ├── Creative-UI-And-Brand-Overhaul-Spec.md             # Phase 1.5 brand, SVG mark & edge-to-edge workspace spec
 │   ├── Cybersecurity-Layers-And-Misuse-Prevention-Spec.md # Phase 1.6 5-layer security (TH-26..33) & misuse guards (UX-M01..12)
 │   ├── Design-System.md                                   # UI/UX, OKLCH tokens, RTL & WCAG 2.2 AA spec
 │   ├── Engineering-Standards.md                           # Rust / TS / Tokio / MV3 / Specta Gate / Licensing rules
+│   ├── HANDOFF.md                                         # Compact shift handoff ledger, invariants & next-shift blueprint
 │   ├── Host-Resilience-And-Contract-Integrity-Spec.md     # Phase 1.6 slow-start, non-fatal step-down & contract gate spec
 │   ├── Protocol-Spec.md                                   # IPC, Native Messaging & Tauri Channel C v1 spec
 │   ├── Smart-Capture-And-Anti-Abuse-Spec.md               # Phase 1.5 confirmation flow, 512B sniffer & burst shield spec
+│   ├── Steady-Line-Rate-And-Zero-Stall-Spec.md            # Phase 1.8 steady line-rate, non-blocking checkpoint & BBRv3 cruise spec
 │   ├── Tasks.md                                           # Master topological execution plan & exit gates
 │   ├── Threat-Model.md                                    # Microsoft SDL STRIDE threat matrix (TH-01..TH-33)
 │   ├── Ultra-High-Throughput-Engine-Spec.md               # Phase 1.7 Per-Worker IOCP, High-BDP H2, BBR/Gradient2 & End-Game spec
@@ -1676,7 +1679,7 @@ pub struct ApiError {
    - `#![deny(clippy::expect_used)]`
    - `#![deny(clippy::panic)]`
    - `#![deny(clippy::indexing_slicing)]`
-2. **عزل الـ Actors (Bulkhead Pattern):** كل `DownloadActor` يعمل في `tokio::spawn` مستقل يراقبه الـ `Supervisor`. لو حدث Panic غير متوقع داخل تحميل واحد، يلتقطه الـ `Supervisor` عبر `JoinError::is_panic()`، يفرّغ الـ Flight Recorder، يوسم ذلك التحميل فقط بـ `Failed (VTX-BUG-001)`، **وتستمر باقي التحميلات والبرنامج دون أي تأثر**.
+2. **عزل الـ Actors (Bulkhead Pattern):** كل `DownloadActor` يعمل في `tokio::spawn` مستقل يراقبه الـ `Supervisor`. لو حدث Panic غير متوقع داخل تحميل واحد، يلتقطه الـ `Supervisor` عبر `JoinError::is_panic()`، يفرّغ الـ Flight Recorder، يوسم ذلك التحميل فقط بـ `Failed (VTX-BUG-001)`، **وتستمر باقي التحميلات والبرنامج دون أي تأثر**. Inside each `DownloadActor` (`worker/session.rs` + `worker/checkpoint.rs`), every child range worker and `End-Game` hedged race task in `state.worker_joins` is also actively polled inside the `biased;` `tokio::select!` loop and post-loop drain, isolating any child-task panic immediately as `Failed (VTX-BUG-001)` with zero retries and zero stall.
 3. **Global Panic Hook:** يسجل Backtrace كاملاً مع `trace_id` ويفرّغ السجلات ويكتب Minidump قبل إنهاء العملية في حال وقع Panic كارثي في خيط رئيسي.
 
 ### 23.4 معالجة حالات القرص والنظام الواقعية (OS/Disk Fault Matrix)
@@ -1817,7 +1820,8 @@ flowchart LR
     P1 --> P15["Phase 1.5 - UX & Anti-Abuse ✅"]
     P15 --> P16["Phase 1.6 - Host Resilience & 5-Layer Security ✅"]
     P16 --> P17["Phase 1.7 - Ultra-High-Throughput Engine ✅"]
-    P17 --> P2["Phase 2 - v1.0 Public"]
+    P17 --> P18["Phase 1.8 - Steady Line-Rate & Zero-Stall I/O ✅"]
+    P18 --> P2["Phase 2 - v1.0 Public"]
     P2 --> P3["Phase 3 - v1.x Power"]
     P3 --> P4["Phase 4 - v2.0 Platform"]
 ```
@@ -1829,6 +1833,7 @@ flowchart LR
 | **Phase 1.5: التأكيد الذكي والهوية الإبداعية ✅** | تأكيد الالتقاط الذكي (`autoStart: false`)، فاحص أول `512` بايت بدون فقد، حارس عواصف الإعلانات وقفل `350ms`، نافذة الـ Tray المدمجة (`580×520`)، شعار Vortex الشعاعي وحزمة الأيقونات، مساحة العمل `Edge-to-Edge Mica` | صفر تحميلات صامتة غير مرغوبة، حجب صفحات الـ HTML والملفات التنفيذية المتنكرة، وصفر مخالفات `axe-core` مع E2E كامل على Brave. |
 | **Phase 1.6: مرونة الخوادم والأمن المتعمق ✅** | التدرج البطيء الموزون، الخفض غير القاتل للتوازي على الخوادم المقيدة (`Pixeldrain` `403` Step-Down + `HostCapabilityCache`)، بوابة عقود `tauri-specta` في CI (`generated.ts`)، الطبقات الأمنية الخمس (`TH-26..TH-33`)، ومنع أخطاء الاستخدام (`UX-M01..M12`) | `111/111` اختبار Rust، `22/22` اختبار TS، `5/5` Brave E2E (شاملاً `Pixeldrain 8 MiB` `100% SHA-256`)، تغطية `≥ 90%` (`error/domain/engine`)، وأحجام `Bridge 882.50 KiB` / `UI 155.16 kB` / `NSIS 5.82 MiB` / `MSI 8.32 MiB`. |
 | **Phase 1.7: محرك السرعة القصوى ونزع اختناقات I/O والشبكة ✅** | `Per-Worker 2 MiB Coalescing` + `Concurrent Overlapped IOCP` + `32 MiB Byte-Weighted Backpressure`، فصل حد ترويسات `TH-27` ورفع Read Buf لـ `512 KiB`، `HTTP/2` عالي الـ BDP (`16/64 MiB` + `Multi-Connection H2`)، `Multi-IP Striping`، إزالة `NetConnectionLost` من Step-Down + `SmartHostProfileCache`، `BBR/Gradient2 Auto-Scaler (1..32)`، `Lock-Free Hot Path`، و`End-Game Hedging` | `≤ 64` استدعاء `WriteFile` لـ `64 MiB` (`≥ 1.5 MiB/write`)، كفاءة `≥ 95%` على `test-lab`، تغطية `error 100%` / `domain 92.69%` / `engine 90.40%` / 6-core `77.63%`، `5/5` Brave E2E (`Pixeldrain 8 MiB` في `2.30s`)، وأحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.03 MiB` / `MSI 8.62 MiB`. |
+| **Phase 1.8: استقرار السرعة القصوى ومنع التذبذب (`v0.1.1`) ✅** | تثبيت خلفي غير حاجب (`Epoch-Snapshot` + `RwLock::read()` + إيقاع `10s / 128 MiB`)، أنبوب كتابة مزدوج غير متزامن (`depth = 2`)، عقود طويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 + استباق `85%` بفجوة `0.0 ms`)، `BBRv3 PROBE_CRUISE` بالتراجع عند الإشباع + مسح `WSAIoctl` حي كل `500ms` و`RttEwma` + عزل Edge IP البطيء، وعدّاد `2.5s SlidingWindowSpeed` | خط سرعة أفقي ثابت بمعامل تباين `CV < 8%` (`p10/p50 ≥ 0.88`)، `0.0 ms` توقف أثناء `FlushFileBuffers`، `6/6` `steady_line_rate` + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets`، تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%`، وأحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.07 MiB` / `MSI 8.67 MiB`. |
 | **Phase 2: v1.0** | **محرك YouTube والفيديو المتكامل (زر الفيديو العائم + 4K/1080p60/MP3 + الترجمات وقوائم التشغيل + `yt-dlp` و`FFmpeg` المُدارين تلقائياً)**، HLS/DASH، FTP، الطوابير والجدولة، محدد السرعة الهرمي، `BLAKE3`/SHA-NI، Link Refresh (بفحص 64KiB)، Firefox، مراقبة الحافظة الآمنة، التحديث التلقائي، الإعدادات الكاملة، Onboarding، توقيع الكود، Fuzzing + Crash Minidumps | Beta مع 100+ مستخدم، تحميل YouTube 4K يعمل بسلاسة وسرعة فائقة، Crash-free ≥ 99.9%، تقييم سهولة استخدام (SUS) ≥ 80. |
 | **Phase 3: v1.x** | HTTP/3، SFTP، Metalink، CLI والـ API المحلي، نظام Plugins (WASM)، فك الضغط التلقائي الآمن، الإحصاءات، Portable، نافذة إضافة أصلية فورية (اختيارية) | — |
 | **Phase 4: v2.0** | BitTorrent، macOS وLinux، Site Grabber، وضع LEDBAT، io_uring/IoRing، مزامنة إعدادات اختيارية مشفرة بين الأجهزة | — |
@@ -1879,6 +1884,7 @@ flowchart LR
 | ADR-019 | **الحماية من SSRF/UNC NTLM Leak وخصوصية مراقبة الحافظة** (`ExcludeClipboardContentFromMonitorProcessing`) | ✅ Accepted |
 | ADR-020 | **محرك YouTube والوسائط الهجين (v1.0):** `yt-dlp` المُدار للاستخراج + محرك Rust Range-Chunks للتسريع المتوازي + `FFmpeg -c copy` | ✅ Accepted |
 | ADR-021 | **محرك السرعة القصوى (`Phase 1.7`):** `Per-Worker 2–4 MiB Coalescing` + `Concurrent Overlapped IOCP` + `High-BDP HTTP/2` + `BBR/Gradient2 Auto-Scaling` + `Multi-IP Striping` + `Lock-Free Hot Path` | ✅ Accepted |
+| ADR-022 | **استقرار السرعة القصوى (`Phase 1.8` / `v0.1.1`):** `Non-Blocking Epoch Checkpointer (RwLock::read)` + `Double-Buffered Async Write Pipeline (depth=2)` + `12s/25s Staggered Leases & H2 85% Prefetch` + `BBRv3 PROBE_CRUISE` + `2.5s SlidingWindowSpeed` | ✅ Accepted |
 
 **قالب الـ ADR:**
 
@@ -1926,8 +1932,8 @@ flowchart LR
 |---|---|
 | عدد الاتصالات لكل تحميل | تكيّفي مضاد للـ Bufferbloat (`BBR/Gradient2`: يبدأ بـ `8` للمضيفين السريعين ويتوسع ديناميكياً حتى `32` عند الحاجة، أو يُقفل تلقائياً على `1..2` للخوادم المقيدة مثل `Pixeldrain`) |
 | التحميلات المتزامنة في الطابور الرئيسي | 3 |
-| حجم نافذة الطلب في HTTP/1.1 (Chunk Lease) | تكيّفي فوري `2–64 MiB` (يستهدف `~3 ثوانٍ` لكل طلب مع Keep-Alive كامل) |
-| دورة التثبيت الفيزيائي للقرص (Durable Checkpoint) | كل **20 ثانية** + عند `Pause` و`Shutdown` والاكتمال |
+| حجم نافذة الطلب (Chunk Lease) | تكيّفي واعٍ بالبروتوكول `2–64 MiB` (`~12s` في HTTP/1.1 مع إزاحة طور حتمية $\phi(w)$ وKeep-Alive كامل، و`~25s` في HTTP/2 مع استباق تيار عند `85%`) |
+| دورة التثبيت الفيزيائي للقرص (Durable Checkpoint) | تثبيت خلفي غير حاجب (`Epoch-Snapshot` عبر `RwLock::read()`) كل **`10s` أو `128 MiB` متسخة** (`min 4s`) + تثبيت حصري متزامن إلزامي عند `Pause` و`Shutdown` والاكتمال |
 | Timeout للاتصال الخامل | 30 ثانية |
 | عدد إعادة المحاولات | 10 (مع Decorrelated Full-Jitter Backoff حتى 5 دقائق) |
 | حد الإيقاف التلقائي لانخفاض المساحة | 256 MB حرة على القرص (+ حجز منطقي للـ Sparse Files) |
@@ -1938,6 +1944,7 @@ flowchart LR
 | مراقبة الحافظة | مفعّلة (مع إشعار غير مزعج واحترام مديري كلمات المرور) |
 | مستوى السجلات (Log Level) | `INFO` على القرص + `DEBUG` في Flight Recorder بالذاكرة |
 | الثيم | حسب النظام |
+| UI Language (Bilingual) | English (`"en"` LTR) by default, with live Settings/Toolbar switcher to Arabic (`"ar"` RTL) |
 | التحقق من التحديثات | يومياً |
 | Telemetry | **معطّل** |
 
@@ -2012,9 +2019,8 @@ flowchart LR
 
 ## ✅ الحالة التنفيذية والخطوات التالية
 
-1. **ما تم إنجازه والتحقق منه بالكامل (`Phase 0` + `Phase 1` + `Phase 1.5` + `Phase 1.6` ✅):** جميع الأساسات الهندسية، النطاق النقي، محرك الـ Actors، الكتابة المتناثرة `FSCTL_SET_SPARSE`، الوسيط الرشيق `vortex-bridge.exe` (`882.50 KiB`)، إضافة Brave (`70.6 kB`)، تأكيد الالتقاط الذكي والفاحص السحري، مساحة العمل المكتبية الإبداعية (`155.16 kB` gzip، `NSIS 5.82 MiB` / `MSI 8.32 MiB`)، مرونة الخوادم المقيدة (`Pixeldrain 403 Step-Down`)، بوابة عقود `tauri-specta` الآلية (`generated.ts`)، والطبقات الأمنية الخمس (`TH-26..TH-33`) ومنع أخطاء الاستخدام (`UX-M01..M12`) كلها مكتملة ومُتحقَّق منها (`111/111` Rust + `22/22` TS + `5/5` Brave E2E).
-2. **الخطوة الحالية المباشرة (`Phase 1.7` 🛠️):** تنفيذ مهام `P1.7-T01` → `P1.7-T12` في [Tasks.md](./Tasks.md) وفق [Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) و[ADR-021](./adr/0021-ultra-high-throughput-iocp-and-adaptive-transport.md) (`Per-Worker 2–4 MiB Coalescing` + `Concurrent Overlapped IOCP` + فصل حد ترويسات `TH-27` ورفع Read Buf إلى `256–512 KiB` + `High-BDP HTTP/2` + `Multi-IP Striping` + `SmartHostProfileCache` + `BBR/Gradient2 Auto-Scaler 1..32` + `Lock-Free Hot Path` + `End-Game Hedging`).
-3. **المرحلة التالية بعد إغلاق بوابة `Phase 1.7` (`Phase 2 — v1.0`):** محرك YouTube والفيديو الهجين (`4K/60fps` + ترجمات + `MP3`)، محدد السرعة الهرمي، `BLAKE3`/SHA-NI، FTP، الطوابير والجدولة، Link Refresh، دعم Firefox، وتوقيع الإصدار العام.
+1. **ما تم إنجازه والتحقق منه بالكامل (`Phase 0` → `Phase 1.8` ✅ — جاهز لإصدار `v0.1.1`):** جميع الأساسات الهندسية، النطاق النقي، محرك الـ Actors، الكتابة المتناثرة `FSCTL_SET_SPARSE` و`Per-Worker 2 MiB Coalescing` + `Concurrent Overlapped IOCP`، التثبيت الخلفي غير الحاجب (`RwLock::read()` + إيقاع `10s / 128 MiB`)، أنبوب الكتابة المزدوج (`depth = 2`)، العقود الطويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 + استباق `85%`)، `BBRv3 PROBE_CRUISE` مع مسح `WSAIoctl` حي كل `500ms` و`RttEwma` وعزل الـ Edge IP البطيء، عدّاد `2.5s SlidingWindowSpeed`، الوسيط الرشيق `vortex-bridge.exe` (`882.50 KiB`)، إضافة Brave (`70.6 kB`)، مساحة العمل المكتبية (`155.67 kB` gzip، `NSIS 6.07 MiB` / `MSI 8.67 MiB`)، حماية `Pixeldrain`، بوابة عقود `tauri-specta` الآلية (`generated.ts`)، والطبقات الأمنية الخمس (`TH-26..TH-33`) كلها مكتملة ومُتحقَّق منها (`6/6` `steady_line_rate` + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets` + `22/22` TS + تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%`).
+2. **المرحلة التالية المباشرة (`Phase 2 — v1.0`):** محرك YouTube والفيديو الهجين (`4K/60fps` + ترجمات + `MP3`)، محدد السرعة الهرمي، `BLAKE3`/SHA-NI، FTP، الطوابير والجدولة، Link Refresh، دعم Firefox، وتوقيع الإصدار العام.
 
 > **"اجعله يعمل، ثم اجعله صحيحاً، ثم اجعله سريعاً"** — Kent Beck
 > وفي Vortex: نصممه **آمناً، مرصوداً (Observable)، صحيحاً، وسريعاً من اليوم الأول**، لأن الموثوقية والسرعة هما المنتج نفسه.
