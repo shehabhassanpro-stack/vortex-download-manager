@@ -75,6 +75,7 @@ fn canonical_hello_ack_envelope() -> proto::Envelope {
                 excluded_hosts: vec!["localhost".to_owned()],
                 capture_in_incognito: false,
             }),
+            language: None,
         })),
     }
 }

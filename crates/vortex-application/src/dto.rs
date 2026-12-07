@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use vortex_domain::{
-    CategoryId, Checksum, ContentSecurityAssessment, Download, DownloadState, Priority, QueueId,
+    CategoryId, Checksum, ContentSecurityAssessment, Download, DownloadState, HashAlgorithm,
+    PostCompleteAction, Priority, QueueId, QueueSchedule,
 };
 use vortex_error::ApiError;
 use vortex_observability::RedactedUrl;
@@ -142,6 +143,9 @@ pub struct DownloadDetailsDto {
     pub mime_type: Option<String>,
     /// Expected or verified checksum.
     pub checksum: Option<Checksum>,
+    /// `true` iff `checksum` has been cryptographically verified against disk bytes (`P2-T04`).
+    #[serde(default)]
+    pub checksum_verified: bool,
     /// 512-bin `<canvas>` array.
     pub bins: Vec<u8>,
 }
@@ -150,11 +154,12 @@ impl DownloadDetailsDto {
     /// Projects a domain [`Download`] into [`DownloadDetailsDto`].
     #[must_use]
     pub fn from_domain(d: &Download) -> Self {
-        let verified = match &d.state {
+        let (checksum, checksum_verified) = match &d.state {
             DownloadState::Completed {
-                verified_checksum, ..
-            } => verified_checksum.clone(),
-            _ => None,
+                verified_checksum: Some(cs),
+                ..
+            } => (Some(cs.clone()), true),
+            _ => (d.expected_hash.clone(), false),
         };
         Self {
             summary: DownloadSummaryDto::from_domain(d),
@@ -164,10 +169,25 @@ impl DownloadDetailsDto {
                 .as_deref()
                 .map(|r| RedactedUrl::parse(r).to_string()),
             mime_type: d.resource.mime_type.clone(),
-            checksum: verified.or_else(|| d.expected_hash.clone()),
+            checksum,
+            checksum_verified,
             bins: d.segments.render_512_bins().to_vec(),
         }
     }
+}
+
+/// Result of on-demand cryptographic integrity verification on a completed download (`P2-T04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChecksumVerificationDto {
+    /// Hash algorithm used (`blake3`, `sha256`, `sha1`, `md5`).
+    pub algorithm: HashAlgorithm,
+    /// Normalized lowercase expected hexadecimal digest.
+    pub expected_hex: String,
+    /// Normalized lowercase computed hexadecimal digest from disk bytes.
+    pub actual_hex: String,
+    /// `true` iff `actual_hex` matches `expected_hex`.
+    pub matched: bool,
 }
 
 /// Native Messaging host registration status for a specific browser.
@@ -277,6 +297,9 @@ pub struct AddDownloadPreviewDto {
     pub canonical_url_transformed: bool,
     /// Optional provider hint (`"pixeldrain"`, `"github_blob"`, `"dropbox"`, `"interactive_viewer"`).
     pub url_provider_hint: Option<String>,
+    /// Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`).
+    #[serde(default)]
+    pub server_checksum: Option<Checksum>,
 }
 
 /// Pending staged browser/manual download awaiting explicit user confirmation (`P1.5-T03`).
@@ -319,6 +342,9 @@ pub struct StagedDownloadDto {
     /// Unix timestamp (ms) when the warm stream expires if untouched.
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub expires_at_ms: i64,
+    /// Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`).
+    #[serde(default)]
+    pub server_checksum: Option<Checksum>,
 }
 
 /// Result of `HandoffFromBrowser` (`Protocol-Spec.md` §2.2 & §4 — `Probe-Before-Commit`).
@@ -352,4 +378,131 @@ pub struct LogEntryDto {
     pub message: String,
     /// Optional correlation `trace_id`.
     pub trace_id: Option<String>,
+}
+
+/// Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QueueDto {
+    /// Unique queue identifier (`"main"`, `"night"`, ...).
+    pub id: QueueId,
+    /// Human-readable display name.
+    pub name: String,
+    /// Maximum simultaneous active downloads in this queue (`1..=32`).
+    pub max_parallel: u8,
+    /// Optional per-queue bandwidth limit in bytes/sec (`None` = unlimited).
+    #[cfg_attr(feature = "specta", specta(type = Option<f64>))]
+    pub speed_limit_bps: Option<u64>,
+    /// Whether this queue is enabled for scheduling.
+    pub enabled: bool,
+    /// Optional daily/weekly time window (supports overnight midnight-spanning windows).
+    pub schedule: Option<QueueSchedule>,
+    /// Safe post-completion action triggered after a cancellable `30s` countdown.
+    pub post_action: PostCompleteAction,
+    /// `true` for the protected built-in Main Queue (`"main"`).
+    pub is_main: bool,
+    /// `true` if the queue's time window is currently open.
+    pub window_open: bool,
+    /// Number of active downloads currently running in this queue.
+    pub active_count: u32,
+    /// Number of downloads currently queued/waiting in this queue.
+    pub queued_count: u32,
+    /// Active post-action countdown seconds remaining (`1..=30`), if any.
+    pub pending_post_action_secs: Option<u32>,
+}
+
+/// Typed command payload for creating or updating a scheduling queue (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct UpsertQueueCommand {
+    /// Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`).
+    pub id: QueueId,
+    /// Display name (`1..=64` chars).
+    pub name: String,
+    /// Max parallel active downloads (`1..=32`).
+    pub max_parallel: u8,
+    /// Optional per-queue speed cap in bytes/sec (`None` or `Some(0)` = unlimited).
+    #[cfg_attr(feature = "specta", specta(type = Option<f64>))]
+    pub speed_limit_bps: Option<u64>,
+    /// Whether scheduling is enabled for this queue.
+    pub enabled: bool,
+    /// Optional time-window schedule.
+    pub schedule: Option<QueueSchedule>,
+    /// Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`).
+    pub post_action: PostCompleteAction,
+}
+
+/// Live state of an active 30-second cancellable post-completion countdown (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct PostActionCountdownDto {
+    /// Queue whose completed run triggered this countdown.
+    pub queue_id: QueueId,
+    /// Safe post-completion action pending execution.
+    pub action: PostCompleteAction,
+    /// Seconds remaining before execution (`0..=30`).
+    pub seconds_remaining: u32,
+}
+
+/// Launch mode reported when initiating Link Refresh (`SADD §8.7` / `P2-T14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRefreshLaunchMode {
+    /// A `TH-03`-validated `http(s)://` referrer was opened in the browser and extension capture mode was armed.
+    ReferrerOpened,
+    /// Extension capture mode was armed without launching a browser page; user can paste a fresh URL directly.
+    ArmedManual,
+}
+
+/// Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LinkRefreshSessionDto {
+    /// Target `DownloadId` UUID string.
+    pub download_id: String,
+    /// Whether a validated referrer page was opened in the browser or manual URL paste should be emphasized.
+    pub mode: LinkRefreshLaunchMode,
+    /// Redacted `http(s)://` referrer URL, if available and safe.
+    pub referrer_url: Option<String>,
+    /// Session expiry Unix timestamp in milliseconds (`now + 10 min`).
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub expires_at_ms: i64,
+}
+
+/// High-level category of a clipboard URL detected by the secure monitor (`P2-T15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardDetectedKind {
+    /// Direct downloadable file URL (matching `capture_extensions` or `UX-M01` canonicalized link).
+    DirectFile,
+    /// Supported video/audio/manifest media URL (`YouTube`, `HLS`, `DASH`).
+    MediaUrl,
+}
+
+/// Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
+///
+/// `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardUrlDetectedDto {
+    /// Validated target URL prefilled into the Add-Download modal when user clicks `[Add Download]`.
+    pub url: String,
+    /// Redacted URL safe for display in the calm banner (`RedactedUrl`).
+    pub display_url: String,
+    /// Match classification (`"direct_file"` or `"media_url"`).
+    pub kind: ClipboardDetectedKind,
+    /// Sanitized suggested filename for direct file URLs (`None` for media URLs).
+    pub suggested_filename: Option<String>,
+    /// Lowercase matched file extension without dot, if present in the URL path.
+    pub extension: Option<String>,
+    /// Specific `YouTube`/HLS/DASH media kind for media URLs (`None` for direct files).
+    pub media_kind: Option<vortex_domain::ClipboardMediaKind>,
+    /// Strictly `false` (`P1.5-T01` / `P2-T15` invariant — explicit user confirmation required).
+    pub auto_start: bool,
+    /// Unix timestamp (ms) when detected.
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub detected_at_ms: i64,
 }

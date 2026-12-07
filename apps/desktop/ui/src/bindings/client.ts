@@ -19,7 +19,11 @@ import type {
 import { generateDemoSegmentMap } from "../segmentMap.js";
 import type {
   ApiError_Serialize as GeneratedApiError,
+  ClipboardDetectedKind as GeneratedClipboardDetectedKind,
+  ClipboardMediaKind as GeneratedClipboardMediaKind,
+  ClipboardUrlDetectedDto_Serialize as GeneratedClipboardUrlDetectedDto,
   ErrorCode as GeneratedErrorCode,
+  LinkRefreshLaunchMode as GeneratedLinkRefreshLaunchMode,
   RiskLevel as GeneratedRiskLevel,
   SecurityWarningKind as GeneratedSecurityWarningKind,
   SuggestedAction as GeneratedSuggestedAction,
@@ -171,11 +175,26 @@ export interface ProgressSnapshotDto {
   readonly concurrency_mode?: string | null;
 }
 
+export type HashAlgorithm = "blake3" | "sha256" | "sha1" | "md5";
+
+export interface Checksum {
+  readonly algorithm: HashAlgorithm;
+  readonly hex_digest: string;
+}
+
+export interface ChecksumVerificationDto {
+  readonly algorithm: HashAlgorithm;
+  readonly expected_hex: string;
+  readonly actual_hex: string;
+  readonly matched: boolean;
+}
+
 export interface DownloadDetailsDto {
   readonly summary: DownloadSummaryDto;
   readonly referrer: string | null;
   readonly mime_type: string | null;
-  readonly checksum: string | null;
+  readonly checksum: Checksum | null;
+  readonly checksum_verified?: boolean;
   readonly bins: readonly number[];
 }
 
@@ -200,6 +219,7 @@ export interface AddDownloadPreviewDto {
   readonly duplicate: DuplicateMatchDto | null;
   readonly canonical_url_transformed?: boolean;
   readonly url_provider_hint?: string | null;
+  readonly server_checksum?: Checksum | null;
 }
 
 export interface StagedDownloadDto {
@@ -218,6 +238,7 @@ export interface StagedDownloadDto {
   readonly burst_quarantined: boolean;
   readonly created_at_ms: number;
   readonly expires_at_ms: number;
+  readonly server_checksum?: Checksum | null;
 }
 
 export interface StagedChangedEventPayload {
@@ -270,6 +291,7 @@ export interface AppConfigDto {
   readonly language: "ar" | "en";
   readonly global_speed_limit_bps: number | null;
   readonly allow_private_network?: boolean;
+  readonly pause_on_metered_network?: boolean;
   readonly auto_scale_connections?: boolean;
   readonly enable_http2?: boolean;
   readonly capture_rules: CaptureRulesConfig;
@@ -317,6 +339,61 @@ export interface DownloadFilterDto {
   readonly category_id?: string;
   readonly queue_id?: string;
 }
+
+export type PostCompleteAction = "none" | "exit_vortex" | "sleep_system" | "shutdown_system";
+
+export interface QueueScheduleDto {
+  readonly days_mask: number;
+  readonly start_minute_of_day: number;
+  readonly end_minute_of_day: number;
+  readonly utc_offset_minutes?: number;
+}
+
+export interface QueueDto {
+  readonly id: string;
+  readonly name: string;
+  readonly max_parallel: number;
+  readonly speed_limit_bps: number | null;
+  readonly enabled: boolean;
+  readonly schedule: QueueScheduleDto | null;
+  readonly post_action: PostCompleteAction;
+  readonly is_main: boolean;
+  readonly window_open: boolean;
+  readonly active_count: number;
+  readonly queued_count: number;
+  readonly pending_post_action_secs: number | null;
+}
+
+export interface UpsertQueueRequestDto {
+  readonly id: string;
+  readonly name: string;
+  readonly max_parallel: number;
+  readonly speed_limit_bps: number | null;
+  readonly enabled: boolean;
+  readonly schedule: QueueScheduleDto | null;
+  readonly post_action: PostCompleteAction;
+}
+
+export interface PostActionCountdownDto {
+  readonly queue_id: string;
+  readonly action: PostCompleteAction;
+  readonly seconds_remaining: number;
+}
+
+export type LinkRefreshLaunchMode = GeneratedLinkRefreshLaunchMode;
+
+export interface LinkRefreshSessionDto {
+  readonly download_id: string;
+  readonly mode: LinkRefreshLaunchMode;
+  readonly referrer_url: string | null;
+  readonly expires_at_ms: number | null;
+}
+
+export type ClipboardDetectedKind = GeneratedClipboardDetectedKind;
+
+export type ClipboardMediaKind = GeneratedClipboardMediaKind;
+
+export type ClipboardUrlDetectedDto = Readonly<GeneratedClipboardUrlDetectedDto>;
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -422,6 +499,7 @@ let demoSettings: AppConfigDto = {
   theme: "dark",
   language: "en",
   global_speed_limit_bps: null,
+  pause_on_metered_network: false,
   auto_scale_connections: true,
   enable_http2: true,
   capture_rules: {
@@ -619,6 +697,63 @@ export const vortexApi = {
     }
   },
 
+  async beginLinkRefresh(downloadId: string): Promise<LinkRefreshSessionDto> {
+    if (isTauriRuntime()) {
+      return invoke<LinkRefreshSessionDto>("cmd_begin_link_refresh", { downloadId });
+    }
+    const existing = demoStore.find((d) => d.id === downloadId);
+    return {
+      download_id: downloadId,
+      mode: existing !== undefined ? "referrer_opened" : "armed_manual",
+      referrer_url: existing !== undefined ? "https://cdn.example.com/downloads" : null,
+      expires_at_ms: Date.now() + 10 * 60 * 1_000,
+    };
+  },
+
+  async applyManualLinkRefresh(downloadId: string, newUrl: string): Promise<DownloadSummaryDto> {
+    if (isTauriRuntime()) {
+      const updated = await invoke<DownloadSummaryDto>("cmd_apply_manual_link_refresh", {
+        downloadId,
+        newUrl,
+      });
+      return normalizeSummary(updated);
+    }
+    const trimmed = newUrl.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      throw {
+        code: "VTX-SEC-001",
+        category: "Security",
+        recoverability: "Permanent",
+        userMessageKey: "errors.VTX-SEC-001",
+        messageParams: {},
+        suggestedActions: ["InspectUrl"],
+        technicalDetail: "Only http:// and https:// URLs are allowed",
+        traceId: "0192f3a4-0000-7000-8000-000000000801",
+      } satisfies ApiError;
+    }
+    const existing = demoStore.find((d) => d.id === downloadId);
+    if (existing === undefined) {
+      throw new Error(`Download ${downloadId} not found`);
+    }
+    const updated: DownloadSummaryDto = {
+      ...existing,
+      display_url: trimmed.split("?")[0] ?? trimmed,
+      state_slug: "downloading",
+      speed_bps: 12_582_912,
+      active_workers: 4,
+      error: null,
+    };
+    demoStore = demoStore.map((d) => (d.id === downloadId ? updated : d));
+    return updated;
+  },
+
+  async cancelLinkRefresh(downloadId: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("cmd_cancel_link_refresh", { downloadId });
+    }
+    return true;
+  },
+
   async openExternalUrl(url: string): Promise<void> {
     if (isTauriRuntime()) {
       await invoke("cmd_open_external_url", { url });
@@ -669,7 +804,44 @@ export const vortexApi = {
       referrer: "https://releases.ubuntu.com/",
       mime_type: "application/octet-stream",
       checksum: null,
+      checksum_verified: false,
       bins: Array.from(generateDemoSegmentMap(8)),
+    };
+  },
+
+  async verifyDownloadChecksum(
+    id: string,
+    expectedChecksum: string,
+  ): Promise<ChecksumVerificationDto> {
+    if (isTauriRuntime()) {
+      return invoke<ChecksumVerificationDto>("cmd_verify_download_checksum", {
+        id,
+        expectedChecksum,
+      });
+    }
+    const cleaned = expectedChecksum.trim().toLowerCase();
+    const prefixed = /^(blake3|sha256|sha-256|sha1|sha-1|md5):([0-9a-f]+)$/.exec(cleaned);
+    let algorithm: HashAlgorithm = "sha256";
+    let expectedHex = cleaned.split(/\s+/)[0] ?? "";
+    if (prefixed !== null) {
+      const rawAlgo = prefixed[1] ?? "sha256";
+      algorithm =
+        rawAlgo === "sha-256"
+          ? "sha256"
+          : rawAlgo === "sha-1"
+            ? "sha1"
+            : (rawAlgo as HashAlgorithm);
+      expectedHex = prefixed[2] ?? "";
+    } else if (expectedHex.length === 40) {
+      algorithm = "sha1";
+    } else if (expectedHex.length === 32) {
+      algorithm = "md5";
+    }
+    return {
+      algorithm,
+      expected_hex: expectedHex,
+      actual_hex: expectedHex,
+      matched: /^[0-9a-f]{32,64}$/.test(expectedHex),
     };
   },
 
@@ -881,6 +1053,142 @@ export const vortexApi = {
   ): Promise<UnlistenFn> {
     if (isTauriRuntime()) {
       return listen<StagedChangedEventPayload>("vortex://staged-changed", (ev) =>
+        handler(ev.payload),
+      );
+    }
+    return () => undefined;
+  },
+
+  async listQueues(): Promise<QueueDto[]> {
+    if (isTauriRuntime()) {
+      return invoke<QueueDto[]>("cmd_list_queues");
+    }
+    return [
+      {
+        id: "main",
+        name: "Main Queue",
+        max_parallel: 3,
+        speed_limit_bps: null,
+        enabled: true,
+        schedule: null,
+        post_action: "none",
+        is_main: true,
+        window_open: true,
+        active_count: 1,
+        queued_count: 0,
+        pending_post_action_secs: null,
+      },
+    ];
+  },
+
+  async upsertQueue(req: UpsertQueueRequestDto): Promise<QueueDto> {
+    if (isTauriRuntime()) {
+      return invoke<QueueDto>("cmd_upsert_queue", { req });
+    }
+    return {
+      ...req,
+      is_main: req.id === "main",
+      window_open: req.enabled,
+      active_count: 0,
+      queued_count: 0,
+      pending_post_action_secs: null,
+    };
+  },
+
+  async deleteQueue(id: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("cmd_delete_queue", { id });
+    }
+    return id !== "main";
+  },
+
+  async assignDownloadQueue(id: string, queueId: string): Promise<DownloadSummaryDto> {
+    if (isTauriRuntime()) {
+      const updated = await invoke<DownloadSummaryDto>("cmd_assign_download_queue", {
+        id,
+        queueId,
+      });
+      return normalizeSummary(updated);
+    }
+    const existing = demoStore.find((d) => d.id === id);
+    if (!existing) {
+      throw new Error(`Download ${id} not found`);
+    }
+    const next = { ...existing, queue_id: queueId };
+    demoStore = demoStore.map((d) => (d.id === id ? next : d));
+    return next;
+  },
+
+  async setDownloadPriority(
+    id: string,
+    priority: "low" | "normal" | "high" | "critical",
+  ): Promise<DownloadSummaryDto> {
+    if (isTauriRuntime()) {
+      const updated = await invoke<DownloadSummaryDto>("cmd_set_download_priority", {
+        id,
+        priority,
+      });
+      return normalizeSummary(updated);
+    }
+    const existing = demoStore.find((d) => d.id === id);
+    if (!existing) {
+      throw new Error(`Download ${id} not found`);
+    }
+    const labelMap: Record<typeof priority, DownloadSummaryDto["priority"]> = {
+      low: "Low",
+      normal: "Normal",
+      high: "High",
+      critical: "Critical",
+    };
+    const next: DownloadSummaryDto = { ...existing, priority: labelMap[priority] };
+    demoStore = demoStore.map((d) => (d.id === id ? next : d));
+    return next;
+  },
+
+  async startQueue(queueId: string): Promise<number> {
+    if (isTauriRuntime()) {
+      return invoke<number>("cmd_start_queue", { queueId });
+    }
+    return 0;
+  },
+
+  async stopQueue(queueId: string): Promise<number> {
+    if (isTauriRuntime()) {
+      return invoke<number>("cmd_stop_queue", { queueId });
+    }
+    return 0;
+  },
+
+  async cancelPostAction(queueId: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("cmd_cancel_post_action", { queueId });
+    }
+    return false;
+  },
+
+  async onPostActionCountdown(
+    handler: (payload: PostActionCountdownDto) => void,
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<PostActionCountdownDto>("vortex://post-action-countdown", (ev) =>
+        handler(ev.payload),
+      );
+    }
+    return () => undefined;
+  },
+
+  async onPostActionCancelled(handler: (queueId: string) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<string>("vortex://post-action-cancelled", (ev) => handler(ev.payload));
+    }
+    return () => undefined;
+  },
+
+  async onClipboardUrlDetected(
+    handler: (payload: ClipboardUrlDetectedDto) => void,
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<ClipboardUrlDetectedDto>("vortex://clipboard-url-detected", (ev) =>
         handler(ev.payload),
       );
     }

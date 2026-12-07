@@ -38,8 +38,12 @@ try {
         throw "NSIS installMode MUST be 'currentUser' (no Admin UAC)!"
     }
     $NativeManifest = Get-Content "installer\windows\com.vortex.bridge.json" -Raw | ConvertFrom-Json
-    if ($NativeManifest.name -ne "com.vortex.bridge" -or $NativeManifest.type -ne "stdio") {
+    if ($NativeManifest.name -ne "com.vortex.bridge" -or $NativeManifest.type -ne "stdio" -or $null -eq $NativeManifest.allowed_origins) {
         throw "Invalid com.vortex.bridge.json manifest!"
+    }
+    $FirefoxManifest = Get-Content "installer\windows\com.vortex.bridge.firefox.json" -Raw | ConvertFrom-Json
+    if ($FirefoxManifest.name -ne "com.vortex.bridge" -or $FirefoxManifest.type -ne "stdio" -or ($FirefoxManifest.allowed_extensions -notcontains "vortex@vortex-dm.org") -or $null -ne $FirefoxManifest.allowed_origins) {
+        throw "Invalid com.vortex.bridge.firefox.json manifest!"
     }
 
     $NsisFiles = @(Get-ChildItem "target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue)
@@ -87,7 +91,8 @@ try {
     }
     $AllUsersRo  = Get-MsiScalar 'SELECT `Value` FROM `Property` WHERE `Property` = ''ALLUSERS'''
     $PerUserRo   = Get-MsiScalar 'SELECT `Value` FROM `Property` WHERE `Property` = ''MSIINSTALLPERUSER'''
-    $BraveRegKey = Get-MsiScalar 'SELECT `Key` FROM `Registry` WHERE `Key` = ''Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortex.bridge'''
+    $BraveRegKey   = Get-MsiScalar 'SELECT `Key` FROM `Registry` WHERE `Key` = ''Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortex.bridge'''
+    $FirefoxRegKey = Get-MsiScalar 'SELECT `Key` FROM `Registry` WHERE `Key` = ''Software\Mozilla\NativeMessagingHosts\com.vortex.bridge'''
     $SumRo       = $DbRo.GetType().InvokeMember("SummaryInformation", "GetProperty", $null, $DbRo, @(0))
     $WcRo        = [int]$SumRo.GetType().InvokeMember("Property", "GetProperty", $null, $SumRo, @(15))
 
@@ -96,6 +101,9 @@ try {
     }
     if ([string]::IsNullOrEmpty($BraveRegKey)) {
         throw "MSI Registry table missing Brave NativeMessagingHosts HKCU entry!"
+    }
+    if ([string]::IsNullOrEmpty($FirefoxRegKey)) {
+        throw "MSI Registry table missing Mozilla Firefox NativeMessagingHosts HKCU entry!"
     }
     [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($SumRo) | Out-Null
     [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($DbRo) | Out-Null

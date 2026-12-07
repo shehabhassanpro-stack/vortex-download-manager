@@ -21,7 +21,8 @@
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "resources": {
       "../../../target/release/vortex-bridge.exe": "vortex-bridge.exe",
-      "../../../installer/windows/com.vortex.bridge.json": "com.vortex.bridge.json"
+      "../../../installer/windows/com.vortex.bridge.json": "com.vortex.bridge.json",
+      "../../../installer/windows/com.vortex.bridge.firefox.json": "com.vortex.bridge.firefox.json"
     },
     "windows": {
       "allowDowngrades": false,

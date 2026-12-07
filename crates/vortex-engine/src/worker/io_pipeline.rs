@@ -230,6 +230,51 @@ pub(super) async fn flush_coalesced_slab(
     drain_inflight_writes(worker_id, &mut one, env).await
 }
 
+const MIN_READ_PERMIT_BYTES: u64 = 16_384;
+const MAX_READ_PERMIT_BYTES: u64 = 65_536;
+
+/// Acquires a hierarchical bandwidth permit strictly BEFORE `stream.next_chunk()`, returning `None`
+/// if cancelled, and reconciles/refunds unused bytes immediately after reading (`P2-T03`).
+pub(super) async fn read_chunk_paced(
+    stream: &mut dyn ByteStream,
+    last_chunk_len: &mut u64,
+    remaining: Option<u64>,
+    env: &SharedWorkerEnv,
+) -> Option<AppResult<Option<Bytes>>> {
+    let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
+    let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
+    if !env
+        .rate_limiter
+        .acquire(&env.queue_id, env.download_id, permit_bytes, &env.cancel)
+        .await
+    {
+        return None;
+    }
+    let next_res = tokio::select! {
+        biased;
+        () = env.cancel.cancelled() => {
+            env.rate_limiter.refund(&env.queue_id, env.download_id, permit_bytes);
+            return None;
+        }
+        r = stream.next_chunk() => r,
+    };
+    match &next_res {
+        Ok(Some(chunk)) => {
+            let actual = chunk.len() as u64;
+            if actual > 0 {
+                *last_chunk_len = actual;
+            }
+            env.rate_limiter
+                .reconcile(&env.queue_id, env.download_id, permit_bytes, actual);
+        }
+        Ok(None) | Err(_) => {
+            env.rate_limiter
+                .refund(&env.queue_id, env.download_id, permit_bytes);
+        }
+    }
+    Some(next_res)
+}
+
 /// Drains a non-range or unknown-size `initial_stream` sequentially from byte `0` to EOF on Worker #1.
 pub(super) async fn run_unbounded_worker(
     worker_id: WorkerId,
@@ -257,15 +302,14 @@ pub(super) async fn run_unbounded_worker(
     let mut last_flush = Instant::now();
     let mut last_rtt_poll = Instant::now();
     let mut announced_open = false;
+    let mut last_chunk_len = MIN_READ_PERMIT_BYTES;
 
     loop {
-        let chunk_res = tokio::select! {
-            biased;
-            () = env.cancel.cancelled() => {
-                finish_unbounded_exit(worker_id, slab_start, &mut writes, None, &env).await;
-                return;
-            }
-            r = stream.next_chunk() => r,
+        let Some(chunk_res) =
+            read_chunk_paced(stream.as_mut(), &mut last_chunk_len, None, &env).await
+        else {
+            finish_unbounded_exit(worker_id, slab_start, &mut writes, None, &env).await;
+            return;
         };
         match chunk_res {
             Ok(Some(bytes)) => {

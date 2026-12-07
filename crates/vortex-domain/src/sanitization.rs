@@ -7,6 +7,7 @@
 //! - Right-to-Left Override (`U+202E`) extension spoofing and control characters
 //! - Trailing dots/spaces and deterministic collision numbering (`file (1).zip`).
 
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 use url::Url;
@@ -59,21 +60,25 @@ const WINDOWS_RESERVED_DEVICES: &[&str] = &[
 pub struct FilenameSanitizer;
 
 impl FilenameSanitizer {
-    /// Extracts a normalized lowercase `scheme://host:port` origin key for an HTTP(S) URL (`TH-28`).
+    /// Extracts a normalized lowercase `scheme://host:port` origin key for an HTTP(S)/FTP(S) URL (`TH-28`).
     #[must_use]
     pub fn origin_key_from_url(raw_url: &str) -> Option<String> {
         let parsed = Url::parse(raw_url.trim()).ok()?;
         let scheme = parsed.scheme().to_ascii_lowercase();
-        if !matches!(scheme.as_str(), "http" | "https") {
-            return None;
-        }
+        let default_port = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            "ftp" | "ftps" => 21,
+            _ => return None,
+        };
         let host = parsed.host_str()?.to_ascii_lowercase();
-        let port = parsed.port_or_known_default()?;
+        let port = parsed.port().unwrap_or(default_port);
         Some(format!("{scheme}://{host}:{port}"))
     }
 
-    /// Validates that `raw_url` uses an allowed protocol (`http` or `https`) and is NOT a UNC path
-    /// (`\\server\share` / `//server/share`) or dangerous scheme (`file:`, `javascript:`, `data:` — `TH-03`).
+    /// Validates that `raw_url` uses an allowed download protocol (`http`, `https`, `ftp`, or `ftps`)
+    /// and is NOT a UNC path (`\\server\share` / `//server/share`) or dangerous scheme
+    /// (`file:`, `javascript:`, `data:` — `TH-03`).
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` if `raw_url` is malformed, uses a forbidden scheme, or lacks a valid host.
@@ -98,11 +103,13 @@ impl FilenameSanitizer {
         })?;
 
         match parsed.scheme() {
-            "http" | "https" => {}
+            "http" | "https" | "ftp" | "ftps" => {}
             other => {
                 return Err(Self::sec_err(
                     "errors.security.forbidden_scheme",
-                    format!("URL scheme `{other}:` is prohibited; only http/https allowed"),
+                    format!(
+                        "URL scheme `{other}:` is prohibited; only http/https/ftp/ftps allowed"
+                    ),
                 ));
             }
         }
@@ -114,6 +121,24 @@ impl FilenameSanitizer {
             ));
         }
 
+        Ok(parsed)
+    }
+
+    /// Strictly validates an external web browser URL (`http://` or `https://` only).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `raw_url` is malformed or uses any scheme other than `http`/`https`.
+    pub fn validate_http_url(raw_url: &str) -> DomainResult<Url> {
+        let parsed = Self::validate_download_url(raw_url)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Self::sec_err(
+                "errors.security.forbidden_scheme",
+                format!(
+                    "Browser URL scheme `{}:` is prohibited; only http/https allowed",
+                    parsed.scheme()
+                ),
+            ));
+        }
         Ok(parsed)
     }
 
@@ -361,6 +386,70 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Canonical zero-I/O `TH-26` / `TH-04` SSRF & Anti-DNS-Rebinding IP classification policy.
+///
+/// Shared across Level 3 protocol adapters (`vortex-net` and `vortex-proto-ftp`) without coupling
+/// sibling Level 3 crates. Returns `true` if `ip` belongs to loopback, private (RFC 1918 / ULA),
+/// link-local (`169.254.0.0/16` including cloud IMDS `169.254.169.254` / `fe80::/10`), CGNAT
+/// (`100.64.0.0/10`), "this network" (`0.0.0.0/8`), benchmarking (`198.18.0.0/15`), documentation,
+/// broadcast, reserved (`240.0.0.0/4`), unspecified, or multicast space.
+#[must_use]
+pub const fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped_v4);
+            }
+            // Catch deprecated IPv4-compatible IPv6 (`::a.b.c.d`) as well.
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (s6 != 0 || s7 > 1)
+            {
+                let [b0, b1] = s6.to_be_bytes();
+                let [b2, b3] = s7.to_be_bytes();
+                let compat_v4 = Ipv4Addr::new(b0, b1, b2, b3);
+                if is_forbidden_v4(compat_v4) {
+                    return true;
+                }
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local_v6(v6)
+                || is_unicast_link_local_v6(v6)
+        }
+    }
+}
+
+const fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        // "This host on this network" `0.0.0.0/8` (RFC 1122)
+        || a == 0
+        // Shared CGNAT space `100.64.0.0/10` (RFC 6598)
+        || (a == 100 && (b & 0b1100_0000) == 64)
+        // Benchmarking `198.18.0.0/15` (RFC 2544)
+        || (a == 198 && (b & 0b1111_1110) == 18)
+        // Reserved / future use `240.0.0.0/4` (RFC 1112)
+        || a >= 240
+}
+
+const fn is_unique_local_v6(v6: Ipv6Addr) -> bool {
+    let [first, ..] = v6.segments();
+    (first & 0xfe00) == 0xfc00
+}
+
+const fn is_unicast_link_local_v6(v6: Ipv6Addr) -> bool {
+    let [first, ..] = v6.segments();
+    (first & 0xffc0) == 0xfe80
+}
+
 /// Built-in category definition mapping extensions to a default subfolder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategoryRule {
@@ -498,13 +587,70 @@ mod tests {
         assert!(FilenameSanitizer::validate_download_url(r"\\attacker\share\a.exe").is_err());
         assert!(FilenameSanitizer::validate_download_url("file:////attacker/share/a").is_err());
         assert!(FilenameSanitizer::validate_download_url("javascript:alert(1)").is_err());
+        assert!(FilenameSanitizer::validate_download_url("data:text/plain;base64,QQ==").is_err());
         assert!(FilenameSanitizer::validate_download_url("https://example.com/a.zip").is_ok());
+        assert!(
+            FilenameSanitizer::validate_download_url("ftp://mirror.example.org/pub/a.iso").is_ok()
+        );
+        assert!(
+            FilenameSanitizer::validate_download_url("ftps://user:pass@files.example.org/b.tar.gz")
+                .is_ok()
+        );
+        assert!(
+            FilenameSanitizer::validate_http_url("ftp://mirror.example.org/pub/a.iso").is_err()
+        );
+        assert!(FilenameSanitizer::validate_http_url("https://example.com/a.zip").is_ok());
+        assert_eq!(
+            FilenameSanitizer::origin_key_from_url("ftp://mirror.example.org/pub/a.iso").as_deref(),
+            Some("ftp://mirror.example.org:21")
+        );
+        assert_eq!(
+            FilenameSanitizer::origin_key_from_url("ftps://files.example.org:2121/b.bin")
+                .as_deref(),
+            Some("ftps://files.example.org:2121")
+        );
 
         // Untrusted Content-Disposition strips directory prefix and preserves safe basename
         assert_eq!(
             FilenameSanitizer::sanitize_untrusted("../../Startup/evil.exe"),
             "evil.exe"
         );
+    }
+
+    #[test]
+    fn canonical_th26_ssrf_ip_classifier_blocks_private_loopback_imds_and_allows_global() {
+        let forbidden = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.8",
+        ];
+        for raw in forbidden {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_forbidden_ssrf_ip(ip), "expected {ip} to be blocked");
+        }
+
+        let allowed = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700::1"];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_forbidden_ssrf_ip(ip), "expected {ip} to be allowed");
+        }
     }
 
     #[test]

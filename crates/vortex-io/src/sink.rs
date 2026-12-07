@@ -19,6 +19,7 @@ use vortex_domain::HashAlgorithm;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::failpoints::check_failpoint;
+use crate::integrity::IntegrityVerifier;
 use crate::slab::AlignedSlabPool;
 use crate::space::{VolumeSpaceManager, map_disk_io_error, to_os_extended_path};
 
@@ -392,10 +393,20 @@ impl FileSink for SparseFileSink {
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))?;
             let mut buf = vec![0_u8; len];
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))?;
-            buf.truncate(n);
+            let mut total_read = 0_usize;
+            while total_read < len {
+                let Some(slice) = buf.get_mut(total_read..) else {
+                    break;
+                };
+                let n = reader
+                    .read(slice)
+                    .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))?;
+                if n == 0 {
+                    break;
+                }
+                total_read = total_read.saturating_add(n);
+            }
+            buf.truncate(total_read);
             Ok(Bytes::from(buf))
         })
         .await
@@ -421,7 +432,7 @@ impl FileSink for SparseFileSink {
                     )
                 })?;
             }
-            compute_file_digest(&temp_path, algorithm, trace_id)
+            IntegrityVerifier::compute_file_digest_sync(&temp_path, algorithm, trace_id)
         })
         .await
         .map_err(|e| {
@@ -566,6 +577,50 @@ impl FileSinkFactory for SparseFileSinkFactory {
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         Arc::clone(&self.space_manager) as Arc<dyn VolumeSpaceLedger>
     }
+
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        IntegrityVerifier::compute_file_digest(path, algorithm, trace_id).await
+    }
+
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        let check_path = temp_path.to_path_buf();
+        let exists = tokio::task::spawn_blocking(move || -> AppResult<bool> {
+            reject_file_reparse_point(&check_path, trace_id)?;
+            Ok(to_os_extended_path(&check_path).exists())
+        })
+        .await
+        .map_err(|e| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                format!("read_existing_slice stat task panicked: {e}"),
+            )
+        })??;
+        if !exists {
+            return Err(VortexError::coded(
+                ErrorCode::DiskPartialFileMissing,
+                trace_id,
+                format!(
+                    "Partial .vortex file missing on disk during Link Refresh (UX-M03): {}",
+                    temp_path.display()
+                ),
+            ));
+        }
+        let sink = self.open(temp_path, meta_path, trace_id).await?;
+        sink.read_at(offset, len, trace_id).await
+    }
 }
 
 fn write_sidecar_atomic(meta_path: &Path, payload: &[u8], trace_id: TraceId) -> AppResult<()> {
@@ -636,90 +691,6 @@ fn rename_with_av_lock_retry(src: &Path, dst: &Path, trace_id: TraceId) -> AppRe
 
 fn is_sharing_violation(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(32 | 33))
-}
-
-fn compute_file_digest(
-    path: &Path,
-    algorithm: HashAlgorithm,
-    trace_id: TraceId,
-) -> AppResult<String> {
-    use sha2::Digest as _;
-
-    let ext = to_os_extended_path(path);
-    let mut file = File::open(&ext).map_err(|e| map_disk_io_error(&e, path, trace_id))?;
-    let mut buf = vec![0_u8; 1024 * 1024];
-
-    match algorithm {
-        HashAlgorithm::Blake3 => {
-            let mut hasher = blake3::Hasher::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| map_disk_io_error(&e, path, trace_id))?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    hasher.update(chunk);
-                }
-            }
-            Ok(hasher.finalize().to_hex().to_string())
-        }
-        HashAlgorithm::Sha256 => {
-            let mut hasher = sha2::Sha256::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| map_disk_io_error(&e, path, trace_id))?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    hasher.update(chunk);
-                }
-            }
-            Ok(hex_lower(&hasher.finalize()))
-        }
-        HashAlgorithm::Sha1 => {
-            let mut hasher = sha1::Sha1::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| map_disk_io_error(&e, path, trace_id))?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    hasher.update(chunk);
-                }
-            }
-            Ok(hex_lower(&hasher.finalize()))
-        }
-        HashAlgorithm::Md5 => {
-            let mut hasher = md5::Md5::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| map_disk_io_error(&e, path, trace_id))?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    hasher.update(chunk);
-                }
-            }
-            Ok(hex_lower(&hasher.finalize()))
-        }
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(windows)]

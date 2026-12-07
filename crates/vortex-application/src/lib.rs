@@ -5,9 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard_monitor;
 pub mod config;
 pub mod dto;
+pub mod link_refresh;
+mod link_refresh_session;
+pub mod media_port;
+mod media_use_cases;
 pub mod ports;
+mod queue_use_cases;
+pub mod router;
 pub mod use_cases;
 
 /// Canonical result alias for application use cases and ports.
@@ -20,28 +27,46 @@ pub const fn layer_name() -> &'static str {
     "vortex-application"
 }
 
+pub use clipboard_monitor::{
+    CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, CLIPBOARD_POLL_INTERVAL,
+    ClipboardDuplicateChecker, ClipboardMonitor, MAX_CLIPBOARD_UTF16_UNITS,
+    spawn_clipboard_monitor, spawn_clipboard_monitor_with_interval,
+};
 pub use config::{
     AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, CaptureRulesConfig, DEFAULT_MIN_CAPTURE_BYTES,
     DEFAULT_MIN_FREE_DISK_BYTES, FeatureFlags, ThemePreference,
 };
 pub use dto::{
     AddDownloadPreviewDto, BrowserHandoffResultDto, BrowserIntegrationStatusDto,
+    ChecksumVerificationDto, ClipboardDetectedKind, ClipboardUrlDetectedDto,
     DiagnosticBundleReportDto, DiagnosticFilePreviewDto, DownloadDetailsDto, DownloadSummaryDto,
-    DuplicateMatchDto, HealthStatusDto, LogEntryDto, ProgressSnapshotDto, StagedDownloadDto,
+    DuplicateMatchDto, HealthStatusDto, LinkRefreshLaunchMode, LinkRefreshSessionDto, LogEntryDto,
+    PostActionCountdownDto, ProgressSnapshotDto, QueueDto, StagedDownloadDto, UpsertQueueCommand,
+};
+pub use link_refresh::{
+    LINK_REFRESH_CANDIDATE_BUDGET, LINK_REFRESH_SESSION_TTL_MS, LinkRefreshCandidateCommand,
+    LinkRefreshCoordinator, LinkRefreshSession, MAX_ACTIVE_LINK_REFRESH_SESSIONS,
+};
+pub use media_port::{
+    MediaDetectedNoticeDto, MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand,
+    MediaEnginePort, MediaInspectCommand, MediaInspectResultDto, MediaSourceKind,
+    MediaStreamOptionDto, MediaSubtitleOptionDto,
 };
 pub use ports::{
     AppEvent, ByteSource, ByteStream, CategoryRecord, CategoryRepository, ConfigPort,
     DatabaseHealthPort, DiagnosticsPort, DownloadRepository, EngineControlPort, EventBus,
-    EventLogRepository, FallbackReason, FileSink, FileSinkFactory, PlatformIntegration,
-    ProbeOutcome, QueueRecord, QueueRepository, ResourceInfo, ResourceRequest, SecretCredentials,
-    SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId, TransportMetrics,
-    VolumeSpaceLedger,
+    EventLogRepository, FallbackReason, FileSink, FileSinkFactory, LinkRefreshBeginPayload,
+    PlatformIntegration, ProbeOutcome, QueueRecord, QueueRepository, ResourceInfo, ResourceRequest,
+    SecretCredentials, SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId,
+    TransportMetrics, VolumeSpaceLedger,
 };
+pub use router::ProtocolRouterByteSource;
 pub use use_cases::{
     AddDownloadCommand, ApplicationService, BROWSER_PROBE_BUDGET, BURST_WINDOW_MS,
     BrowserHandoffCommand, DownloadFilterDto, MAX_STAGED_PROBES, PrepareAddInput,
     UNDO_DELETE_WINDOW_MS,
 };
+pub use vortex_domain::DownloadId;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -57,6 +82,9 @@ mod tests {
     fn default_app_config_validates_and_rejects_out_of_range_mutations() {
         let cfg = AppConfig::default();
         cfg.validate().unwrap();
+        assert!(cfg.clipboard_monitor_enabled);
+        let deserialized: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(deserialized.clipboard_monitor_enabled);
 
         let bad_conn = AppConfig {
             max_connections_per_download: 64,

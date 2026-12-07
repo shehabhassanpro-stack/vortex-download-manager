@@ -247,6 +247,7 @@ fn decode_row_with_segments(conn: &Connection, raw: RawDownloadRow) -> Result<Do
             headers,
             has_secret_credentials: raw.has_secrets != 0,
             validators,
+            max_chunk_lease_bytes: None,
         },
         save_dir: PathBuf::from(raw.save_dir),
         file_name: raw.file_name,
@@ -592,7 +593,8 @@ impl QueueRepository for SqliteQueueRepository {
             .with_conn(trace_id, move |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, name, max_parallel, schedule_json, post_action FROM queues ORDER BY id ASC",
+                        "SELECT id, name, max_parallel, speed_limit_bps, enabled, schedule_json, post_action
+                         FROM queues ORDER BY id ASC",
                     )
                     .map_err(|e| map_sql_err(&e, trace_id))?;
                 let rows = stmt
@@ -601,8 +603,10 @@ impl QueueRepository for SqliteQueueRepository {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, i32>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, i32>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     })
                     .map_err(|e| map_sql_err(&e, trace_id))?;
@@ -613,8 +617,13 @@ impl QueueRepository for SqliteQueueRepository {
                             id: qid,
                             name: item.1,
                             max_parallel: u8::try_from(item.2.clamp(1, 32)).unwrap_or(3),
-                            schedule_json: item.3,
-                            post_action: item.4,
+                            speed_limit_bps: item
+                                .3
+                                .and_then(|v| u64::try_from(v).ok())
+                                .filter(|&v| v > 0),
+                            enabled: item.4 != 0,
+                            schedule_json: item.5,
+                            post_action: item.6,
                         });
                     }
                 }
@@ -627,18 +636,26 @@ impl QueueRepository for SqliteQueueRepository {
         let rec = record.clone();
         self.db
             .with_conn(trace_id, move |conn| {
+                let speed_i64 = rec
+                    .speed_limit_bps
+                    .filter(|&v| v > 0)
+                    .and_then(|v| i64::try_from(v).ok());
                 conn.execute(
-                    "INSERT INTO queues (id, name, max_parallel, schedule_json, post_action)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO queues (id, name, max_parallel, speed_limit_bps, enabled, schedule_json, post_action)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         max_parallel = excluded.max_parallel,
+                        speed_limit_bps = excluded.speed_limit_bps,
+                        enabled = excluded.enabled,
                         schedule_json = excluded.schedule_json,
                         post_action = excluded.post_action",
                     params![
                         rec.id.as_str(),
                         rec.name,
-                        i32::from(rec.max_parallel),
+                        i32::from(rec.max_parallel.clamp(1, 32)),
+                        speed_i64,
+                        i32::from(rec.enabled),
                         rec.schedule_json,
                         rec.post_action
                     ],
@@ -655,29 +672,59 @@ impl QueueRepository for SqliteQueueRepository {
             .with_conn(trace_id, move |conn| {
                 let row = conn
                     .query_row(
-                        "SELECT id, name, max_parallel, schedule_json, post_action FROM queues WHERE id = ?1",
+                        "SELECT id, name, max_parallel, speed_limit_bps, enabled, schedule_json, post_action
+                         FROM queues WHERE id = ?1",
                         params![target_id.as_str()],
                         |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
                                 r.get::<_, i32>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<i64>>(3)?,
+                                r.get::<_, i32>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, Option<String>>(6)?,
                             ))
                         },
                     )
                     .optional()
                     .map_err(|e| map_sql_err(&e, trace_id))?;
-                Ok(row.and_then(|(id_s, name, max_p, sched, post)| {
+                Ok(row.and_then(|(id_s, name, max_p, speed, enabled, sched, post)| {
                     QueueId::new(id_s).ok().map(|qid| QueueRecord {
                         id: qid,
                         name,
                         max_parallel: u8::try_from(max_p.clamp(1, 32)).unwrap_or(3),
+                        speed_limit_bps: speed
+                            .and_then(|v| u64::try_from(v).ok())
+                            .filter(|&v| v > 0),
+                        enabled: enabled != 0,
                         schedule_json: sched,
                         post_action: post,
                     })
                 }))
+            })
+            .await
+    }
+
+    async fn delete(&self, id: &QueueId, trace_id: TraceId) -> AppResult<bool> {
+        vortex_domain::Queue::ensure_deletable(id)?;
+        let target_id = id.clone();
+        self.db
+            .with_conn(trace_id, move |conn| {
+                let tx = conn.transaction().map_err(|e| map_sql_err(&e, trace_id))?;
+                tx.execute(
+                    "UPDATE downloads SET queue_id = ?1 WHERE queue_id = ?2",
+                    params![QueueId::MAIN_ID, target_id.as_str()],
+                )
+                .map_err(|e| map_sql_err(&e, trace_id))?;
+                let affected = tx
+                    .execute(
+                        "DELETE FROM queues WHERE id = ?1",
+                        params![target_id.as_str()],
+                    )
+                    .map_err(|e| map_sql_err(&e, trace_id))?;
+                tx.commit().map_err(|e| map_sql_err(&e, trace_id))?;
+                Ok(affected > 0)
             })
             .await
     }

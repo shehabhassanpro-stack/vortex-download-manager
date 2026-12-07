@@ -21,7 +21,7 @@ body {
     radial-gradient(ellipse 65% 32% at 50% -10%, rgba(99, 102, 241, 0.2), transparent 72%),
     var(--vtx-bg);
   color: var(--vtx-text);
-  font-family: "IBM Plex Sans Arabic", "Segoe UI Variable", system-ui, sans-serif;
+  font-family: "Segoe UI Variable", system-ui, "IBM Plex Sans Arabic", sans-serif;
 }
 
 .options-container {
@@ -74,7 +74,8 @@ body {
 }
 
 .field input,
-.field textarea {
+.field textarea,
+.field select {
   padding-block: 9px;
   padding-inline: 11px;
   border-radius: 8px;
@@ -84,8 +85,13 @@ body {
   font-family: ui-monospace, monospace;
 }
 
+.field select {
+  font-family: inherit;
+}
+
 .field input:focus,
-.field textarea:focus {
+.field textarea:focus,
+.field select:focus {
   outline: none;
   border-color: var(--vtx-accent);
 }

@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use vortex_application::{
     AddDownloadCommand, AddDownloadPreviewDto, AppConfig, ApplicationService,
-    BrowserIntegrationStatusDto, DiagnosticBundleReportDto, DownloadDetailsDto, DownloadFilterDto,
-    DownloadSummaryDto, DuplicateMatchDto, HealthStatusDto, LogEntryDto, PrepareAddInput,
-    StagedDownloadDto,
+    BrowserIntegrationStatusDto, ChecksumVerificationDto, DiagnosticBundleReportDto,
+    DownloadDetailsDto, DownloadFilterDto, DownloadSummaryDto, DuplicateMatchDto, HealthStatusDto,
+    LogEntryDto, PrepareAddInput, StagedDownloadDto,
 };
-use vortex_domain::{CategoryId, Checksum, DownloadId, Priority, QueueId};
+use vortex_domain::{CategoryId, Checksum, DownloadId, Priority, QueueId, parse_checksum_manifest};
 use vortex_error::{ApiError, ErrorCode, TraceId};
 use vortex_platform::OFFICIAL_EXTENSION_ID;
 
@@ -91,7 +91,13 @@ pub async fn cmd_add_download(
     };
     let expected_hash = match &req.expected_checksum {
         Some(raw) if !raw.trim().is_empty() => {
-            Some(Checksum::parse_prefixed(raw.trim()).map_err(|e| e.into_api_error())?)
+            let parsed = Checksum::parse_user_input(raw).or_else(|parse_err| {
+                req.file_name
+                    .as_deref()
+                    .and_then(|fname| parse_checksum_manifest(raw, fname, None))
+                    .ok_or(parse_err)
+            });
+            Some(parsed.map_err(|e| e.into_api_error())?)
         }
         _ => None,
     };
@@ -541,44 +547,74 @@ pub async fn cmd_open_external_url(
         .map_err(|e| e.into_api_error())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn cmd_verify_download_checksum(
+    state: State<'_, CoreState>,
+    id: String,
+    expected_checksum: String,
+) -> Result<ChecksumVerificationDto, ApiError> {
+    let tid = TraceId::new();
+    let did = parse_download_id(&id, tid)?;
+    state
+        .0
+        .verify_download_checksum(did, &expected_checksum, tid)
+        .await
+        .map_err(|e| e.into_api_error())
+}
+
 /// Builds the [`tauri_specta::Builder`] collecting all typed commands for both runtime registration
 /// and `apps/desktop/ui/src/bindings/generated.ts` export.
 #[must_use]
 pub fn build_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
-    tauri_specta::Builder::<tauri::Wry>::new().commands(tauri_specta::collect_commands![
-        cmd_prepare_add_download,
-        cmd_add_download,
-        cmd_list_downloads,
-        cmd_search_downloads,
-        cmd_get_download_details,
-        cmd_pause_download,
-        cmd_pause_all,
-        cmd_resume_download,
-        cmd_cancel_download,
-        cmd_remove_download,
-        cmd_undo_remove_download,
-        cmd_check_duplicate,
-        cmd_get_settings,
-        cmd_update_settings,
-        cmd_get_health_status,
-        cmd_preview_diagnostic_bundle,
-        cmd_export_diagnostic_bundle,
-        cmd_get_recent_logs,
-        cmd_set_debug_mode,
-        cmd_repair_browser_bridge,
-        cmd_log_frontend_error,
-        cmd_list_staged_downloads,
-        cmd_discard_staged_download,
-        cmd_discard_all_staged_downloads,
-        cmd_block_capture_host,
-        cmd_free_disk_bytes,
-        cmd_pick_folder,
-        cmd_reveal_in_folder,
-        cmd_open_downloaded_file,
-        cmd_open_main_window,
-        cmd_open_download_referrer,
-        cmd_open_external_url,
-    ])
+    tauri_specta::Builder::<tauri::Wry>::new()
+        .typ::<vortex_application::ClipboardUrlDetectedDto>()
+        .commands(tauri_specta::collect_commands![
+            cmd_prepare_add_download,
+            cmd_add_download,
+            cmd_list_downloads,
+            cmd_search_downloads,
+            cmd_get_download_details,
+            cmd_pause_download,
+            cmd_pause_all,
+            cmd_resume_download,
+            cmd_cancel_download,
+            cmd_remove_download,
+            cmd_undo_remove_download,
+            cmd_check_duplicate,
+            cmd_get_settings,
+            cmd_update_settings,
+            cmd_get_health_status,
+            cmd_preview_diagnostic_bundle,
+            cmd_export_diagnostic_bundle,
+            cmd_get_recent_logs,
+            cmd_set_debug_mode,
+            cmd_repair_browser_bridge,
+            cmd_log_frontend_error,
+            cmd_list_staged_downloads,
+            cmd_discard_staged_download,
+            cmd_discard_all_staged_downloads,
+            cmd_block_capture_host,
+            cmd_free_disk_bytes,
+            cmd_pick_folder,
+            cmd_reveal_in_folder,
+            cmd_open_downloaded_file,
+            cmd_open_main_window,
+            cmd_open_download_referrer,
+            cmd_open_external_url,
+            cmd_verify_download_checksum,
+            crate::queue_commands::cmd_list_queues,
+            crate::queue_commands::cmd_upsert_queue,
+            crate::queue_commands::cmd_delete_queue,
+            crate::queue_commands::cmd_assign_download_queue,
+            crate::queue_commands::cmd_set_download_priority,
+            crate::queue_commands::cmd_start_queue,
+            crate::queue_commands::cmd_stop_queue,
+            crate::queue_commands::cmd_cancel_post_action,
+            crate::link_refresh_commands::cmd_begin_link_refresh,
+            crate::link_refresh_commands::cmd_apply_manual_link_refresh,
+            crate::link_refresh_commands::cmd_cancel_link_refresh,
+        ])
 }
 
 #[cfg(test)]
@@ -607,5 +643,20 @@ mod tests {
         assert!(generated.contains("suggestedActions"));
         assert!(generated.contains("cmd_open_download_referrer"));
         assert!(generated.contains("cmd_open_external_url"));
+        assert!(generated.contains("cmd_verify_download_checksum"));
+        assert!(generated.contains("cmd_list_queues"));
+        assert!(generated.contains("cmd_upsert_queue"));
+        assert!(generated.contains("cmd_delete_queue"));
+        assert!(generated.contains("cmd_assign_download_queue"));
+        assert!(generated.contains("cmd_set_download_priority"));
+        assert!(generated.contains("cmd_start_queue"));
+        assert!(generated.contains("cmd_stop_queue"));
+        assert!(generated.contains("cmd_cancel_post_action"));
+        assert!(generated.contains("cmd_begin_link_refresh"));
+        assert!(generated.contains("cmd_apply_manual_link_refresh"));
+        assert!(generated.contains("cmd_cancel_link_refresh"));
+        assert!(generated.contains("export type ClipboardUrlDetectedDto"));
+        assert!(generated.contains("export type ClipboardDetectedKind"));
+        assert!(generated.contains("export type ClipboardMediaKind"));
     }
 }

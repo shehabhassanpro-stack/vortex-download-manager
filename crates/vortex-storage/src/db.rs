@@ -15,7 +15,7 @@ use vortex_domain::{
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Latest SQLite schema `user_version` supported by this build of Vortex.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum number of rolling SQLite backup files retained alongside `vortex.db`.
 pub const MAX_DB_BACKUPS: usize = 3;
@@ -93,6 +93,13 @@ CREATE TABLE IF NOT EXISTS encrypted_secrets (
     ciphertext_b64  TEXT NOT NULL,
     updated_at_ms   INTEGER NOT NULL
 );
+";
+
+const MIGRATION_V2_SQL: &str = r"
+ALTER TABLE queues ADD COLUMN speed_limit_bps INTEGER;
+ALTER TABLE queues ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_downloads_queue_priority
+    ON downloads(queue_id, priority DESC, created_at_ms ASC);
 ";
 
 /// Outcome report returned when opening and verifying `vortex.db`.
@@ -407,9 +414,13 @@ impl SqliteDatabase {
             if from_version < 1 {
                 tx.execute_batch(MIGRATION_V1_SQL)
                     .map_err(|e| map_sql_err(&e, trace_id))?;
-                tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
+            }
+            if from_version < 2 {
+                tx.execute_batch(MIGRATION_V2_SQL)
                     .map_err(|e| map_sql_err(&e, trace_id))?;
             }
+            tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
+                .map_err(|e| map_sql_err(&e, trace_id))?;
             tx.commit().map_err(|e| map_sql_err(&e, trace_id))?;
             Ok(())
         })?;
@@ -419,8 +430,8 @@ impl SqliteDatabase {
     fn seed_defaults_sync(&self, default_download_root: &Path, trace_id: TraceId) -> AppResult<()> {
         self.with_conn_sync(trace_id, |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO queues (id, name, max_parallel, schedule_json, post_action)
-                 VALUES (?1, ?2, ?3, NULL, 'none')",
+                "INSERT OR IGNORE INTO queues (id, name, max_parallel, speed_limit_bps, enabled, schedule_json, post_action)
+                 VALUES (?1, ?2, ?3, NULL, 1, NULL, 'none')",
                 rusqlite::params![QueueId::MAIN_ID, "Main Queue", 3_i32],
             )
             .map_err(|e| map_sql_err(&e, trace_id))?;

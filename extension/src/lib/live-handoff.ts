@@ -14,21 +14,69 @@ import {
   PROTOCOL_VERSION,
   PROBE_BUDGET_MS,
   SAFE_SUGGEST_GUARD_TIMEOUT_MS,
+  isAllowedTransferUrl,
   type CaptureRules,
   type DownloadHandoff,
   type DownloadHandoffAck,
   type Envelope,
   type HelloAck,
+  type HelloRequest,
+  type LinkRefreshBegin,
+  type LinkRefreshCandidate,
+  type MediaDetected,
+  type MediaDownloadAck,
+  type MediaDownloadRequest,
+  type MediaInspectRequest,
+  type MediaInspectResp,
   type ProtocolMessageMap,
   type ProtocolMessageType,
+  type UiLanguage,
 } from "@vortex/protocol";
+import { MAX_BATCH_ENVELOPE_BYTES } from "./batch-grabber";
 import type { CaptureDecisionEngine } from "./capture-engine";
 import { collectMergedCookies, deriveTopLevelSite, type CookiesApiLike } from "./cookies";
+import type { LinkRefreshRegistry } from "./link-refresh-state";
 import { ExtensionRingBuffer, generateUuidV7 } from "./ring-buffer";
 import { SafeSuggestGuard, type SuggestFn } from "./safe-suggest-guard";
 
 export const NATIVE_HOST_ID = "com.vortex.bridge";
 export const NEARLY_DONE_RATIO = 0.8;
+
+/**
+ * Accurately detects the runtime browser kind for `HelloRequest.clientKind` (`P2-T12`).
+ */
+export function detectExtensionClientKind(
+  userAgent?: string,
+  browserTarget?: string,
+  hasBraveApi?: boolean,
+): HelloRequest["clientKind"] {
+  const target = (browserTarget ?? import.meta.env.BROWSER ?? "").toLowerCase();
+  if (target === "firefox") {
+    return "extension-firefox";
+  }
+  const ua = (userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")).toLowerCase();
+  if (ua.includes("firefox/")) {
+    return "extension-firefox";
+  }
+  if (ua.includes("edg/")) {
+    return "extension-edge";
+  }
+  if (ua.includes("vivaldi/")) {
+    return "extension-vivaldi";
+  }
+  if (ua.includes("opr/") || ua.includes("opera")) {
+    return "extension-opera";
+  }
+  const braveDetected =
+    hasBraveApi ?? (typeof navigator !== "undefined" && "brave" in navigator);
+  if (braveDetected || ua.includes("brave")) {
+    return "extension-brave";
+  }
+  if (ua.includes("chrome/") || ua.includes("chromium/")) {
+    return "extension-chrome";
+  }
+  return "extension-brave";
+}
 
 interface PendingRpc {
   readonly resolve: (env: Envelope) => void;
@@ -50,17 +98,28 @@ export class NativeBridgeClient {
   private readonly engine: CaptureDecisionEngine;
   private readonly ring: ExtensionRingBuffer;
   private readonly onRulesUpdated: ((rules: CaptureRules) => void) | undefined;
+  private readonly onLanguageUpdated: ((language: UiLanguage) => void) | undefined;
+  private readonly onLinkRefreshBegin:
+    | ((req: LinkRefreshBegin, traceId: string) => void)
+    | undefined;
+  private readonly clientKind: HelloRequest["clientKind"];
 
   public constructor(
     transport: NativeBridgeTransport,
     engine: CaptureDecisionEngine,
     ring: ExtensionRingBuffer,
     onRulesUpdated?: (rules: CaptureRules) => void,
+    onLanguageUpdated?: (language: UiLanguage) => void,
+    onLinkRefreshBegin?: (req: LinkRefreshBegin, traceId: string) => void,
+    clientKind: HelloRequest["clientKind"] = detectExtensionClientKind(),
   ) {
     this.transport = transport;
     this.engine = engine;
     this.ring = ring;
     this.onRulesUpdated = onRulesUpdated;
+    this.onLanguageUpdated = onLanguageUpdated;
+    this.onLinkRefreshBegin = onLinkRefreshBegin;
+    this.clientKind = clientKind;
   }
 
   public isConnected(): boolean {
@@ -68,9 +127,6 @@ export class NativeBridgeClient {
   }
 
   public async ensureHandshake(traceId: string): Promise<HelloAck> {
-    if (this.connected && this.handshakePromise !== undefined) {
-      return this.handshakePromise;
-    }
     if (this.handshakePromise !== undefined) {
       return this.handshakePromise;
     }
@@ -78,25 +134,20 @@ export class NativeBridgeClient {
     const promise = (async (): Promise<HelloAck> => {
       const port = this.openPort();
       const helloEnv = this.makeEnvelope("hello", traceId, {
-        clientKind: "extension-brave",
+        clientKind: this.clientKind,
         clientVersion: "0.1.1",
         minSupportedV: PROTOCOL_VERSION,
         maxSupportedV: PROTOCOL_VERSION,
-        capabilities: ["handoff", "diag-dump", "health-check"],
+        capabilities: ["handoff", "batch-grabber", "media", "link-refresh", "diag-dump", "health-check"],
       });
 
-      const reply = await this.sendRpcOverPort(port, helloEnv, 1_600);
-      if (reply.type === "error") {
-        const errPayload = reply.payload as ProtocolMessageMap["error"];
-        throw new Error(`${errPayload.code}: ${errPayload.technicalDetail}`);
-      }
-      if (reply.type !== "hello.ack") {
-        throw new Error(`Unexpected handshake reply: ${reply.type}`);
-      }
-      const ack = reply.payload as HelloAck;
+      const ack = await this.awaitExpectedReply(port, helloEnv, "hello.ack", 1_600);
       this.connected = true;
       this.engine.updateRules(ack.captureRules);
       this.onRulesUpdated?.(ack.captureRules);
+      if (ack.language === "en" || ack.language === "ar") {
+        this.onLanguageUpdated?.(ack.language);
+      }
       this.startHeartbeat();
       return ack;
     })();
@@ -115,20 +166,97 @@ export class NativeBridgeClient {
     traceId: string,
     timeoutMs: number = PROBE_BUDGET_MS + 350,
   ): Promise<DownloadHandoffAck> {
+    return this.sendTypedRpc("download.handoff", handoff, "download.handoffAck", traceId, timeoutMs);
+  }
+
+  public async sendDownloadBatch(
+    items: readonly DownloadHandoff[],
+    traceId: string,
+    timeoutMs = 10_000,
+  ): Promise<DownloadHandoffAck> {
     await this.ensureHandshake(traceId);
     if (this.port === undefined) {
       throw new Error("VTX-IPC-001: Native port unavailable");
     }
-    const env = this.makeEnvelope("download.handoff", traceId, handoff);
-    const reply = await this.sendRpcOverPort(this.port, env, timeoutMs);
+    const env = this.makeEnvelope("download.batch", traceId, { items });
+    const serializedBytes = new TextEncoder().encode(JSON.stringify(env)).byteLength;
+    if (serializedBytes > MAX_BATCH_ENVELOPE_BYTES) {
+      throw new Error(
+        `VTX-IPC-002: Batch envelope (${serializedBytes} bytes) exceeds 900 KiB ceiling`,
+      );
+    }
+    return this.awaitExpectedReply(this.port, env, "download.handoffAck", timeoutMs);
+  }
+
+  public async sendLinkRefreshCandidate(
+    candidate: LinkRefreshCandidate,
+    traceId: string,
+    timeoutMs: number = PROBE_BUDGET_MS + 350,
+  ): Promise<DownloadHandoffAck> {
+    return this.sendTypedRpc("linkRefresh.candidate", candidate, "download.handoffAck", traceId, timeoutMs);
+  }
+
+  public notifyMediaDetectedIfConnected(detected: MediaDetected, traceId: string): void {
+    if (!this.connected || this.port === undefined) {
+      return;
+    }
+    const env = this.makeEnvelope("media.detected", traceId, detected);
+    try {
+      this.port.postMessage(env);
+    } catch {
+      // Ignore transient disconnected port for passive notifications
+    }
+  }
+
+  public async sendMediaInspect(
+    request: MediaInspectRequest,
+    traceId: string,
+    timeoutMs = 20_000,
+  ): Promise<MediaInspectResp> {
+    return this.sendTypedRpc("media.inspect", request, "media.inspectResp", traceId, timeoutMs);
+  }
+
+  public async sendMediaDownload(
+    request: MediaDownloadRequest,
+    traceId: string,
+    timeoutMs = 15_000,
+  ): Promise<MediaDownloadAck> {
+    return this.sendTypedRpc("media.download", request, "media.downloadAck", traceId, timeoutMs);
+  }
+
+  private async sendTypedRpc<
+    TReq extends ProtocolMessageType,
+    TResp extends ProtocolMessageType,
+  >(
+    reqType: TReq,
+    payload: ProtocolMessageMap[TReq],
+    expectedRespType: TResp,
+    traceId: string,
+    timeoutMs: number,
+  ): Promise<ProtocolMessageMap[TResp]> {
+    await this.ensureHandshake(traceId);
+    if (this.port === undefined) {
+      throw new Error("VTX-IPC-001: Native port unavailable");
+    }
+    const env = this.makeEnvelope(reqType, traceId, payload);
+    return this.awaitExpectedReply(this.port, env, expectedRespType, timeoutMs);
+  }
+
+  private async awaitExpectedReply<TResp extends ProtocolMessageType>(
+    port: chrome.runtime.Port,
+    env: Envelope,
+    expectedRespType: TResp,
+    timeoutMs: number,
+  ): Promise<ProtocolMessageMap[TResp]> {
+    const reply = await this.sendRpcOverPort(port, env, timeoutMs);
     if (reply.type === "error") {
       const apiErr = reply.payload as ProtocolMessageMap["error"];
       throw new Error(`${apiErr.code}: ${apiErr.technicalDetail}`);
     }
-    if (reply.type !== "download.handoffAck") {
-      throw new Error(`Unexpected handoff reply: ${reply.type}`);
+    if (reply.type !== expectedRespType) {
+      throw new Error(`Unexpected ${env.type} reply: ${reply.type}`);
     }
-    return reply.payload as DownloadHandoffAck;
+    return reply.payload as ProtocolMessageMap[TResp];
   }
 
   private openPort(): chrome.runtime.Port {
@@ -140,7 +268,10 @@ export class NativeBridgeClient {
       this.onIncomingMessage(raw);
     });
     p.onDisconnect.addListener(() => {
-      const lastErr = chrome.runtime?.lastError?.message ?? "Native host disconnected";
+      const portErr = (p as { readonly error?: { readonly message?: string } }).error?.message;
+      const runtimeErr =
+        typeof chrome !== "undefined" ? chrome.runtime?.lastError?.message : undefined;
+      const lastErr = portErr ?? runtimeErr ?? "Native host disconnected";
       this.teardownPort(new Error(`VTX-IPC-001: ${lastErr}`));
     });
     this.port = p;
@@ -156,7 +287,16 @@ export class NativeBridgeClient {
       const payload = env.payload as ProtocolMessageMap["settings.changed"];
       this.engine.updateRules(payload.captureRules);
       this.onRulesUpdated?.(payload.captureRules);
+      if (payload.language === "en" || payload.language === "ar") {
+        this.onLanguageUpdated?.(payload.language);
+      }
       this.ring.push("INFO", env.traceId, "settings.changed", "Updated live CaptureRules");
+      return;
+    }
+    if (env.type === "linkRefresh.begin") {
+      const payload = env.payload as ProtocolMessageMap["linkRefresh.begin"];
+      this.onLinkRefreshBegin?.(payload, env.traceId);
+      this.ring.push("INFO", env.traceId, "linkRefresh.begin", `downloadId=${payload.downloadId}`);
       return;
     }
     if (env.type === "diagnostics.dumpReq" && this.port !== undefined) {
@@ -278,6 +418,8 @@ export interface LiveHandoffDeps {
   readonly userAgent: string;
   readonly isAltBypassActive: () => boolean;
   readonly guardTimeoutMs?: number;
+  readonly linkRefreshRegistry?: LinkRefreshRegistry;
+  readonly onLinkRefreshChanged?: () => void;
 }
 
 /**
@@ -286,29 +428,53 @@ export interface LiveHandoffDeps {
  * Returns `true` when holding `suggest()` asynchronously inside `SafeSuggestGuard`, or `false`
  * when immediately releasing non-captured items to Brave/Chromium.
  *
- * **NEVER calls `chrome.downloads.pause()`!**
+ * Checks active unexpired `LinkRefreshBegin` entries BEFORE normal `download.handoff` so
+ * re-clicked expired downloads emit `linkRefresh.candidate` without ever calling `downloads.pause()`.
  */
 export function handleDeterminingFilename(
   item: chrome.downloads.DownloadItem,
   suggest: SuggestFn,
   deps: LiveHandoffDeps,
 ): boolean {
-  const decision = deps.engine.evaluate({
-    url: item.url,
-    ...(item.finalUrl.length > 0 ? { finalUrl: item.finalUrl } : {}),
-    ...(item.filename.length > 0 ? { filename: item.filename } : {}),
-    ...(item.mime.length > 0 ? { mime: item.mime } : {}),
-    totalBytes: item.totalBytes,
-    incognito: item.incognito,
-    altKeyBypassActive: deps.isAltBypassActive(),
-  });
+  const effectiveUrl = item.finalUrl.length > 0 ? item.finalUrl : item.url;
+  const altBypass = deps.isAltBypassActive();
+  const incognitoBlocked = item.incognito && !deps.engine.currentRules().captureInIncognito;
 
-  if (!decision.shouldCapture) {
-    suggest();
-    return false;
+  const matchedRefresh =
+    !altBypass &&
+    !incognitoBlocked &&
+    isAllowedTransferUrl(effectiveUrl) &&
+    deps.linkRefreshRegistry !== undefined
+      ? deps.linkRefreshRegistry.findMatchingEntry({
+          url: item.url,
+          finalUrl: item.finalUrl,
+          referrer: item.referrer,
+          filename: item.filename,
+          mime: item.mime,
+          ...(typeof item.fileSize === "number" ? { fileSize: item.fileSize } : {}),
+          totalBytes: item.totalBytes,
+        })
+      : null;
+
+  if (matchedRefresh === null) {
+    const decision = deps.engine.evaluate({
+      url: item.url,
+      ...(item.finalUrl.length > 0 ? { finalUrl: item.finalUrl } : {}),
+      ...(item.filename.length > 0 ? { filename: item.filename } : {}),
+      ...(item.mime.length > 0 ? { mime: item.mime } : {}),
+      totalBytes: item.totalBytes,
+      incognito: item.incognito,
+      altKeyBypassActive: altBypass,
+    });
+
+    if (!decision.shouldCapture) {
+      suggest();
+      return false;
+    }
   }
 
   const traceId = generateUuidV7();
+  const logPrefix = matchedRefresh !== null ? "linkRefresh" : "handoff";
   const guard = new SafeSuggestGuard(
     suggest,
     deps.guardTimeoutMs ?? SAFE_SUGGEST_GUARD_TIMEOUT_MS,
@@ -316,7 +482,7 @@ export function handleDeterminingFilename(
       deps.ring.push(
         "WARN",
         traceId,
-        "handoff.guard_timeout",
+        `${logPrefix}.guard_timeout`,
         `SafeSuggestGuard 2.0s elapsed -> browser continues seamlessly for ${item.url}`,
       );
     },
@@ -324,16 +490,21 @@ export function handleDeterminingFilename(
 
   void (async (): Promise<void> => {
     try {
-      // Fast-file pre-check: if browser already received >= 80% before probe even starts, let it finish!
-      if (item.totalBytes > 0 && item.bytesReceived / item.totalBytes >= NEARLY_DONE_RATIO) {
+      // Fast-file pre-check applies only to normal downloads (link-refresh resumes existing jobs)
+      if (
+        matchedRefresh === null &&
+        item.totalBytes > 0 &&
+        item.bytesReceived / item.totalBytes >= NEARLY_DONE_RATIO
+      ) {
         deps.ring.push("INFO", traceId, "handoff.nearly_done", item.url);
         guard.releaseToBrowser();
         return;
       }
 
-      const effectiveUrl = item.finalUrl.length > 0 ? item.finalUrl : item.url;
       const topLevelSite = deriveTopLevelSite(item.referrer);
       const mergedCookies = await collectMergedCookies(deps.cookiesApi, effectiveUrl, topLevelSite);
+      const knownSize =
+        typeof item.fileSize === "number" && item.fileSize > 0 ? item.fileSize : item.totalBytes;
 
       const handoff: DownloadHandoff = {
         url: item.url,
@@ -341,7 +512,7 @@ export function handleDeterminingFilename(
         referrer: item.referrer,
         suggestedName: item.filename,
         mimeType: item.mime,
-        ...(item.totalBytes > 0 ? { sizeBytes: item.totalBytes } : {}),
+        ...(knownSize > 0 ? { sizeBytes: knownSize } : {}),
         userAgent: deps.userAgent,
         cookies: mergedCookies,
         headers: {},
@@ -351,53 +522,61 @@ export function handleDeterminingFilename(
         topLevelSite,
       };
 
-      const ack = await deps.bridge.sendDownloadHandoff(handoff, traceId);
-      if (guard.isSettled()) {
-        return;
-      }
+      const ack =
+        matchedRefresh !== null
+          ? await deps.bridge.sendLinkRefreshCandidate(
+              { downloadId: matchedRefresh.downloadId, candidate: handoff },
+              traceId,
+            )
+          : await deps.bridge.sendDownloadHandoff(handoff, traceId);
+
+      if (guard.isSettled()) return;
 
       if (!ack.accepted || ack.fallbackToBrowser) {
         deps.ring.push(
           "WARN",
           traceId,
-          "handoff.fallback_to_browser",
+          `${logPrefix}.fallback_to_browser`,
           `reason=${ack.fallbackReason || "declined"} url=${item.url}`,
         );
         guard.releaseToBrowser();
         return;
       }
 
-      // Re-check live browser progress right before cancelling (`Protocol-Spec.md` §4: `< 80%` guard)!
-      const latestItems = await deps.downloadsApi.search({ id: item.id });
-      const latest = latestItems[0];
-      if (
-        latest !== undefined &&
-        (latest.state === "complete" ||
-          (latest.totalBytes > 0 && latest.bytesReceived / latest.totalBytes >= NEARLY_DONE_RATIO))
-      ) {
-        deps.ring.push("INFO", traceId, "handoff.browser_finished_during_probe", item.url);
-        guard.releaseToBrowser();
-        return;
+      // Re-check live browser progress right before cancelling normal downloads (`< 80%` guard)
+      if (matchedRefresh === null) {
+        const latest = (await deps.downloadsApi.search({ id: item.id }))[0];
+        if (
+          latest !== undefined &&
+          (latest.state === "complete" ||
+            (latest.totalBytes > 0 && latest.bytesReceived / latest.totalBytes >= NEARLY_DONE_RATIO))
+        ) {
+          deps.ring.push("INFO", traceId, "handoff.browser_finished_during_probe", item.url);
+          guard.releaseToBrowser();
+          return;
+        }
       }
 
       if (guard.markTakenOverByVortex()) {
+        if (matchedRefresh !== null) {
+          deps.linkRefreshRegistry?.cancel(matchedRefresh.downloadId);
+          deps.onLinkRefreshChanged?.();
+        }
         await deps.downloadsApi.cancel(item.id);
         await deps.downloadsApi.erase({ id: item.id });
         deps.ring.push(
           "INFO",
           traceId,
-          "handoff.accepted",
-          `downloadId=${ack.downloadId} url=${item.url}`,
+          `${logPrefix}.accepted`,
+          `downloadId=${matchedRefresh?.downloadId ?? ack.downloadId} url=${item.url}`,
         );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      deps.ring.push("WARN", traceId, "handoff.error_fallback", `${msg} url=${item.url}`);
+      deps.ring.push("WARN", traceId, `${logPrefix}.error_fallback`, `${msg} url=${item.url}`);
       guard.releaseToBrowser();
     } finally {
-      if (!guard.isSettled()) {
-        guard.releaseToBrowser();
-      }
+      if (!guard.isSettled()) guard.releaseToBrowser();
     }
   })();
 

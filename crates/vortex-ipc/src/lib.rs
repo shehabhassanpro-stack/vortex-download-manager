@@ -8,6 +8,12 @@
 pub mod client;
 mod framing;
 pub mod json_bridge;
+mod json_bridge_link_refresh;
+mod json_bridge_media;
+#[cfg(feature = "server")]
+mod link_refresh_rpc;
+#[cfg(feature = "server")]
+mod media_rpc;
 mod rate_limit;
 #[cfg(feature = "server")]
 pub mod server;
@@ -44,6 +50,8 @@ pub use server::{
 };
 pub use validation::{
     MAX_COOKIES_BYTES, MAX_ENVELOPE_ID_BYTES, MAX_HEADER_COUNT, MAX_HEADER_NAME_BYTES,
-    MAX_HEADER_VALUE_BYTES, MAX_SUGGESTED_NAME_BYTES, MAX_URL_BYTES, validate_download_handoff,
-    validate_envelope_header,
+    MAX_HEADER_VALUE_BYTES, MAX_MEDIA_FORMAT_ID_BYTES, MAX_SUBTITLE_LANG_BYTES, MAX_SUBTITLE_LANGS,
+    MAX_SUGGESTED_NAME_BYTES, MAX_URL_BYTES, validate_download_handoff, validate_envelope_header,
+    validate_link_refresh_candidate, validate_media_detected, validate_media_download,
+    validate_media_inspect,
 };

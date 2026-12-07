@@ -11,6 +11,8 @@ members = [
     # Level 3 — Engine, infrastructure adapters & IPC
     "crates/vortex-engine",
     "crates/vortex-net",
+    "crates/vortex-proto-ftp",
+    "crates/vortex-media",
     "crates/vortex-storage",
     "crates/vortex-io",
     "crates/vortex-ipc",
@@ -60,6 +62,8 @@ vortex-domain = { version = "0.1.1", path = "crates/vortex-domain" }
 vortex-application = { version = "0.1.1", path = "crates/vortex-application" }
 vortex-engine = { version = "0.1.1", path = "crates/vortex-engine" }
 vortex-net = { version = "0.1.1", path = "crates/vortex-net" }
+vortex-proto-ftp = { version = "0.1.1", path = "crates/vortex-proto-ftp" }
+vortex-media = { version = "0.1.1", path = "crates/vortex-media" }
 vortex-storage = { version = "0.1.1", path = "crates/vortex-storage" }
 vortex-io = { version = "0.1.1", path = "crates/vortex-io" }
 vortex-ipc = { version = "0.1.1", path = "crates/vortex-ipc", default-features = false }
@@ -91,7 +95,7 @@ base64 = "0.22"
 
 # Hashing & Persistence
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["rayon"] }
 sha1 = "0.10"
 md-5 = "0.10"
 
@@ -120,8 +124,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+ring = "0.17"
 sha2 = "0.10"
 hex = "0.4"
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["block-padding", "zeroize"] }
+quick-xml = "0.42"
 
 # Windows Win32 APIs (zero-overhead FFI bindings)
 windows-sys = { version = "0.61", features = [
@@ -133,13 +141,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

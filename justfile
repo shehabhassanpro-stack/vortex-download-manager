@@ -83,5 +83,14 @@ dev-desktop:
 dev-ext-brave:
     pnpm --filter @vortex/extension dev:brave
 
+# Launch browser extension dev server targeting Firefox (Firefox MV3)
+dev-ext-firefox:
+    pnpm --filter @vortex/extension dev:firefox
+
+# Build both Chromium MV3 and Firefox MV3 production extension bundles
+build-ext-all:
+    pnpm build:ext
+    pnpm build:ext:firefox
+
 # Run full Phase 1 + Phase 1.6 quality & exit gate locally
 ci: fmt-check check check-bindings lint test arch-check audit

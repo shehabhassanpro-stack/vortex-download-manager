@@ -349,14 +349,14 @@ pub trait FileSink: Send + Sync {
 crates/
 ├── vortex-error         # Unified error taxonomy, stable VTX-* codes, camelCase ApiError & redaction.
 ├── vortex-observability # Structured tracing, flight recorder, dynamic reload, redaction, metrics.
-├── vortex-domain        # Pure domain: entities, FSM, policies, lease reclamation, Magic-Byte/RTLO/LNK security, Clock port.
-├── vortex-application   # Use cases, ports (traits), staged pull queue, burst quarantine, scheduler, event bus, config.
-├── vortex-engine        # Actors, modular worker/ subsystem (mod, session, scaling, checkpoint, io_pipeline, range_loop), SmartHostProfileCache, BBRv3/Gradient2 Auto-Scaler, End-Game Hedging.
-├── vortex-net           # HTTP/1.1 + High-BDP HTTP/2 (hyper, rustls+ring), Multi-IP Striping, VerifiedIpConnector (TH-26/27).
-├── vortex-proto-ftp     # (Phase 2) FTP/FTPS/SFTP adapters.
-├── vortex-media         # (Phase 2) YouTube/HLS/DASH orchestrator & ffmpeg-min muxing.
+├── vortex-domain        # Pure domain: entities, FSM, policies, canonical TH-26 SSRF IP policy (is_forbidden_ssrf_ip), HTTP(S)/FTP(S) URL sanitization, Checksum user/manifest parsers, lease reclamation, Magic-Byte/RTLO/LNK security, Clock port.
+├── vortex-application   # Use cases, ports (traits), ProtocolRouterByteSource (HTTP/HTTPS + FTP/FTPS scheme dispatcher), staged pull queue, burst quarantine, on-demand checksum verification, scheduler, event bus, config.
+├── vortex-engine        # Actors, modular worker/ subsystem (mod, session, scaling, checkpoint, io_pipeline, range_loop), HierarchicalRateLimiter (rate_limiter.rs), SmartHostProfileCache, BBRv3/Gradient2 Auto-Scaler, End-Game Hedging.
+├── vortex-net           # HTTP/1.1 + High-BDP HTTP/2 (hyper, rustls+ring), RFC 9530 Repr-Digest/Digest/Content-MD5 (digest.rs), Multi-IP Striping, VerifiedIpConnector (TH-26/27).
+├── vortex-proto-ftp     # Passive FTP & Explicit/Implicit FTPS ByteSource (#![forbid(unsafe_code)], RFC 959/2428/3659/4217 over tokio + tokio-rustls + rustls-platform-verifier, TH-26 control + PASV Anti-FTP-Bounce guard, zero extra crates).
+├── vortex-media         # Completed (P2-T07 ✅ + P2-T08a/b ✅, #![forbid(unsafe_code)]): On-demand signed MediaToolchainManager (manifest/toolchain), YouTube & Sites 3-stage hybrid pipeline (models/catalog/cookies/ytdlp/muxer/track_transfer/orchestrator: 9 MiB max_chunk_lease_bytes cap, 2x + 256 MiB disk guard, RAII EphemeralCookieFile, atomic FFmpeg -c copy / MP3 muxer), and native HLS .m3u8 & DASH .mpd streaming engine (hls/hls_crypto/dash/dash_xml/dash_segments/stream_catalog/segment_fetcher/streaming: AES-128-CBC in-memory Zeroizing<[u8;16]>, VTX-SEC-002 DRM guard, bounded 1..=8 parallel segment fetcher).
 ├── vortex-storage       # SQLite WAL repositories, versioned migrations, origin-pinned DPAPI secrets, atomic config.
-├── vortex-io            # Sparse disk writer, Per-Worker 2-4MiB Coalescing + Overlapped IOCP, anti-TOCTOU guard, FAT32, MotW/AV.
+├── vortex-io            # Sparse disk writer, IntegrityVerifier (integrity.rs: safe 4MiB BLAKE3 rayon + 2MiB SHA-256/SHA-1/MD5), Per-Worker 2-4MiB Coalescing + Overlapped IOCP, anti-TOCTOU guard, FAT32, MotW/AV.
 ├── vortex-ipc           # Local IPC (Protobuf), Owner-SID Named Pipe, connection cap & 100 msg/s token-bucket limiter.
 ├── vortex-platform      # OS integration (Single-Instance, Shutdown, Win32 COM folder picker/Explorer reveal, NTFS ACLs).
 └── vortex-plugin-host   # (Phase 3) WASM plugin runtime (wasmtime), capability-based sandbox.
@@ -633,13 +633,13 @@ $$g_t = \frac{\text{RTT}_{\min}}{\text{RTT}_{\text{ewma}, t}} \in (0, 1], \qquad
    - **الحالة ب (Strong Last-Modified):** إذا كان الـ ETag ضعيفاً أو غائباً، ووُجدت `Last-Modified` تحقق شرط القوة $\text{Date} - \text{Last-Modified} \ge 1\text{ s}$ (RFC 9110 §8.8.2.2) ← نرسل `If-Range: <Last-Modified>`.
    - **الحالة ج (Weak Validators Only):** لا نرسل `If-Range`، بل نرسل `Range` مباشرةً ونتحقق برمجياً فور وصول ترويسات `206` من تطابق الحجم الكلي في `Content-Range` وتطابق الـ Weak ETag / `Last-Modified` قبل كتابة بايت واحد؛ وإذا اختلفا نوقف الكتابة فوراً وننتقل إلى `NeedsAttention (VTX-RES-003)`.
 
-### 8.7 تحديث الرابط المنتهي (Link Refresh) — ميزة IDM الشهيرة، لكن أذكى
+### 8.7 تحديث الرابط المنتهي (`Link Refresh` — `P2-T14` ✅) — ميزة IDM الشهيرة، لكن أذكى
 
 روابط كثيرة (Google Drive، Mega، CDNs الموقّعة) تنتهي صلاحيتها. عند استقبال `403/410` بعد تحميل جزء من الملف:
-1. تنتقل الحالة إلى `NeedsAttention` ويظهر زر **"🔄 تحديث الرابط"** مباشرة على صف التحميل.
-2. يفتح Vortex صفحة المصدر (`Referrer`) في المتصفح، ويضع الإضافة في وضع **"التقاط للتحديث"**.
-3. عندما يضغط المستخدم تحميل مرة أخرى، تطابق الإضافة الطلب الجديد بالتحميل القديم (الحجم الكلي + نوع MIME + تشابه الاسم)، وتتحقق من تطابق أول `64 KiB` محمّلة مسبقاً (Byte-Prefix Sanity Check!) لضمان أنه نفس الملف تماماً حتى لو تغيّر الـ URL والـ ETag!
-4. يُستبدل الرابط ويُستكمل التحميل من آخر بايت محفوظ بأمان تام.
+1. تنتقل الحالة إلى `NeedsAttention` (`VTX-RES-002`) ويظهر زر **"[Refresh Link]"** (`VirtualizedDownloadsTable` + `VtxErrorCard` + `LinkRefreshPanel.tsx` ثنائي اللغة مع خيار لصق الرابط يدوياً).
+2. يستدعي Core دالة `begin_link_refresh` (`crates/vortex-application/src/{link_refresh,link_refresh_session}.rs`): يسجّل جلسة بـ TTL `10` دقائق (`LinkRefreshCoordinator`)، يدفع `linkRefresh.begin` عبر خادم IPC (`crates/vortex-ipc/src/{server,link_refresh_rpc,json_bridge_link_refresh}.rs`) لجميع إضافات المتصفح المتصلة، ويفتح صفحة المصدر (`Referrer`) المحقَّقة بصرامة وفق `TH-03` (`http(s)://` فقط) في المتصفح.
+3. عند وصول مرشح جديد (`linkRefresh.candidate` ضمن ميزانية `1.5s` داخل حارس `SafeSuggestGuard` `2.0s` أو لصق يدوي عبر `cmd_apply_manual_link_refresh`)، يتحقق Core من وجود `.vortex` (`VTX-DISK-006`)، دعم `206 Partial Content` (`VTX-RES-004`)، تطابق `total_size`، ثم ينفّذ **فحص تطابق بايت-ببايت ثابت الزمن لأول `64 KiB`** (`link_refresh_prefix_window`: `[0, min(64 KiB, contiguous_end))` أو `[s, s + min(64 KiB, e - s))` عند إزاحة غير صفرية) مقابل `.vortex` عبر `FileSink::read_at`! أي اختلاف ولو لبايت واحد يرفض المرشح بـ `VTX-RES-003` (مع `fallback_to_browser: true` في IPC) دون المساس بـ `.vortex` أو SQLite.
+4. عند التطابق التام: يُدوّر Core الأسرار المرتبطة بالأصل (`TH-28` بحذف أسرار الأصل القديم وتثبيت الجديدة على الأصل الجديد فقط)، يطبّق `Download::apply_link_refresh` مع إبقاء `SegmentMap::completed` سليماً 100% وتحديث `ResumeValidators` وإصدار `DomainEvent::LinkRefreshed`، ويستأنف التحميل تلقائياً من آخر بايت محفوظ!
 
 ### 8.8 محرك تحميل الفيديوهات ويوتيوب المتكامل (First-Class YouTube & Streaming Media Engine)
 
@@ -663,45 +663,47 @@ flowchart LR
    - بالضغط عليه تظهر قائمة فورية بالجودات الحقيقية المتاحة مع الحجم الدقيق ونوع الترميز:
      `4K 2160p60` · `2K 1440p60` · `1080p60 Full HD` · `720p` · `480p` · **`صوت فقط (MP3 / M4A / Opus بأعلى نقاء)`**.
    - دعم اختيار **الترجمة (Subtitles/CC)** بالعربية أو الإنجليزية (مدمجة داخل الملف أو `.srt`)، وحفظ **فصول الفيديو (Chapters)** وصورة الغلاف (Thumbnail)، ودعم **قوائم التشغيل (Playlists)** باختيار الفيديوهات المطلوبة بنقرة واحدة!
-2. **سرعة خارقة على يوتيوب (تجاوز خنق السرعة القانوني لطلبات HTTP):**
-   - يوتيوب يخنق طلبات `GET` المفتوحة العادية إلى ~50–70 KB/s في أحيان كثيرة، لكنه يرسل كامل سرعة الخط لطلبات **Range المحدودة بحجم ~8–10 MiB** (لأن مشغّل المتصفح نفسه يطلب مقاطع بهذا الحجم).
-   - بعد استخراج الروابط المباشرة عبر محرك `yt-dlp` المُدار، يتولى **محرك Vortex الأصلي المكتوب بـ Rust** تحميل مسار الفيديو ومسار الصوت **بالتوازي الكامل** عبر Chunks محدودة، فيحمّل فيديو 4K في ثوانٍ!
-3. **التنزيل عند الطلب ونظافة الترخيص والحجم (`MediaToolchainManager`):**
-   - حفاظاً على ميزانية حجم المُثبّت الأساسي (**`< 15 MB`**)، لا يُدمج `yt-dlp` ولا `FFmpeg` داخل المُثبّت؛ بل يُنزَّلان **عند الطلب فقط (On-Demand)** عند أول تحميل فيديو (أو بخيار اختياري في معالج الترحيب) إلى `%LOCALAPPDATA%\Vortex\toolchains\`.
-   - **توثيق مزدوج للأمان:** يتم التحقق من توقيع **Ed25519** لقائمة الأدوات وبصمة **SHA-256** لكل ملف قبل فكه أو تشغيله.
+2. **سرعة خارقة على يوتيوب (تجاوز خنق السرعة القانوني لطلبات HTTP — منفّذ في `P2-T08a` ✅):**
+   - يوتيوب يخنق طلبات `GET` المفتوحة العادية إلى ~50–70 KB/s في أحيان كثيرة، لكنه يرسل كامل سرعة الخط لطلبات **Range المحدودة بحجم `9 MiB`** (`YOUTUBE_RANGE_LEASE_CAP_BYTES` عبر `max_chunk_lease_bytes` الممرّر من `Resource`/`ResourceRequest` إلى `HttpByteSource::probe_and_stream` و`BufferedProbeStream` و`vortex-engine/src/worker/range_loop.rs` مع إبقاء `None` بلا أي تغيير).
+   - بعد استخراج الروابط المباشرة عبر `YtDlpResolver` (`ytdlp.rs` / `catalog.rs`) وملف الكوكيز المؤقت الممسوح صفرياً (`EphemeralCookieFile` في `cookies.rs` بحماية `TH-28`/`TH-29`/`TH-31`) والتحقق المسبق من مساحة القرص **`2 * (S_video + S_audio) + 256 MiB`** عبر `VolumeSpaceLedger` (`VTX-DISK-001`)، يتولى **`MediaDownloadOrchestrator`** (`orchestrator.rs` + `track_transfer.rs`) تحميل الفيديو والصوت والترجمات بالتوازي الكامل ثم دمجها ذرياً عبر **`FfmpegMuxer`** (`muxer.rs`)!
+3. **التنزيل عند الطلب ونظافة الترخيص والحجم (`MediaToolchainManager` — منفّذ في `P2-T07` ✅):**
+   - حفاظاً على ميزانية حجم المُثبّت الأساسي (**`< 15 MB`**)، لا يُدمج `yt-dlp` ولا `FFmpeg` داخل المُثبّت؛ بل يُنزَّلان **عند الطلب فقط (On-Demand)** عند أول تحميل فيديو (أو بخيار اختياري في معالج الترحيب) إلى `%LOCALAPPDATA%\Vortex\toolchains\` عبر `manifest.rs` و`toolchain.rs`.
+   - **توثيق مزدوج للأمان:** يتم التحقق من توقيع **Ed25519** لقائمة الأدوات (`manifest_epoch` رتيب ضد الرجوع للخلف) وبصمة **SHA-256** لكل ملف قبل فكه وإعادة فحصه إلزامياً قبل كل تشغيل (`verify_installed`).
    - **نقاء ترخيص `GPL-3.0-or-later` وحجم مصغّر:** نبني نسخة **FFmpeg مصغّرة خاصة بـ Vortex** (`tools/ffmpeg-min-build/`، بحجم ~12–15 MB فقط) تقتصر على الـ Muxers/Demuxers ومشفرات الصوت الحرة (`libmp3lame`, `aac`, `libopus`) مع `--enable-gpl --enable-version3` و**حظر تام لـ `--enable-nonfree`** (لا `libfdk-aac` ولا مكتبات مغلقة)، مع نشر سكربت البناء والمصدر التزاماً ببنود GPLv3.
-4. **HLS (`.m3u8`) وDASH (`.mpd`) العام:** محلل Rust أصلي يحمّل المقاطع بالتوازي عبر الـ Actors مع دعم تشفير HLS AES-128 القياسي، ثم يدمجها `FFmpeg` بوضع `-c copy` (بدون إعادة ترميز = دمج ملف 2GB في أقل من ثانيتين!).
-5. **الحدود القانونية الصارمة:** أي بث محمي بـ **DRM** (Widevine / PlayReady / FairPlay مثل أفلام يوتيوب المدفوعة أو Netflix أو Shahid) يُكتشف فوراً ويُرفض برسالة واضحة (`VTX-SEC-002`) دون أي محاولة لكسره.
+4. **HLS (`.m3u8`) وDASH (`.mpd`) العام (منفّذ أصلياً في `P2-T08b` ✅):** محللات Rust أصلية آمنة بالكامل (`#![forbid(unsafe_code)]`) في `hls.rs` و`hls_crypto.rs` و`dash.rs` و`dash_xml.rs` و`dash_segments.rs` (بإعادة استخدام `quick-xml 0.42` + RustCrypto `aes 0.9`/`cbc 0.2` بدون `m3u8-rs`/`dash-mpd` الثقيلة) بسقوف `≤ 4 MiB` للمانيفست و`≤ 20,000` مقطع ورفض البث الحي اللانهائي (`#EXT-X-ENDLIST` / `type="dynamic"`)، مع `segment_fetcher.rs` و`streaming.rs` لتحميل المقاطع بتوازي محكوم (`1..=8` عمال بنافذة إعادة ترتيب محدودة الذاكرة) وفك تشفير **`HLS AES-128-CBC`** في الذاكرة حصراً عبر `AesKeyCache` (`Zeroizing<[u8; 16]>`؛ لا تلمس المفاتيح القرص أبداً)، ثم دمج المسارات ذرياً عبر `FfmpegMuxer` بوضع `-c copy` و`-movflags +faststart`!
+5. **الحدود القانونية الصارمة (`ADR-011`):** أي بث محمي بـ **DRM** (`SAMPLE-AES`/`SAMPLE-AES-CTR`، FairPlay، Widevine، PlayReady، أو DASH `<ContentProtection>` مع `cenc`/`cbcs`/`cenc:default_KID` بلا بديل غير مشفر) يُكتشف فوراً ويُرفض قبل تحميل أي مقطع برسالة واضحة (**`VTX-SEC-002`**) دون أي محاولة لكسره.
 
 ### 8.9 محدد السرعة الهرمي (Hierarchical Token Bucket) ووضع LEDBAT++
 
-1. **معادلة Token Bucket الهرمية (`Global → Queue → Download`):**
-   تتجدد الرموز في كل عقدة $i$ بمعدل $r_i$ (بايت/ثانية) وسعة اندفاع $B_{\text{burst}, i} = \max(64\text{ KiB},\; 0.25\text{ s}\cdot r_i)$ لضمان سلاسة تدفق TCP ACK بدون تقطّع:
+1. **معادلة Token Bucket الهرمية (`Global → Queue → Download` — منفّذة في `crates/vortex-engine/src/rate_limiter.rs`، `P2-T03`):**
+   تتجدد الرموز في كل عقدة $i$ عبر `Arc<dyn Clock>` (`ADR-018`) بمعدل $r_i$ (بايت/ثانية) وسعة اندفاع $B_{\text{burst}, i} = \max(64\text{ KiB},\; 0.25\text{ s}\cdot r_i)$ لضمان سلاسة تدفق TCP ACK ومنع الجمود حتى عند الحدود المنخفضة (`16–32 KiB/s`):
    $$T_i(t) = \min\!\Big(B_{\text{burst}, i},\; T_i(t_0) + r_i \cdot (t - t_0)\Big)$$
-   يطلب كل Worker الرموز **قبل** استدعاء `read` على الـ Socket، فيطبّق ضغطاً عكسياً حقيقياً على نافذة TCP (`TCP Receive Window`).
+   يطلب كل Worker الرموز (`16–64 KiB` تكيّفي عبر `read_chunk_paced`) **قبل** استدعاء `stream.next_chunk()` مع `refund`/`reconcile` فور القراءة، فيطبّق ضغطاً عكسياً حقيقياً على نافذة TCP (`TCP Receive Window`). عند عدم تفعيل أي حد (`AtomicU64 == 0` في الطبقات الثلاث)، يعود المسار السريع فوراً بلا أي قفل أو تخصيص ذاكرة (`0%` أثر على `CV < 8%`)؛ وعند تفعيل أي حد يُبلَّغ `BBRv3` (`ConcurrencyObservation::user_throttled = true`) و`evaluate_slow_edge_quarantine` لتثبيت التوازي ومنع أي تراجع كاذب (`ProbeSaturationRollback`) أو حجر خاطئ للعقد، مع تحديث فوري عبر `ConfigPort::subscribe()` و`tokio::sync::Notify` (`< 50ms`).
 
 2. **وضع التحميل المهذّب للألعاب والمكالمات (LEDBAT++ — RFC 6817، في v2.0):**
    يقيس تأخير الاصطفاف $q_t = D_{\text{current}} - D_{\text{base}}$ ويعدّل المعدل المستهدف ليُبقي التأخير الإضافي تحت $\tau_{\text{target}} = 60\text{ ms}$:
    $$\Delta r \propto \frac{\tau_{\text{target}} - q_t}{\tau_{\text{target}}}$$
    فإذا فتح المستخدم لعبة أونلاين أو مكالمة Zoom ينخفض Vortex تلقائياً في أجزاء من الثانية، ويعود لأقصى سرعة فور انتهاء الاستخدام!
 
-### 8.10 الجدولة والطوابير (Scheduler)
+### 8.10 الجدولة والطوابير (`MultiQueueScheduler` — `P2-T13` ✅)
 
-- **طوابير متعددة**، لكل طابور: حد للتحميلات المتزامنة، أولوية، جدول زمني (مثلاً من 2 صباحاً إلى 8 صباحاً)، إجراء بعد الانتهاء (إيقاف تشغيل الجهاز / سكون / إغلاق البرنامج / تشغيل أمر — مع عدّاد تنازلي 30 ثانية للإلغاء).
+- **طوابير متعددة (`crates/vortex-domain/src/queue.rs` + `crates/vortex-engine/src/{scheduler,supervisor_scheduler}.rs` + `crates/vortex-application/src/queue_use_cases.rs`):** لكل طابور حد متزامن مستقل (`max_parallel: 1..=32`) يعمل جنباً إلى جنب مع السقف العام (`max_concurrent_downloads`)، وجدولة عادلة بصرامة `(Priority DESC, created_seq ASC)` عبر `QueuePriorityHeap` (`BinaryHeap<(Priority, Reverse<u64>, DownloadId)>`)، وسقف سرعة خاص بالطابور (`speed_limit_bps`) متزامن مباشرة مع **`HierarchicalRateLimiter`**، وجدول زمني أسبوعي/يومي (`QueueSchedule`) يدعم النوافذ العابرة لمنتصف الليل (`22:00 -> 06:00`) بحساب حتمي فوق `Arc<dyn Clock>` مع تعليق تلقائي بصفر استهلاك لمحاولات الإعادة (`0` `RetryScheduled`) عند إغلاق النافذة واستئناف تلقائي عند إعادة فتحها، وحماية مدمجة تمنع حذف الطابور الرئيسي (`"main"`) مع إعادة إسناد تحميلات أي طابور محذوف إلى `"main"` ذرياً في SQLite (`v1 -> v2` عبر `crates/vortex-storage/src/{db,repos}.rs`).
+- **إجراءات ما بعد الانتهاء الآمنة وعدّاد 30 ثانية قابل للإلغاء (`TH-19`):** تُحصر الإجراءات في تعداد آمن (`PostCompleteAction::{None, ExitVortex, SleepSystem, ShutdownSystem}` — بدون أي سلاسل أوامر Shell عشوائية)، وعند إتمام جميع التحميلات النشطة والمجدولة في الطابور (`> 0` مكتمل) يبدأ عدّاد **`30` ثانية** يقوده `Arc<dyn Clock>` ويبث `AppEvent::PostActionCountdown` (`vortex://post-action-countdown`) مع إلغاء فوري بـ `0ms` عبر `cmd_cancel_post_action` (`vortex://post-action-cancelled`) قبل استدعاء `SetSuspendState(false, false, false)` أو `InitiateSystemShutdownExW` (بعد فحص امتياز `SE_SHUTDOWN_NAME` في `crates/vortex-platform/src/power_network.rs`) أو إغلاق التطبيق الآمن.
+- **أوامر Tauri Specta المولّدة (`apps/desktop/src-tauri/src/queue_commands.rs` + `generated.ts`):** `cmd_list_queues`، `cmd_upsert_queue`، `cmd_delete_queue`، `cmd_assign_download_queue`، `cmd_set_download_priority`، `cmd_start_queue`، `cmd_stop_queue`، و`cmd_cancel_post_action`.
 - **منع السكون (Sleep Prevention):** أثناء التحميل نطلب من النظام عدم الدخول في السكون (`SetThreadExecutionState` على Windows).
 - **مراقبة الشبكة:** عند انقطاع الإنترنت تُعلَّق التحميلات تلقائياً وتُستأنف عند العودة (بدون استهلاك محاولات إعادة).
-- **الشبكات المحدودة (Metered):** خيار لإيقاف التحميل تلقائياً على اتصال بيانات محدود.
+- **الشبكات المحدودة (Metered — `AppConfig::pause_on_metered_network`):** فحص آمن لحالة الشبكة المحدودة على Windows عبر `INetworkCostManager::GetCost` (متوافق مع STA/MTA بدون ذعر COM في `crates/vortex-platform/src/power_network.rs`) لإيقاف التحميلات تلقائياً بدون استهلاك `max_retries` واستئنافها فور العودة لشبكة غير محدودة مع بث `AppEvent::MeteredNetworkChanged` (`vortex://metered-network-changed`).
 
-### 8.11 التحقق فائق السرعة من سلامة الملفات (SIMD Integrity)
+### 8.11 التحقق فائق السرعة من سلامة الملفات (SIMD Integrity — `P2-T04` ✅)
 
 | المصدر | الآلية |
 |---|---|
-| الخادم يرسل `Digest` / `Repr-Digest` (RFC 9530) أو `Content-MD5` | تحقق تلقائي |
-| ملف Metalink (`.meta4`) | هاشات لكل جزء + للملف كاملاً + روابط بديلة (Mirrors) |
-| المستخدم يلصق Hash من الموقع | تحقق بنقرة (SHA-256 / SHA-1 / MD5 / BLAKE3) |
-| ملفات `.sha256` بجوار الملف على الخادم | اكتشاف وتحقق تلقائي (اختياري) |
+| الخادم يرسل `Repr-Digest` (RFC 9530) / `Digest` / `Content-MD5` | التقاط وتحقق تلقائي في `crates/vortex-net/src/digest.rs` بأولوية صارمة (`BLAKE3 > SHA-256 > SHA-1 > MD5`) وحراسة `Content-MD5` للاستجابات الكاملة فقط (`200` أو `206` يغطي `0..total`)؛ مع أولوية مطلقة لبصمة المستخدم إن وُجدت |
+| ملف Metalink (`.meta4`) | هاشات لكل جزء + للملف كاملاً + روابط بديلة (Mirrors — Phase 3) |
+| المستخدم يلصق Hash من الموقع أو يطلب تحققاً لاحقاً | تحليل مرن عبر `Checksum::parse_user_input` (`<algo>:<hex>`، hex خام بطول 64/40/32، GNU coreutils، وBSD tag) + `cmd_verify_download_checksum` في المفتّش الحي (`LiveInspectorDrawer`) وحوار التأكيد (`SmartConfirmModal`) |
+| ملفات `.sha256` / `SHA256SUMS` / `.b3sum` | مطابقة `parse_checksum_manifest` لاسم الملف (غير حساس لحالة الأحرف على Windows) مع دعم `default_algo` لملفات `.b3sum` |
 
-نستخدم **`BLAKE3`** بتعليمات **SIMD (AVX2 / AVX-512 / NEON)** وتوازي شجرة Merkle عبر كل أنوية المعالج (تصل سرعته إلى **6–12 GB/s**)، و**`sha2`** بتسريع العتاد (**Intel/AMD SHA-NI** بسرعة **2–4 GB/s**) للتوافق القياسي.
+يُنفّذ **`IntegrityVerifier`** (`crates/vortex-io/src/integrity.rs`، `#![forbid(unsafe_code)]`) التحقق عبر قراءة متدفقة آمنة بالكامل بدون `mmap` (لتفادي سباقات أقفال مقابض Windows ومكافح الفيروسات): مخازن **`4 MiB`** تغذّي **`blake3::Hasher::update_rayon`** (تعليمات **SIMD AVX2/AVX-512** + توازي شجرة Merkle عبر كل أنوية المعالج)، ومخازن **`2 MiB`** لـ **`sha2::Sha256`** (**Intel/AMD SHA-NI**) و**`sha1`** و**`md-5`** داخل `spawn_blocking`. وتُفرض قاعدة **السلامة الذرية قبل التسمية (`worker/checkpoint.rs`)**: يُقارن الهاش المحسوب بالبصمة المتوقعة **قبل** استدعاء `sink.finalize(&final_path)` — وعند أي عدم تطابق ينتقل التحميل فوراً إلى `DownloadState::Failed { error: VTX-INTG-001 }` دون إنشاء أو اعتماد `final_path` على القرص أبداً.
 
 
 ---
@@ -720,7 +722,7 @@ flowchart LR
 | تحديد السرعة | **Token Bucket** هرمي (شجرة) | `O(depth)` | دقيق، يسمح بـ Bursts محسوبة (`0.25s`)، معيار صناعي. |
 | مطابقة النطاقات المستثناة في الإضافة | **Reversed-Label Radix Trie** (`com → google → drive`) | `O(labels)` | مطابقة `*.example.com` بسرعة ثابتة تقريباً. |
 | الجداول الداخلية مقابل المدخلات الخارجية | **`FxHashMap`** للمعرّفات الداخلية الموثوقة + **`AHashMap`** (AES-NI) للنصوص الخارجية | `O(1)` | أقصى سرعة للمفاتيح الرقمية، ومقاومة كاملة لهجمات **HashDoS** على الروابط والهيدرز. |
-| فحص روابط الصفحة (Grab all links) | **SIMD Aho-Corasick** (`aho-corasick` + `memchr`) | `O(n + matches)` | مطابقة عشرات الأنماط في مرور واحد بتسريع SIMD. |
+| فحص روابط الصفحة (Grab all links — `P2-T11` ✅) | **Compact Typed-Array Aho-Corasick DFA** (`Int32Array` + `Uint8Array` في `extension/src/lib/{aho-corasick,batch-grabber}.ts`، بسقف `MAX_BATCH_LINKS = 500`) | `O(n + matches)` | مطابقة عشرات الامتدادات وبوادئ `http(s)://` في مرور خطي واحد بصفر تخصيص ذاكرة داخل الحلقة الساخنة وبلا أي تبعيات خارجية. |
 | مخازن القراءة والكتابة (Zero-Copy) | **4KiB-Aligned Reusable `BytesMut` Slab Pool** → `bytes::Bytes` | `O(1)` slice/clone | صفر نسخ بين الشبكة والقرص، ومحاذاة `4 KiB` لقطاعات القرص لمنع عقوبة Read-Modify-Write في النواة. |
 | حجز مساحة الأقراص للـ Sparse Files | **`VolumeSpaceManager`** (`FxHashMap<VolumeId, AtomicU64>`) | `O(1)` | يتتبع مجموع البايتات المحجوزة منطقياً لكل قرص لمنع تجاوز المساحة الفارغة بين التحميلات المتزامنة. |
 | بحث المستخدم الفوري في القائمة | **`nucleo-matcher`** (محرك البحث الضبابي بتسريع SIMD الخاص بمحرر Helix) | فائق السرعة لـ 100k عنصر (صفر تخصيص ذاكرة) | أسرع بـ 5–10 مرات من خوارزميات Fuzzy التقليدية ويدعم Unicode والعربية بكفاءة. |
@@ -781,9 +783,9 @@ flowchart TB
 | **HTTPS (TLS 1.2/1.3)** | MVP | `rustls` + `rustls-platform-verifier` | يستخدم مخزن شهادات النظام (يحترم شهادات الشركات). |
 | **HTTP/2** | **Phase 1.7** | `hyper` (`h2`) | تفاوض `ALPN: ["h2", "http/1.1"]` بنوافذ عالية الـ BDP (`16 MiB` للتيار / `64 MiB` للاتصال + `adaptive_window`) + فتح **عدة اتصالات H2 متوازية** لتجاوز TCP Head-of-Line blocking وخنق الاتصال الواحد، مع إلغاء `RST_STREAM` النظيف! |
 | **HTTP/3 (QUIC)** | v1.x | `quinn` + `h3` | فوق UDP، أفضل على الشبكات المتقطعة والموبايل، اكتشاف تلقائي عبر `Alt-Svc`، مع رجوع (Fallback) لـ HTTP/2. |
-| **FTP / FTPS** | v1.0 | `suppaftp` | دعم `REST` للاستكمال، وضع Passive. |
+| **FTP / FTPS** | **Phase 2 (`P2-T06` ✅)** | `vortex-proto-ftp` (`tokio` + `tokio-rustls` + `rustls-platform-verifier`) | وضع Passive (`EPSV` ثم `PASV` + حظر `Anti-FTP-Bounce` قبل فتح مقبس البيانات)، `SIZE`/`MDTM`/`REST`/`RETR`، Explicit `AUTH TLS` + `PROT P` وImplicit FTPS، صفر مكتبات إضافية. |
 | **SFTP** | v1.x | `russh` + `russh-sftp` | للمطورين والسيرفرات. |
-| **HLS / DASH** | v1.0 | `vortex-media` | انظر 8.8. |
+| **HLS / DASH** | **Phase 2 (`P2-T08` ✅)** | `vortex-media` (محلل Rust أصلي + `quick-xml` + `aes`/`cbc` + `FfmpegMuxer`) | انظر §8.8 (`AES-128-CBC` بالذاكرة، `1..=8` عمال، رفض DRM بـ `VTX-SEC-002`). |
 | **Metalink 4 (RFC 5854)** | v1.x | داخلي | تحميل من عدة Mirrors في نفس الوقت + هاشات. |
 | **BitTorrent / Magnet** | v2.0 | `librqbit` (Rust) | DHT، PEX، تشفير، اختيار ملفات. |
 
@@ -932,18 +934,18 @@ erDiagram
 | المتصفح | المرحلة | ملاحظات |
 |---|---|---|
 | Chrome / Edge / Brave / Opera / Vivaldi | MVP | نفس الكود (Chromium MV3). |
-| Firefox | v1.0 | MV3 في Firefox، مع اختلافات بسيطة يعالجها WXT. |
+| Firefox | Phase 2 (`P2-T12` ✅) | MV3 (`wxt build -b firefox`, `gecko.id: "vortex@vortex-dm.org"`, `strict_min_version: "128.0"`, Event Page + `webRequestBlocking` + `firefox-capture.ts`). |
 | Safari | لاحقاً | يتطلب تغليف Xcode — بعد دعم macOS. |
 
 ### 13.2 مكونات الإضافة
 
 ```mermaid
 flowchart LR
-    subgraph Extension["Vortex Extension (MV3)"]
-        SW["Service Worker (background): capture logic, rules, native port"]
-        CS["Content Script: video detection, floating button (Shadow DOM)"]
-        Popup["Popup: status, quick toggle, detected media list"]
-        Options["Options Page: rules, excluded sites, file types"]
+    subgraph Extension["Vortex Extension (MV3 — Bilingual en LTR default / ar RTL)"]
+        SW["Service Worker (background): capture engine, webRequest media sniffer, origin-safe batch dispatch, link-refresh state, context menus, TH-33 router, native port"]
+        CS["Content Script (P2-T10/P2-T11 ✅): Alt+Click bypass + SPA hook + Closed Shadow DOM video pill + Aho-Corasick batch link scanner (batch-grabber.ts)"]
+        Popup["Popup (en/ar): status, active link-refresh banner, Grab Page Links, quick toggle, detected media inspector & quality picker"]
+        Options["Options Page (en/ar): language, capture rules, excluded sites, redacted logs"]
     end
     Page["Web Page"] --- CS
     CS <-->|"runtime messaging"| SW
@@ -956,10 +958,10 @@ flowchart LR
 
 | الآلية | API المستخدم | ماذا تلتقط |
 |---|---|---|
-| **1. اعتراض التحميلات الذكي بدون قطع الاتصال** | Chromium: Async `onDeterminingFilename` (تأخير `suggest()`) · Firefox: Blocking `webRequest.onHeadersReceived` | **لا نستدعي `downloads.pause()` أبداً أثناء الفحص** (لأن `pause()` في Chromium يقطع اتصال TCP ويحرق التوكن أحادي الاستخدام!). نؤخر `suggest()` (بميزانية ≤ 2s مع حارس `SafeSuggestGuard`)؛ فإذا قبل الـ Core نلغي تحميل المتصفح، وإذا رفض استدعينا `suggest()` فيكمل المتصفح على **نفس الاتصال المفتوح**! |
-| **2. اكتشاف الوسائط ويوتيوب** | `chrome.webRequest.onHeadersReceived` + YouTube/SPA URL Observer | استجابات `video/*`، `audio/*`، `m3u8`، `mpd`، وصفحات YouTube ومنصات الفيديو العامة. |
-| **3. زر "تحميل هذا الفيديو"** | Content Script + **Closed Shadow DOM** | كبسولة زجاجية أنيقة وهادئة أعلى مشغّل الفيديو (تختفي عند ملء الشاشة أو السكون) تعرض الجودات (`4K`، `1080p60`، `MP3`، الترجمة) بنقرة واحدة. |
-| **4. القائمة المختصرة** | `chrome.contextMenus` | "تحميل بـ Vortex"، "تحميل كل الروابط بـ Vortex"، "تحميل الروابط المحددة". |
+| **1. اعتراض التحميلات الذكي بدون قطع الاتصال (`P1-T28` + `P2-T12` ✅)** | Chromium: Async `onDeterminingFilename` (تأخير `suggest()`) · Firefox: Blocking `browser.webRequest.onHeadersReceived` (`extension/src/lib/firefox-capture.ts`, tree-shaken from `chrome-mv3`) | **لا نستدعي `downloads.pause()` أبداً أثناء الفحص** (لأن `pause()` في Chromium يقطع اتصال TCP ويحرق التوكن أحادي الاستخدام!). على Chromium نؤخر `suggest()` (بميزانية ≤ 2s مع حارس `SafeSuggestGuard`)، وعلى Firefox نُمسك الاستجابة عبر `Promise<{ cancel?: boolean }>` بمهلة أمان `2.0s` (`try/finally`) تدعم كلاً من `download.handoff` و`linkRefresh.candidate`؛ فإذا قبل الـ Core نلغي تحميل المتصفح (`cancel + erase` / `{ cancel: true }`)، وإذا رفض أو انتهت المهلة يكمل المتصفح على **نفس الاتصال المفتوح** (`suggest()` / `{}`)! |
+| **2. اكتشاف الوسائط ويوتيوب (`P2-T09` ✅)** | Non-blocking `chrome.webRequest.onHeadersReceived` + `tabs.onUpdated` + SPA URL hook (`extension/src/lib/{media-detector,tab-media-catalog,background-router}.ts`) | استجابات `m3u8` (HLS) و`mpd` (DASH) والتدفقات المباشرة `video/*` / `audio/*` (`>= 512 KiB`) وصفحات YouTube (`watch`, `shorts`, `youtu.be`, `playlist`) مع استبعاد ضوضاء مقاطع `.ts`/`.m4s`/`googlevideo.com`، وتخزين فهرس لكل تبويب في `chrome.storage.session` بدون أي كوكيز (`TH-08`/`TH-28`)، وفحص صارم للمُرسل (`TH-33`)، وواجهة ثنائية اللغة (`en` LTR افتراضياً + `ar` RTL متزامنة مع `settings.changed`). |
+| **3. زر "تحميل هذا الفيديو" (`P2-T10` ✅)** | Content Script + **Closed Shadow DOM** (`extension/src/lib/video-pill/{pill-controller,pill-geometry,pill-ui,pill-format,pill-icons,pill-styles,index}.ts` + `extension/src/lib/media-target-selector.ts`) | OKLCH calm glass pill isolated inside `attachShadow({ mode: "closed" })` (`TH-13`, `event.isTrusted` enforced on all actions, 100% CSS Logical Properties, zero external URLs / zero `.innerHTML` for strict page CSP & Brave Shields), zero-polling `>= 240x135` `<video>` targeting (`IntersectionObserver` + `ResizeObserver` + rAF), `2.5s` idle auto-hide, immediate fullscreen/PiP hide, bilingual `en` LTR / `ar` RTL live sync on `settings.changed`, and one-click ranked quality (`4K 2160p60`..`MP3`) + `en`/`ar` subtitle picker wired to `media.inspect` & `media.download`. |
+| **4. القائمة المختصرة + التقاط الدُفعات + تحديث الرابط (`P2-T11` ✅)** | `chrome.contextMenus` + Aho-Corasick DFA (`extension/src/lib/{aho-corasick,batch-grabber,batch-dispatch,context-menus,link-refresh-state,link-refresh-banner}.ts`) | 3 عناصر ثنائية اللغة (`vortex-download-link`، `vortex-grab-all-links`، `vortex-grab-selected-links`) + زر `[Grab Page Links]` في Popup بمسح خطي أحادي المرور (`O(n + matches)`، سقف `MAX_BATCH_LINKS = 500` `TH-14`، حظر المخططات غير الآمنة `TH-03`، عزل كوكيز كل أصل `TH-04`/`TH-28`، سقف إطار `< 900 KiB` لرسالة `download.batch`) + وضع تحديث الرابط (`linkRefresh.begin` بـ TTL 10 دقائق وسقف 16 عنصراً بصفر كوكيز في `chrome.storage.session`، شارة `"↻"`، لافتة Popup هادئة مع إلغاء محمي بـ `isTrusted`، والتقاط `linkRefresh.candidate` داخل `SafeSuggestGuard` `2.0s` بلا `pause()`). |
 | **5. اختصار التجاوز** | مفتاح `Alt` أثناء النقر | تحميل عادي بالمتصفح بدون التقاط (عند الحاجة). |
 
 **منطق قرار الالتقاط (Decision Engine):**
@@ -1010,7 +1012,7 @@ should_capture(download):
 |---|---|
 | الـ Service Worker يتوقف بعد ~30 ثانية خمول | فتح منفذ `connectNative` يُبقي الـ Worker حياً، + كل الحالة محفوظة في `chrome.storage.session` لاستعادتها فوراً. |
 | `webRequest` الحاجب (Blocking) ممنوع | لا نحتاجه: نستخدم `onDeterminingFilename` للالتقاط و`webRequest` للمراقبة فقط. |
-| الكوكيز `HttpOnly` + **الكوكيز المقسّمة (CHIPS)** | ندمج `chrome.cookies.getAll({ url })` مع `chrome.cookies.getAll({ url, partitionKey: { topLevelSite } })` لضمان عمل روابط الـ iframes والـ CDNs المحمية. |
+| الكوكيز `HttpOnly` + **الكوكيز المقسّمة (CHIPS)** | ندمج `chrome.cookies.getAll({ url })` مع `chrome.cookies.getAll({ url, partitionKey: { topLevelSite } })` **عند الطلب فقط** لحظة تسليم التحميل أو فحص/تحميل وسيط مؤكد من المستخدم (ولا تُخزّن الكوكيز أبداً في `chrome.storage.session` — `TH-08`/`TH-28`). |
 | **الروابط أحادية الاستخدام وبصمة Cloudflare JA3/JA4** | نؤخّر `suggest()` داخل `onDeterminingFilename` (`return true` بدون `pause()`) ريثما ينفّذ الـ Core أول `Probe`؛ لو رد الخادم `403/410` (أو كان المتصفح قد حمّل ≥ 80% من ملف صغير سريع بالفعل) ننادي `suggest()` فوراً فيكمل المتصفح على **نفس مقبس TCP المفتوح أصلاً** بدون حرق التوكن أو فقدان الملف! (وفي Firefox MV3 نستخدم `webRequest.onHeadersReceived` الحاجب بنفس النتيجة تماماً). |
 | خصوصية وضع التصفح الخفي | لا التقاط افتراضياً في Incognito، وإن فُعّل لا يُحفظ أي سجل. |
 | صلاحية `<all_urls>` مخيفة للمستخدم | شرح واضح في صفحة الترحيب، وخيار "صلاحيات اختيارية" (`optional_host_permissions`). |
@@ -1028,7 +1030,9 @@ HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortex.bridge
 
 > [!NOTE] **متصفح التطوير الأساسي للفريق: Brave** (مبني على Chromium، فنفس كود الإضافة يعمل بدون تعديل). قبل كل إصدار نختبر على Chrome وEdge وFirefox ضمن مصفوفة E2E.
 
-مع `allowed_origins` مقيّد **فقط** بمعرّف إضافة Vortex الرسمي — لا يمكن لأي إضافة أخرى التحدث مع البرنامج.
+مع فصل صارم لملفات الـ Manifest بين العائلتين (`vortex-platform` + `installer/windows/` — `P2-T12` ✅):
+- **Chromium (`Brave` / `Chrome` / `Edge`):** تشير مفاتيح `HKCU` إلى `com.vortex.bridge.json` المقيّد بـ `"allowed_origins": ["chrome-extension://mpmpknhplomcjbdkbaopakoihjmhpbop/"]` (بدون `allowed_extensions`).
+- **Mozilla Firefox:** يشير مفتاح `HKCU\Software\Mozilla\NativeMessagingHosts\com.vortex.bridge` إلى ملف مخصص `com.vortex.bridge.firefox.json` المقيّد بـ `"allowed_extensions": ["vortex@vortex-dm.org"]` (وبدون `allowed_origins` الذي يرفضه Firefox) — لا يمكن لأي إضافة أخرى التحدث مع البرنامج.
 
 ---
 
@@ -1216,7 +1220,7 @@ sequenceDiagram
 |---|---|
 | **أيقونة الـ Tray** | تعرض السرعة الكلية عند المرور، قائمة سريعة (إيقاف الكل، تحديد السرعة، فتح المجلد)، ونقطة ملونة عند وجود تحميل نشط. |
 | **إشعارات Windows الأصلية** | "اكتمل التحميل" مع أزرار **[فتح]** و**[فتح المجلد]** مباشرة في الإشعار. |
-| **مراقبة الحافظة** | عند نسخ رابط ملف قابل للتحميل، يظهر إشعار صغير "تحميل بـ Vortex؟" (قابل للإيقاف). |
+| **مراقبة الحافظة** | عند نسخ رابط ملف مباشر أو فيديو YouTube / HLS / DASH، يظهر شريط هادئ غير مقاطع (`ClipboardBanner.tsx` بـ OKLCH وLogical Properties عبر `vortex://clipboard-url-detected` و`autoStart: false` دائماً) بأزرار **[إضافة تحميل]** (يملأ نافذة إضافة التحميل) و**[تجاهل]**، مع مفتاح تفعيل/إيقاف فوري في `SettingsModal.tsx` (`clipboard_monitor_enabled`، مُفعّل افتراضياً). |
 | **معالج الترحيب (Onboarding)** | 3 خطوات فقط: ① اختر مجلد التحميل ② ثبّت الإضافة (زر يفتح المتجر مباشرة مع اكتشاف المتصفحات المثبتة) ③ جاهز! |
 | **الإعدادات** | مقسمة لـ: عام · التحميل · الاتصال والسرعة · المتصفح · التصنيفات · الطوابير · المظهر · متقدم — مع **بحث داخل الإعدادات**. |
 | **الحالات الفارغة (Empty States)** | رسم توضيحي جميل + "اسحب رابطاً هنا أو حمّل من متصفحك" بدلاً من شاشة فارغة. |
@@ -1293,7 +1297,7 @@ flowchart LR
 | **أنواع مشتركة Rust→TS** | **specta / tauri-specta** (`#[specta(type = f64)]` في `specta-typescript 0.0.15` + بوابة فحص CI) | كتابة يدوية | يستحيل انحراف العقد بين Rust وTypeScript (`generated.ts` مولّد آلياً ومفحوص في CI). |
 | **الإضافة** | **WXT** + TypeScript + Preact/React (للـ Popup) | Plasmo, يدوي | يدعم MV3 لكل المتصفحات من كود واحد، HMR للإضافات. |
 | **CLI** | **clap** | — | المعيار. |
-| **الوسائط** | `m3u8-rs`, `dash-mpd` + **`yt-dlp`** & **`FFmpeg-min`** (Managed On-Demand Sidecars وفق `ADR-020`) | بناء FFmpeg ضخم أو مدمج في المثبّت | تنزيل عند الطلب بتحقق مزدوج (`Ed25519` + `SHA-256`) وبناء GPLv3 مصغّر بدون `non-free` للحفاظ على حجم المثبّت `< 15 MB`. |
+| **الوسائط** | محللات Rust أصلية لـ HLS/DASH (`vortex-media`: `quick-xml` + `aes`/`cbc` مع `zeroize`) + **`yt-dlp`** & **`FFmpeg-min`** (Managed On-Demand Sidecars وفق `ADR-020`) | مكتبات `m3u8-rs`/`dash-mpd` الثقيلة أو بناء FFmpeg مدمج في المثبّت | صفر تضخم HTTP/OpenSSL + تنزيل أدوات الوسائط عند الطلب بتحقق مزدوج (`Ed25519` + `SHA-256`) وبناء GPLv3 مصغّر بدون `non-free` للحفاظ على حجم المثبّت `< 15 MB`. |
 | **التورنت** | **librqbit** | libtorrent (C++) | Rust أصلي، حديث. |
 | **الإضافات (Plugins)** | **wasmtime** (WebAssembly Component Model) | Lua, DLLs | Sandbox حقيقي، أمان، لغات متعددة. |
 | **التثبيت** | **WiX v4 (MSI)** + **NSIS** | Inno Setup | MSI للشركات (Group Policy)، NSIS للمستخدم العادي. |
@@ -1327,9 +1331,9 @@ flowchart LR
 ### 17.2 ضوابط أمنية إضافية
 
 - **أمان الذاكرة وتصفير الأسرار:** Rust يمنع Buffer Overflows وUse-After-Free (المسؤولة عن ~70% من الثغرات الحرجة حسب Microsoft وGoogle). استخدام `unsafe` ممنوع إلا بمراجعة خاصة وتعليق تبرير (`// SAFETY:`). كما نستخدم `secrecy` و`zeroize` لحفظ الكوكيز وكلمات المرور ومفاتيح البروكسي بحيث تُمسح من الذاكرة (Zeroized) فور انتهاء استخدامها ولا تُطبع أبداً في `Debug`/`Display`.
-- **الحماية الشاملة على مستوى المقبس من `SSRF` و`DNS Rebinding` و`UNC / NTLM Leak` (`TH-03`, `TH-04`, `TH-26`):** قائمة بيضاء صارمة للبروتوكولات (`http`, `https`) ورفض قاطع لـ `file://` و`javascript:` ومسارات الشبكة `\\server\share`، مع فحص كل عنوان IP محلول داخل `VerifiedIpConnector` مباشرةً قبل `TcpStream::connect` لمنع كلٍّ من الاستهداف المباشر للعناوين المحلية/السحابية (`127.0.0.1`, `169.254.169.254`, RFC1918) وهجمات `DNS Rebinding` بين طلب الاستكشاف واتصالات العمال، بالإضافة إلى **ربط الكوكيز في DPAPI بالأصل المسجّل (`Origin-Pinned Secret Vault` — `TH-28`)**.
+- **الحماية الشاملة على مستوى المقبس من `SSRF` و`DNS Rebinding` و`FTP Bounce` و`UNC / NTLM Leak` (`TH-03`, `TH-04`, `TH-26`):** قائمة بيضاء صارمة لبروتوكولات التحميل (`http`, `https`, `ftp`, `ftps`، مع إبقاء فتح المتصفح الخارجي `ShellExecuteW` محصوراً بـ `http`/`https` فقط) ورفض قاطع لـ `file://` و`javascript:` و`data:` ومسارات الشبكة `\\server\share`، مع فحص كل عنوان IP محلول عبر المصنف الموحد `vortex_domain::is_forbidden_ssrf_ip` داخل `vortex-net` و`vortex-proto-ftp` مباشرةً قبل `TcpStream::connect` لمنع الاستهداف المباشر للعناوين المحلية/السحابية (`127.0.0.1`, `169.254.169.254`, RFC1918) وهجمات `DNS Rebinding`، بالإضافة إلى رفض أي عنوان IP مختلف في رد `PASV 227` (`Anti-FTP-Bounce` بكود `VTX-SEC-001`) **قبل** فتح مقبس البيانات، و**ربط الأسرار في DPAPI بالأصل المسجّل (`Origin-Pinned Secret Vault` — `TH-28`)**.
 - **درع المواقع الإعلانية والفحص السحري ونواة NTFS (`TH-20` → `TH-25`, `TH-29` → `TH-33`):** فحص أول `512` بايت في الذاكرة لكشف صفحات الـ HTML الخادعة والملفات التنفيذية المتنكرة والاختصارات المسلحة (`.lnk`, `.chm`, `ClickOnce`, `.svg` الملغمة) وتطهير محارف `RTLO` (`TH-21`, `TH-30`)، وحارس عواصف الإعلانات وقفل `350ms` (`TH-20`)، وحماية نواة الملفات بـ `FILE_FLAG_OPEN_REPARSE_POINT` و`GetFinalPathNameByHandleW` ضد هجمات `Symlink/Junction TOCTOU` (`TH-29`)، وصلاحيات مجلد `%LOCALAPPDATA%\Vortex` الحصرية للمستخدم الحالي (`TH-31`)، ومحدد معدل أنبوب IPC بـ `100 msg/s` (`TH-32`)، وقفل تصفح `WebView2` على `tauri.localhost` فقط (`TH-33` — انظر [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md)).
-- **حماية مراقبة الحافظة (Clipboard Hygiene):** لا تُسجَّل محتويات الحافظة أبداً في الـ Logs، ونحترم صيغ الاستثناء القياسية لمديري كلمات المرور على Windows (`ExcludeClipboardContentFromMonitorProcessing` و`CanIncludeInClipboardHistory`) لتجاهل أي نص منسوخ من 1Password / Bitwarden / KeePass.
+- **حماية مراقبة الحافظة (Clipboard Hygiene — `ADR-019` / `P2-T15`):** مسح سريع عبر `GetClipboardSequenceNumber()` وقراءة محدودة (`<= 8 KiB` UTF-16 في `SecretString` مصفّر مع حراس RAII `CloseClipboard` و`GlobalUnlock`) بعد بوابة فحص إلزامية قبل `GetClipboardData(CF_UNICODETEXT)` تحجب فوراً صيغ استثناء مديري كلمات المرور (`ExcludeClipboardContentFromMonitorProcessing` و`ClipboardViewerIgnore` و`CanIncludeInClipboardHistory` عند `0`/فارغ/`< 4B`)، ومنع تكرار في الذاكرة ببصمات `blake3::keyed_hash` بمفتاح عشوائي (`64` عنصراً / `120s` TTL عبر `Clock` دون حفظ أي نص خام أو تسجيله في السجلات)، مع تطبيق `TH-03` و`TH-26` وحظر `localhost`/`.local`/`user:pass@` و`excluded_hosts` (`crates/vortex-domain/src/clipboard.rs`، `crates/vortex-platform/src/clipboard.rs`، `crates/vortex-application/src/clipboard_monitor.rs`). |
 - **حماية فك الضغط التلقائي (v1.x — Anti Zip-Slip & Decompression Bombs):** رفض المسارات الخارجة عن مجلد الهدف والروابط الرمزية (Symlinks) داخل الأرشيف، وفرض حدود على نسبة الضغط والحجم الكلي وعدد الملفات.
 - **عزل العمليات الجانبية ومنع حقن الأوامر (`TH-19`):** استدعاء `yt-dlp` و`FFmpeg` مباشرةً عبر `std::process::Command` (**ممنوع منعاً باتاً المرور عبر `cmd.exe /c` أو `powershell`**)، مع تمرير `--no-exec --no-config-locations --ignore-config --` قبل أي رابط، والتحقق المزدوج من توقيع `Ed25519` وبصمة `SHA-256` قبل التشغيل والتحديث.
 - **سياسة أمان الواجهة (CSP):** صارمة في Tauri — لا تحميل لأي سكربت خارجي، لا `eval`.
@@ -1910,15 +1914,18 @@ flowchart LR
 | الاتجاه | النوع | الوصف |
 |---|---|---|
 | Ext/CLI → Core | `hello` | المصافحة: إصدار العميل، نوعه، نطاق الإصدارات، القدرات، `trace_id`. |
-| Core → Ext/CLI | `hello.ack` | النسخة المتفاوض عليها، القدرات المدعومة، وأحدث قواعد الالتقاط (`CaptureRules`). |
+| Core → Ext/CLI | `hello.ack` | النسخة المتفاوض عليها، القدرات المدعومة (شاملة `"media"`)، أحدث قواعد الالتقاط (`CaptureRules`)، ولغة الواجهة المتزامنة (`language`: `"en"` افتراضياً أو `"ar"`). |
 | Ext → Core | `download.handoff` | تسليم تحميل (انظر §13.4) مع الكوكيز والـ CHIPS و`trace_id`. |
 | Core → Ext | `download.handoffAck` | قرار القبول بعد الـ Probe (`accepted` أو `fallback_to_browser` + `fallback_reason`). |
 | Ext → Core | `download.batch` | تسليم عدة روابط دفعة واحدة (Grab all links). |
-| Ext → Core | `media.detected` | اكتشاف وسائط/Manifest أو صفحة فيديو في تبويب. |
-| Ext → Core | `media.download` | المستخدم اختار تحميل فيديو/قائمة تشغيل بجودة وترجمات محددة. |
+| Ext → Core | `media.detected` | اكتشاف وسائط/Manifest أو صفحة فيديو في تبويب (مع `mediaKind` و`sizeBytes` و`tabId` الاختيارية). |
+| Ext → Core | `media.inspect` | طلب فحص صفحة فيديو أو Manifest (`.m3u8`/`.mpd`) مع `Referer`/`User-Agent` وكوكيز `normal + CHIPS` (تُغلّف بـ `SecretString`) عبر `MediaEnginePort`. |
+| Core → Ext | `media.inspectResp` | إرجاع العنوان، المدة، المصنّف، الجودات المتاحة (`2160p60 4K`..`720p`/`MP3`/`M4A` مع `height`/`fps`) والترجمات (`en`/`ar`). |
+| Ext → Core | `media.download` | المستخدم اختار تحميل فيديو/بث بجودة وترجمات محددة (مع `referrer`/`title`/`mediaKind` الاختيارية). |
+| Core → Ext | `media.downloadAck` | تأكيد جدولة مهمة تحميل الوسائط (`jobId`, `accepted`, `formatId`, `title`, `targetPath`). |
 | Core → Ext | `linkRefresh.begin` | ادخل وضع التقاط لتحديث رابط تحميل منتهي الصلاحية. |
 | Ext → Core | `linkRefresh.candidate` | طلب جديد مرشح لتحديث الرابط (يخضع لفحص تطابق أول `64 KiB`). |
-| Core → Ext | `settings.changed` | دفع تحديث قواعد الالتقاط حياً للإضافة. |
+| Core → Ext | `settings.changed` | دفع تحديث قواعد الالتقاط ولغة الواجهة (`language: "en" | "ar"`) حياً للإضافة. |
 | Core → Ext | `diagnostics.dumpReq` | طلب سجلات الـ Ring Buffer من الإضافة لضمها لحزمة التشخيص. |
 | Ext → Core | `diagnostics.dumpResp` | إرسال سجلات الإضافة المنظفة من الأسرار. |
 | Client → Core | `health.checkReq` / `Resp` | فحص صحة Core وSQLite والـ Named Pipe والمساحة الحرة. |

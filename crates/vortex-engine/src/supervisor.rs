@@ -2,6 +2,7 @@
 //! `<= 10Hz` UI Projection throttling, and `EngineControlPort` implementation (`P1-T18`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,14 +12,18 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppEvent, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository, EngineControlPort,
-    EventBus, EventLogRepository, FileSinkFactory, PlatformIntegration, ProgressSnapshotDto,
-    ResourceInfo, SecretStore,
+    EventBus, EventLogRepository, FileSinkFactory, PlatformIntegration, PostActionCountdownDto,
+    ProgressSnapshotDto, ResourceInfo, SecretStore,
 };
-use vortex_domain::{Clock, Download, DownloadCommand, DownloadId};
+use vortex_domain::{
+    Clock, Download, DownloadCommand, DownloadId, DownloadState, Priority, Queue, QueueId,
+};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
-use crate::actors::{PersistenceHandle, PriorityQueueScheduler};
+use crate::actors::PersistenceHandle;
 use crate::host_capability::HostCapabilityCache;
+use crate::rate_limiter::HierarchicalRateLimiter;
+use crate::scheduler::{MultiQueueScheduler, SubmitDecision};
 use crate::worker::{ActorControlMsg, EngineContext, MidCheckpointHook, run_download_actor};
 
 type PreopenedProbe = Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>;
@@ -30,30 +35,31 @@ type ActorSpawnMsg = (
     TraceId,
 );
 
-struct ActiveActorEntry {
-    ctrl_tx: mpsc::Sender<ActorControlMsg>,
-    snapshot_rx: watch::Receiver<Option<ProgressSnapshotDto>>,
+pub(crate) struct ActiveActorEntry {
+    pub(crate) ctrl_tx: mpsc::Sender<ActorControlMsg>,
+    pub(crate) snapshot_rx: watch::Receiver<Option<ProgressSnapshotDto>>,
 }
 
-struct WaitingDownload {
-    download: Download,
-    preopened_probe: PreopenedProbe,
-    trace_id: TraceId,
+pub(crate) struct WaitingDownload {
+    pub(crate) download: Download,
+    pub(crate) preopened_probe: PreopenedProbe,
+    pub(crate) trace_id: TraceId,
 }
 
-struct SupervisorInner {
-    scheduler: PriorityQueueScheduler,
-    active: FxHashMap<DownloadId, ActiveActorEntry>,
-    waiting: FxHashMap<DownloadId, WaitingDownload>,
-    sleep_guard: Option<Box<dyn vortex_application::SleepInhibitorGuard>>,
+pub(crate) struct SupervisorInner {
+    pub(crate) scheduler: MultiQueueScheduler,
+    pub(crate) active: FxHashMap<DownloadId, ActiveActorEntry>,
+    pub(crate) waiting: FxHashMap<DownloadId, WaitingDownload>,
+    pub(crate) sleep_guard: Option<Box<dyn vortex_application::SleepInhibitorGuard>>,
 }
 
 /// Top-level Engine Supervisor implementing [`EngineControlPort`] with Bulkhead panic isolation (`ADR-004`).
 pub struct EngineSupervisor {
-    inner: Arc<AsyncMutex<SupervisorInner>>,
+    pub(crate) inner: Arc<AsyncMutex<SupervisorInner>>,
     spawn_tx: mpsc::Sender<ActorSpawnMsg>,
-    download_repo: Arc<dyn DownloadRepository>,
-    ctx: EngineContext,
+    pub(crate) download_repo: Arc<dyn DownloadRepository>,
+    pub(crate) event_bus: Arc<dyn EventBus>,
+    pub(crate) ctx: EngineContext,
     root_cancel: CancellationToken,
     hard_kill_cancel: CancellationToken,
     reaper_done_rx: AsyncMutex<Option<oneshot::Receiver<()>>>,
@@ -92,10 +98,16 @@ impl EngineSupervisor {
             Arc::clone(&event_bus),
         );
 
-        let initial_cfg = config_port.current();
         let config_rx = config_port.subscribe();
+        let initial_cfg = Arc::clone(&config_rx.borrow());
+        let mut limit_cfg_rx = config_rx.clone();
 
         let host_capabilities = Arc::new(HostCapabilityCache::new(Arc::clone(&clock)));
+        let rate_limiter = Arc::new(HierarchicalRateLimiter::new(
+            initial_cfg.global_speed_limit_bps,
+            Arc::clone(&clock),
+        ));
+        let bbr_saturation_rollbacks = Arc::new(AtomicU64::new(0));
         let ctx = EngineContext {
             byte_source,
             sink_factory,
@@ -105,13 +117,13 @@ impl EngineSupervisor {
             clock,
             config_rx,
             host_capabilities,
+            rate_limiter: Arc::clone(&rate_limiter),
+            bbr_saturation_rollbacks,
             mid_checkpoint_hook,
         };
 
         let inner = Arc::new(AsyncMutex::new(SupervisorInner {
-            scheduler: PriorityQueueScheduler::new(usize::from(
-                initial_cfg.max_concurrent_downloads,
-            )),
+            scheduler: MultiQueueScheduler::new(usize::from(initial_cfg.max_concurrent_downloads)),
             active: FxHashMap::default(),
             waiting: FxHashMap::default(),
             sleep_guard: None,
@@ -126,6 +138,7 @@ impl EngineSupervisor {
             inner: Arc::clone(&inner),
             spawn_tx,
             download_repo,
+            event_bus: Arc::clone(&event_bus),
             ctx: ctx.clone(),
             root_cancel: root_cancel.clone(),
             hard_kill_cancel: hard_kill_cancel.clone(),
@@ -214,7 +227,7 @@ impl EngineSupervisor {
                                     }
                                 }
                             }
-                            reaper_sup.on_actor_exited(dl_id).await;
+                            reaper_sup.on_actor_exited(dl_id, tid).await;
                         }
                     }
 
@@ -229,7 +242,7 @@ impl EngineSupervisor {
         // 2. Spawn Throttled `10Hz` (`100ms`) UI Projection Publisher (`§10.2.5`)
         let proj_inner = Arc::clone(&inner);
         let proj_bus = event_bus;
-        let proj_cancel = root_cancel;
+        let proj_cancel = root_cancel.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -245,10 +258,51 @@ impl EngineSupervisor {
             }
         });
 
+        // 3. Spawn Live Config Hot-Reload Watcher + 1s MultiQueueScheduler Ticker (`P2-T03` + `P2-T13`)
+        let limit_cancel = root_cancel;
+        let sched_sup = Arc::clone(&sup);
+        tokio::spawn(async move {
+            let mut sched_ticker = tokio::time::interval(Duration::from_secs(1));
+            sched_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = limit_cancel.cancelled() => break,
+                    res = limit_cfg_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let (new_limit, new_max) = {
+                            let cfg = limit_cfg_rx.borrow_and_update();
+                            (cfg.global_speed_limit_bps, usize::from(cfg.max_concurrent_downloads))
+                        };
+                        rate_limiter.set_global_limit(new_limit);
+                        sched_sup.inner.lock().await.scheduler.set_global_max_parallel(new_max);
+                        let _ = sched_sup.tick_scheduler(TraceId::new()).await;
+                    }
+                    _ = sched_ticker.tick() => {
+                        let _ = sched_sup.tick_scheduler(TraceId::new()).await;
+                    }
+                }
+            }
+        });
+
         sup
     }
 
-    async fn spawn_actor_now(
+    /// Returns the shared 3-tier [`HierarchicalRateLimiter`] (`Global -> Queue -> Download`).
+    #[must_use]
+    pub const fn rate_limiter(&self) -> &Arc<HierarchicalRateLimiter> {
+        &self.ctx.rate_limiter
+    }
+
+    /// Total `BBRv3` `ProbeSaturationRollback` events observed by this supervisor instance.
+    #[must_use]
+    pub fn bbr_saturation_rollbacks(&self) -> u64 {
+        self.ctx.bbr_saturation_rollbacks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn spawn_actor_now(
         &self,
         download: Download,
         preopened_probe: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
@@ -285,32 +339,36 @@ impl EngineSupervisor {
             })
     }
 
-    async fn on_actor_exited(&self, finished_id: DownloadId) {
-        let to_promote = {
+    async fn on_actor_exited(&self, finished_id: DownloadId, trace_id: TraceId) {
+        self.ctx.rate_limiter.remove_download(finished_id);
+        let was_completed = self
+            .download_repo
+            .find(finished_id, trace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|dl| matches!(dl.state, DownloadState::Completed { .. }));
+        let now_unix_ms = self.ctx.clock.now_unix_ms();
+        let now_mono_ms = self.ctx.clock.monotonic_ms();
+        let (metered_hold, _) = self.current_metered_flags();
+
+        let actions = {
             let mut guard = self.inner.lock().await;
             guard.active.remove(&finished_id);
-            let promoted_ids = guard.scheduler.release_and_promote(finished_id);
-            let mut batch = Vec::new();
-            for pid in promoted_ids {
-                if let Some(waiting) = guard.waiting.remove(&pid) {
-                    batch.push(waiting);
-                }
-            }
-            if guard.active.is_empty() && batch.is_empty() {
+            let acts = guard.scheduler.on_actor_exited(
+                finished_id,
+                was_completed,
+                now_unix_ms,
+                now_mono_ms,
+                metered_hold,
+            );
+            if guard.active.is_empty() && acts.to_promote.is_empty() {
                 guard.sleep_guard = None; // Release `SetThreadExecutionState` when idle!
             }
-            batch
+            acts
         };
 
-        for mut next in to_promote {
-            let now_ms = self.ctx.clock.now_unix_ms();
-            let _ = next
-                .download
-                .apply(DownloadCommand::StartProbe, now_ms, next.trace_id);
-            let _ = self
-                .spawn_actor_now(next.download, next.preopened_probe, next.trace_id)
-                .await;
-        }
+        self.apply_scheduler_actions(actions, trace_id).await;
     }
 
     /// Aborts all running actor tasks immediately **without** flushing buffers or committing SQLite
@@ -349,21 +407,29 @@ impl EngineControlPort for EngineSupervisor {
         preopened_probe: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        let acquired = {
+        let now_ms = self.ctx.clock.now_unix_ms();
+        let (metered_hold, _) = self.current_metered_flags();
+        let (decision, events) = {
             let mut guard = self.inner.lock().await;
             let cfg_max = usize::from(self.ctx.config_rx.borrow().max_concurrent_downloads);
-            guard.scheduler.set_max_parallel(cfg_max);
-            guard
-                .scheduler
-                .try_acquire_or_enqueue(download.id, download.priority)
+            guard.scheduler.set_global_max_parallel(cfg_max);
+            guard.scheduler.submit(
+                download.id,
+                &download.queue_id,
+                download.priority,
+                now_ms,
+                metered_hold,
+            )
         };
+        for ev in events {
+            self.event_bus.publish(ev);
+        }
 
-        if acquired {
+        if decision == SubmitDecision::StartNow {
             self.spawn_actor_now(download, preopened_probe, trace_id)
                 .await
         } else {
-            let now_ms = self.ctx.clock.now_unix_ms();
-            download.state = vortex_domain::DownloadState::Queued {
+            download.state = DownloadState::Queued {
                 queued_at_ms: now_ms,
             };
             self.ctx
@@ -383,51 +449,7 @@ impl EngineControlPort for EngineSupervisor {
     }
 
     async fn pause_download(&self, id: DownloadId, trace_id: TraceId) -> AppResult<()> {
-        let ctrl_opt = {
-            let mut guard = self.inner.lock().await;
-            if let Some(mut waiting) = guard.waiting.remove(&id) {
-                let _ = guard.scheduler.release_and_promote(id);
-                let now_ms = self.ctx.clock.now_unix_ms();
-                let evs = waiting
-                    .download
-                    .apply(DownloadCommand::Pause, now_ms, trace_id)?;
-                drop(guard);
-                return self
-                    .ctx
-                    .persistence
-                    .save_and_wait(waiting.download, evs, trace_id)
-                    .await;
-            }
-            guard.active.get(&id).map(|e| e.ctrl_tx.clone())
-        };
-
-        if let Some(tx) = ctrl_opt {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if tx
-                .send(ActorControlMsg::Pause {
-                    trace_id,
-                    ack: ack_tx,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(5), ack_rx).await;
-            }
-            return Ok(());
-        }
-
-        if let Some(mut stored) = self.download_repo.find(id, trace_id).await? {
-            let evs = stored.apply(
-                DownloadCommand::Pause,
-                self.ctx.clock.now_unix_ms(),
-                trace_id,
-            )?;
-            self.ctx
-                .persistence
-                .save_and_wait(stored, evs, trace_id)
-                .await?;
-        }
-        Ok(())
+        self.run_pause_download(id, trace_id).await
     }
 
     async fn pause_all(&self, trace_id: TraceId) -> AppResult<()> {
@@ -483,38 +505,98 @@ impl EngineControlPort for EngineSupervisor {
         delete_partial_files: bool,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        let ctrl_opt = {
-            let mut guard = self.inner.lock().await;
-            if let Some(waiting) = guard.waiting.remove(&id) {
-                let _ = guard.scheduler.release_and_promote(id);
-                if delete_partial_files {
-                    let _ = tokio::fs::remove_file(waiting.download.temp_path()).await;
-                    let _ = tokio::fs::remove_file(waiting.download.meta_sidecar_path()).await;
-                }
-                return Ok(());
-            }
-            guard.active.get(&id).map(|e| e.ctrl_tx.clone())
-        };
-
-        if let Some(tx) = ctrl_opt {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if tx
-                .send(ActorControlMsg::Cancel {
-                    delete_partial: delete_partial_files,
-                    trace_id,
-                    ack: ack_tx,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(3), ack_rx).await;
-            }
-        }
-        Ok(())
+        self.run_cancel_download(id, delete_partial_files, trace_id)
+            .await
     }
 
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
         collect_snapshots(&self.inner).await
+    }
+
+    fn set_download_speed_limit(&self, id: DownloadId, limit_bps: Option<u64>) {
+        self.ctx.rate_limiter.set_download_limit(id, limit_bps);
+    }
+
+    fn set_queue_speed_limit(&self, queue_id: QueueId, limit_bps: Option<u64>) {
+        self.ctx.rate_limiter.set_queue_limit(queue_id, limit_bps);
+    }
+
+    async fn sync_queue(&self, queue: Queue, trace_id: TraceId) -> AppResult<()> {
+        self.run_sync_queue(queue, trace_id).await
+    }
+
+    async fn remove_queue(&self, queue_id: QueueId, trace_id: TraceId) -> AppResult<()> {
+        self.run_remove_queue(queue_id, trace_id).await
+    }
+
+    async fn start_queue(&self, queue_id: QueueId, trace_id: TraceId) -> AppResult<usize> {
+        self.run_start_queue(queue_id, trace_id).await
+    }
+
+    async fn stop_queue(&self, queue_id: QueueId, trace_id: TraceId) -> AppResult<usize> {
+        self.run_stop_queue(queue_id, trace_id).await
+    }
+
+    async fn move_download_to_queue(
+        &self,
+        id: DownloadId,
+        new_queue_id: QueueId,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        self.run_move_download_to_queue(id, new_queue_id, trace_id)
+            .await
+    }
+
+    async fn set_download_priority(
+        &self,
+        id: DownloadId,
+        priority: Priority,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        self.run_set_download_priority(id, priority).await;
+        Ok(())
+    }
+
+    async fn cancel_post_action(&self, queue_id: QueueId, _trace_id: TraceId) -> AppResult<bool> {
+        Ok(self.run_cancel_post_action(queue_id).await)
+    }
+
+    async fn tick_scheduler(&self, trace_id: TraceId) -> AppResult<()> {
+        self.run_tick_scheduler(trace_id).await
+    }
+
+    async fn queue_runtime_stats(&self, queue_id: &QueueId) -> (u32, u32, Option<u32>) {
+        self.run_queue_runtime_stats(queue_id).await
+    }
+
+    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
+        self.run_active_post_action_countdowns().await
+    }
+
+    async fn compute_file_hash(
+        &self,
+        path: &std::path::Path,
+        algorithm: vortex_domain::HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.ctx
+            .sink_factory
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+
+    async fn read_partial_file_slice(
+        &self,
+        temp_path: &std::path::Path,
+        meta_path: &std::path::Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<bytes::Bytes> {
+        self.ctx
+            .sink_factory
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 
     async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {

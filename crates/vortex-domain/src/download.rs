@@ -12,11 +12,56 @@ use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::DomainResult;
 use crate::events::{DomainEvent, DomainEventEnvelope, PostProcessStage};
-use crate::range_set::{ActiveSegment, SegmentMap};
+use crate::range_set::{ActiveSegment, RangeSet, SegmentMap};
 use crate::value_objects::{
     ByteRange, CategoryId, Checksum, DownloadId, HashAlgorithm, Priority, QueueId,
     ResumeValidators, Timestamps, WorkerId,
 };
+
+/// Mandatory byte-prefix sanity-check window size (`64 KiB`) enforced before applying a refreshed
+/// link (`SADD §8.7` / `P2-T14`).
+pub const LINK_REFRESH_PREFIX_BYTES: u64 = 64 * 1024;
+
+/// Verified metadata update applied to a [`Download`] after `64 KiB` byte-prefix verification passes (`P2-T14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRefreshUpdate {
+    /// Fresh candidate URL.
+    pub new_url: String,
+    /// Redacted fresh URL for audit logs and [`DomainEvent::LinkRefreshed`].
+    pub new_url_redacted: String,
+    /// Optional pinned final URL resolved after safe redirects.
+    pub final_url: Option<String>,
+    /// Optional replacement HTTP `Referer` URL (existing value preserved if `None`).
+    pub referrer: Option<String>,
+    /// Optional replacement CHIPS `top_level_site` origin (existing value preserved if `None`).
+    pub top_level_site: Option<String>,
+    /// Optional replacement browser `User-Agent` (existing value preserved if `None`).
+    pub user_agent: Option<String>,
+    /// Optional replacement non-secret custom headers (existing headers preserved if `None`).
+    pub headers: Option<BTreeMap<String, String>>,
+    /// Optional updated `SecretStore` credential flag after `TH-28` origin-pinned rotation.
+    pub has_secret_credentials: Option<bool>,
+    /// Refreshed RFC 9110 validators (`ETag`, `Last-Modified`, `Content-Length`) from the verified candidate.
+    pub validators: ResumeValidators,
+    /// Confirmed `206 Partial Content` range support on the refreshed candidate.
+    pub supports_range: bool,
+    /// Total byte length reported by the refreshed candidate.
+    pub total_size: Option<u64>,
+}
+
+/// Computes the deterministic on-disk byte window (`<= 64 KiB`) that MUST match byte-for-byte
+/// against a Link Refresh candidate before replacing URL/validators (`SADD §8.7` / `P2-T14`).
+///
+/// - Returns `None` when `completed` is empty (no partial bytes written yet).
+/// - When byte `0` is completed, returns `[0, min(64 KiB, contiguous_end))`.
+/// - When byte `0` is not yet completed but another segment `[s, e)` exists on disk,
+///   returns `[s, s + min(64 KiB, e - s))` so every partial `.vortex` file is verified.
+#[must_use]
+pub fn link_refresh_prefix_window(completed: &RangeSet) -> Option<ByteRange> {
+    let first = completed.iter().next()?;
+    let check_len = first.len().min(LINK_REFRESH_PREFIX_BYTES);
+    ByteRange::new(first.start(), first.start().saturating_add(check_len)).ok()
+}
 
 /// Remote resource descriptor (secrets such as cookies are stored encrypted in `SecretStore`,
 /// never in plaintext inside `Resource` — `TH-08`).
@@ -40,6 +85,10 @@ pub struct Resource {
     pub has_secret_credentials: bool,
     /// Validators (`ETag`, `Last-Modified`, `Content-Length`) used for safe RFC 9110 resume.
     pub validators: ResumeValidators,
+    /// Optional per-request HTTP `Range` lease byte ceiling (e.g., `9 MiB` for `YouTube`
+    /// `googlevideo.com` anti-throttle bypass — `P2-T08a`). `None` uses default adaptive sizing.
+    #[serde(default)]
+    pub max_chunk_lease_bytes: Option<u64>,
 }
 
 impl Resource {
@@ -56,6 +105,7 @@ impl Resource {
             headers: BTreeMap::new(),
             has_secret_credentials: false,
             validators: ResumeValidators::default(),
+            max_chunk_lease_bytes: None,
         }
     }
 
@@ -395,6 +445,106 @@ impl Download {
     #[must_use]
     pub const fn downloaded_bytes(&self) -> u64 {
         self.segments.completed.total_bytes()
+    }
+
+    /// Returns `true` when this download is in a state eligible for Link Refresh
+    /// (`NeedsAttention`, `Paused`, or `Failed` — `SADD §8.7` / `P2-T14`).
+    #[must_use]
+    pub const fn can_refresh_link(&self) -> bool {
+        matches!(
+            self.state,
+            DownloadState::NeedsAttention { .. }
+                | DownloadState::Paused { .. }
+                | DownloadState::Failed { .. }
+        )
+    }
+
+    /// Computes the required on-disk byte slice (`<= 64 KiB`) to compare against a Link Refresh candidate.
+    #[must_use]
+    pub fn link_refresh_prefix_window(&self) -> Option<ByteRange> {
+        link_refresh_prefix_window(&self.segments.completed)
+    }
+
+    /// Applies a `64 KiB`-verified Link Refresh update (`SADD §8.7` / `P2-T14`), mutating
+    /// resource metadata and [`ResumeValidators`] while preserving `segments.completed` 100% intact.
+    ///
+    /// # Errors
+    /// Returns an error without mutating state if the download is not refreshable, if partial bytes
+    /// exist and `total_size` disagrees (`VTX-RES-003`), or if the candidate does not support Range (`VTX-RES-004`).
+    pub fn apply_link_refresh(
+        &mut self,
+        update: LinkRefreshUpdate,
+        now_ms: i64,
+        trace_id: TraceId,
+    ) -> DomainResult<Vec<DomainEventEnvelope>> {
+        if !self.can_refresh_link() {
+            return Err(Self::illegal_transition(
+                "RefreshLink",
+                &self.state,
+                trace_id,
+            ));
+        }
+        if self.downloaded_bytes() > 0 {
+            if !update.supports_range {
+                return Err(VortexError::coded(
+                    ErrorCode::ResRangeUnsupported,
+                    trace_id,
+                    "Link Refresh candidate does not support HTTP Range (206 Partial Content)",
+                ));
+            }
+            if let Some(expected_total) = self.total_size
+                && update.total_size != Some(expected_total)
+            {
+                return Err(VortexError::coded(
+                    ErrorCode::ResResourceChanged,
+                    trace_id,
+                    format!(
+                        "Link Refresh candidate total_size mismatch: expected {expected_total}, got {:?}",
+                        update.total_size
+                    ),
+                ));
+            }
+        }
+
+        self.resource.url = update.new_url;
+        self.resource.final_url = update.final_url;
+        if let Some(referrer) = update.referrer {
+            self.resource.referrer = Some(referrer);
+        }
+        if let Some(top_level_site) = update.top_level_site {
+            self.resource.top_level_site = Some(top_level_site);
+        }
+        if let Some(user_agent) = update.user_agent {
+            self.resource.user_agent = Some(user_agent);
+        }
+        if let Some(headers) = update.headers {
+            self.resource.headers = headers;
+        }
+        if let Some(has_secrets) = update.has_secret_credentials {
+            self.resource.has_secret_credentials = has_secrets;
+        }
+        self.resource.validators = update.validators;
+        self.supports_range = update.supports_range;
+        if self.total_size.is_none()
+            && let Some(total) = update.total_size
+        {
+            self.total_size = Some(total);
+            self.segments.total_size = Some(total);
+        }
+        self.segments.clear_active_workers();
+        self.state = DownloadState::Probing {
+            started_at_ms: now_ms,
+        };
+        self.times.updated_at_ms = now_ms;
+
+        Ok(vec![DomainEventEnvelope::new(
+            self.id,
+            trace_id,
+            now_ms,
+            DomainEvent::LinkRefreshed {
+                new_url_redacted: update.new_url_redacted,
+            },
+        )])
     }
 
     /// Applies a validated [`DownloadCommand`], mutating state and returning emitted [`DomainEventEnvelope`]s.
@@ -807,10 +957,7 @@ impl Download {
                 new_url,
                 new_url_redacted,
             } => {
-                if !matches!(
-                    self.state,
-                    DownloadState::NeedsAttention { .. } | DownloadState::Failed { .. }
-                ) {
+                if !self.can_refresh_link() {
                     return Err(Self::illegal_transition(
                         "RefreshLink",
                         &self.state,
@@ -819,6 +966,7 @@ impl Download {
                 }
                 self.resource.url = new_url;
                 self.resource.final_url = None;
+                self.segments.clear_active_workers();
                 self.state = DownloadState::Probing {
                     started_at_ms: now_ms,
                 };
@@ -1222,5 +1370,162 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dl.state.as_slug(), "probing");
+    }
+
+    #[test]
+    fn link_refresh_prefix_window_handles_empty_zero_small_large_and_nonzero_offsets() {
+        let mut set = RangeSet::new();
+        assert_eq!(link_refresh_prefix_window(&set), None);
+
+        // Partial contiguous prefix smaller than 64 KiB -> `[0, 12_345)`
+        set.insert(ByteRange::new(0, 12_345).unwrap());
+        set.insert(ByteRange::new(100_000, 200_000).unwrap());
+        assert_eq!(
+            link_refresh_prefix_window(&set),
+            Some(ByteRange::new(0, 12_345).unwrap())
+        );
+
+        // Contiguous range from 0 exceeding 64 KiB -> capped at exact `[0, 65_536)`
+        set.insert(ByteRange::new(12_345, 100_000).unwrap());
+        assert_eq!(
+            link_refresh_prefix_window(&set),
+            Some(ByteRange::new(0, LINK_REFRESH_PREFIX_BYTES).unwrap())
+        );
+
+        // Non-zero first completed segment `[131_072, 262_144)` -> `[131_072, 196_608)` (`64 KiB`)
+        let mut nonzero = RangeSet::new();
+        nonzero.insert(ByteRange::new(131_072, 262_144).unwrap());
+        assert_eq!(
+            link_refresh_prefix_window(&nonzero),
+            Some(ByteRange::new(131_072, 131_072 + LINK_REFRESH_PREFIX_BYTES).unwrap())
+        );
+
+        // Non-zero segment shorter than 64 KiB -> exact `[500_000, 504_096)`
+        let mut short_nonzero = RangeSet::new();
+        short_nonzero.insert(ByteRange::new(500_000, 504_096).unwrap());
+        assert_eq!(
+            link_refresh_prefix_window(&short_nonzero),
+            Some(ByteRange::new(500_000, 504_096).unwrap())
+        );
+    }
+
+    #[test]
+    fn apply_link_refresh_preserves_completed_segments_and_updates_metadata_from_needs_attention_and_paused()
+     {
+        let mut dl = sample_download(None);
+        let trace = TraceId::new();
+        dl.apply(DownloadCommand::StartProbe, 100, trace).unwrap();
+        dl.apply(
+            DownloadCommand::CompleteProbe {
+                total_size: Some(262_144),
+                supports_range: true,
+                validators: ResumeValidators {
+                    etag: EtagValidator::parse(r#""old-etag""#),
+                    last_modified: None,
+                    content_length: Some(262_144),
+                },
+                final_url: Some("https://cdn-a.test/file.bin?sig=old".to_owned()),
+                resolved_file_name: None,
+                queue_full: false,
+                final_url_redacted: None,
+            },
+            110,
+            trace,
+        )
+        .unwrap();
+        dl.apply(
+            DownloadCommand::RecordProgress {
+                worker_id: WorkerId::new(1),
+                chunk: ByteRange::new(0, 131_072).unwrap(),
+                speed_fast_bps: 100_000.0,
+                speed_slow_bps: 100_000.0,
+                eta_secs: Some(1),
+            },
+            120,
+            trace,
+        )
+        .unwrap();
+        dl.apply(DownloadCommand::Pause, 130, trace).unwrap();
+        let completed_before = dl.segments.completed.clone();
+
+        // Size mismatch must fail with VTX-RES-003 without mutating state or URL
+        let bad_size_err = dl
+            .apply_link_refresh(
+                LinkRefreshUpdate {
+                    new_url: "https://cdn-b.test/wrong.bin".to_owned(),
+                    new_url_redacted: "https://cdn-b.test/wrong.bin".to_owned(),
+                    final_url: Some("https://cdn-b.test/wrong.bin".to_owned()),
+                    referrer: None,
+                    top_level_site: None,
+                    user_agent: None,
+                    headers: None,
+                    has_secret_credentials: None,
+                    validators: ResumeValidators {
+                        etag: EtagValidator::parse(r#""wrong""#),
+                        last_modified: None,
+                        content_length: Some(999_999),
+                    },
+                    supports_range: true,
+                    total_size: Some(999_999),
+                },
+                140,
+                trace,
+            )
+            .unwrap_err();
+        assert_eq!(bad_size_err.code(), ErrorCode::ResResourceChanged);
+        assert_eq!(dl.state.as_slug(), "paused");
+        assert_eq!(dl.resource.url, "https://cdn.example.com/ubuntu.iso");
+        assert_eq!(dl.segments.completed, completed_before);
+
+        // Valid refresh from Paused updates metadata & validators while keeping completed segments 100% intact
+        let mut new_headers = BTreeMap::new();
+        new_headers.insert("X-Mirror".to_owned(), "cdn-b".to_owned());
+        let refreshed_validators = ResumeValidators {
+            etag: EtagValidator::parse(r#""fresh-etag""#),
+            last_modified: None,
+            content_length: Some(262_144),
+        };
+        let evs = dl
+            .apply_link_refresh(
+                LinkRefreshUpdate {
+                    new_url: "https://cdn-b.test/file.bin?sig=fresh".to_owned(),
+                    new_url_redacted: "https://cdn-b.test/file.bin?sig=[REDACTED]".to_owned(),
+                    final_url: Some("https://cdn-b.test/edge/file.bin?sig=fresh".to_owned()),
+                    referrer: Some("https://source.test/page".to_owned()),
+                    top_level_site: Some("https://source.test".to_owned()),
+                    user_agent: Some("VortexTestUA/1.0".to_owned()),
+                    headers: Some(new_headers.clone()),
+                    has_secret_credentials: Some(true),
+                    validators: refreshed_validators.clone(),
+                    supports_range: true,
+                    total_size: Some(262_144),
+                },
+                150,
+                trace,
+            )
+            .unwrap();
+
+        assert_eq!(dl.state.as_slug(), "probing");
+        assert_eq!(dl.resource.url, "https://cdn-b.test/file.bin?sig=fresh");
+        assert_eq!(
+            dl.resource.final_url.as_deref(),
+            Some("https://cdn-b.test/edge/file.bin?sig=fresh")
+        );
+        assert_eq!(
+            dl.resource.referrer.as_deref(),
+            Some("https://source.test/page")
+        );
+        assert_eq!(dl.resource.user_agent.as_deref(), Some("VortexTestUA/1.0"));
+        assert_eq!(dl.resource.headers, new_headers);
+        assert!(dl.resource.has_secret_credentials);
+        assert_eq!(dl.resource.validators, refreshed_validators);
+        assert_eq!(dl.segments.completed, completed_before);
+        assert!(matches!(
+            evs.as_slice(),
+            [DomainEventEnvelope {
+                event: DomainEvent::LinkRefreshed { .. },
+                ..
+            }]
+        ));
     }
 }

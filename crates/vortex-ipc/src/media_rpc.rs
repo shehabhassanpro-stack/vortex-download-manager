@@ -1,0 +1,178 @@
+//! Server-side `media.*` IPC RPC handlers (`P2-T09` / `Protocol-Spec.md` §2.2).
+//!
+//! Validates all untrusted extension inputs (`VTX-SEC-001`), wraps `cookies` immediately into
+//! zeroized [`SecretString`] (`TH-28`), and dispatches to [`ApplicationService`].
+
+use vortex_application::{
+    ApplicationService, MediaDetectedNoticeDto, MediaDownloadDispatchCommand, MediaInspectCommand,
+    MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto,
+};
+use vortex_error::TraceId;
+use vortex_observability::SecretString;
+
+use crate::proto;
+use crate::server::{make_error_reply, make_reply, unix_now_ms};
+use crate::validation::{validate_media_detected, validate_media_download, validate_media_inspect};
+
+pub(crate) fn handle_media_detected(
+    req_msg_id: &str,
+    trace_id: TraceId,
+    detected: proto::MediaDetected,
+    app: &ApplicationService,
+) -> proto::Envelope {
+    if let Err(err) = validate_media_detected(&detected, trace_id) {
+        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+    }
+
+    let notice = MediaDetectedNoticeDto {
+        page_url: detected.page_url,
+        media_url: detected.media_url,
+        title: detected.title,
+        mime_type: detected.mime_type,
+        media_kind: detected
+            .media_kind
+            .as_deref()
+            .and_then(MediaSourceKind::from_wire),
+        size_bytes: detected.size_bytes,
+        tab_id: detected.tab_id,
+    };
+
+    match app.record_media_detected(notice, trace_id) {
+        Ok(()) => make_reply(
+            req_msg_id,
+            trace_id,
+            proto::envelope::Body::Pong(proto::Pong {
+                echo_sent_at_ms: unix_now_ms(),
+            }),
+        ),
+        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+    }
+}
+
+pub(crate) async fn handle_media_inspect(
+    req_msg_id: &str,
+    trace_id: TraceId,
+    req: proto::MediaInspectRequest,
+    app: &ApplicationService,
+) -> proto::Envelope {
+    if let Err(err) = validate_media_inspect(&req, trace_id) {
+        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+    }
+
+    // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
+    let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
+    let cmd = MediaInspectCommand {
+        page_url: (!req.page_url.is_empty()).then_some(req.page_url),
+        media_url: req.media_url,
+        referrer: (!req.referrer.is_empty()).then_some(req.referrer),
+        user_agent: (!req.user_agent.is_empty()).then_some(req.user_agent),
+        cookies: secret_cookies,
+        top_level_site: (!req.top_level_site.is_empty()).then_some(req.top_level_site),
+        is_playlist: req.is_playlist,
+        media_kind: req
+            .media_kind
+            .as_deref()
+            .and_then(MediaSourceKind::from_wire),
+    };
+
+    match app.inspect_media(cmd, trace_id).await {
+        Ok(res) => {
+            let wire = proto::MediaInspectResp {
+                page_url: res.page_url,
+                media_url: res.media_url,
+                title: res.title,
+                duration_secs: res.duration_secs,
+                uploader: res.uploader,
+                thumbnail_url: res.thumbnail_url,
+                is_playlist: res.is_playlist,
+                playlist_count: res.playlist_count,
+                options: res
+                    .options
+                    .into_iter()
+                    .map(stream_option_to_proto)
+                    .collect(),
+                subtitles: res
+                    .subtitles
+                    .into_iter()
+                    .map(subtitle_option_to_proto)
+                    .collect(),
+                resolved_kind: res.resolved_kind.as_str().to_owned(),
+            };
+            make_reply(
+                req_msg_id,
+                trace_id,
+                proto::envelope::Body::MediaInspectResp(wire),
+            )
+        }
+        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+    }
+}
+
+pub(crate) async fn handle_media_download(
+    req_msg_id: &str,
+    trace_id: TraceId,
+    req: proto::MediaDownloadRequest,
+    app: &ApplicationService,
+) -> proto::Envelope {
+    if let Err(err) = validate_media_download(&req, trace_id) {
+        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+    }
+
+    // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
+    let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
+    let cmd = MediaDownloadDispatchCommand {
+        page_url: (!req.page_url.is_empty()).then_some(req.page_url),
+        media_url: req.media_url,
+        format_id: req.format_id,
+        subtitle_langs: req.subtitle_langs,
+        referrer: req.referrer.filter(|s| !s.is_empty()),
+        user_agent: (!req.user_agent.is_empty()).then_some(req.user_agent),
+        cookies: secret_cookies,
+        top_level_site: (!req.top_level_site.is_empty()).then_some(req.top_level_site),
+        is_playlist: req.is_playlist,
+        title: req.title.filter(|s| !s.is_empty()),
+        media_kind: req
+            .media_kind
+            .as_deref()
+            .and_then(MediaSourceKind::from_wire),
+        save_dir: std::path::PathBuf::new(),
+    };
+
+    match app.dispatch_media_download(cmd, trace_id).await {
+        Ok(ack) => {
+            let wire = proto::MediaDownloadAck {
+                job_id: ack.job_id,
+                accepted: ack.accepted,
+                format_id: ack.format_id,
+                title: ack.title,
+                target_path: ack.target_path,
+            };
+            make_reply(
+                req_msg_id,
+                trace_id,
+                proto::envelope::Body::MediaDownloadAck(wire),
+            )
+        }
+        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+    }
+}
+
+fn stream_option_to_proto(opt: MediaStreamOptionDto) -> proto::MediaStreamOption {
+    proto::MediaStreamOption {
+        format_id: opt.format_id,
+        label: opt.label,
+        container: opt.container,
+        approx_size_bytes: opt.approx_size_bytes,
+        audio_only: opt.audio_only,
+        height: opt.height,
+        fps: opt.fps,
+    }
+}
+
+fn subtitle_option_to_proto(sub: MediaSubtitleOptionDto) -> proto::MediaSubtitleOption {
+    proto::MediaSubtitleOption {
+        language: sub.language,
+        label: sub.label,
+        is_auto_generated: sub.is_auto_generated,
+    }
+}

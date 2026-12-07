@@ -15,6 +15,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures 0.3.1",
+ "zeroize",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -387,6 +399,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+ "rayon-core",
 ]
 
 [[package]]
@@ -403,6 +416,16 @@ name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
+ "zeroize",
+]
+
+[[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
 dependencies = [
  "hybrid-array",
 ]
@@ -585,6 +608,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
+name = "cbc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -681,6 +713,18 @@ checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
 dependencies = [
  "ciborium-io",
  "half",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -794,6 +838,12 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -2010,6 +2060,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -2232,6 +2283,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4200d433cbd5178df7797c9c2e75b348b728e39631cf14520d1e2fc424201f4"
 dependencies = [
  "cfb",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "block-padding",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -5629,13 +5690,17 @@ version = "0.1.1"
 dependencies = [
  "ahash",
  "async-trait",
+ "blake3",
  "bytes",
  "nucleo-matcher",
+ "ring",
  "serde",
  "serde_json",
  "specta",
  "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "vortex-domain",
  "vortex-error",
  "vortex-observability",
@@ -5707,9 +5772,11 @@ dependencies = [
  "vortex-error",
  "vortex-io",
  "vortex-ipc",
+ "vortex-media",
  "vortex-net",
  "vortex-observability",
  "vortex-platform",
+ "vortex-proto-ftp",
  "vortex-storage",
 ]
 
@@ -5799,8 +5866,41 @@ dependencies = [
  "tracing",
  "uuid",
  "vortex-application",
+ "vortex-domain",
  "vortex-error",
  "vortex-observability",
+]
+
+[[package]]
+name = "vortex-media"
+version = "0.1.1"
+dependencies = [
+ "aes",
+ "async-trait",
+ "axum",
+ "bytes",
+ "cbc",
+ "hex",
+ "quick-xml",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "vortex-application",
+ "vortex-domain",
+ "vortex-engine",
+ "vortex-error",
+ "vortex-io",
+ "vortex-net",
+ "vortex-observability",
+ "vortex-storage",
+ "vortex-test-lab",
+ "zeroize",
 ]
 
 [[package]]
@@ -5873,6 +5973,40 @@ dependencies = [
  "vortex-observability",
  "vortex-storage",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "vortex-proto-ftp"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "hickory-resolver",
+ "rustc-hash",
+ "rustls",
+ "rustls-platform-verifier",
+ "secrecy",
+ "sha2 0.10.9",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "vortex-application",
+ "vortex-domain",
+ "vortex-engine",
+ "vortex-error",
+ "vortex-io",
+ "vortex-observability",
+ "vortex-platform",
+ "vortex-storage",
+ "zeroize",
 ]
 
 [[package]]
@@ -5901,6 +6035,8 @@ name = "vortex-test-lab"
 version = "0.1.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "blake3",
  "bytes",
  "flate2",
  "futures-core",

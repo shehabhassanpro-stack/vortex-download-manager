@@ -3,6 +3,7 @@
 //! (`crates/vortex-io` — Level 3, `P1-T11` → `P1-T13`).
 
 pub mod failpoints;
+pub mod integrity;
 pub mod motw;
 pub mod sink;
 pub mod slab;
@@ -11,6 +12,7 @@ pub mod space;
 pub use failpoints::{
     FailAction, check_failpoint, clear_all_failpoints, configure_failpoint, remove_failpoint,
 };
+pub use integrity::{BLAKE3_RAYON_BUF_BYTES, IntegrityVerifier, STREAM_HASH_BUF_BYTES};
 pub use motw::{apply_mark_of_the_web_and_av_scan, build_zone_identifier_content};
 pub use sink::{SparseFileSink, SparseFileSinkFactory};
 pub use slab::{AlignedSlabPool, AlignedStagingBuffer, DEFAULT_COALESCE_BYTES, SECTOR_ALIGN_BYTES};

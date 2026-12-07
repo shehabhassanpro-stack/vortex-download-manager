@@ -277,14 +277,48 @@ async fn complete_and_finalize_file(
     )?;
     execute_durable_checkpoint(download, &full_completed, &sink, ctx, post_evs, trace_id).await?;
 
-    // Finalize `.vortex` -> final path + optional cryptographic hash verification via exclusive Flush Barrier!
+    // CRITICAL ATOMIC SAFETY (`P2-T04`): Verify cryptographic digest STRICTLY BEFORE calling
+    // `sink.finalize(&final_path)` so a corrupted `.vortex` temp file is NEVER renamed over `final_path`!
     let final_path = download.final_path();
-    let hash_algo = download.expected_hash.as_ref().map(|c| c.algorithm);
-    let computed_hash_opt = if let Some(algo) = hash_algo {
-        Some(sink.verify_hash(algo, trace_id).await?)
+    let computed_hash_opt = if let Some(expected) = download.expected_hash.clone() {
+        let actual_hex = sink.verify_hash(expected.algorithm, trace_id).await?;
+        if !expected.matches_hex(&actual_hex) {
+            tracing::error!(
+                error_code = %ErrorCode::IntgHashMismatch,
+                download_id = %download.id,
+                algorithm = expected.algorithm.as_str(),
+                %trace_id,
+                "Pre-finalize cryptographic integrity verification failed; aborting rename to final path"
+            );
+            drop(sink);
+            let now_ms = ctx.clock.now_unix_ms();
+            let staged_size_bytes = download.downloaded_bytes();
+            let mut fail_events = download.apply(
+                DownloadCommand::AdvanceAfterPostProcessing {
+                    final_size_bytes: staged_size_bytes,
+                },
+                now_ms,
+                trace_id,
+            )?;
+            let verify_fail_evs = download.apply(
+                DownloadCommand::CompleteVerification {
+                    actual_hex,
+                    final_size_bytes: staged_size_bytes,
+                },
+                now_ms,
+                trace_id,
+            )?;
+            fail_events.extend(verify_fail_evs);
+            ctx.persistence
+                .save_and_wait(download.clone(), fail_events, trace_id)
+                .await?;
+            return Ok(SessionExit::Completed);
+        }
+        Some(actual_hex)
     } else {
         None
     };
+
     let final_size_bytes = sink.finalize(&final_path, trace_id).await?;
     drop(sink);
 

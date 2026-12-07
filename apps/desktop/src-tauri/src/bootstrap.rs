@@ -1,8 +1,8 @@
 //! Composition Root for Vortex Desktop (`apps/desktop/src-tauri/src/bootstrap.rs` — `P1-T30`).
 //!
-//! Wires all Hexagonal Level 3 adapters (`vortex-net`, `vortex-storage`, `vortex-io`,
-//! `vortex-platform`, `vortex-ipc`, `vortex-engine`) into `ApplicationService` and executes the
-//! full 7-step Startup & Self-Healing Sequence (`Vortex-Architecture-Design.md` §24.2).
+//! Wires all Hexagonal Level 3 adapters (`vortex-net`, `vortex-proto-ftp`, `vortex-storage`,
+//! `vortex-io`, `vortex-platform`, `vortex-ipc`, `vortex-engine`) into `ApplicationService` and
+//! executes the full 7-step Startup & Self-Healing Sequence (`Vortex-Architecture-Design.md` §24.2).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,13 +12,18 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ApplicationService, ConfigPort, EventBus, FileSinkFactory, PlatformIntegration,
+    AppResult, ApplicationService, ByteSource, ConfigPort, EventBus, FileSinkFactory,
+    PlatformIntegration, ProtocolRouterByteSource, spawn_clipboard_monitor,
 };
 use vortex_domain::SystemClock;
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
 use vortex_error::TraceId;
 use vortex_io::{SparseFileSinkFactory, spawn_disk_space_monitor};
 use vortex_ipc::{PipeServerInstanceFactory, spawn_ipc_server};
+use vortex_media::{
+    ED25519_PUBLIC_KEY_LEN, MediaDownloadOrchestrator, MediaOrchestratorConfig,
+    MediaToolchainConfig, MediaToolchainManager, VortexMediaEngineAdapter,
+};
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::{
     FlightRecorder, ObservabilityConfig, ObservabilityHandle, init_observability,
@@ -28,9 +33,10 @@ use vortex_platform::{
     create_owner_only_pipe_server, install_os_shutdown_listeners, query_current_user_sid,
     run_startup_self_healing, spawn_connectivity_monitor, user_named_pipe_path,
 };
+use vortex_proto_ftp::{FtpByteSource, FtpClientConfig};
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteCategoryRepository, SqliteDatabase,
-    SqliteDownloadRepository, SqliteEventLogRepository,
+    SqliteDownloadRepository, SqliteEventLogRepository, SqliteQueueRepository,
 };
 
 struct OwnerSidPipeFactory {
@@ -126,6 +132,7 @@ async fn boot_vortex_core_with_sid(
 
     let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
     let cat_repo = Arc::new(SqliteCategoryRepository::new(db.clone()));
+    let queue_repo = Arc::new(SqliteQueueRepository::new(db.clone()));
     let ev_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
     let secrets = Arc::new(DpapiSecretStore::new(db.clone(), clock.clone()));
 
@@ -153,7 +160,7 @@ async fn boot_vortex_core_with_sid(
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let allow_private_network = initial_cfg.allow_private_network
         || std::env::var("VORTEX_ALLOW_PRIVATE_NETWORK").is_ok_and(|v| v == "1");
-    let byte_source = Arc::new(HttpByteSource::new(
+    let http_source: Arc<dyn ByteSource> = Arc::new(HttpByteSource::new(
         clock.clone(),
         HttpClientConfig {
             allow_private_network,
@@ -161,6 +168,12 @@ async fn boot_vortex_core_with_sid(
             ..HttpClientConfig::default()
         },
     )?);
+    let ftp_source: Arc<dyn ByteSource> = Arc::new(FtpByteSource::new(FtpClientConfig {
+        allow_private_network,
+        ..FtpClientConfig::default()
+    })?);
+    let byte_source: Arc<dyn ByteSource> =
+        Arc::new(ProtocolRouterByteSource::new(http_source, ftp_source));
     let event_bus = Arc::new(BroadcastEventBus::default());
     let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
 
@@ -191,21 +204,52 @@ async fn boot_vortex_core_with_sid(
         clock.clone(),
     ));
 
-    let app = Arc::new(ApplicationService::new(
-        byte_source,
-        supervisor.clone(),
-        dl_repo,
-        cat_repo,
-        ev_repo,
-        secrets,
-        cfg_mgr.clone(),
-        platform.clone(),
-        diagnostics,
-        bus_dyn.clone(),
-        clock,
+    let root_cancel = CancellationToken::new();
+
+    let mut media_toolchain_cfg = MediaToolchainConfig::new(
+        data_dir.join("toolchains"),
+        [0_u8; ED25519_PUBLIC_KEY_LEN],
+        1,
+    );
+    media_toolchain_cfg.allow_private_redirect = allow_private_network;
+    let media_toolchains = Arc::new(MediaToolchainManager::new(
+        media_toolchain_cfg,
+        Arc::clone(&byte_source),
+        Some(platform.clone()),
+    ));
+    let media_orchestrator = Arc::new(MediaDownloadOrchestrator::new(
+        Arc::clone(&media_toolchains),
+        Arc::clone(&byte_source),
+        sink_factory.clone(),
+        MediaOrchestratorConfig::default(),
+    ));
+    let media_engine = Arc::new(VortexMediaEngineAdapter::new(
+        media_toolchains,
+        media_orchestrator,
+        root_cancel.child_token(),
+        allow_private_network,
     ));
 
-    let root_cancel = CancellationToken::new();
+    let app = Arc::new(
+        ApplicationService::new(
+            byte_source,
+            supervisor.clone(),
+            dl_repo,
+            cat_repo,
+            ev_repo,
+            secrets,
+            cfg_mgr.clone(),
+            platform.clone(),
+            diagnostics,
+            bus_dyn.clone(),
+            clock.clone(),
+        )
+        .with_queue_repo(queue_repo)
+        .with_media_engine(media_engine)
+        .with_sink_factory(sink_factory.clone()),
+    );
+    app.sync_queues_to_engine(boot_trace).await?;
+
     let shutdown = GracefulShutdownCoordinator::new(supervisor, Arc::new(db), root_cancel.clone());
     install_os_shutdown_listeners(Arc::clone(&shutdown));
 
@@ -233,6 +277,16 @@ async fn boot_vortex_core_with_sid(
         root_cancel.child_token(),
     );
 
+    // Spawn ADR-019 privacy-first clipboard monitor (`750ms` sequence-gated polling, hot-reloadable)
+    let _clipboard_mon = spawn_clipboard_monitor(
+        platform.clone(),
+        cfg_mgr.clone(),
+        bus_dyn.clone(),
+        clock,
+        app.clone(),
+        root_cancel.child_token(),
+    );
+
     // Active 15-second staged-probe TTL eviction reaper (`TH-31`: zeroize idle RAM secrets & close idle sockets)
     let reaper_app = Arc::clone(&app);
     let reaper_cancel = root_cancel.child_token();
@@ -244,6 +298,7 @@ async fn boot_vortex_core_with_sid(
                 () = reaper_cancel.cancelled() => break,
                 _ = ticker.tick() => {
                     let evicted = reaper_app.evict_expired_staged_probes().await;
+                    let _ = reaper_app.evict_expired_link_refresh_sessions().await;
                     if evicted > 0 {
                         tracing::info!(
                             evicted,
@@ -298,7 +353,7 @@ async fn boot_vortex_core_with_sid(
 
 /// Verifies all layered workspace crates are reachable from the single Composition Root.
 #[must_use]
-pub fn wired_layers() -> (u32, [&'static str; 7]) {
+pub fn wired_layers() -> (u32, [&'static str; 8]) {
     let trace = TraceId::new();
     let metrics = vortex_observability::LocalMetrics::default();
     metrics.add_bytes_downloaded(0);
@@ -317,6 +372,7 @@ pub fn wired_layers() -> (u32, [&'static str; 7]) {
             vortex_application::layer_name(),
             vortex_engine::layer_name(),
             vortex_net::layer_name(),
+            vortex_proto_ftp::layer_name(),
             vortex_storage::layer_name(),
             vortex_io::layer_name(),
             vortex_platform::layer_name(),

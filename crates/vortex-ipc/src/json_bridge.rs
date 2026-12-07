@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::framing::{MAX_NATIVE_HOST_TO_EXT_BYTES, MAX_PIPE_FRAME_BYTES};
+use crate::json_bridge_link_refresh::{decode_link_refresh_json, encode_link_refresh_json};
+use crate::json_bridge_media::{decode_media_json, encode_media_json};
 use crate::proto;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -65,7 +67,7 @@ impl From<CaptureRulesJson> for proto::CaptureRules {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct DownloadHandoffJson {
+pub(crate) struct DownloadHandoffJson {
     url: String,
     final_url: String,
     referrer: String,
@@ -168,6 +170,8 @@ pub fn json_bytes_to_proto_envelope(json_bytes: &[u8]) -> Result<proto::Envelope
                 #[serde(default)]
                 capabilities: Vec<String>,
                 capture_rules: Option<CaptureRulesJson>,
+                #[serde(default)]
+                language: Option<String>,
             }
             let a: Ack = parse_payload(raw.payload, tid)?;
             proto::envelope::Body::HelloAck(proto::HelloAck {
@@ -175,6 +179,7 @@ pub fn json_bytes_to_proto_envelope(json_bytes: &[u8]) -> Result<proto::Envelope
                 core_version: a.core_version,
                 capabilities: a.capabilities,
                 capture_rules: a.capture_rules.map(Into::into),
+                language: a.language,
             })
         }
         "ping" => {
@@ -234,10 +239,13 @@ pub fn json_bytes_to_proto_envelope(json_bytes: &[u8]) -> Result<proto::Envelope
             #[serde(rename_all = "camelCase")]
             struct S {
                 capture_rules: Option<CaptureRulesJson>,
+                #[serde(default)]
+                language: Option<String>,
             }
             let s: S = parse_payload(raw.payload, tid)?;
             proto::envelope::Body::SettingsChanged(proto::SettingsChanged {
                 capture_rules: s.capture_rules.map(Into::into),
+                language: s.language,
             })
         }
         "diagnostics.dumpReq" => {
@@ -314,11 +322,17 @@ pub fn json_bytes_to_proto_envelope(json_bytes: &[u8]) -> Result<proto::Envelope
             })
         }
         other => {
-            return Err(VortexError::coded(
-                ErrorCode::IpcFrameInvalid,
-                tid,
-                format!("Unsupported Channel A message type `{other}`"),
-            ));
+            if let Some(refresh_body) = decode_link_refresh_json(other, raw.payload.clone(), tid)? {
+                refresh_body
+            } else if let Some(media_body) = decode_media_json(other, raw.payload, tid)? {
+                media_body
+            } else {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    tid,
+                    format!("Unsupported Channel A message type `{other}`"),
+                ));
+            }
         }
     };
 
@@ -361,15 +375,20 @@ pub fn proto_envelope_to_json_bytes(env: &proto::Envelope) -> Result<Vec<u8>, Vo
                 "capabilities": h.capabilities,
             }),
         ),
-        proto::envelope::Body::HelloAck(ack) => (
-            "hello.ack",
-            json!({
+        proto::envelope::Body::HelloAck(ack) => {
+            let mut obj = json!({
                 "negotiatedVersion": ack.negotiated_version,
                 "coreVersion": ack.core_version,
                 "capabilities": ack.capabilities,
                 "captureRules": ack.capture_rules.clone().map(CaptureRulesJson::from),
-            }),
-        ),
+            });
+            if let Some(lang) = &ack.language
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("language".to_owned(), Value::String(lang.clone()));
+            }
+            ("hello.ack", obj)
+        }
         proto::envelope::Body::Ping(p) => ("ping", json!({ "sentAtMs": p.sent_at_ms })),
         proto::envelope::Body::Pong(p) => ("pong", json!({ "echoSentAtMs": p.echo_sent_at_ms })),
         proto::envelope::Body::DownloadHandoff(h) => (
@@ -395,12 +414,17 @@ pub fn proto_envelope_to_json_bytes(env: &proto::Envelope) -> Result<Vec<u8>, Vo
                 .collect();
             ("download.batch", json!({ "items": items }))
         }
-        proto::envelope::Body::SettingsChanged(s) => (
-            "settings.changed",
-            json!({
+        proto::envelope::Body::SettingsChanged(s) => {
+            let mut obj = json!({
                 "captureRules": s.capture_rules.clone().map(CaptureRulesJson::from),
-            }),
-        ),
+            });
+            if let Some(lang) = &s.language
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("language".to_owned(), Value::String(lang.clone()));
+            }
+            ("settings.changed", obj)
+        }
         proto::envelope::Body::DiagnosticsReq(r) => (
             "diagnostics.dumpReq",
             json!({ "maxEntries": r.max_entries }),
@@ -439,12 +463,18 @@ pub fn proto_envelope_to_json_bytes(env: &proto::Envelope) -> Result<Vec<u8>, Vo
                 "traceId": e.trace_id,
             }),
         ),
-        _ => {
-            return Err(VortexError::coded(
-                ErrorCode::IpcFrameInvalid,
-                tid,
-                "Unsupported Envelope.body variant for Phase 1 Channel A JSON",
-            ));
+        other => {
+            if let Some(encoded) = encode_link_refresh_json(other) {
+                encoded
+            } else if let Some(encoded) = encode_media_json(other) {
+                encoded
+            } else {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    tid,
+                    "Unsupported Envelope.body variant for Channel A JSON",
+                ));
+            }
         }
     };
 

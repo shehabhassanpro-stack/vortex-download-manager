@@ -24,7 +24,9 @@
     "preview:ui": "pnpm --filter @vortex/desktop-ui dev",
     "build:ui": "pnpm --filter @vortex/desktop-ui build",
     "build:ext": "pnpm --filter @vortex/extension build",
-    "dev:ext:brave": "pnpm --filter @vortex/extension dev:brave"
+    "build:ext:firefox": "pnpm --filter @vortex/extension build:ext:firefox",
+    "dev:ext:brave": "pnpm --filter @vortex/extension dev:brave",
+    "dev:ext:firefox": "pnpm --filter @vortex/extension dev:firefox"
   },
   "devDependencies": {
     "@eslint/js": "^9.25.0",

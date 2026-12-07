@@ -1,0 +1,424 @@
+/**
+ * Session-Persisted Pending Link-Refresh Registry & Candidate Matcher (`P2-T11` / `SADD §8.7`).
+ *
+ * Security invariants:
+ * - Persists ONLY secret-free metadata (`downloadId`, `referrerUrl`, `expectedName`, `expectedMime`,
+ *   `expectedSizeBytes`, timestamps) in `chrome.storage.session` — NEVER cookies (`TH-08` / `TH-28`).
+ * - Strictly allowlists `http:` / `https:` for `referrerUrl` tab open/focus (`TH-03`).
+ * - Enforces `10-minute` TTL and `MAX_PENDING_LINK_REFRESHES = 16` bounded capacity.
+ */
+
+import { isAllowedTransferUrl, type LinkRefreshBegin } from "@vortex/protocol";
+import { deriveFilenameFromUrl } from "./batch-grabber";
+
+export const SESSION_LINK_REFRESH_KEY = "vortexLinkRefreshPending";
+export const LINK_REFRESH_TTL_MS = 10 * 60 * 1_000;
+export const MAX_PENDING_LINK_REFRESHES = 16;
+export const LINK_REFRESH_BADGE_TEXT = "↻";
+export const LINK_REFRESH_BADGE_BG = "#0891b2";
+
+export interface PendingLinkRefreshEntry {
+  readonly downloadId: string;
+  readonly referrerUrl: string;
+  readonly expectedName: string;
+  readonly expectedMime: string;
+  readonly expectedSizeBytes?: number;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface LinkRefreshMatchInput {
+  readonly url: string;
+  readonly finalUrl?: string;
+  readonly referrer?: string;
+  readonly filename?: string;
+  readonly mime?: string;
+  readonly fileSize?: number;
+  readonly totalBytes?: number;
+}
+
+export interface TabsApiLike {
+  query(queryInfo: chrome.tabs.QueryInfo): Promise<chrome.tabs.Tab[]>;
+  update(tabId: number, updateProperties: chrome.tabs.UpdateProperties): Promise<chrome.tabs.Tab | undefined>;
+  create(createProperties: chrome.tabs.CreateProperties): Promise<chrome.tabs.Tab>;
+}
+
+export interface SanitizedNameParts {
+  readonly base: string;
+  readonly stem: string;
+  readonly ext: string;
+}
+
+function normalizeMime(rawMime?: string): string {
+  if (rawMime === undefined) {
+    return "";
+  }
+  return (rawMime.split(";")[0] ?? "").trim().toLowerCase().slice(0, 128);
+}
+
+function extractHttpOrigin(rawUrl?: string): string {
+  if (rawUrl === undefined || rawUrl.trim().length === 0) {
+    return "";
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function stripControlChars(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += input[i] ?? "";
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalizes a filename or path into `{ base, stem, ext }`, stripping path prefixes, URI encoding,
+ * and Chromium's duplicate-file ` (1)` / ` (2)` numeric suffix before the extension.
+ */
+export function sanitizeMatchBasename(rawName?: string): SanitizedNameParts {
+  if (rawName === undefined || rawName.trim().length === 0) {
+    return { base: "", stem: "", ext: "" };
+  }
+  const normalizedSlashes = rawName.trim().replace(/\\/g, "/");
+  const segments = normalizedSlashes.split("/").filter((s) => s.length > 0);
+  let base = segments[segments.length - 1] ?? "";
+  try {
+    base = decodeURIComponent(base);
+  } catch {
+    // Keep original if percent-encoding is malformed
+  }
+  base = stripControlChars(base).trim().toLowerCase();
+  if (base.length === 0) {
+    return { base: "", stem: "", ext: "" };
+  }
+
+  const dotIdx = base.lastIndexOf(".");
+  let stem = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(0, dotIdx) : base;
+  const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1) : "";
+
+  // Strip trailing browser deduplication suffix like " (1)" or " (12)"
+  stem = stem.replace(/\s*\(\d{1,3}\)$/, "").trim();
+  const canonicalBase = ext.length > 0 ? `${stem}.${ext}` : stem;
+  return { base: canonicalBase, stem, ext };
+}
+
+function isMimeCompatibleWithExtension(mime: string, ext: string): boolean {
+  if (mime === "application/octet-stream") {
+    return true;
+  }
+  if (mime === "text/html" || mime === "application/xhtml+xml") {
+    return false;
+  }
+  if (ext === "zip") return mime.includes("zip");
+  if (ext === "pdf") return mime === "application/pdf";
+  if (ext === "iso") return mime.includes("iso") || mime.includes("octet-stream");
+  if (ext === "mp4") return mime === "video/mp4";
+  if (ext === "mkv") return mime === "video/x-matroska";
+  if (ext === "mp3") return mime === "audio/mpeg";
+  if (ext === "7z") return mime.includes("7z");
+  if (ext === "rar") return mime.includes("rar");
+  if (ext === "exe" || ext === "msi") {
+    return mime.includes("msdownload") || mime.includes("msi") || mime.includes("executable");
+  }
+  return true;
+}
+
+function isExtensionOrMimeCompatible(
+  expParts: SanitizedNameParts,
+  expMime: string,
+  candParts: SanitizedNameParts,
+  candMime: string,
+): boolean {
+  if (expParts.ext.length > 0 && candParts.ext.length > 0) {
+    return expParts.ext === candParts.ext;
+  }
+  if (expMime.length > 0 && candMime.length > 0) {
+    if (expMime === candMime) {
+      return true;
+    }
+    return expMime === "application/octet-stream" || candMime === "application/octet-stream";
+  }
+  if (expParts.ext.length > 0 && candMime.length > 0) {
+    return isMimeCompatibleWithExtension(candMime, expParts.ext);
+  }
+  if (candParts.ext.length > 0 && expMime.length > 0) {
+    return isMimeCompatibleWithExtension(expMime, candParts.ext);
+  }
+  return true;
+}
+
+function isNameMatch(expParts: SanitizedNameParts, candParts: SanitizedNameParts): boolean {
+  if (expParts.base.length === 0 || candParts.base.length === 0) {
+    return false;
+  }
+  if (expParts.base === candParts.base) {
+    return true;
+  }
+  const extsCompatible =
+    expParts.ext.length === 0 || candParts.ext.length === 0 || expParts.ext === candParts.ext;
+  return expParts.stem.length >= 3 && expParts.stem === candParts.stem && extsCompatible;
+}
+
+function resolveCandidateSizeBytes(candidate: LinkRefreshMatchInput): number {
+  if (typeof candidate.fileSize === "number" && candidate.fileSize > 0) {
+    return candidate.fileSize;
+  }
+  if (typeof candidate.totalBytes === "number" && candidate.totalBytes > 0) {
+    return candidate.totalBytes;
+  }
+  return -1;
+}
+
+/**
+ * Bounded, TTL-expiring, secret-free registry of active `linkRefresh.begin` requests.
+ */
+export class LinkRefreshRegistry {
+  private readonly entries = new Map<string, PendingLinkRefreshEntry>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly clock: () => number;
+
+  public constructor(
+    ttlMs: number = LINK_REFRESH_TTL_MS,
+    maxEntries: number = MAX_PENDING_LINK_REFRESHES,
+    clock: () => number = () => Date.now(),
+  ) {
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.clock = clock;
+  }
+
+  public begin(req: LinkRefreshBegin, nowMs: number = this.clock()): PendingLinkRefreshEntry | null {
+    this.pruneExpired(nowMs);
+    const downloadId = req.downloadId.trim().slice(0, 128);
+    if (downloadId.length === 0) {
+      return null;
+    }
+
+    const rawReferrer = req.referrerUrl.trim();
+    const referrerUrl = isAllowedTransferUrl(rawReferrer) ? rawReferrer : "";
+    const expectedName = req.expectedName.trim().slice(0, 255);
+    const expectedMime = normalizeMime(req.expectedMime);
+    const size =
+      typeof req.expectedSizeBytes === "number" &&
+      Number.isFinite(req.expectedSizeBytes) &&
+      req.expectedSizeBytes > 0
+        ? Math.floor(req.expectedSizeBytes)
+        : undefined;
+
+    const entry: PendingLinkRefreshEntry = {
+      downloadId,
+      referrerUrl,
+      expectedName,
+      expectedMime,
+      ...(size !== undefined ? { expectedSizeBytes: size } : {}),
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + this.ttlMs,
+    };
+
+    // Re-insert so updated entry moves to most-recent position
+    this.entries.delete(downloadId);
+    this.entries.set(downloadId, entry);
+
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.entries.delete(oldestKey);
+    }
+
+    return entry;
+  }
+
+  public cancel(downloadId: string, nowMs: number = this.clock()): boolean {
+    this.pruneExpired(nowMs);
+    return this.entries.delete(downloadId);
+  }
+
+  public cancelAll(): boolean {
+    if (this.entries.size === 0) {
+      return false;
+    }
+    this.entries.clear();
+    return true;
+  }
+
+  public pruneExpired(nowMs: number = this.clock()): boolean {
+    let removed = false;
+    for (const [id, entry] of this.entries.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.entries.delete(id);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  public listActive(nowMs: number = this.clock()): readonly PendingLinkRefreshEntry[] {
+    this.pruneExpired(nowMs);
+    // Most-recently-registered first for calm UI ordering and match priority
+    return Array.from(this.entries.values()).reverse();
+  }
+
+  public countActive(nowMs: number = this.clock()): number {
+    this.pruneExpired(nowMs);
+    return this.entries.size;
+  }
+
+  /**
+   * Matches an incoming `onDeterminingFilename` item against active unexpired refresh entries:
+   * 1. Hard-rejects size mismatch when both `expectedSizeBytes > 0` and `item.fileSize > 0` differ.
+   * 2. Matches when `(referrer origin === referrerUrl origin AND extension/MIME compatible)`
+   *    OR `(sanitized basename/stem matches expectedName)`.
+   */
+  public findMatchingEntry(
+    candidate: LinkRefreshMatchInput,
+    nowMs: number = this.clock(),
+  ): PendingLinkRefreshEntry | null {
+    const active = this.listActive(nowMs);
+    if (active.length === 0) {
+      return null;
+    }
+
+    const candSize = resolveCandidateSizeBytes(candidate);
+    const candRefOrigin = extractHttpOrigin(candidate.referrer);
+    const candMime = normalizeMime(candidate.mime);
+    const effectiveUrl =
+      candidate.finalUrl !== undefined && candidate.finalUrl.length > 0
+        ? candidate.finalUrl
+        : candidate.url;
+    const candFileParts = sanitizeMatchBasename(candidate.filename);
+    const candUrlParts = sanitizeMatchBasename(deriveFilenameFromUrl(effectiveUrl));
+    const primaryCandParts = candFileParts.base.length > 0 ? candFileParts : candUrlParts;
+
+    for (const entry of active) {
+      if (
+        entry.expectedSizeBytes !== undefined &&
+        entry.expectedSizeBytes > 0 &&
+        candSize > 0 &&
+        candSize !== entry.expectedSizeBytes
+      ) {
+        continue;
+      }
+
+      const expParts = sanitizeMatchBasename(entry.expectedName);
+      const entryOrigin = extractHttpOrigin(entry.referrerUrl);
+
+      const originAndTypeMatch =
+        entryOrigin.length > 0 &&
+        candRefOrigin === entryOrigin &&
+        isExtensionOrMimeCompatible(expParts, entry.expectedMime, primaryCandParts, candMime);
+
+      const nameMatch =
+        isNameMatch(expParts, candFileParts) || isNameMatch(expParts, candUrlParts);
+
+      if (originAndTypeMatch || nameMatch) {
+        return entry;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Serializes strictly secret-free pending entries for `chrome.storage.session` (`TH-08`/`TH-28`).
+   */
+  public toSessionSnapshot(nowMs: number = this.clock()): readonly PendingLinkRefreshEntry[] {
+    this.pruneExpired(nowMs);
+    const out: PendingLinkRefreshEntry[] = [];
+    for (const e of this.entries.values()) {
+      out.push({
+        downloadId: e.downloadId,
+        referrerUrl: e.referrerUrl,
+        expectedName: e.expectedName,
+        expectedMime: e.expectedMime,
+        ...(e.expectedSizeBytes !== undefined ? { expectedSizeBytes: e.expectedSizeBytes } : {}),
+        createdAtMs: e.createdAtMs,
+        expiresAtMs: e.expiresAtMs,
+      });
+    }
+    return out;
+  }
+
+  public hydrateFromSession(raw: unknown, nowMs: number = this.clock()): void {
+    this.entries.clear();
+    if (!Array.isArray(raw)) {
+      return;
+    }
+    for (const item of raw) {
+      if (typeof item !== "object" || item === null) {
+        continue;
+      }
+      const rec = item as Record<string, unknown>;
+      const downloadId = typeof rec["downloadId"] === "string" ? rec["downloadId"].trim() : "";
+      const expiresAtMs = typeof rec["expiresAtMs"] === "number" ? rec["expiresAtMs"] : 0;
+      const createdAtMs = typeof rec["createdAtMs"] === "number" ? rec["createdAtMs"] : nowMs;
+      if (downloadId.length === 0 || expiresAtMs <= nowMs) {
+        continue;
+      }
+      const rawRef = typeof rec["referrerUrl"] === "string" ? rec["referrerUrl"].trim() : "";
+      const referrerUrl = isAllowedTransferUrl(rawRef) ? rawRef : "";
+      const expectedName =
+        typeof rec["expectedName"] === "string" ? rec["expectedName"].trim().slice(0, 255) : "";
+      const expectedMime =
+        typeof rec["expectedMime"] === "string" ? normalizeMime(rec["expectedMime"]) : "";
+      const size =
+        typeof rec["expectedSizeBytes"] === "number" &&
+        Number.isFinite(rec["expectedSizeBytes"]) &&
+        rec["expectedSizeBytes"] > 0
+          ? Math.floor(rec["expectedSizeBytes"])
+          : undefined;
+
+      this.entries.set(downloadId, {
+        downloadId: downloadId.slice(0, 128),
+        referrerUrl,
+        expectedName,
+        expectedMime,
+        ...(size !== undefined ? { expectedSizeBytes: size } : {}),
+        createdAtMs,
+        expiresAtMs,
+      });
+
+      if (this.entries.size >= this.maxEntries) {
+        break;
+      }
+    }
+  }
+}
+
+/**
+ * Opens or focuses `referrerUrl` ONLY when it passes the `http:` / `https:` allowlist (`TH-03`).
+ */
+export async function openOrFocusReferrerTab(
+  tabsApi: TabsApiLike | undefined,
+  referrerUrl: string,
+): Promise<boolean> {
+  const trimmed = referrerUrl.trim();
+  if (tabsApi === undefined || !isAllowedTransferUrl(trimmed)) {
+    return false;
+  }
+  try {
+    const existing = await tabsApi.query({});
+    const match = existing.find((t) => t.url === trimmed && t.id !== undefined && t.id >= 0);
+    if (match?.id !== undefined) {
+      await tabsApi.update(match.id, { active: true });
+      return true;
+    }
+    await tabsApi.create({ url: trimmed, active: true });
+    return true;
+  } catch {
+    return false;
+  }
+}

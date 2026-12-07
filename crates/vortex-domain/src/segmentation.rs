@@ -52,6 +52,42 @@ pub const fn align_down_64kib(bytes: u64) -> u64 {
     bytes & !(LEASE_ALIGN_BYTES - 1)
 }
 
+/// Computes the effective `64 KiB`-aligned ceiling for a per-request chunk lease cap, enforcing
+/// the [`LEASE_ALIGN_BYTES`] (`64 KiB`) alignment floor (`P2-T08a`).
+#[must_use]
+pub const fn effective_lease_ceiling(max_chunk_lease_bytes: u64) -> u64 {
+    let aligned = align_down_64kib(max_chunk_lease_bytes);
+    if aligned < LEASE_ALIGN_BYTES {
+        LEASE_ALIGN_BYTES
+    } else {
+        aligned
+    }
+}
+
+/// Clamps `computed_lease` to an optional per-request ceiling (`P2-T08a` `YouTube` `9 MiB`
+/// anti-throttle bypass), enforcing the `64 KiB` alignment floor while leaving `None` **100%
+/// unchanged** for normal HTTP/FTP downloads.
+#[must_use]
+pub const fn clamp_lease_span_to_ceiling(
+    computed_lease: u64,
+    max_chunk_lease_bytes: Option<u64>,
+) -> u64 {
+    let Some(raw_cap) = max_chunk_lease_bytes else {
+        return computed_lease;
+    };
+    let cap = effective_lease_ceiling(raw_cap);
+    let clamped = if computed_lease < cap {
+        computed_lease
+    } else {
+        cap
+    };
+    if clamped < LEASE_ALIGN_BYTES {
+        LEASE_ALIGN_BYTES
+    } else {
+        clamped
+    }
+}
+
 /// Deterministic per-worker phase desynchronization factor in `[0.72, 1.28]` applied on Lease #1
 /// so parallel workers never hit HTTP/1.1 lease renewal boundaries in lockstep (`P1.8-T01` / `ADR-022`).
 #[must_use]
@@ -714,6 +750,38 @@ mod tests {
         // Rollback unused prefetched tail shrinks active_lease_end cleanly back to 8 MiB
         SegmentationPolicy::rollback_prefetched_lease(&mut map, w1, next);
         assert_eq!(map.active[0].active_lease_end, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn clamp_lease_span_respects_optional_ceiling_and_leaves_none_unchanged() {
+        let nine_mib = 9 * 1024 * 1024;
+        // `None` leaves standard HTTP/FTP leases 100% unchanged
+        assert_eq!(
+            clamp_lease_span_to_ceiling(MAX_CHUNK_LEASE_BYTES, None),
+            MAX_CHUNK_LEASE_BYTES
+        );
+        assert_eq!(
+            clamp_lease_span_to_ceiling(MIN_CHUNK_LEASE_BYTES, None),
+            MIN_CHUNK_LEASE_BYTES
+        );
+        // `Some(9 MiB)` clamps large 64 MiB leases down to 9 MiB while keeping smaller leases
+        assert_eq!(
+            clamp_lease_span_to_ceiling(MAX_CHUNK_LEASE_BYTES, Some(nine_mib)),
+            nine_mib
+        );
+        assert_eq!(
+            clamp_lease_span_to_ceiling(4 * 1024 * 1024, Some(nine_mib)),
+            4 * 1024 * 1024
+        );
+        // Unaligned ceiling rounds down to 64 KiB; tiny ceiling floors at 64 KiB
+        assert_eq!(
+            clamp_lease_span_to_ceiling(4 * 1024 * 1024, Some(1_000_000)),
+            align_down_64kib(1_000_000)
+        );
+        assert_eq!(
+            clamp_lease_span_to_ceiling(4 * 1024 * 1024, Some(1_024)),
+            LEASE_ALIGN_BYTES
+        );
     }
 
     proptest! {

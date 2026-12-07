@@ -188,7 +188,7 @@ async fn wait_download_state(
     );
 }
 
-async fn build_test_harness(
+async fn build_test_harness_with_config(
     dir: &Path,
     max_conns: u8,
     auto_scale: bool,
@@ -198,6 +198,7 @@ async fn build_test_harness(
     Arc<EngineSupervisor>,
     Arc<SqliteDownloadRepository>,
     Arc<HttpByteSource>,
+    Arc<ConfigManager>,
     std::path::PathBuf,
 ) {
     let dl_dir = dir.join("downloads");
@@ -241,11 +242,28 @@ async fn build_test_harness(
         ev_repo,
         secrets,
         Arc::new(MockPlatform),
-        cfg_mgr,
+        cfg_mgr.clone(),
         bus,
         clock,
         None,
     );
+    (sup, repo, http, cfg_mgr, dl_dir)
+}
+
+async fn build_test_harness(
+    dir: &Path,
+    max_conns: u8,
+    auto_scale: bool,
+    http_cfg: HttpClientConfig,
+    sink_factory: Arc<dyn FileSinkFactory>,
+) -> (
+    Arc<EngineSupervisor>,
+    Arc<SqliteDownloadRepository>,
+    Arc<HttpByteSource>,
+    std::path::PathBuf,
+) {
+    let (sup, repo, http, _cfg_mgr, dl_dir) =
+        build_test_harness_with_config(dir, max_conns, auto_scale, http_cfg, sink_factory).await;
     (sup, repo, http, dl_dir)
 }
 
@@ -634,4 +652,121 @@ async fn high_bdp_http2_transfer_and_header_bomb_rejection_th27() {
 
     let _ = sup.shutdown_gracefully(trace).await;
     h2_lab.shutdown();
+}
+
+#[tokio::test]
+async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() {
+    let lab = TestLabServer::spawn().await.unwrap();
+    let dir = tempdir().unwrap();
+    let sink_factory = Arc::new(SparseFileSinkFactory::default());
+    let (sup, repo, _, cfg_mgr, dl_dir) = build_test_harness_with_config(
+        dir.path(),
+        4,
+        true,
+        HttpClientConfig::for_local_testing(),
+        sink_factory,
+    )
+    .await;
+    let trace = TraceId::new();
+    assert_eq!(sup.rate_limiter().global_limit_bps(), None);
+
+    // 1. Live hot-reload initial slow global cap (256 KiB/s) before starting both downloads
+    let slow_cap: u64 = 256 * 1024;
+    let mut cfg = (*cfg_mgr.current()).clone();
+    cfg.global_speed_limit_bps = Some(slow_cap);
+    cfg_mgr.update(cfg.clone(), trace).await.unwrap();
+    for _ in 0..20 {
+        if sup.rate_limiter().global_limit_bps() == Some(slow_cap) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(sup.rate_limiter().global_limit_bps(), Some(slow_cap));
+
+    // 2. Launch 2 concurrent 5 MiB multi-worker downloads (`10 MiB` aggregate, `auto_scale = true`)
+    let file_size: u64 = 5 * 1024 * 1024;
+    let seed1: u64 = 1801;
+    let seed2: u64 = 1802;
+    let expected_sha1 = deterministic_sha256(seed1, file_size);
+    let expected_sha2 = deterministic_sha256(seed2, file_size);
+    let url1 = format!("{}/files/{file_size}?seed={seed1}", lab.base_url());
+    let url2 = format!("{}/files/{file_size}?seed={seed2}", lab.base_url());
+
+    let (dl1, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url1.clone()),
+        url1,
+        dl_dir.clone(),
+        "rate-limit-a.bin".to_owned(),
+        CategoryId::builtin(CategoryId::COMPRESSED),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_000,
+        trace,
+    );
+    let (dl2, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url2.clone()),
+        url2,
+        dl_dir.clone(),
+        "rate-limit-b.bin".to_owned(),
+        CategoryId::builtin(CategoryId::COMPRESSED),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_001,
+        trace,
+    );
+    let (id1, id2) = (dl1.id, dl2.id);
+    repo.save(&dl1, trace).await.unwrap();
+    repo.save(&dl2, trace).await.unwrap();
+
+    let t_start = Instant::now();
+    sup.start_download(dl1, None, trace).await.unwrap();
+    sup.start_download(dl2, None, trace).await.unwrap();
+
+    // Wait briefly until both multi-worker sessions are active under the 256 KiB/s cap
+    for _ in 0..40 {
+        if sup.active_snapshots().await.len() == 2
+            && t_start.elapsed() >= Duration::from_millis(180)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. Hot-reload global limit live mid-flight to `2 MiB/s` (`2_097_152 B/s`)
+    let target_bps: u64 = 2 * 1024 * 1024;
+    cfg.global_speed_limit_bps = Some(target_bps);
+    cfg_mgr.update(cfg, trace).await.unwrap();
+    let t_reload = Instant::now();
+
+    let done1 = wait_download_state(&repo, id1, |s| s == "completed").await;
+    let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
+    let elapsed_after_reload = t_reload.elapsed();
+
+    assert_eq!(done1.downloaded_bytes(), file_size);
+    assert_eq!(done2.downloaded_bytes(), file_size);
+    assert_eq!(sha256_file(&dl_dir.join("rate-limit-a.bin")), expected_sha1);
+    assert_eq!(sha256_file(&dl_dir.join("rate-limit-b.bin")), expected_sha2);
+
+    // Aggregate throughput across both concurrent downloads must stay within ±10% of `2 MiB/s`
+    let total_bytes = (file_size * 2) as f64;
+    let measured_bps = total_bytes / elapsed_after_reload.as_secs_f64();
+    let target_f = target_bps as f64;
+    let min_allowed = target_f * 0.90;
+    let max_allowed = target_f * 1.10;
+    assert!(
+        measured_bps >= min_allowed && measured_bps <= max_allowed,
+        "expected aggregate throttled rate within ±10% of {target_bps} B/s ({min_allowed:.0}..={max_allowed:.0}), got {measured_bps:.0} B/s over {elapsed_after_reload:?}"
+    );
+    assert_eq!(
+        sup.bbr_saturation_rollbacks(),
+        0,
+        "user-throttled downloads must trigger 0 BBRv3 ProbeSaturationRollbacks"
+    );
+
+    let _ = sup.shutdown_gracefully(trace).await;
+    lab.shutdown();
 }

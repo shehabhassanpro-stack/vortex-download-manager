@@ -39,6 +39,18 @@ export const commands = {
 	cmdOpenMainWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_main_window", undefined, options),
 	cmdOpenDownloadReferrer: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_download_referrer", { id }, options),
 	cmdOpenExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_external_url", { url }, options),
+	cmdVerifyDownloadChecksum: (id: string, expectedChecksum: string, options?: InvokeOptions) => __TAURI_INVOKE<ChecksumVerificationDto>("cmd_verify_download_checksum", { id, expectedChecksum }, options),
+	cmdListQueues: (options?: InvokeOptions) => __TAURI_INVOKE<QueueDto_Serialize[]>("cmd_list_queues", undefined, options),
+	cmdUpsertQueue: (req: UpsertQueueCommand_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<QueueDto_Serialize>("cmd_upsert_queue", { req }, options),
+	cmdDeleteQueue: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_delete_queue", { id }, options),
+	cmdAssignDownloadQueue: (id: string, queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_assign_download_queue", { id, queueId }, options),
+	cmdSetDownloadPriority: (id: string, priority: Priority, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_set_download_priority", { id, priority }, options),
+	cmdStartQueue: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("cmd_start_queue", { queueId }, options),
+	cmdStopQueue: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("cmd_stop_queue", { queueId }, options),
+	cmdCancelPostAction: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_cancel_post_action", { queueId }, options),
+	cmdBeginLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<LinkRefreshSessionDto_Serialize>("cmd_begin_link_refresh", { downloadId }, options),
+	cmdApplyManualLinkRefresh: (downloadId: string, newUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_apply_manual_link_refresh", { downloadId, newUrl }, options),
+	cmdCancelLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_cancel_link_refresh", { downloadId }, options),
 };
 
 /* Types */
@@ -71,6 +83,8 @@ export type AddDownloadPreviewDto_Deserialize = {
 	canonical_url_transformed: boolean,
 	/**  Optional provider hint (`"pixeldrain"`, `"github_blob"`, `"dropbox"`, `"interactive_viewer"`). */
 	url_provider_hint?: string | null,
+	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
+	server_checksum?: Checksum | null,
 };
 
 /**  Pre-probed metadata returned to the "Add Download" dialog while the `16 MiB` stream stays warm (`0ms` start — `§15.4` & `P1-T33`). */
@@ -99,6 +113,8 @@ export type AddDownloadPreviewDto_Serialize = {
 	canonical_url_transformed: boolean,
 	/**  Optional provider hint (`"pixeldrain"`, `"github_blob"`, `"dropbox"`, `"interactive_viewer"`). */
 	url_provider_hint: string | null,
+	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
+	server_checksum: Checksum | null,
 };
 
 /**  Typed input DTO for `cmd_add_download` (`tauri-specta`). */
@@ -266,6 +282,8 @@ export type AppConfig_Deserialize = {
 	 *  advanced users downloading from a local NAS or test harness may explicitly enable it).
 	 */
 	allow_private_network?: boolean,
+	/**  Automatically pause active/scheduled downloads on Windows Metered Connections and resume when unmetered (`SADD §8.10`). */
+	pause_on_metered_network?: boolean,
 	/**  Browser extension capture rules. */
 	capture_rules?: CaptureRulesConfig_Deserialize,
 	/**  Local feature flags. */
@@ -313,6 +331,8 @@ export type AppConfig_Serialize = {
 	 *  advanced users downloading from a local NAS or test harness may explicitly enable it).
 	 */
 	allow_private_network: boolean,
+	/**  Automatically pause active/scheduled downloads on Windows Metered Connections and resume when unmetered (`SADD §8.10`). */
+	pause_on_metered_network: boolean,
 	/**  Browser extension capture rules. */
 	capture_rules: CaptureRulesConfig_Serialize,
 	/**  Local feature flags. */
@@ -373,6 +393,95 @@ export type Checksum = {
 	algorithm: HashAlgorithm,
 	/**  Normalized lowercase hexadecimal digest. */
 	hex_digest: string,
+};
+
+/**  Result of on-demand cryptographic integrity verification on a completed download (`P2-T04`). */
+export type ChecksumVerificationDto = {
+	/**  Hash algorithm used (`blake3`, `sha256`, `sha1`, `md5`). */
+	algorithm: HashAlgorithm,
+	/**  Normalized lowercase expected hexadecimal digest. */
+	expected_hex: string,
+	/**  Normalized lowercase computed hexadecimal digest from disk bytes. */
+	actual_hex: string,
+	/**  `true` iff `actual_hex` matches `expected_hex`. */
+	matched: boolean,
+};
+
+/**  High-level category of a clipboard URL detected by the secure monitor (`P2-T15`). */
+export type ClipboardDetectedKind = 
+/**  Direct downloadable file URL (matching `capture_extensions` or `UX-M01` canonicalized link). */
+"direct_file" | 
+/**  Supported video/audio/manifest media URL (`YouTube`, `HLS`, `DASH`). */
+"media_url";
+
+/**  Media platform or streaming manifest kind matched by the clipboard classifier (`P2-T15`). */
+export type ClipboardMediaKind = 
+/**  Standard `YouTube` video page (`youtube.com/watch?v=...` or `youtu.be/<id>`). */
+"youtube_video" | 
+/**  `YouTube` Shorts URL (`youtube.com/shorts/<id>`). */
+"youtube_shorts" | 
+/**  `YouTube` playlist URL (`youtube.com/playlist?list=...`). */
+"youtube_playlist" | 
+/**  `YouTube` Music track URL (`music.youtube.com/watch?v=...`). */
+"youtube_music" | 
+/**  HTTP Live Streaming playlist manifest (`.m3u8`). */
+"hls_manifest" | 
+/**  Dynamic Adaptive Streaming over HTTP manifest (`.mpd`). */
+"dash_manifest";
+
+/**
+ *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
+ * 
+ *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
+ */
+export type ClipboardUrlDetectedDto = ClipboardUrlDetectedDto_Serialize | ClipboardUrlDetectedDto_Deserialize;
+
+/**
+ *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
+ * 
+ *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
+ */
+export type ClipboardUrlDetectedDto_Deserialize = {
+	/**  Validated target URL prefilled into the Add-Download modal when user clicks `[Add Download]`. */
+	url: string,
+	/**  Redacted URL safe for display in the calm banner (`RedactedUrl`). */
+	displayUrl: string,
+	/**  Match classification (`"direct_file"` or `"media_url"`). */
+	kind: ClipboardDetectedKind,
+	/**  Sanitized suggested filename for direct file URLs (`None` for media URLs). */
+	suggestedFilename?: string | null,
+	/**  Lowercase matched file extension without dot, if present in the URL path. */
+	extension?: string | null,
+	/**  Specific `YouTube`/HLS/DASH media kind for media URLs (`None` for direct files). */
+	mediaKind?: ClipboardMediaKind | null,
+	/**  Strictly `false` (`P1.5-T01` / `P2-T15` invariant — explicit user confirmation required). */
+	autoStart: boolean,
+	/**  Unix timestamp (ms) when detected. */
+	detectedAtMs: number | null,
+};
+
+/**
+ *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
+ * 
+ *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
+ */
+export type ClipboardUrlDetectedDto_Serialize = {
+	/**  Validated target URL prefilled into the Add-Download modal when user clicks `[Add Download]`. */
+	url: string,
+	/**  Redacted URL safe for display in the calm banner (`RedactedUrl`). */
+	displayUrl: string,
+	/**  Match classification (`"direct_file"` or `"media_url"`). */
+	kind: ClipboardDetectedKind,
+	/**  Sanitized suggested filename for direct file URLs (`None` for media URLs). */
+	suggestedFilename: string | null,
+	/**  Lowercase matched file extension without dot, if present in the URL path. */
+	extension: string | null,
+	/**  Specific `YouTube`/HLS/DASH media kind for media URLs (`None` for direct files). */
+	mediaKind: ClipboardMediaKind | null,
+	/**  Strictly `false` (`P1.5-T01` / `P2-T15` invariant — explicit user confirmation required). */
+	autoStart: boolean,
+	/**  Unix timestamp (ms) when detected. */
+	detectedAtMs: number | null,
 };
 
 /**  Complete pre-download security assessment computed before writing a single byte to disk. */
@@ -451,6 +560,8 @@ export type DownloadDetailsDto_Deserialize = {
 	mime_type?: string | null,
 	/**  Expected or verified checksum. */
 	checksum?: Checksum | null,
+	/**  `true` iff `checksum` has been cryptographically verified against disk bytes (`P2-T04`). */
+	checksum_verified?: boolean,
 	/**  512-bin `<canvas>` array. */
 	bins: number[],
 };
@@ -465,6 +576,8 @@ export type DownloadDetailsDto_Serialize = {
 	mime_type: string | null,
 	/**  Expected or verified checksum. */
 	checksum: Checksum | null,
+	/**  `true` iff `checksum` has been cryptographically verified against disk bytes (`P2-T04`). */
+	checksum_verified: boolean,
 	/**  512-bin `<canvas>` array. */
 	bins: number[],
 };
@@ -728,6 +841,40 @@ export type HealthStatusDto = {
 	browsers: BrowserIntegrationStatusDto[],
 };
 
+/**  Launch mode reported when initiating Link Refresh (`SADD §8.7` / `P2-T14`). */
+export type LinkRefreshLaunchMode = 
+/**  A `TH-03`-validated `http(s)://` referrer was opened in the browser and extension capture mode was armed. */
+"referrer_opened" | 
+/**  Extension capture mode was armed without launching a browser page; user can paste a fresh URL directly. */
+"armed_manual";
+
+/**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
+export type LinkRefreshSessionDto = LinkRefreshSessionDto_Serialize | LinkRefreshSessionDto_Deserialize;
+
+/**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
+export type LinkRefreshSessionDto_Deserialize = {
+	/**  Target `DownloadId` UUID string. */
+	download_id: string,
+	/**  Whether a validated referrer page was opened in the browser or manual URL paste should be emphasized. */
+	mode: LinkRefreshLaunchMode,
+	/**  Redacted `http(s)://` referrer URL, if available and safe. */
+	referrer_url?: string | null,
+	/**  Session expiry Unix timestamp in milliseconds (`now + 10 min`). */
+	expires_at_ms: number | null,
+};
+
+/**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
+export type LinkRefreshSessionDto_Serialize = {
+	/**  Target `DownloadId` UUID string. */
+	download_id: string,
+	/**  Whether a validated referrer page was opened in the browser or manual URL paste should be emphasized. */
+	mode: LinkRefreshLaunchMode,
+	/**  Redacted `http(s)://` referrer URL, if available and safe. */
+	referrer_url: string | null,
+	/**  Session expiry Unix timestamp in milliseconds (`now + 10 min`). */
+	expires_at_ms: number | null,
+};
+
 /**  Redacted live log line surfaced in the Diagnostics Drawer (`P1-T34`). */
 export type LogEntryDto = LogEntryDto_Serialize | LogEntryDto_Deserialize;
 
@@ -759,6 +906,20 @@ export type LogEntryDto_Serialize = {
 	trace_id: string | null,
 };
 
+/**
+ *  Strictly enumerated safe post-completion actions executed only after a cancellable `30s`
+ *  countdown (`SADD §8.10`, zero arbitrary shell strings -> eliminates `TH-19` injection surface).
+ */
+export type PostCompleteAction = 
+/**  Do nothing when the queue completes. */
+"none" | 
+/**  Gracefully flush and exit Vortex. */
+"exit_vortex" | 
+/**  Put the operating system to sleep (`SetSuspendState` on Windows). */
+"sleep_system" | 
+/**  Gracefully shut down the operating system (`InitiateSystemShutdownExW` on Windows). */
+"shutdown_system";
+
 /**  Scheduling priority inside a `Queue` (`Critical > High > Normal > Low`). */
 export type Priority = 
 /**  Background / lowest priority. */
@@ -770,8 +931,121 @@ export type Priority =
 /**  Immediate top-of-queue priority. */
 "critical";
 
+/**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
+export type QueueDto = QueueDto_Serialize | QueueDto_Deserialize;
+
+/**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
+export type QueueDto_Deserialize = {
+	/**  Unique queue identifier (`"main"`, `"night"`, ...). */
+	id: QueueId,
+	/**  Human-readable display name. */
+	name: string,
+	/**  Maximum simultaneous active downloads in this queue (`1..=32`). */
+	max_parallel: number,
+	/**  Optional per-queue bandwidth limit in bytes/sec (`None` = unlimited). */
+	speed_limit_bps?: number | null,
+	/**  Whether this queue is enabled for scheduling. */
+	enabled: boolean,
+	/**  Optional daily/weekly time window (supports overnight midnight-spanning windows). */
+	schedule?: QueueSchedule_Deserialize | null,
+	/**  Safe post-completion action triggered after a cancellable `30s` countdown. */
+	post_action: PostCompleteAction,
+	/**  `true` for the protected built-in Main Queue (`"main"`). */
+	is_main: boolean,
+	/**  `true` if the queue's time window is currently open. */
+	window_open: boolean,
+	/**  Number of active downloads currently running in this queue. */
+	active_count: number,
+	/**  Number of downloads currently queued/waiting in this queue. */
+	queued_count: number,
+	/**  Active post-action countdown seconds remaining (`1..=30`), if any. */
+	pending_post_action_secs?: number | null,
+};
+
+/**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
+export type QueueDto_Serialize = {
+	/**  Unique queue identifier (`"main"`, `"night"`, ...). */
+	id: QueueId,
+	/**  Human-readable display name. */
+	name: string,
+	/**  Maximum simultaneous active downloads in this queue (`1..=32`). */
+	max_parallel: number,
+	/**  Optional per-queue bandwidth limit in bytes/sec (`None` = unlimited). */
+	speed_limit_bps: number | null,
+	/**  Whether this queue is enabled for scheduling. */
+	enabled: boolean,
+	/**  Optional daily/weekly time window (supports overnight midnight-spanning windows). */
+	schedule: QueueSchedule_Serialize | null,
+	/**  Safe post-completion action triggered after a cancellable `30s` countdown. */
+	post_action: PostCompleteAction,
+	/**  `true` for the protected built-in Main Queue (`"main"`). */
+	is_main: boolean,
+	/**  `true` if the queue's time window is currently open. */
+	window_open: boolean,
+	/**  Number of active downloads currently running in this queue. */
+	active_count: number,
+	/**  Number of downloads currently queued/waiting in this queue. */
+	queued_count: number,
+	/**  Active post-action countdown seconds remaining (`1..=30`), if any. */
+	pending_post_action_secs: number | null,
+};
+
 /**  Identifier of a download scheduling queue (e.g., `"main"`, `"night"`). */
 export type QueueId = string;
+
+/**
+ *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
+ * 
+ *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
+ *    on enabled days for `[start, end)`.
+ *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
+ *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
+ *    `D.next()` from `[00:00, end)`.
+ *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
+ */
+export type QueueSchedule = QueueSchedule_Serialize | QueueSchedule_Deserialize;
+
+/**
+ *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
+ * 
+ *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
+ *    on enabled days for `[start, end)`.
+ *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
+ *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
+ *    `D.next()` from `[00:00, end)`.
+ *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
+ */
+export type QueueSchedule_Deserialize = {
+	/**  Active days bitmask (`bit 0 = Mon`, ..., `bit 6 = Sun`; `0b0111_1111` = daily). */
+	days_mask: number,
+	/**  Window start minute of day (`0..1440`, e.g., `22:00` = `1320`). */
+	start_minute_of_day: number,
+	/**  Window end minute of day (`0..1440`, e.g., `06:00` = `360`). */
+	end_minute_of_day: number,
+	/**  Optional fixed UTC offset in minutes (`-720..=840`, default `0` = UTC). */
+	utc_offset_minutes?: number,
+};
+
+/**
+ *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
+ * 
+ *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
+ *    on enabled days for `[start, end)`.
+ *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
+ *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
+ *    `D.next()` from `[00:00, end)`.
+ *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
+ */
+export type QueueSchedule_Serialize = {
+	/**  Active days bitmask (`bit 0 = Mon`, ..., `bit 6 = Sun`; `0b0111_1111` = daily). */
+	days_mask: number,
+	/**  Window start minute of day (`0..1440`, e.g., `22:00` = `1320`). */
+	start_minute_of_day: number,
+	/**  Window end minute of day (`0..1440`, e.g., `06:00` = `360`). */
+	end_minute_of_day: number,
+	/**  Optional fixed UTC offset in minutes (`-720..=840`, default `0` = UTC). */
+	utc_offset_minutes: number,
+};
 
 /**  Recoverability classification guiding automated retries vs. user intervention (`P0-T09`). */
 export type Recoverability = Recoverability_Serialize | Recoverability_Deserialize;
@@ -883,6 +1157,8 @@ export type StagedDownloadDto_Deserialize = {
 	created_at_ms: number | null,
 	/**  Unix timestamp (ms) when the warm stream expires if untouched. */
 	expires_at_ms: number | null,
+	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
+	server_checksum?: Checksum | null,
 };
 
 /**
@@ -921,6 +1197,8 @@ export type StagedDownloadDto_Serialize = {
 	created_at_ms: number | null,
 	/**  Unix timestamp (ms) when the warm stream expires if untouched. */
 	expires_at_ms: number | null,
+	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
+	server_checksum: Checksum | null,
 };
 
 /**  Concrete remediation actions rendered as buttons in the 3-tier Error UX (`Design-System.md` §4.3). */
@@ -969,3 +1247,42 @@ export type ThemePreference =
 
 /**  Distributed trace identifier propagated across Extension, Bridge, Core, and UI. */
 export type TraceId = string;
+
+/**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
+export type UpsertQueueCommand = UpsertQueueCommand_Serialize | UpsertQueueCommand_Deserialize;
+
+/**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
+export type UpsertQueueCommand_Deserialize = {
+	/**  Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`). */
+	id: QueueId,
+	/**  Display name (`1..=64` chars). */
+	name: string,
+	/**  Max parallel active downloads (`1..=32`). */
+	max_parallel: number,
+	/**  Optional per-queue speed cap in bytes/sec (`None` or `Some(0)` = unlimited). */
+	speed_limit_bps?: number | null,
+	/**  Whether scheduling is enabled for this queue. */
+	enabled: boolean,
+	/**  Optional time-window schedule. */
+	schedule?: QueueSchedule_Deserialize | null,
+	/**  Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`). */
+	post_action: PostCompleteAction,
+};
+
+/**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
+export type UpsertQueueCommand_Serialize = {
+	/**  Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`). */
+	id: QueueId,
+	/**  Display name (`1..=64` chars). */
+	name: string,
+	/**  Max parallel active downloads (`1..=32`). */
+	max_parallel: number,
+	/**  Optional per-queue speed cap in bytes/sec (`None` or `Some(0)` = unlimited). */
+	speed_limit_bps: number | null,
+	/**  Whether scheduling is enabled for this queue. */
+	enabled: boolean,
+	/**  Optional time-window schedule. */
+	schedule: QueueSchedule_Serialize | null,
+	/**  Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`). */
+	post_action: PostCompleteAction,
+};

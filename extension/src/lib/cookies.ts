@@ -30,23 +30,48 @@ export function deriveTopLevelSite(referrerOrTabUrl?: string): string {
   }
 }
 
+function appendSafeCookies(
+  target: Map<string, string>,
+  cookies: readonly chrome.cookies.Cookie[] | undefined,
+): void {
+  if (!Array.isArray(cookies)) {
+    return;
+  }
+  for (const c of cookies) {
+    if (
+      c.name.length > 0 &&
+      !c.name.includes("\r") &&
+      !c.name.includes("\n") &&
+      !c.value.includes("\r") &&
+      !c.value.includes("\n")
+    ) {
+      target.set(c.name, c.value);
+    }
+  }
+}
+
 /**
  * Merges normal + CHIPS partitioned cookies for `downloadUrl` into a single `Cookie` header value.
+ *
+ * Wraps the secondary `partitionKey` query in an independent defensive `try/catch` so strict or
+ * older Firefox/Chromium `cookies.getAll` implementations never throw or drop standard `HttpOnly`
+ * session cookies (`P2-T12`).
  */
 export async function collectMergedCookies(
   cookiesApi: CookiesApiLike,
   downloadUrl: string,
   topLevelSite: string,
+  storeId?: string,
 ): Promise<string> {
   const byName = new Map<string, string>();
+  const baseQuery: chrome.cookies.GetAllDetails =
+    storeId !== undefined && storeId.length > 0
+      ? { url: downloadUrl, storeId }
+      : { url: downloadUrl };
 
   try {
-    const normal = await cookiesApi.getAll({ url: downloadUrl });
-    for (const c of normal) {
-      if (c.name.length > 0 && !c.name.includes("\r") && !c.value.includes("\r")) {
-        byName.set(c.name, c.value);
-      }
-    }
+    const normal = await cookiesApi.getAll(baseQuery);
+    appendSafeCookies(byName, normal);
   } catch {
     // Host permission or incognito cookie store unavailable — continue gracefully
   }
@@ -54,17 +79,13 @@ export async function collectMergedCookies(
   if (topLevelSite.length > 0) {
     try {
       const partitioned = await cookiesApi.getAll({
-        url: downloadUrl,
+        ...baseQuery,
         partitionKey: { topLevelSite },
       });
-      for (const c of partitioned) {
-        if (c.name.length > 0 && !c.name.includes("\r") && !c.value.includes("\r")) {
-          // Partitioned CHIPS cookies take precedence for embedded CDN frames!
-          byName.set(c.name, c.value);
-        }
-      }
+      // Partitioned CHIPS cookies take precedence for embedded CDN frames!
+      appendSafeCookies(byName, partitioned);
     } catch {
-      // Older Chromium builds without `partitionKey` ignore cleanly
+      // Strict/older Firefox or Chromium builds without `partitionKey` keep standard cookies intact
     }
   }
 

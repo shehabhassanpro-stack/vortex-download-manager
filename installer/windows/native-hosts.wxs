@@ -16,6 +16,9 @@
         <RegistryKey Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.vortex.bridge">
           <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.json" />
         </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Mozilla\NativeMessagingHosts\com.vortex.bridge">
+          <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.firefox.json" />
+        </RegistryKey>
       </Component>
     </DirectoryRef>
   </Fragment>

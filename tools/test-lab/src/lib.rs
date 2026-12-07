@@ -30,6 +30,8 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -78,6 +80,10 @@ pub struct LabTelemetrySnapshot {
     pub aggregate_cap_requests: u64,
     /// Peak simultaneous active streams observed on the HTTP/2 test server (`P1.8-T09`).
     pub h2_peak_streams: u64,
+    /// Total valid bounded `Range` requests served on `/max-range-policed/{max_range_bytes}/{size}` (`P2-T08a`).
+    pub range_policed_requests: u64,
+    /// Total `Range` policy violations (missing, open-ended, or `> max_range_bytes`) detected (`P2-T08a`).
+    pub range_policy_violations: u64,
     /// Per-token counters for `/single-use/{token}/{size}`.
     pub single_use: HashMap<String, TokenEndpointStats>,
     /// Per-id counters for `/browser-ja4/{id}/{size}`.
@@ -108,6 +114,8 @@ struct LabState {
     aggregate_pacers: Mutex<HashMap<String, Arc<Mutex<SharedPipePacer>>>>,
     h2_active_streams: AtomicU64,
     h2_peak_streams: AtomicU64,
+    range_policed_requests: AtomicU64,
+    range_policy_violations: AtomicU64,
     transient_reset_seen: Mutex<HashMap<String, u64>>,
     transient_reset_drops: AtomicU64,
     transient_reset_recoveries: AtomicU64,
@@ -116,6 +124,9 @@ struct LabState {
     tail_straggler_fast_rescues: AtomicU64,
     rate_limit_hits: AtomicU64,
     expiring_created: Mutex<HashMap<String, Instant>>,
+    expired_tokens: Mutex<HashSet<String>>,
+    token_requested_ranges: Mutex<HashMap<String, Vec<(u64, u64)>>>,
+    token_received_cookies: Mutex<HashMap<String, Vec<String>>>,
     mutating_versions: Mutex<HashMap<String, u64>>,
 }
 
@@ -231,6 +242,35 @@ impl TestLabServer {
         }
     }
 
+    /// Marks a signed token on `/expiring-token/{token}/{size}` as expired (`403`/`410` — `P2-T14`).
+    pub fn expire_token(&self, token: &str) {
+        if let Ok(mut guard) = self.state.expired_tokens.lock() {
+            guard.insert(token.to_owned());
+        }
+    }
+
+    /// Returns all `(start, end)` byte ranges served on `/expiring-token/{token}/{size}` (`P2-T14`).
+    #[must_use]
+    pub fn token_ranges(&self, token: &str) -> Vec<(u64, u64)> {
+        self.state
+            .token_requested_ranges
+            .lock()
+            .ok()
+            .and_then(|map| map.get(token).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Returns all `Cookie` headers received on `/expiring-token/{token}/{size}` (`TH-28` / `P2-T14`).
+    #[must_use]
+    pub fn token_cookies(&self, token: &str) -> Vec<String> {
+        self.state
+            .token_received_cookies
+            .lock()
+            .ok()
+            .and_then(|map| map.get(token).cloned())
+            .unwrap_or_default()
+    }
+
     /// Shuts down the Test Lab background server cleanly.
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -300,6 +340,12 @@ pub fn deterministic_bytes(seed: u64, offset: u64, len: usize) -> Vec<u8> {
 /// Computes the exact lowercase hex SHA-256 digest of a virtual seeded file of `size` bytes.
 #[must_use]
 pub fn deterministic_sha256(seed: u64, size: u64) -> String {
+    hex::encode(deterministic_sha256_bytes(seed, size))
+}
+
+/// Computes the exact 32-byte SHA-256 digest of a virtual seeded file of `size` bytes.
+#[must_use]
+pub fn deterministic_sha256_bytes(seed: u64, size: u64) -> [u8; 32] {
     let mut hasher = Sha256::new();
     let mut offset = 0_u64;
     while offset < size {
@@ -312,7 +358,31 @@ pub fn deterministic_sha256(seed: u64, size: u64) -> String {
         hasher.update(&chunk);
         offset = offset.saturating_add(chunk_len as u64);
     }
-    hex::encode(hasher.finalize())
+    hasher.finalize().into()
+}
+
+/// Computes the exact 32-byte BLAKE3 digest of a virtual seeded file of `size` bytes.
+#[must_use]
+pub fn deterministic_blake3_bytes(seed: u64, size: u64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let mut offset = 0_u64;
+    while offset < size {
+        let remaining = size.saturating_sub(offset);
+        let chunk_len = usize::try_from(remaining.min(STREAM_CHUNK_SIZE as u64)).unwrap_or(0);
+        if chunk_len == 0 {
+            break;
+        }
+        let chunk = deterministic_bytes(seed, offset, chunk_len);
+        hasher.update(&chunk);
+        offset = offset.saturating_add(chunk_len as u64);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Computes the exact lowercase hex BLAKE3 digest of a virtual seeded file of `size` bytes.
+#[must_use]
+pub fn deterministic_blake3(seed: u64, size: u64) -> String {
+    hex::encode(deterministic_blake3_bytes(seed, size))
 }
 
 /// Builds the full Axum [`Router`] with all standard and hostile HTTP test endpoints.
@@ -322,6 +392,7 @@ fn build_router(state: Arc<LabState>) -> Router {
         .route("/stats", get(serve_stats))
         .route("/sha256/{seed}/{size}", get(serve_expected_sha256))
         .route("/files/{size}", get(serve_standard_file))
+        .route("/repr-digest/{size}", get(serve_repr_digest_file))
         .route("/throttled/{size}", get(serve_throttled_file))
         .route("/no-range/{size}", get(serve_no_range))
         .route("/weak-etag/{size}", get(serve_weak_etag))
@@ -334,6 +405,7 @@ fn build_router(state: Arc<LabState>) -> Router {
         .route("/drop-after/{drop_at}/{size}", get(serve_drop_after))
         .route("/rate-limit/{size}", get(serve_rate_limited))
         .route("/expiring/{id}/{size}", get(serve_expiring))
+        .route("/expiring-token/{token}/{size}", get(serve_expiring_token))
         .route("/mutating-etag/{id}/{size}", get(serve_mutating_etag))
         .route("/redirect/chain/{hops}/{size}", get(serve_redirect_chain))
         .route("/redirect/loop", get(serve_redirect_loop))
@@ -356,6 +428,10 @@ fn build_router(state: Arc<LabState>) -> Router {
             get(serve_transient_reset_once),
         )
         .route("/tail-straggler/{size}", get(serve_tail_straggler))
+        .route(
+            "/max-range-policed/{max_range_bytes}/{size}",
+            get(serve_max_range_policed),
+        )
         .with_state(state)
 }
 
@@ -374,6 +450,8 @@ fn snapshot_from_state(state: &LabState) -> LabTelemetrySnapshot {
         aggregate_cap_peak_streams: state.aggregate_cap_peak_streams.load(Ordering::Relaxed),
         aggregate_cap_requests: state.aggregate_cap_requests.load(Ordering::Relaxed),
         h2_peak_streams: state.h2_peak_streams.load(Ordering::Relaxed),
+        range_policed_requests: state.range_policed_requests.load(Ordering::Relaxed),
+        range_policy_violations: state.range_policy_violations.load(Ordering::Relaxed),
         single_use,
         browser_ja4,
     }
@@ -576,6 +654,40 @@ async fn serve_standard_file(
     let seed = opts.seed.unwrap_or(42);
     let etag = format!("\"vtx-seed{seed}-size{size}\"");
     make_range_response(&headers, size, seed, &etag, None, false)
+}
+
+/// Serves a range-capable deterministic virtual file accompanied by an RFC 9530 `Repr-Digest`
+/// header (`?algo=sha256|blake3`, `?seed=...`, `?tamper=1` to flip a byte in the advertised digest).
+async fn serve_repr_digest_file(
+    Path(size): Path<u64>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let opts = parse_query(&q);
+    let seed = opts.seed.unwrap_or(42);
+    let algo = q
+        .get("algo")
+        .map_or("sha256", String::as_str)
+        .to_ascii_lowercase();
+    let tamper = q.get("tamper").is_some_and(|v| v == "true" || v == "1");
+    let etag = format!("\"vtx-repr-{algo}-{seed}-{size}\"");
+    let mut resp = make_range_response(&headers, size, seed, &etag, None, false);
+
+    let (sfv_key, mut digest_bytes) = if algo == "blake3" {
+        ("blake3", deterministic_blake3_bytes(seed, size))
+    } else {
+        ("sha-256", deterministic_sha256_bytes(seed, size))
+    };
+    if tamper && let Some(first) = digest_bytes.first_mut() {
+        *first ^= 0xFF;
+    }
+
+    let header_val = format!("{sfv_key}=:{}:", BASE64_STANDARD.encode(digest_bytes));
+    if let Ok(val) = HeaderValue::from_str(&header_val) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("repr-digest"), val);
+    }
+    resp
 }
 
 async fn serve_throttled_file(
@@ -822,6 +934,162 @@ async fn serve_expiring(
         return (StatusCode::FORBIDDEN, "Signed URL expired").into_response();
     }
     make_range_response(&headers, size, 42, "\"exp-v1\"", None, false)
+}
+
+/// Programmable signed-token endpoint for deterministic Link Refresh (`P2-T14`) testing.
+///
+/// Query parameters:
+/// - `seed`: virtual seeded content generator seed (default `42`)
+/// - `status`: HTTP status returned once expired (`403` or `410`, default `403`)
+/// - `etag`: optional custom strong `ETag` (default `"tok-<token>-s<seed>"`)
+/// - `expire_after_bytes`: once a stream emits this many bytes, marks `token` expired and resets the stream
+/// - `bps`: optional pacing cap in bytes/sec
+async fn serve_expiring_token(
+    State(state): State<Arc<LabState>>,
+    Path((token, size)): Path<(String, u64)>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(cookie_hdr) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        && let Ok(mut map) = state.token_received_cookies.lock()
+    {
+        map.entry(token.clone())
+            .or_default()
+            .push(cookie_hdr.to_owned());
+    }
+
+    let expire_status = match q.get("status").and_then(|s| s.parse::<u16>().ok()) {
+        Some(410) => StatusCode::GONE,
+        _ => StatusCode::FORBIDDEN,
+    };
+    let is_expired = state
+        .expired_tokens
+        .lock()
+        .is_ok_and(|set| set.contains(&token));
+    if is_expired {
+        return (expire_status, "Signed download token expired").into_response();
+    }
+
+    let opts = parse_query(&q);
+    let seed = opts.seed.unwrap_or(42);
+    let etag = q
+        .get("etag")
+        .cloned()
+        .unwrap_or_else(|| format!("\"tok-{token}-s{seed}\""));
+    let expire_after_bytes = q
+        .get("expire_after_bytes")
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, len) = if let Some(raw_range) = range_header {
+        if let Some((s, e)) = parse_byte_range(raw_range, size) {
+            (StatusCode::PARTIAL_CONTENT, s, e - s + 1)
+        } else if size > 0 {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response();
+        } else {
+            (StatusCode::OK, 0, 0)
+        }
+    } else {
+        (StatusCode::OK, 0, size)
+    };
+
+    if let Ok(mut map) = state.token_requested_ranges.lock() {
+        map.entry(token.clone())
+            .or_default()
+            .push((start, start.saturating_add(len)));
+    }
+
+    let body = if let Some(limit) = expire_after_bytes {
+        build_expiring_stream_body(Arc::clone(&state), token, seed, start, len, limit, opts.bps)
+    } else {
+        build_virtual_stream_body(seed, start, len, opts.bps)
+    };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        h.insert(CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT
+        && len > 0
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{}/{size}", start + len - 1))
+    {
+        h.insert(CONTENT_RANGE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(ETAG, v);
+    }
+    h.insert(
+        LAST_MODIFIED,
+        HeaderValue::from_static(DEFAULT_LAST_MODIFIED),
+    );
+    resp
+}
+
+fn build_expiring_stream_body(
+    state: Arc<LabState>,
+    token: String,
+    seed: u64,
+    start: u64,
+    len: u64,
+    limit: u64,
+    bps: Option<u64>,
+) -> Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let stream_start = Instant::now();
+        let mut written = 0_u64;
+        let cap = len.min(limit);
+        while written < cap {
+            let chunk_size =
+                usize::try_from((cap - written).min(STREAM_CHUNK_SIZE as u64)).unwrap_or(0);
+            if chunk_size == 0 {
+                break;
+            }
+            let data = deterministic_bytes(seed, start.saturating_add(written), chunk_size);
+            let next_written = written.saturating_add(chunk_size as u64);
+            if let Some(rate) = bps.filter(|&r| r > 0) {
+                let target_micros = next_written
+                    .saturating_mul(1_000_000)
+                    .checked_div(rate)
+                    .unwrap_or(0);
+                let target_dur = Duration::from_micros(target_micros);
+                if let Some(wait_dur) = target_dur.checked_sub(stream_start.elapsed())
+                    && !wait_dur.is_zero()
+                {
+                    tokio::time::sleep(wait_dur).await;
+                }
+            }
+            if tx.send(Ok(Bytes::from(data))).await.is_err() {
+                return;
+            }
+            written = next_written;
+        }
+        if len > limit {
+            if let Ok(mut set) = state.expired_tokens.lock() {
+                set.insert(token);
+            }
+            let _ = tx
+                .send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "signed token expired mid-transfer",
+                )))
+                .await;
+        }
+    });
+    Body::from_stream(ReceiverStream { rx })
 }
 
 async fn serve_mutating_etag(
@@ -1497,6 +1765,64 @@ async fn serve_aggregate_cap(
         HeaderValue::from_static(DEFAULT_LAST_MODIFIED),
     );
     resp
+}
+
+/// Simulates `YouTube` (`googlevideo.com`) range-size policing (`P2-T08a` / `ADR-020`):
+/// every request MUST supply an explicit bounded `Range: bytes=start-end` header whose requested
+/// span `(end - start + 1) <= max_range_bytes`. Missing, open-ended (`bytes=0-`), or oversized
+/// range requests increment `range_policy_violations` and return `403 Forbidden` (or severe `50 KiB/s`
+/// throttling when `?mode=throttle` is specified).
+async fn serve_max_range_policed(
+    State(state): State<Arc<LabState>>,
+    Path((max_range_bytes, size)): Path<(u64, u64)>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let opts = parse_query(&q);
+    let seed = opts.seed.unwrap_or(42);
+    let throttle_mode = q.get("mode").is_some_and(|m| m == "throttle");
+
+    let valid_bounded = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_strict_bounded_range)
+        .filter(|&(start, end)| {
+            let span = end.saturating_sub(start).saturating_add(1);
+            span <= max_range_bytes
+        });
+
+    if valid_bounded.is_none() {
+        state
+            .range_policy_violations
+            .fetch_add(1, Ordering::Relaxed);
+        if throttle_mode {
+            let etag = format!("\"vtx-policed-{seed}-{size}\"");
+            return make_range_response(&headers, size, seed, &etag, Some(50 * 1024), false);
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "Range request violates max_range_bytes policy ({max_range_bytes} bytes max; bounded Range required)"
+            ),
+        )
+            .into_response();
+    }
+
+    state.range_policed_requests.fetch_add(1, Ordering::Relaxed);
+    let etag = format!("\"vtx-policed-{seed}-{size}\"");
+    make_range_response(&headers, size, seed, &etag, opts.bps, false)
+}
+
+/// Strictly parses a bounded `Range: bytes=start-end` header, rejecting open-ended `bytes=0-`.
+fn parse_strict_bounded_range(header_val: &str) -> Option<(u64, u64)> {
+    let spec = header_val.strip_prefix("bytes=")?;
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() || end_str.is_empty() {
+        return None;
+    }
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    (end >= start).then_some((start, end))
 }
 
 async fn handle_h2_request(

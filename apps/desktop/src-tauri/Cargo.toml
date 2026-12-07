@@ -25,6 +25,8 @@ vortex-domain = { workspace = true, features = ["specta"] }
 vortex-application = { workspace = true, features = ["specta"] }
 vortex-engine.workspace = true
 vortex-net.workspace = true
+vortex-proto-ftp.workspace = true
+vortex-media.workspace = true
 vortex-storage.workspace = true
 vortex-io.workspace = true
 vortex-ipc = { workspace = true, features = ["client", "server"] }

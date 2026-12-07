@@ -305,7 +305,7 @@ pub fn might_contain_unredacted_secret(bytes: &[u8]) -> bool {
 }
 
 fn redact_embedded_urls(input: &str) -> String {
-    const SCHEMES: &[&str] = &["https://", "http://", "sftp://", "ftp://"];
+    const SCHEMES: &[&str] = &["https://", "http://", "ftps://", "sftp://", "ftp://"];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -555,6 +555,19 @@ mod tests {
 
         assert!(!dbg.contains("TopSecret99"));
         assert!(!dbg.contains("deadbeef"));
+
+        // Verify FTP/FTPS userinfo credentials are also stripped (`P2-T06` Zero-Leakage)
+        let ftp_redacted =
+            RedactedUrl::parse("ftp://ftpuser:FtpSecret42@files.example.org/pub/a.iso");
+        assert_eq!(ftp_redacted.as_str(), "ftp://files.example.org/pub/a.iso");
+        assert!(!ftp_redacted.as_str().contains("FtpSecret42"));
+
+        let ftps_text = redact_sensitive_text(
+            "connecting to ftps://admin:UltraSecret99@secure.example.org:990/backup.tar.gz failed",
+        );
+        assert!(!ftps_text.contains("UltraSecret99"));
+        assert!(!ftps_text.contains("admin"));
+        assert!(ftps_text.contains("ftps://secure.example.org:990/backup.tar.gz"));
     }
 
     #[test]

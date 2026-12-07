@@ -1,7 +1,6 @@
 //! RFC 9110 / RFC 6266 / RFC 5987 / RFC 2047 HTTP header parsers & SSRF IP classification
 //! (`P1-T15` & `P1-T16` / `TH-01`, `TH-04`, `TH-10`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -347,43 +346,5 @@ pub fn is_same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// Returns `true` if `ip` is loopback, private (RFC 1918 / ULA), link-local (`169.254.169.254` AWS/IMDS!),
-/// CGNAT (`100.64.0.0/10`), unspecified, or multicast — forbidden as an automatic Cross-Origin Redirect
-/// target (`TH-04` SSRF + DNS Rebinding protection).
-#[must_use]
-pub const fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_v4(mapped_v4);
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local_v6(v6)
-                || is_unicast_link_local_v6(v6)
-        }
-    }
-}
-
-const fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        // Shared CGNAT space `100.64.0.0/10`
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-}
-
-const fn is_unique_local_v6(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xfe00) == 0xfc00
-}
-
-const fn is_unicast_link_local_v6(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xffc0) == 0xfe80
-}
+/// Canonical `TH-26` / `TH-04` SSRF IP classification policy re-exported from `vortex-domain`.
+pub use vortex_domain::is_forbidden_ssrf_ip;

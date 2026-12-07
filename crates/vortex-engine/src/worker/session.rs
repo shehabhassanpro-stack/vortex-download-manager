@@ -15,10 +15,12 @@ use vortex_application::{
     SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
-    ByteRange, Clock, Download, DownloadId, DownloadState, DualHorizonEwma, SegmentMap,
+    ByteRange, Clock, Download, DownloadId, DownloadState, DualHorizonEwma, QueueId, SegmentMap,
     SegmentationPolicy, SlidingWindowSpeed, WorkerId, compute_chunk_lease_bytes_for_protocol,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
+
+use crate::rate_limiter::HierarchicalRateLimiter;
 
 use super::checkpoint::{CheckpointCoordinator, FinalizeContext, finalize_transfer_session};
 use super::range_loop::run_worker_loop;
@@ -85,6 +87,9 @@ pub(super) struct SharedWorkerEnv {
     pub(super) target_workers_atomic: Arc<AtomicU16>,
     pub(super) active_worker_count: Arc<AtomicU16>,
     pub(super) hard_cap_single_stream: Arc<AtomicBool>,
+    pub(super) rate_limiter: Arc<HierarchicalRateLimiter>,
+    pub(super) queue_id: QueueId,
+    pub(super) download_id: DownloadId,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) supports_range: bool,
     pub(super) known_total: Option<u64>,
@@ -169,6 +174,9 @@ impl SessionState {
             target_workers_atomic: Arc::new(AtomicU16::new(plan.effective_max_workers.max(1))),
             active_worker_count: Arc::new(AtomicU16::new(0)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(plan.hard_cap_active == Some(1))),
+            rate_limiter: Arc::clone(&args.ctx.rate_limiter),
+            queue_id: args.download.queue_id.clone(),
+            download_id: args.download.id,
             clock: Arc::clone(&args.ctx.clock),
             supports_range: args.download.supports_range,
             known_total: args.download.total_size,
@@ -290,11 +298,9 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                     break;
                 }
             }
-            _ = bbr_ticker.tick() => evaluate_bbr_tick(&mut state, args.download, args.cfg),
+            _ = bbr_ticker.tick() => evaluate_bbr_tick(&mut state, args.download, args.cfg, args.ctx),
             _ = endgame_ticker.tick() => evaluate_endgame_and_rtt_tick(&mut state, args.download, args.ctx),
-            _ = rate_ticker.tick() => {
-                publish_rate_snapshot(&mut state, args.download, args.cfg, args.ctx, args.snapshot_tx).await;
-            }
+            _ = rate_ticker.tick() => publish_rate_snapshot(&mut state, args.download, args.cfg, args.ctx, args.snapshot_tx).await,
             cp_join = cp_coord.next_join() => {
                 if let Err(err) = cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
                     state.fatal_worker_err = Some(err);
@@ -302,9 +308,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                     break;
                 }
             }
-            _ = checkpoint_poll_ticker.tick() => {
-                cp_coord.maybe_spawn_paced(args.download, &sink, args.cfg, args.ctx, args.trace_id);
-            }
+            _ = checkpoint_poll_ticker.tick() => cp_coord.maybe_spawn_paced(args.download, &sink, args.cfg, args.ctx, args.trace_id),
         }
     }
 
@@ -498,7 +502,7 @@ async fn handle_worker_report(
                 ?rtt_us,
                 is_http2,
                 reused_conn,
-                "Worker lease finished"
+                "Lease finished"
             );
             let map_snap = state.worker_env.shared_map.lock().await;
             download.segments.active.clone_from(&map_snap.active);
@@ -551,12 +555,9 @@ async fn handle_worker_error(
         && has_healthy_sibling
         && (is_transient_socket_drop || is_concurrency_rejection)
     {
-        let _ = state
-            .worker_env
-            .shared_map
-            .lock()
-            .await
-            .abort_and_reclaim_worker(worker_id);
+        let mut map = state.worker_env.shared_map.lock().await;
+        let _ = map.abort_and_reclaim_worker(worker_id);
+        drop(map);
         let _ = download.segments.abort_and_reclaim_worker(worker_id);
 
         if is_transient_socket_drop {

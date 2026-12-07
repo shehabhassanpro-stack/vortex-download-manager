@@ -11,20 +11,32 @@
 //! - `SetThreadExecutionState` Sleep Prevention & Internet Connectivity Monitor
 //! - Self-Health Check & Zero-Leakage `.zip` [`DiagnosticBundleBuilder`]
 
+pub mod clipboard;
 pub mod diagnostics;
 pub mod lifecycle;
 pub mod motw;
+pub mod power_network;
 pub mod windows_os;
 
+pub use clipboard::{
+    CF_UNICODETEXT_FORMAT, ClipboardPrivacyFormats, FORMAT_CAN_INCLUDE_IN_HISTORY,
+    FORMAT_EXCLUDE_FROM_MONITOR, FORMAT_VIEWER_IGNORE, cached_privacy_formats,
+    can_include_in_history_allows, decode_bounded_utf16le_secret,
+    get_windows_clipboard_sequence_number, read_windows_clipboard_unprotected_text,
+};
 pub use diagnostics::{DiagnosticBundleBuilder, crc32_ieee};
 pub use lifecycle::{
     GracefulShutdownCoordinator, SelfHealingSummary, install_os_shutdown_listeners,
     run_startup_self_healing, spawn_connectivity_monitor,
 };
+pub use power_network::{
+    is_nlm_cost_metered, query_windows_metered_connection, request_windows_shutdown,
+    request_windows_sleep,
+};
 pub use windows_os::{
-    NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID, SingleInstanceGuard, SingleInstanceOutcome,
-    WindowsPlatform, WindowsSleepGuard, create_owner_only_pipe_server, query_current_user_sid,
-    user_named_pipe_path,
+    FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
+    OFFICIAL_FIREFOX_EXTENSION_ID, SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform,
+    WindowsSleepGuard, create_owner_only_pipe_server, query_current_user_sid, user_named_pipe_path,
 };
 
 /// Crate identifier verified by workspace smoke checks.

@@ -619,6 +619,7 @@ mod tests {
             ("vortex-application".to_owned(), Layer::Level2Application),
             ("vortex-engine".to_owned(), Layer::Level3Impl),
             ("vortex-net".to_owned(), Layer::Level3Impl),
+            ("vortex-proto-ftp".to_owned(), Layer::Level3Impl),
             ("vortex-storage".to_owned(), Layer::Level3Impl),
             ("vortex-ipc".to_owned(), Layer::Level3Ipc),
             ("vortex-bridge".to_owned(), Layer::Level4ThinApp),
@@ -733,5 +734,40 @@ mod tests {
                 .iter()
                 .any(|v| v.rule == "ZERO_PANIC_LINT_TAMPERED")
         );
+    }
+
+    #[test]
+    fn level3_proto_ftp_cannot_depend_on_sibling_vortex_net_or_use_unsafe() {
+        let map = sample_workspace_map();
+        let manifest: toml::Value = r#"
+            [lints]
+            workspace = true
+
+            [dependencies]
+            vortex-domain = { path = "../vortex-domain" }
+            vortex-application = { path = "../vortex-application" }
+            vortex-net = { path = "../vortex-net" }
+        "#
+        .parse()
+        .unwrap();
+
+        let mut violations = Vec::new();
+        check_crate_dependencies(
+            "vortex-proto-ftp",
+            "crates/vortex-proto-ftp/Cargo.toml",
+            &manifest,
+            &map,
+            &mut violations,
+        );
+        assert!(violations.iter().any(|v| v.rule == "DAG_VIOLATION"));
+
+        let mut unsafe_violations = Vec::new();
+        check_source_file(
+            "vortex-proto-ftp",
+            "crates/vortex-proto-ftp/src/client.rs",
+            "// SAFETY: forbidden in proto-ftp\nunsafe { std::hint::unreachable_unchecked(); }",
+            &mut unsafe_violations,
+        );
+        assert!(unsafe_violations.iter().any(|v| v.rule == "UNSAFE_BANNED"));
     }
 }

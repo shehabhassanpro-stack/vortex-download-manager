@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -65,31 +65,64 @@
           </svg>
           <div>
             <strong class="brand-title">Vortex</strong>
-            <div class="brand-sub">تأكيد ذكي وحماية من الإعلانات</div>
+            <div class="brand-sub" data-i18n="popupBrandSub">Smart capture &amp; ad-burst shield</div>
           </div>
         </div>
-        <span id="status-badge" class="status-badge" data-connected="false">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-text">جارٍ الفحص...</span>
-        </span>
+        <div class="header-actions">
+          <button id="lang-toggle" type="button" class="btn-lang" data-i18n="langToggleLabel">
+            AR
+          </button>
+          <span id="status-badge" class="status-badge" data-connected="false">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-text" data-i18n="statusChecking">Checking...</span>
+          </span>
+        </div>
       </header>
+
+      <section id="refresh-card" class="card-row refresh-card" hidden>
+        <div class="refresh-heading">
+          <span aria-hidden="true">↻</span>
+          <span data-i18n="linkRefreshHeading">Link Refresh Active</span>
+        </div>
+        <p class="refresh-hint" data-i18n="linkRefreshHint">
+          Click the download link on the source page to resume.
+        </p>
+        <div id="refresh-list" class="refresh-list"></div>
+      </section>
+
+      <section id="media-card" class="card-row media-card" hidden>
+        <div class="media-header">
+          <span class="media-heading" data-i18n="mediaSectionTitle">Detected media on this tab</span>
+          <span id="media-count-pill" class="media-count-pill">0</span>
+        </div>
+        <div id="media-list" class="media-list"></div>
+      </section>
 
       <section class="card-row">
         <label class="toggle-row" for="capture-toggle">
-          <span>الالتقاط الذكي للتحميلات</span>
+          <span data-i18n="captureToggleLabel">Smart download capture</span>
           <input id="capture-toggle" type="checkbox" checked />
         </label>
         <p class="hint-text">
-          كل رابط ملتقَط يُعرض لتأكيدك أولاً. اضغط <kbd>Alt</kbd> أثناء النقر لتجاوز Vortex مؤقتاً.
+          <span data-i18n="hintBeforeAlt">Captured links open in Vortex for confirmation. Hold</span>
+          <kbd>Alt</kbd>
+          <span data-i18n="hintAfterAlt">while clicking to bypass Vortex temporarily.</span>
         </p>
       </section>
 
       <section id="site-card" class="card-row site-card" hidden>
-        <div class="site-meta">
-          <span class="site-label">الموقع الحالي</span>
-          <code id="current-host" class="site-host" dir="ltr"></code>
+        <div class="site-top">
+          <div class="site-meta">
+            <span class="site-label" data-i18n="currentSiteLabel">Current site</span>
+            <code id="current-host" class="site-host" dir="ltr"></code>
+          </div>
+          <button id="toggle-site-btn" type="button" class="btn-site" data-i18n="excludeSiteBtn">
+            Exclude this site
+          </button>
         </div>
-        <button id="toggle-site-btn" type="button" class="btn-site">استثناء هذا الموقع</button>
+        <button id="grab-links-btn" type="button" class="btn-grab" data-i18n="grabPageLinksBtn">
+          Grab Page Links
+        </button>
       </section>
 
       <form id="quick-form" class="quick-form">
@@ -98,17 +131,20 @@
           type="url"
           dir="ltr"
           placeholder="https://example.com/file.iso"
-          aria-label="رابط التحميل"
+          data-i18n-aria="quickUrlAria"
+          aria-label="Download URL"
           required
         />
-        <button id="quick-submit" type="submit" class="btn-primary">إرسال إلى نافذة Vortex</button>
+        <button id="quick-submit" type="submit" class="btn-primary" data-i18n="quickSubmitBtn">
+          Send to Vortex
+        </button>
       </form>
 
       <p id="feedback-msg" class="feedback-msg" role="status" aria-live="polite"></p>
 
       <footer class="popup-footer">
-        <button id="open-options" type="button" class="btn-secondary">
-          الإعدادات وسجل الأحداث
+        <button id="open-options" type="button" class="btn-secondary" data-i18n="openOptionsBtn">
+          Settings &amp; Event Log
         </button>
       </footer>
     </main>

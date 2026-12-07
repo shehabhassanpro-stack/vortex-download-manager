@@ -7,10 +7,12 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ExternalLink, FolderOpen, Pause, Play, X } from "lucide-react";
+import { ExternalLink, FolderOpen, Pause, Play, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { SuggestedAction } from "@vortex/protocol";
 import {
+  normalizeApiError,
   vortexApi,
+  type ChecksumVerificationDto,
   type DownloadDetailsDto,
   type DownloadSummaryDto,
 } from "../../bindings/client.js";
@@ -19,6 +21,7 @@ import { formatBytes, formatBytesDual, formatEta, formatSpeed } from "../../shar
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
 import { SpeedChartCanvas } from "../../shared/ui/SpeedChartCanvas.js";
 import { VtxErrorCard } from "../../shared/ui/VtxErrorCard.js";
+import { LinkRefreshPanel } from "./LinkRefreshPanel.js";
 
 interface LiveInspectorDrawerProps {
   readonly item: DownloadSummaryDto | null;
@@ -30,6 +33,8 @@ interface LiveInspectorDrawerProps {
   readonly onTogglePauseResume: (item: DownloadSummaryDto) => void;
   readonly onRevealInFolder: (id: string) => void;
   readonly onOpenFile: (item: DownloadSummaryDto) => void;
+  readonly onLinkRefreshed?: (updated: DownloadSummaryDto) => void;
+  readonly refreshRequestNonce?: number;
   readonly onClose: () => void;
 }
 
@@ -46,12 +51,26 @@ export function LiveInspectorDrawer({
   onTogglePauseResume,
   onRevealInFolder,
   onOpenFile,
+  onLinkRefreshed,
+  refreshRequestNonce = 0,
   onClose,
 }: LiveInspectorDrawerProps) {
   const { t } = useTranslation();
   const [details, setDetails] = useState<DownloadDetailsDto | null>(null);
+  const [hashInput, setHashInput] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<ChecksumVerificationDto | null>(null);
+  const [verifyError, setVerifyError] = useState("");
+  const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
 
   const itemId = item?.id ?? null;
+  useEffect(() => {
+    setHashInput("");
+    setVerifyResult(null);
+    setVerifyError("");
+    setLocalRefreshNonce(0);
+  }, [itemId]);
+
   useEffect(() => {
     if (itemId === null) {
       setDetails(null);
@@ -95,6 +114,42 @@ export function LiveInspectorDrawer({
 
   const isCompleted = item.state_slug === "completed";
   const isDownloading = item.state_slug === "downloading";
+  const storedChecksum = details?.checksum ?? null;
+  const storedVerified = details?.checksum_verified === true;
+  const showIntegrityPanel = isCompleted || storedChecksum !== null;
+  const effectiveRefreshNonce = refreshRequestNonce + localRefreshNonce;
+  const showLinkRefreshPanel =
+    !isCompleted &&
+    (item.state_slug === "needs_attention" ||
+      item.error?.suggestedActions.includes("RefreshLink") === true ||
+      effectiveRefreshNonce > 0);
+
+  const handleVerifyChecksum = async (): Promise<void> => {
+    const raw = hashInput.trim();
+    if (verifying || raw.length === 0) return;
+    setVerifying(true);
+    setVerifyError("");
+    try {
+      const res = await vortexApi.verifyDownloadChecksum(item.id, raw);
+      setVerifyResult(res);
+      if (res.matched) {
+        const refreshed = await vortexApi.getDownloadDetails(item.id).catch(() => null);
+        if (refreshed !== null) {
+          setDetails(refreshed);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error) {
+        setVerifyError(err.message);
+      } else {
+        const apiErr = normalizeApiError(err);
+        setVerifyError(apiErr.technicalDetail || t("progress.integrityError"));
+      }
+      setVerifyResult(null);
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   return (
     <section className="vtx-inspector-drawer" aria-label={t("progress.title")}>
@@ -215,11 +270,117 @@ export function LiveInspectorDrawer({
         </div>
       </div>
 
+      {showIntegrityPanel && (
+        <div className="vtx-inspector-integrity" data-testid="inspector-integrity-panel">
+          <div className="vtx-inspector-integrity-head">
+            <span className="vtx-metric-label">{t("progress.integrityTitle")}</span>
+            {verifyResult !== null ? (
+              <span
+                role={verifyResult.matched ? "status" : "alert"}
+                className={`vtx-pill ${verifyResult.matched ? "vtx-pill-success" : "vtx-pill-danger"}`}
+              >
+                {verifyResult.matched ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
+                <span>
+                  {t(
+                    verifyResult.matched
+                      ? "progress.integrityVerified"
+                      : "progress.integrityMismatch",
+                    { algo: verifyResult.algorithm.toUpperCase() },
+                  )}
+                </span>
+              </span>
+            ) : storedChecksum !== null ? (
+              <span
+                role="status"
+                className={`vtx-pill ${storedVerified ? "vtx-pill-success" : "vtx-pill-cyan"}`}
+              >
+                <ShieldCheck size={12} />
+                <span>
+                  {t(
+                    storedVerified ? "progress.integrityVerified" : "progress.integrityExpected",
+                    { algo: storedChecksum.algorithm.toUpperCase() },
+                  )}
+                </span>
+              </span>
+            ) : null}
+          </div>
+
+          {verifyResult !== null ? (
+            <div className="vtx-integrity-digests vtx-ltr-isolate">
+              <div className="vtx-digest-row">
+                <span className="vtx-metric-label">{t("progress.integrityComputedLabel")}:</span>
+                <code className="vtx-digest-code">
+                  {verifyResult.algorithm}:{verifyResult.actual_hex}
+                </code>
+              </div>
+              {!verifyResult.matched && (
+                <div className="vtx-digest-row">
+                  <span className="vtx-metric-label">{t("progress.integrityExpectedLabel")}:</span>
+                  <code className="vtx-digest-code">
+                    {verifyResult.algorithm}:{verifyResult.expected_hex}
+                  </code>
+                </div>
+              )}
+            </div>
+          ) : storedChecksum !== null ? (
+            <code className="vtx-digest-code vtx-ltr-isolate">
+              {storedChecksum.algorithm}:{storedChecksum.hex_digest}
+            </code>
+          ) : null}
+
+          {isCompleted && (
+            <form
+              className="vtx-input-group"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                void handleVerifyChecksum();
+              }}
+            >
+              <input
+                type="text"
+                className="vtx-input vtx-ltr-isolate"
+                aria-label={t("progress.integrityTitle")}
+                placeholder={t("progress.integrityInputPlaceholder")}
+                value={hashInput}
+                onChange={(e) => setHashInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="vtx-btn"
+                disabled={verifying || hashInput.trim().length === 0}
+                data-testid="btn-verify-checksum"
+              >
+                <ShieldCheck size={14} />
+                <span>
+                  {verifying ? t("progress.integrityVerifying") : t("progress.integrityVerifyBtn")}
+                </span>
+              </button>
+            </form>
+          )}
+
+          {verifyError.length > 0 && (
+            <div role="alert" className="vtx-inline-error">
+              {verifyError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showLinkRefreshPanel && (
+        <LinkRefreshPanel
+          downloadId={item.id}
+          triggerNonce={effectiveRefreshNonce}
+          {...(onLinkRefreshed !== undefined ? { onApplied: onLinkRefreshed } : {})}
+        />
+      )}
+
       {item.error !== null && (
         <VtxErrorCard
           error={item.error}
           onAction={(action: SuggestedAction) => {
-            if (action === "OpenReferrerInBrowser" || action === "RefreshLink") {
+            if (action === "RefreshLink") {
+              setLocalRefreshNonce((n) => n + 1);
+            } else if (action === "OpenReferrerInBrowser") {
               void vortexApi.openDownloadReferrer(item.id);
             } else if (action === "SyncSystemClock") {
               void vortexApi.openExternalUrl("ms-settings:dateandtime");

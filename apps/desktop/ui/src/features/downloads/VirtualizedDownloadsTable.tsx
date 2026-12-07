@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
@@ -31,6 +32,7 @@ interface VirtualizedDownloadsTableProps {
   readonly onSelect: (id: string) => void;
   readonly onInspectProgress: (id: string) => void;
   readonly onTogglePauseResume: (item: DownloadSummaryDto) => void;
+  readonly onRefreshLink?: (item: DownloadSummaryDto) => void;
   readonly onRevealInFolder?: (id: string) => void;
   readonly onOpenFile?: (item: DownloadSummaryDto) => void;
   readonly onDelete: (id: string) => void;
@@ -45,6 +47,7 @@ export function VirtualizedDownloadsTable({
   onSelect,
   onInspectProgress,
   onTogglePauseResume,
+  onRefreshLink,
   onRevealInFolder,
   onOpenFile,
   onDelete,
@@ -108,6 +111,9 @@ export function VirtualizedDownloadsTable({
           const isSelected = item.id === selectedId;
           const isCompleted = item.state_slug === "completed";
           const isDownloading = item.state_slug === "downloading";
+          const canRefreshLink =
+            item.state_slug === "needs_attention" ||
+            item.error?.suggestedActions.includes("RefreshLink") === true;
           const pct = isCompleted
             ? 100
             : item.total_size !== null && item.total_size > 0
@@ -201,6 +207,22 @@ export function VirtualizedDownloadsTable({
 
               {/* Col 5: Crisp Hover/Focus Vector Actions */}
               <div className="vtx-row-actions">
+                {canRefreshLink && onRefreshLink !== undefined && (
+                  <button
+                    type="button"
+                    className="vtx-icon-btn"
+                    data-testid="btn-row-refresh-link"
+                    title={t("errors.actions.RefreshLink")}
+                    aria-label={t("errors.actions.RefreshLink")}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onRefreshLink(item);
+                    }}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                )}
+
                 {!isCompleted && (
                   <button
                     type="button"

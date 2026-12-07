@@ -23,6 +23,7 @@ mod session;
 mod tests;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -37,71 +38,36 @@ use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::actors::PersistenceHandle;
 use crate::host_capability::SmartHostProfileCache;
+use crate::rate_limiter::HierarchicalRateLimiter;
 
 use self::session::{SessionArgs, run_transfer_session};
 
-/// Worker event channel capacity (`P1.7-T08`).
 const WORKER_EVENT_CAPACITY: usize = 256;
-
 /// Per-worker contiguous disk write coalescing slab (`2 MiB` -> `128x` fewer `WriteFile` syscalls!).
 pub const WORKER_COALESCE_BYTES: usize = 2 * 1024 * 1024;
-
 /// Per-worker double-buffered async write pipeline depth (`P1.8-T07` / `ADR-022`).
 pub const MAX_INFLIGHT_WRITES_PER_WORKER: usize = 2;
-
-/// Global byte-weighted in-flight write RAM budget (`32 MiB` across all workers).
 const BYTE_BACKPRESSURE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-
-/// Semaphore permit quantum (`64 KiB` per permit -> `512` permits = `32 MiB`).
 const PERMIT_QUANTUM_BYTES: usize = 64 * 1024;
-
-/// Total semaphore permits backing the `32 MiB` in-flight write budget.
 const TOTAL_WRITE_PERMITS: usize = BYTE_BACKPRESSURE_BUDGET_BYTES / PERMIT_QUANTUM_BYTES;
-
-/// On very slow links (`< 350 KiB/s` per worker), flush partial `>= 256 KiB` slabs after `750ms`
-/// so progress updates smoothly and Pause wastes near-zero bytes without harming fast `2 MiB` writes!
 const SLOW_LINK_FLUSH_MIN_BYTES: usize = 256 * 1024;
 const SLOW_LINK_FLUSH_MAX_MS: u64 = 750;
-
-/// Adaptive dirty-page pacing for non-blocking background checkpoints (`P1.8-T06` / `ADR-022`).
 const CHECKPOINT_PACING_MAX_SECS: u64 = 10;
 const CHECKPOINT_PACING_MIN_SECS: u64 = 4;
 const CHECKPOINT_DIRTY_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
-
-/// Live lock-free `WSAIoctl(SIO_TCP_INFO)` RTT sampling cadence inside worker read loops (`P1.8-T08`).
 const LIVE_RTT_POLL_INTERVAL_MS: u64 = 500;
-
-/// HTTP/2 Lookahead Stream Prefetch trigger (`85%` of active lease — `0.0 ms` RTT renewal gap — `P1.8-T07`).
 const H2_LOOKAHEAD_TRIGGER_NUM: u64 = 85;
 const H2_LOOKAHEAD_TRIGGER_DEN: u64 = 100;
-
-/// Live Slow-Edge IP Quarantine thresholds (`< 25%` of peer median for `>= 4s` -> `60s` quarantine — `P1.8-T08`).
 const SLOW_EDGE_SPEED_RATIO: f64 = 0.25;
 const SLOW_EDGE_MIN_MEDIAN_BPS: f64 = 512.0 * 1024.0;
 const SLOW_EDGE_SUSTAINED_MS: i64 = 4_000;
-
-/// Minimum bytes delivered by Worker #1 before launching Probe Guard (`Worker #2`).
 const SLOW_START_WAVE1_MIN_BYTES: u64 = 16 * 1024;
-
-/// Minimum pacing delay (`ms`) between Wave 0 (`Worker #1`) and Probe Guard (`Worker #2`).
 const SLOW_START_WAVE1_DELAY_MS: i64 = 10;
-
-/// Live EWMA & UI snapshot refresh cadence (`50ms` = `20Hz`, reduced from `15ms` lock chatter).
 const RATE_TICK_INTERVAL_MS: u64 = 50;
-
-/// Periodic `BBRv3 PROBE_CRUISE / Gradient2 + AIMD` concurrency evaluation cadence (`1.5s`).
 const BBR_EVAL_INTERVAL_MS: u64 = 1_500;
-
-/// Periodic `End-Game`, live RTT aggregation, and slow-edge IP check cadence (`500ms`).
 const ENDGAME_POLL_INTERVAL_MS: u64 = 500;
-
-/// Maximum concurrent `End-Game` hedged races active simultaneously.
 const MAX_CONCURRENT_HEDGES: usize = 2;
-
-/// Bounded transient worker respawn budget per session (`P1.7-T06`).
 const MAX_TRANSIENT_WORKER_RESPAWNS: u16 = 16;
-
-/// Early worker speed calibration thresholds (updates `worker_speed_bps` mid-lease on Lease #1!).
 const EARLY_SPEED_MIN_BYTES: u64 = 1024 * 1024;
 const EARLY_SPEED_MIN_MS: u64 = 250;
 
@@ -147,6 +113,10 @@ pub struct EngineContext {
     pub config_rx: watch::Receiver<Arc<AppConfig>>,
     /// Shared smart per-host profile cache (`P1.6-T04` & `P1.7-T06`).
     pub host_capabilities: Arc<SmartHostProfileCache>,
+    /// Shared 3-tier hierarchical bandwidth limiter (`Global -> Queue -> Download` — `P2-T03`).
+    pub rate_limiter: Arc<HierarchicalRateLimiter>,
+    /// Cumulative count of `BBRv3` `ProbeSaturationRollback` step-downs (telemetry & verification).
+    pub bbr_saturation_rollbacks: Arc<AtomicU64>,
     /// Optional failpoint hook executed strictly between `FlushFileBuffers` and `SQLite COMMIT`.
     pub mid_checkpoint_hook: Option<MidCheckpointHook>,
 }
@@ -319,6 +289,7 @@ async fn build_base_request(
     base_req
         .validators
         .clone_from(&download.resource.validators);
+    base_req.max_chunk_lease_bytes = download.resource.max_chunk_lease_bytes;
     if let Some(c) = creds {
         // Origin-Pinned Secret Vault (`TH-28`): never replay stored cookies/auth to a mismatched origin!
         if c.origin_matches(download.resource.effective_url()) {
@@ -409,6 +380,14 @@ async fn apply_probe_and_guard_partial(
         ctx.clock.now_unix_ms(),
         trace_id,
     )?;
+
+    // Auto-capture RFC 9530 `Repr-Digest` / `Digest` / `Content-MD5` ONLY when user provided none (`P2-T04`).
+    if download.expected_hash.is_none()
+        && let Some(server_checksum) = &probe_info.server_checksum
+    {
+        download.expected_hash = Some(server_checksum.clone());
+    }
+
     ctx.persistence
         .save_and_wait(download.clone(), probe_events, trace_id)
         .await?;

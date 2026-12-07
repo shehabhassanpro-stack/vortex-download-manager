@@ -21,12 +21,21 @@ use crate::framing::{
     MAX_PIPE_FRAME_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, encode_frame,
     negotiate_capabilities, negotiate_version, proto_error_from_api,
 };
+use crate::link_refresh_rpc::{build_link_refresh_begin_push, handle_link_refresh_candidate};
+use crate::media_rpc::{handle_media_detected, handle_media_download, handle_media_inspect};
 use crate::proto;
 use crate::rate_limit::IpcRateLimiter;
 use crate::validation::{validate_download_handoff, validate_envelope_header};
 
-/// Core capability strings advertised during `HelloAck` negotiation (`Protocol-Spec.md` Â§3).
-pub const CORE_CAPABILITIES: &[&str] = &["handoff", "diag-dump", "health-check", "bring-to-front"];
+/// Core capability strings advertised during `HelloAck` negotiation (`Protocol-Spec.md` §3).
+pub const CORE_CAPABILITIES: &[&str] = &[
+    "handoff",
+    "media",
+    "link-refresh",
+    "diag-dump",
+    "health-check",
+    "bring-to-front",
+];
 
 /// Maximum simultaneous Named Pipe client connections allowed (`TH-32` `DoS` defense).
 pub const MAX_CONCURRENT_PIPE_CLIENTS: usize = 16;
@@ -193,13 +202,17 @@ where
 
             () = cancel.cancelled() => break,
 
-            // Push live `SettingsChanged` (`CaptureRules`) to connected Extension Bridges on Hot-Reload!
+            // Push live `SettingsChanged` and `LinkRefreshBegin` to connected Extension Bridges!
             Ok(bus_ev) = cfg_rx.recv(), if handshake_done => {
-                if let AppEvent::ConfigChanged(new_cfg) = bus_ev {
-                    let push = build_settings_changed_push(&new_cfg);
-                    if write_async_frame(&mut writer, &push).await.is_err() {
-                        break;
-                    }
+                let push_opt = match bus_ev {
+                    AppEvent::ConfigChanged(new_cfg) => Some(build_settings_changed_push(&new_cfg)),
+                    AppEvent::LinkRefreshRequested(req) => Some(build_link_refresh_begin_push(&req)),
+                    _ => None,
+                };
+                if let Some(push) = push_opt
+                    && write_async_frame(&mut writer, &push).await.is_err()
+                {
+                    break;
                 }
             }
 
@@ -317,6 +330,7 @@ async fn handle_client_envelope(
                     core_version: env!("CARGO_PKG_VERSION").to_owned(),
                     capabilities: caps,
                     capture_rules: Some(proto_capture_rules_from_config(&cfg.capture_rules)),
+                    language: Some(cfg.language.clone()),
                 };
                 Some(make_reply(
                     &req_msg_id,
@@ -392,6 +406,22 @@ async fn handle_client_envelope(
             }
         }
 
+        proto::envelope::Body::MediaDetected(detected) => {
+            Some(handle_media_detected(&req_msg_id, trace_id, detected, app))
+        }
+
+        proto::envelope::Body::MediaInspect(inspect) => {
+            Some(handle_media_inspect(&req_msg_id, trace_id, inspect, app).await)
+        }
+
+        proto::envelope::Body::MediaDownload(download_req) => {
+            Some(handle_media_download(&req_msg_id, trace_id, download_req, app).await)
+        }
+
+        proto::envelope::Body::LinkRefreshCand(cand) => {
+            Some(handle_link_refresh_candidate(&req_msg_id, trace_id, cand, app).await)
+        }
+
         proto::envelope::Body::HealthReq(_) => {
             let health = app.get_health_status(trace_id).await?;
             Some(make_reply(
@@ -421,7 +451,7 @@ async fn handle_client_envelope(
 
         _ => {
             let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
-                .with_technical_detail("Unsupported RPC request variant in Phase 1");
+                .with_technical_detail("Unsupported RPC request variant");
             Some(make_error_reply(&req_msg_id, trace_id, &api))
         }
     };
@@ -438,12 +468,17 @@ fn build_settings_changed_push(cfg: &AppConfig) -> proto::Envelope {
         body: Some(proto::envelope::Body::SettingsChanged(
             proto::SettingsChanged {
                 capture_rules: Some(proto_capture_rules_from_config(&cfg.capture_rules)),
+                language: Some(cfg.language.clone()),
             },
         )),
     }
 }
 
-fn make_reply(reply_to: &str, trace_id: TraceId, body: proto::envelope::Body) -> proto::Envelope {
+pub(crate) fn make_reply(
+    reply_to: &str,
+    trace_id: TraceId,
+    body: proto::envelope::Body,
+) -> proto::Envelope {
     proto::Envelope {
         protocol_version: PROTOCOL_VERSION,
         message_id: uuid::Uuid::now_v7().to_string(),
@@ -454,7 +489,11 @@ fn make_reply(reply_to: &str, trace_id: TraceId, body: proto::envelope::Body) ->
     }
 }
 
-fn make_error_reply(reply_to: &str, trace_id: TraceId, api: &ApiError) -> proto::Envelope {
+pub(crate) fn make_error_reply(
+    reply_to: &str,
+    trace_id: TraceId,
+    api: &ApiError,
+) -> proto::Envelope {
     make_reply(
         reply_to,
         trace_id,
@@ -462,7 +501,7 @@ fn make_error_reply(reply_to: &str, trace_id: TraceId, api: &ApiError) -> proto:
     )
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

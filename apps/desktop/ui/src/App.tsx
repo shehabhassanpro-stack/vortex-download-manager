@@ -38,7 +38,12 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { vortexApi, type DownloadSummaryDto } from "./bindings/client.js";
+import {
+  vortexApi,
+  type ClipboardUrlDetectedDto,
+  type DownloadSummaryDto,
+} from "./bindings/client.js";
+import { ClipboardBanner } from "./features/capture/ClipboardBanner.js";
 import { SmartConfirmModal } from "./features/capture/SmartConfirmModal.js";
 import { DiagnosticsPanel } from "./features/diagnostics/DiagnosticsPanel.js";
 import { VirtualizedDownloadsTable } from "./features/downloads/VirtualizedDownloadsTable.js";
@@ -73,6 +78,11 @@ export function App() {
   const [activeModal, setActiveModal] = useState<ActiveModal>("none");
   const [manualAddOpen, setManualAddOpen] = useState(false);
   const [droppedUrl, setDroppedUrl] = useState("");
+  const [clipboardNotice, setClipboardNotice] = useState<ClipboardUrlDetectedDto | null>(null);
+  const [linkRefreshRequest, setLinkRefreshRequest] = useState<{
+    readonly downloadId: string;
+    readonly nonce: number;
+  } | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [pendingExecOpen, setPendingExecOpen] = useState<DownloadSummaryDto | null>(null);
   const [sawStagedInPopup, setSawStagedInPopup] = useState(false);
@@ -135,6 +145,7 @@ export function App() {
     let unlistenDomain: (() => void) | undefined;
     let unlistenOpen: (() => void) | undefined;
     let unlistenStaged: (() => void) | undefined;
+    let unlistenClipboard: (() => void) | undefined;
 
     void vortexApi
       .onStagedDownloadsChanged(() => {
@@ -169,6 +180,13 @@ export function App() {
         .then((fn) => {
           unlistenOpen = fn;
         });
+      void vortexApi
+        .onClipboardUrlDetected((payload) => {
+          setClipboardNotice(payload);
+        })
+        .then((fn) => {
+          unlistenClipboard = fn;
+        });
     }
 
     return () => {
@@ -176,6 +194,7 @@ export function App() {
       unlistenDomain?.();
       unlistenOpen?.();
       unlistenStaged?.();
+      unlistenClipboard?.();
     };
   }, [applyProgressBatch, isConfirmPopupMode, loadSettings, refresh, refreshStagedQueue]);
 
@@ -223,6 +242,8 @@ export function App() {
           setPendingExecOpen(null);
         } else if (activeModal !== "none") {
           setActiveModal("none");
+        } else if (clipboardNotice !== null) {
+          setClipboardNotice(null);
         }
         return;
       }
@@ -241,6 +262,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     activeModal,
+    clipboardNotice,
     isConfirmPopupMode,
     manualAddOpen,
     pauseOrResumeSelected,
@@ -574,6 +596,17 @@ export function App() {
 
           {/* Main Downloads Stage */}
           <main className="vtx-main-stage" aria-label={t("nav.main")}>
+            {clipboardNotice !== null && (
+              <ClipboardBanner
+                item={clipboardNotice}
+                onAddDownload={(detected) => {
+                  setDroppedUrl(detected.url);
+                  setManualAddOpen(true);
+                  setClipboardNotice(null);
+                }}
+                onDismiss={() => setClipboardNotice(null)}
+              />
+            )}
             <VortexErrorBoundary
               featureName="MainDownloadsWindow"
               onReportError={(comp, msg) => vortexApi.logFrontendError(comp, msg)}
@@ -588,6 +621,14 @@ export function App() {
                     setInspectorOpen(true);
                   }}
                   onTogglePauseResume={(item) => void togglePauseResumeById(item.id)}
+                  onRefreshLink={(item) => {
+                    selectDownload(item.id);
+                    setInspectorOpen(true);
+                    setLinkRefreshRequest((prev) => ({
+                      downloadId: item.id,
+                      nonce: (prev?.nonce ?? 0) + 1,
+                    }));
+                  }}
                   onRevealInFolder={(id) => void vortexApi.revealInFolder(id)}
                   onOpenFile={handleOpenCompletedFile}
                   onDelete={(id) => void removeWithUndo(id)}
@@ -621,7 +662,19 @@ export function App() {
                     onTogglePauseResume={(item) => void togglePauseResumeById(item.id)}
                     onRevealInFolder={(id) => void vortexApi.revealInFolder(id)}
                     onOpenFile={handleOpenCompletedFile}
-                    onClose={() => setInspectorOpen(false)}
+                    refreshRequestNonce={
+                      linkRefreshRequest?.downloadId === selectedItem.id
+                        ? linkRefreshRequest.nonce
+                        : 0
+                    }
+                    onLinkRefreshed={() => {
+                      setLinkRefreshRequest(null);
+                      void refresh();
+                    }}
+                    onClose={() => {
+                      setLinkRefreshRequest(null);
+                      setInspectorOpen(false);
+                    }}
                   />
                 </VortexErrorBoundary>
               )}

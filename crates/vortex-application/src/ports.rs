@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, DomainEventEnvelope, Download, DownloadId, HashAlgorithm,
-    QueueId, RangeSet, ResumeValidators,
+    PostCompleteAction, Priority, Queue, QueueId, QueueSchedule, RangeSet, ResumeValidators,
 };
 use vortex_error::TraceId;
 use vortex_observability::SecretString;
@@ -19,8 +19,8 @@ use vortex_observability::SecretString;
 use crate::AppResult;
 use crate::config::AppConfig;
 use crate::dto::{
-    BrowserIntegrationStatusDto, DiagnosticBundleReportDto, HealthStatusDto, LogEntryDto,
-    ProgressSnapshotDto,
+    BrowserIntegrationStatusDto, ClipboardUrlDetectedDto, DiagnosticBundleReportDto,
+    HealthStatusDto, LogEntryDto, PostActionCountdownDto, ProgressSnapshotDto,
 };
 
 // ============================================================================
@@ -77,7 +77,7 @@ impl FallbackReason {
 pub struct ResourceRequest {
     /// Owning download ID.
     pub download_id: DownloadId,
-    /// Target URL (`http://` or `https://`).
+    /// Target URL (`http://`, `https://`, `ftp://`, or `ftps://`).
     pub url: String,
     /// Optional `Referer`.
     pub referrer: Option<String>,
@@ -99,6 +99,9 @@ pub struct ResourceRequest {
     pub is_browser_handoff: bool,
     /// Explicit user opt-in allowing redirects to private/loopback IPs (strictly `false` by default — `TH-04`).
     pub allow_private_redirect: bool,
+    /// Optional per-request byte ceiling for each HTTP `Range` lease (e.g., `9 MiB` for
+    /// `googlevideo.com` anti-throttle bypass — `P2-T08a`). `None` uses default adaptive sizing.
+    pub max_chunk_lease_bytes: Option<u64>,
 }
 
 impl ResourceRequest {
@@ -118,6 +121,7 @@ impl ResourceRequest {
             trace_id,
             is_browser_handoff: false,
             allow_private_redirect: false,
+            max_chunk_lease_bytes: None,
         }
     }
 }
@@ -202,7 +206,7 @@ impl std::fmt::Debug for ProbeOutcome {
     }
 }
 
-/// Network protocol adapter port (`HTTP/1.1-2-3`, and later `FTP`/`SFTP`).
+/// Network protocol adapter port (`HTTP/1.1-2`, `FTP`/`FTPS`, and later `SFTP`).
 #[async_trait]
 pub trait ByteSource: Send + Sync {
     /// Sends a single `GET Range: bytes=0-` (`Accept-Encoding: identity`), classifies WAF/token
@@ -363,6 +367,37 @@ pub trait FileSinkFactory: Send + Sync {
 
     /// Shared logical volume space ledger.
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger>;
+
+    /// Computes the cryptographic lowercase hex digest of an existing file on disk (`P2-T04`).
+    async fn compute_file_hash(
+        &self,
+        _path: &Path,
+        _algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        Err(vortex_error::VortexError::coded(
+            vortex_error::ErrorCode::BugInternalIsolated,
+            trace_id,
+            "compute_file_hash is not supported by this FileSinkFactory",
+        ))
+    }
+
+    /// Reads `[offset, offset + len)` from an existing `.vortex` partial file without creating it
+    /// (`SADD §8.7` `64 KiB` Link Refresh byte-prefix sanity check & `UX-M03`).
+    ///
+    /// # Errors
+    /// Returns `VTX-DISK-006` (`DiskPartialFileMissing`) if `temp_path` does not exist on disk.
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        let sink = self.open(temp_path, meta_path, trace_id).await?;
+        sink.read_at(offset, len, trace_id).await
+    }
 }
 
 // ============================================================================
@@ -383,7 +418,7 @@ pub struct CategoryRecord {
     pub folder: PathBuf,
 }
 
-/// Stored scheduling queue configuration row.
+/// Stored scheduling queue configuration row (`P1-T08` + `P2-T13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct QueueRecord {
@@ -391,12 +426,68 @@ pub struct QueueRecord {
     pub id: QueueId,
     /// Display name.
     pub name: String,
-    /// Max parallel active downloads.
+    /// Max parallel active downloads (`1..=32`).
     pub max_parallel: u8,
-    /// Optional cron/window JSON schedule (Phase 2).
+    /// Optional per-queue bandwidth cap in bytes/sec (`None` = unlimited).
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(type = Option<f64>))]
+    pub speed_limit_bps: Option<u64>,
+    /// Whether scheduling is enabled for this queue (`true` by default).
+    #[serde(default = "default_queue_enabled")]
+    pub enabled: bool,
+    /// Optional serialized [`QueueSchedule`] JSON.
     pub schedule_json: Option<String>,
-    /// Optional post-completion action (`"none"`, `"shutdown"`, `"sleep"`, `"exit"`).
+    /// Optional post-completion action slug (`"none"`, `"exit_vortex"`, `"sleep_system"`, `"shutdown_system"`).
     pub post_action: Option<String>,
+}
+
+const fn default_queue_enabled() -> bool {
+    true
+}
+
+impl QueueRecord {
+    /// Projects a domain [`Queue`] into a storage [`QueueRecord`].
+    #[must_use]
+    pub fn from_domain(queue: &Queue) -> Self {
+        let schedule_json = queue
+            .schedule
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
+        Self {
+            id: queue.id.clone(),
+            name: queue.name.clone(),
+            max_parallel: queue.max_parallel,
+            speed_limit_bps: queue.speed_limit_bps.filter(|&v| v > 0),
+            enabled: queue.enabled,
+            schedule_json,
+            post_action: Some(queue.post_action.as_str().to_owned()),
+        }
+    }
+
+    /// Converts this storage row into a validated domain [`Queue`], falling back cleanly on legacy/corrupt fields.
+    #[must_use]
+    pub fn to_domain(&self) -> Queue {
+        let schedule = self
+            .schedule_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<QueueSchedule>(raw).ok())
+            .filter(|s| s.validate().is_ok());
+        let post_action = self
+            .post_action
+            .as_deref()
+            .map_or(PostCompleteAction::None, PostCompleteAction::parse_compat);
+        Queue {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            max_parallel: self
+                .max_parallel
+                .clamp(1, vortex_domain::MAX_QUEUE_PARALLEL),
+            speed_limit_bps: self.speed_limit_bps.filter(|&v| v > 0),
+            enabled: self.enabled,
+            schedule,
+            post_action,
+        }
+    }
 }
 
 /// Sensitive per-download credentials stored encrypted via Windows DPAPI / OS Keyring (`P1-T10` & `TH-28`).
@@ -476,6 +567,8 @@ pub trait QueueRepository: Send + Sync {
     async fn upsert(&self, record: &QueueRecord, trace_id: TraceId) -> AppResult<()>;
     /// Finds a queue by ID.
     async fn find(&self, id: &QueueId, trace_id: TraceId) -> AppResult<Option<QueueRecord>>;
+    /// Deletes a custom queue (rejecting deletion of the built-in Main Queue and reassigning its downloads to `"main"`).
+    async fn delete(&self, id: &QueueId, trace_id: TraceId) -> AppResult<bool>;
 }
 
 /// Audit event trail repository (`download_events` table, 90-day retention — `P1-T08`).
@@ -587,6 +680,36 @@ pub trait PlatformIntegration: Send + Sync {
     /// Checks whether general internet connectivity is currently available.
     fn is_internet_available(&self) -> bool;
 
+    /// Returns `true` when the active OS network connection is metered/cellular (`SADD §8.10` / `P2-T13`).
+    /// Safe fallback is `false` (unmetered) when unsupported or unavailable.
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    /// Requests OS system sleep (`SetSuspendState(false, false, false)` on Windows — `P2-T13`).
+    ///
+    /// # Errors
+    /// Returns a typed [`vortex_error::VortexError`] if OS sleep invocation fails or is denied.
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Requests graceful OS system shutdown (`InitiateSystemShutdownExW` with `SE_SHUTDOWN_NAME` check — `P2-T13`).
+    ///
+    /// # Errors
+    /// Returns a typed [`vortex_error::VortexError`] if unprivileged or OS shutdown fails (never panics).
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Requests graceful exit of Vortex after a completed queue run (`PostCompleteAction::ExitVortex`).
+    ///
+    /// # Errors
+    /// Returns a typed [`vortex_error::VortexError`] if exit orchestration fails.
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     /// Queries free bytes available on the volume hosting `target_dir` (`GetDiskFreeSpaceExW` on Windows).
     fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
         None
@@ -635,6 +758,37 @@ pub trait PlatformIntegration: Send + Sync {
     fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
+
+    /// Returns the monotonic OS clipboard change sequence counter (`GetClipboardSequenceNumber` on
+    /// Windows — `P2-T15`).
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    /// Reads bounded UTF-16 clipboard text into a zeroized [`SecretString`] ONLY after passing
+    /// password-manager privacy exclusion checks (`ADR-019`, `P2-T15`).
+    ///
+    /// Returns `None` immediately when the clipboard is busy, empty, non-text, or marked protected.
+    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
+        None
+    }
+}
+
+/// Server-to-extension broadcast payload arming Link-Refresh capture mode (`SADD §8.7` / `P2-T14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRefreshBeginPayload {
+    /// Target expired/paused download ID.
+    pub download_id: DownloadId,
+    /// `TH-03`-validated `http(s)://` referrer URL (empty if absent or rejected).
+    pub referrer_url: String,
+    /// Expected sanitized filename for browser candidate matching.
+    pub expected_name: String,
+    /// Expected MIME type (empty if unknown).
+    pub expected_mime: String,
+    /// Expected total byte size, if known.
+    pub expected_size_bytes: Option<u64>,
+    /// End-to-end distributed correlation `TraceId`.
+    pub trace_id: TraceId,
 }
 
 /// Broadcast application events consumed by UI Projection, Persistence, Tray, and IPC push (`§10.1`).
@@ -672,6 +826,31 @@ pub enum AppEvent {
         /// `true` when multiple rapid handoffs arrived within `4s` (`Ad-Burst Storm` — `TH-20`).
         burst_detected: bool,
     },
+    /// Passive browser-detected media stream or video page notification (`P2-T09`).
+    MediaDetected(crate::media_port::MediaDetectedNoticeDto),
+    /// Cancellable 30-second countdown tick before executing a queue's post-completion action (`SADD §8.10` / `P2-T13`).
+    PostActionCountdown {
+        /// Queue whose completed run triggered the post-action.
+        queue_id: QueueId,
+        /// Safe post-completion action pending execution.
+        action: PostCompleteAction,
+        /// Seconds remaining before execution (`0..=30`; `0` indicates countdown elapsed and executing).
+        seconds_remaining: u32,
+    },
+    /// Emitted immediately when a pending 30-second post-action countdown is cancelled (`P2-T13`).
+    PostActionCancelled {
+        /// Queue whose post-action countdown was cancelled.
+        queue_id: QueueId,
+    },
+    /// Metered-network state transition (`P2-T13`).
+    MeteredNetworkChanged {
+        /// `true` when the active network connection is metered.
+        metered: bool,
+    },
+    /// Server-to-extension push arming Link-Refresh capture mode (`SADD §8.7` / `P2-T14`).
+    LinkRefreshRequested(LinkRefreshBeginPayload),
+    /// Calm clipboard URL detection notice (`ADR-019` / `P2-T15`, `autoStart` always `false`).
+    ClipboardUrlDetected(ClipboardUrlDetectedDto),
 }
 
 /// Non-blocking publish/subscribe event bus port.
@@ -715,6 +894,103 @@ pub trait EngineControlPort: Send + Sync {
     /// Returns latest live progress snapshots for active downloads.
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto>;
 
+    /// Updates or clears the live per-download bandwidth limit (`P2-T03`).
+    fn set_download_speed_limit(&self, _id: DownloadId, _limit_bps: Option<u64>) {}
+
+    /// Updates or clears the live per-queue bandwidth limit (`P2-T03`).
+    fn set_queue_speed_limit(&self, _queue_id: QueueId, _limit_bps: Option<u64>) {}
+
+    /// Synchronizes a [`Queue`] definition into the live `MultiQueueScheduler` and `HierarchicalRateLimiter` (`P2-T13`).
+    async fn sync_queue(&self, _queue: Queue, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Removes a deleted custom queue from the live scheduler and rate limiter (`P2-T13`).
+    async fn remove_queue(&self, _queue_id: QueueId, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Starts or resumes queued/paused downloads belonging to `queue_id` (`P2-T13`).
+    async fn start_queue(&self, _queue_id: QueueId, _trace_id: TraceId) -> AppResult<usize> {
+        Ok(0)
+    }
+
+    /// Stops/pauses all active and waiting downloads in `queue_id` and cancels any pending post-action (`P2-T13`).
+    async fn stop_queue(&self, _queue_id: QueueId, _trace_id: TraceId) -> AppResult<usize> {
+        Ok(0)
+    }
+
+    /// Reassigns a download to `new_queue_id` inside the live scheduler (`P2-T13`).
+    async fn move_download_to_queue(
+        &self,
+        _id: DownloadId,
+        _new_queue_id: QueueId,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Updates a download's scheduling priority inside the live scheduler (`P2-T13`).
+    async fn set_download_priority(
+        &self,
+        _id: DownloadId,
+        _priority: Priority,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Immediately cancels any active 30-second post-completion countdown for `queue_id` (`P2-T13`).
+    async fn cancel_post_action(&self, _queue_id: QueueId, _trace_id: TraceId) -> AppResult<bool> {
+        Ok(false)
+    }
+
+    /// Evaluates queue time windows, metered-network guard, and 30-second post-action timers against `Clock` (`P2-T13`).
+    async fn tick_scheduler(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Returns live per-queue `(active_count, queued_count, pending_post_action_secs)` counters (`P2-T13`).
+    async fn queue_runtime_stats(&self, _queue_id: &QueueId) -> (u32, u32, Option<u32>) {
+        (0, 0, None)
+    }
+
+    /// Returns all currently ticking post-completion action countdowns (`P2-T13`).
+    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
+        Vec::new()
+    }
+
+    /// Computes the cryptographic lowercase hex digest of an existing downloaded file on disk (`P2-T04`).
+    async fn compute_file_hash(
+        &self,
+        _path: &Path,
+        _algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        Err(vortex_error::VortexError::coded(
+            vortex_error::ErrorCode::BugInternalIsolated,
+            trace_id,
+            "compute_file_hash is not supported by this EngineControlPort",
+        ))
+    }
+
+    /// Reads `[offset, offset + len)` from an existing `.vortex` partial file for the `64 KiB`
+    /// Link Refresh byte-prefix sanity check (`SADD §8.7` / `P2-T14`).
+    async fn read_partial_file_slice(
+        &self,
+        _temp_path: &Path,
+        _meta_path: &Path,
+        _offset: u64,
+        _len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        Err(vortex_error::VortexError::coded(
+            vortex_error::ErrorCode::BugInternalIsolated,
+            trace_id,
+            "read_partial_file_slice is not supported by this EngineControlPort",
+        ))
+    }
+
     /// Executes Graceful Shutdown (`<= 5s` budget: flush all actors + checkpoints).
     async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()>;
 }
@@ -747,3 +1023,9 @@ pub trait DiagnosticsPort: Send + Sync {
     /// Returns whether live `DEBUG` mode is currently active.
     fn is_debug_mode_active(&self) -> bool;
 }
+
+pub use crate::media_port::{
+    MediaDetectedNoticeDto, MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand,
+    MediaEnginePort, MediaInspectCommand, MediaInspectResultDto, MediaSourceKind,
+    MediaStreamOptionDto, MediaSubtitleOptionDto,
+};

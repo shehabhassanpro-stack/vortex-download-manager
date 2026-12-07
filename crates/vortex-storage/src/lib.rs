@@ -294,4 +294,165 @@ mod tests {
         store.delete(id, trace).await.unwrap();
         assert!(store.load(id, trace).await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn sqlite_v1_to_v2_migration_creates_backup_and_enforces_queue_crud_and_main_guard() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+        let downloads_dir = dir.path().join("Downloads");
+        fs::create_dir_all(&downloads_dir).unwrap();
+        let clock = Arc::new(FakeClock::new(1_764_094_000_000));
+        let trace = TraceId::new();
+
+        // Seed a genuine schema v1 database without `speed_limit_bps` or `enabled` columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE queues (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    max_parallel INTEGER NOT NULL DEFAULT 3,
+                    schedule_json TEXT,
+                    post_action TEXT
+                 );
+                 CREATE TABLE categories (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    extensions_json TEXT NOT NULL,
+                    folder TEXT NOT NULL
+                 );
+                 CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    url TEXT NOT NULL,
+                    final_url TEXT,
+                    referrer TEXT,
+                    top_level_site TEXT,
+                    user_agent TEXT,
+                    mime_type TEXT,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    has_secrets INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL,
+                    save_dir TEXT NOT NULL,
+                    total_size INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    state_slug TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    validators_json TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 2,
+                    queue_id TEXT NOT NULL REFERENCES queues(id),
+                    category_id TEXT NOT NULL REFERENCES categories(id),
+                    expected_hash TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    started_at_ms INTEGER,
+                    updated_at_ms INTEGER NOT NULL,
+                    completed_at_ms INTEGER,
+                    quarantined INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE segments (
+                    download_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                    start_byte INTEGER NOT NULL,
+                    end_byte INTEGER NOT NULL,
+                    PRIMARY KEY (download_id, start_byte)
+                 );
+                 CREATE TABLE download_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    download_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE encrypted_secrets (
+                    download_id TEXT PRIMARY KEY NOT NULL,
+                    ciphertext_b64 TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO queues (id, name, max_parallel, schedule_json, post_action)
+                 VALUES ('main', 'Main Queue', 3, NULL, 'none');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let (db, report) =
+            SqliteDatabase::open_with_self_healing(&db_path, &[], &downloads_dir, clock, trace)
+                .unwrap();
+        assert_eq!(report.schema_version, CURRENT_DB_SCHEMA_VERSION);
+        assert!(!report.recovered_from_corruption);
+
+        // Pre-migration backup was automatically created before upgrading v1 -> v2!
+        let backups: Vec<_> = fs::read_dir(dir.path().join("backups"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let queue_repo = SqliteQueueRepository::new(db.clone());
+        let dl_repo = SqliteDownloadRepository::new(db.clone());
+
+        // Main queue migrated with default `enabled = true` and `speed_limit_bps = None`
+        let main = queue_repo
+            .find(&QueueId::main_queue(), trace)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(main.enabled);
+        assert_eq!(main.speed_limit_bps, None);
+
+        // Main queue cannot be deleted
+        let del_main_err = queue_repo
+            .delete(&QueueId::main_queue(), trace)
+            .await
+            .unwrap_err();
+        assert_eq!(del_main_err.code(), ErrorCode::SecPolicyViolation);
+
+        // Upsert custom overnight queue with speed limit + post-action
+        let night_id = QueueId::new("night").unwrap();
+        let night_queue = vortex_domain::Queue {
+            id: night_id.clone(),
+            name: "Nightly".to_owned(),
+            max_parallel: 2,
+            speed_limit_bps: Some(1_048_576),
+            enabled: true,
+            schedule: Some(vortex_domain::QueueSchedule::daily(22 * 60, 6 * 60).unwrap()),
+            post_action: vortex_domain::PostCompleteAction::ShutdownSystem,
+        };
+        queue_repo
+            .upsert(
+                &vortex_application::QueueRecord::from_domain(&night_queue),
+                trace,
+            )
+            .await
+            .unwrap();
+        let loaded = queue_repo
+            .find(&night_id, trace)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_domain();
+        assert_eq!(loaded, night_queue);
+
+        // Attach a download to `night`, then delete `night`: download safely reassigns to `main`!
+        let (dl, _) = Download::new_pending(
+            DownloadId::new(),
+            Resource::new("https://cdn.example.com/night.iso"),
+            "https://cdn.example.com/night.iso".to_owned(),
+            downloads_dir,
+            "night.iso".to_owned(),
+            CategoryId::builtin(CategoryId::COMPRESSED),
+            night_id.clone(),
+            Priority::High,
+            None,
+            1_000,
+            trace,
+        );
+        dl_repo.save(&dl, trace).await.unwrap();
+        assert!(queue_repo.delete(&night_id, trace).await.unwrap());
+        assert!(queue_repo.find(&night_id, trace).await.unwrap().is_none());
+
+        let reassigned = dl_repo.find(dl.id, trace).await.unwrap().unwrap();
+        assert_eq!(reassigned.queue_id, QueueId::main_queue());
+    }
 }

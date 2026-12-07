@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod connector;
+pub mod digest;
 pub mod headers;
 pub mod metrics;
 pub mod resilience;
@@ -13,6 +14,7 @@ pub use connector::{
     HTTP1_READ_BUF_BYTES, HTTP2_CONN_WINDOW_BYTES, HTTP2_MAX_FRAME_SIZE_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, MAX_HTTP1_HEADER_BUF_BYTES, TransportPool,
 };
+pub use digest::{extract_server_checksum, is_full_entity_for_content_md5};
 pub use headers::{
     ParsedContentRange, extract_resume_validators, is_forbidden_ssrf_ip, is_same_origin,
     parse_content_disposition_filename, parse_content_range, parse_disposition_raw_and_sanitized,

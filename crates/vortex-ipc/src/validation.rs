@@ -26,6 +26,15 @@ pub const MAX_HEADER_NAME_BYTES: usize = 256;
 /// Maximum length of `Envelope` identifier strings (`message_id`, `reply_to`, `trace_id`).
 pub const MAX_ENVELOPE_ID_BYTES: usize = 64;
 
+/// Maximum length of a `media.download` format selector identifier (`TH-19`).
+pub const MAX_MEDIA_FORMAT_ID_BYTES: usize = 128;
+
+/// Maximum number of requested subtitle languages per media download (`TH-19`).
+pub const MAX_SUBTITLE_LANGS: usize = 16;
+
+/// Maximum length of a single `BCP-47` subtitle language tag.
+pub const MAX_SUBTITLE_LANG_BYTES: usize = 32;
+
 /// Validates [`proto::Envelope`] header metadata before dispatching its body (`Protocol-Spec.md` §2 & §5).
 ///
 /// # Errors
@@ -174,6 +183,235 @@ pub fn validate_download_handoff(
     Ok(())
 }
 
+fn contains_ctl(raw: &str) -> bool {
+    raw.chars().any(char::is_control)
+}
+
+fn validate_optional_http_url(
+    raw: &str,
+    field: &str,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.len() > MAX_URL_BYTES || contains_ctl(raw) || !is_allowed_scheme(raw) {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            format!("{field} rejected by scheme allowlist, control hygiene, or 8192-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_required_http_url(
+    raw: &str,
+    field: &str,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    if raw.is_empty() || raw.len() > MAX_URL_BYTES || contains_ctl(raw) {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            format!("{field} empty, contains control characters, or exceeds 8192 bytes"),
+        ));
+    }
+    if !is_allowed_scheme(raw) {
+        let safe = RedactedUrl::parse(raw);
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            format!("{field} scheme rejected by allowlist: {safe}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_media_kind(
+    kind: Option<&str>,
+    field: &str,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    let Some(raw) = kind else {
+        return Ok(());
+    };
+    if matches!(raw, "" | "hls" | "dash" | "youtube" | "playlist" | "direct") {
+        return Ok(());
+    }
+    Err(VortexError::coded(
+        ErrorCode::SecPolicyViolation,
+        trace_id,
+        format!("{field} contains unrecognized media kind"),
+    ))
+}
+
+fn validate_media_auth_fields(
+    user_agent: &str,
+    cookies: &str,
+    top_level_site: &str,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    if user_agent.len() > MAX_HEADER_VALUE_BYTES || user_agent.contains(['\r', '\n', '\0']) {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media user_agent exceeds 8 KiB cap or contains control characters",
+        ));
+    }
+    if cookies.len() > MAX_COOKIES_BYTES || cookies.contains(['\r', '\n', '\0']) {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media cookies exceed 64 KiB cap or contain control characters",
+        ));
+    }
+    validate_optional_http_url(top_level_site, "media.top_level_site", trace_id)
+}
+
+/// Validates a [`proto::MediaDetected`] notification against `Protocol-Spec.md` §5 limits.
+///
+/// # Errors
+/// Returns `VTX-SEC-001` if URLs, title, or media kind fail strict allowlist/size validation.
+pub fn validate_media_detected(
+    detected: &proto::MediaDetected,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    validate_required_http_url(&detected.media_url, "media_detected.media_url", trace_id)?;
+    validate_optional_http_url(&detected.page_url, "media_detected.page_url", trace_id)?;
+    if detected.title.len() > MAX_SUGGESTED_NAME_BYTES || detected.title.contains('\0') {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media_detected.title exceeds 512 bytes or contains NUL byte",
+        ));
+    }
+    validate_optional_media_kind(
+        detected.media_kind.as_deref(),
+        "media_detected.media_kind",
+        trace_id,
+    )
+}
+
+/// Validates a [`proto::MediaInspectRequest`] against `Protocol-Spec.md` §5 & `TH-19` limits.
+///
+/// # Errors
+/// Returns `VTX-SEC-001` on invalid URL scheme, control characters, or oversized auth fields.
+pub fn validate_media_inspect(
+    req: &proto::MediaInspectRequest,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    validate_required_http_url(&req.media_url, "media_inspect.media_url", trace_id)?;
+    validate_optional_http_url(&req.page_url, "media_inspect.page_url", trace_id)?;
+    validate_optional_http_url(&req.referrer, "media_inspect.referrer", trace_id)?;
+    validate_media_auth_fields(&req.user_agent, &req.cookies, &req.top_level_site, trace_id)?;
+    validate_optional_media_kind(
+        req.media_kind.as_deref(),
+        "media_inspect.media_kind",
+        trace_id,
+    )
+}
+
+/// Validates a [`proto::MediaDownloadRequest`] against `Protocol-Spec.md` §5 & `TH-19` limits.
+///
+/// # Errors
+/// Returns `VTX-SEC-001` on unsafe URL, flag-like `format_id`, invalid subtitle tags, or oversized cookies.
+pub fn validate_media_download(
+    req: &proto::MediaDownloadRequest,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    validate_required_http_url(&req.media_url, "media_download.media_url", trace_id)?;
+    validate_optional_http_url(&req.page_url, "media_download.page_url", trace_id)?;
+    if let Some(referrer) = &req.referrer {
+        validate_optional_http_url(referrer, "media_download.referrer", trace_id)?;
+    }
+    if req.format_id.is_empty()
+        || req.format_id.len() > MAX_MEDIA_FORMAT_ID_BYTES
+        || req.format_id.starts_with('-')
+        || contains_ctl(&req.format_id)
+        || req.format_id.chars().any(char::is_whitespace)
+    {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media_download.format_id is empty, starts with '-', or contains invalid characters",
+        ));
+    }
+    if req.subtitle_langs.len() > MAX_SUBTITLE_LANGS {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media_download.subtitle_langs exceeds maximum of 16 entries",
+        ));
+    }
+    for lang in &req.subtitle_langs {
+        if lang.is_empty()
+            || lang.len() > MAX_SUBTITLE_LANG_BYTES
+            || !lang
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                trace_id,
+                "media_download.subtitle_langs contains invalid BCP-47 tag",
+            ));
+        }
+    }
+    if let Some(title) = &req.title
+        && (title.len() > MAX_SUGGESTED_NAME_BYTES || title.contains('\0'))
+    {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media_download.title exceeds 512 bytes or contains NUL byte",
+        ));
+    }
+    validate_media_auth_fields(&req.user_agent, &req.cookies, &req.top_level_site, trace_id)?;
+    validate_optional_media_kind(
+        req.media_kind.as_deref(),
+        "media_download.media_kind",
+        trace_id,
+    )
+}
+
+/// Validates a [`proto::LinkRefreshCandidate`] message (`Protocol-Spec.md` §2.2 & §5 / `P2-T14`).
+///
+/// # Errors
+/// Returns `VTX-SEC-001` if `download_id` is not a valid UUID, `candidate` is missing, or the
+/// nested [`proto::DownloadHandoff`] violates URL/header/cookie bounds.
+pub fn validate_link_refresh_candidate(
+    cand: &proto::LinkRefreshCandidate,
+    trace_id: TraceId,
+) -> Result<uuid::Uuid, VortexError> {
+    if cand.download_id.is_empty()
+        || cand.download_id.len() > MAX_ENVELOPE_ID_BYTES
+        || contains_ctl(&cand.download_id)
+    {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "link_refresh_candidate.download_id empty, oversized, or contains control characters",
+        ));
+    }
+    let parsed_id = uuid::Uuid::parse_str(&cand.download_id).map_err(|_| {
+        VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "link_refresh_candidate.download_id must be a valid UUID",
+        )
+    })?;
+    let Some(handoff) = &cand.candidate else {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "link_refresh_candidate.candidate payload must be populated",
+        ));
+    };
+    validate_download_handoff(handoff, trace_id)?;
+    Ok(parsed_id)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -273,6 +511,110 @@ mod tests {
         bad_cookie.cookies = "a=1\r\nb=2".to_owned();
         assert_eq!(
             validate_download_handoff(&bad_cookie, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+    }
+
+    #[test]
+    fn validates_media_inspect_download_and_rejects_flag_or_scheme_injection() {
+        let tid = TraceId::new();
+
+        let inspect = proto::MediaInspectRequest {
+            page_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            media_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            referrer: "https://www.youtube.com/".to_owned(),
+            user_agent: "Mozilla/5.0".to_owned(),
+            cookies: "SID=abc; __Secure-1PSID=def".to_owned(),
+            top_level_site: "https://youtube.com".to_owned(),
+            is_playlist: false,
+            media_kind: Some("youtube".to_owned()),
+        };
+        assert!(validate_media_inspect(&inspect, tid).is_ok());
+
+        let mut bad_inspect = inspect.clone();
+        bad_inspect.media_url = "file:///C:/Windows/win.ini".to_owned();
+        assert_eq!(
+            validate_media_inspect(&bad_inspect, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let dl = proto::MediaDownloadRequest {
+            page_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            media_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            format_id: "split-299+140".to_owned(),
+            subtitle_langs: vec!["en".to_owned(), "ar".to_owned()],
+            user_agent: "Mozilla/5.0".to_owned(),
+            cookies: "SID=abc".to_owned(),
+            top_level_site: "https://youtube.com".to_owned(),
+            is_playlist: false,
+            referrer: Some("https://www.youtube.com/".to_owned()),
+            title: Some("Sample Video".to_owned()),
+            media_kind: Some("youtube".to_owned()),
+        };
+        assert!(validate_media_download(&dl, tid).is_ok());
+
+        let mut bad_fmt = dl.clone();
+        bad_fmt.format_id = "--exec=calc".to_owned();
+        assert_eq!(
+            validate_media_download(&bad_fmt, tid).unwrap_err().code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let mut bad_sub = dl;
+        bad_sub.subtitle_langs = vec!["../etc/passwd".to_owned()];
+        assert_eq!(
+            validate_media_download(&bad_sub, tid).unwrap_err().code(),
+            ErrorCode::SecPolicyViolation
+        );
+    }
+
+    #[test]
+    fn validates_link_refresh_candidate_uuid_and_nested_handoff() {
+        let tid = TraceId::new();
+        let valid_id = uuid::Uuid::now_v7();
+        let good = proto::LinkRefreshCandidate {
+            download_id: valid_id.to_string(),
+            candidate: Some(valid_handoff()),
+        };
+        assert_eq!(
+            validate_link_refresh_candidate(&good, tid).unwrap(),
+            valid_id
+        );
+
+        let bad_id = proto::LinkRefreshCandidate {
+            download_id: "not-a-uuid".to_owned(),
+            candidate: Some(valid_handoff()),
+        };
+        assert_eq!(
+            validate_link_refresh_candidate(&bad_id, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let missing_cand = proto::LinkRefreshCandidate {
+            download_id: valid_id.to_string(),
+            candidate: None,
+        };
+        assert_eq!(
+            validate_link_refresh_candidate(&missing_cand, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let mut evil = valid_handoff();
+        evil.url = "javascript:alert(1)".to_owned();
+        let bad_scheme = proto::LinkRefreshCandidate {
+            download_id: valid_id.to_string(),
+            candidate: Some(evil),
+        };
+        assert_eq!(
+            validate_link_refresh_candidate(&bad_scheme, tid)
                 .unwrap_err()
                 .code(),
             ErrorCode::SecPolicyViolation

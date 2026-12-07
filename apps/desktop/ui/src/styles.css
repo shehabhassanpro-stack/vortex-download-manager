@@ -590,6 +590,50 @@ html[dir="ltr"] body {
   color: var(--vtx-text-muted);
 }
 
+.vtx-inspector-integrity {
+  padding: var(--vtx-space-2) var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  background: var(--vtx-bg-surface);
+  border: 1px solid var(--vtx-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-inspector-integrity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vtx-space-2);
+  flex-wrap: wrap;
+}
+
+.vtx-integrity-digests {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vtx-digest-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--vtx-space-2);
+  flex-wrap: wrap;
+}
+
+.vtx-digest-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--vtx-text-secondary);
+  word-break: break-all;
+}
+
+.vtx-pill-danger {
+  color: var(--vtx-status-danger);
+  border-color: color-mix(in srgb, var(--vtx-status-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--vtx-status-danger) 12%, transparent);
+}
+
 .vtx-canvas-bar {
   inline-size: 100%;
   block-size: 14px;
@@ -1359,4 +1403,108 @@ html[dir="ltr"] body {
   align-items: center;
   gap: var(--vtx-space-3);
   box-shadow: var(--vtx-shadow-modal);
+}
+
+/* ============================================================================
+   Calm Clipboard URL Detection Banner (`P2-T15` / `SADD §15.6` — OKLCH + Logical Props)
+   ============================================================================ */
+
+.vtx-clipboard-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vtx-space-3);
+  margin-block-start: var(--vtx-space-3);
+  margin-block-end: 0;
+  margin-inline: var(--vtx-space-4);
+  padding-block: var(--vtx-space-2);
+  padding-inline: var(--vtx-space-4);
+  border-radius: 10px;
+  background: var(--vtx-bg-elevated);
+  border: 1px solid var(--vtx-border-subtle);
+  border-inline-start: 3px solid var(--vtx-brand-primary);
+  color: var(--vtx-text-primary);
+}
+
+.vtx-clipboard-banner-main {
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-3);
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.vtx-clipboard-banner-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 30px;
+  block-size: 30px;
+  border-radius: 8px;
+  background: var(--vtx-brand-subtle);
+  color: var(--vtx-brand-primary);
+}
+
+.vtx-clipboard-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.vtx-clipboard-banner-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-clipboard-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vtx-text-primary);
+}
+
+.vtx-clipboard-banner-badge {
+  display: inline-flex;
+  align-items: center;
+  padding-block: 1px;
+  padding-inline: 8px;
+  border-radius: var(--vtx-radius-pill);
+  background: var(--vtx-brand-subtle);
+  color: var(--vtx-text-primary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.vtx-clipboard-banner-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-2);
+  min-inline-size: 0;
+  font-size: 12px;
+  color: var(--vtx-text-secondary);
+}
+
+.vtx-clipboard-banner-filename {
+  font-weight: 500;
+  color: var(--vtx-text-primary);
+  flex-shrink: 0;
+}
+
+.vtx-clipboard-banner-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vtx-text-secondary);
+}
+
+.vtx-clipboard-banner-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-2);
 }

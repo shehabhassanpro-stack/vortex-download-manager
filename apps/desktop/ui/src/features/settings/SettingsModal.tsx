@@ -338,6 +338,20 @@ export function SettingsModal({
                   <span>{t("settings.captureIncognito")}</span>
                 </label>
 
+                <label className="vtx-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={draft.clipboard_monitor_enabled}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        clipboard_monitor_enabled: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>{t("settings.clipboardMonitor")}</span>
+                </label>
+
                 <div className="vtx-field">
                   <label htmlFor="vtx-add-host" className="vtx-field-label">
                     {t("settings.excludedHosts")}

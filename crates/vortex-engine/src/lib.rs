@@ -8,7 +8,10 @@
 
 pub mod actors;
 pub mod host_capability;
+pub mod rate_limiter;
+pub mod scheduler;
 pub mod supervisor;
+mod supervisor_scheduler;
 pub mod worker;
 
 pub use actors::{
@@ -19,6 +22,10 @@ pub use host_capability::{
     DEFAULT_HOST_CAPABILITY_TTL_MS, HALF_OPEN_PROBE_INTERVAL_MS, HostCapabilityCache,
     MAX_HOST_CAPABILITY_ENTRIES, SmartHostProfileCache,
 };
+pub use rate_limiter::{
+    HierarchicalRateLimiter, MIN_BURST_BYTES, TokenBucket, burst_capacity_bytes,
+};
+pub use scheduler::{MultiQueueScheduler, SchedulerActions, SubmitDecision};
 pub use supervisor::EngineSupervisor;
 pub use worker::{ActorControlMsg, EngineContext, MidCheckpointHook, run_download_actor};
 

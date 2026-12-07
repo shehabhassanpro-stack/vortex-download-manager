@@ -692,3 +692,229 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
 
     sup.shutdown_gracefully(trace).await.unwrap();
 }
+
+#[tokio::test]
+async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_with_vtx_intg_001() {
+    use vortex_domain::{Checksum, DownloadState, HashAlgorithm};
+    use vortex_test_lab::{deterministic_blake3, deterministic_sha256};
+
+    let lab = TestLabServer::spawn().await.unwrap();
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let trace = TraceId::new();
+    let clock = Arc::new(SystemClock::new());
+
+    let (db, _) = SqliteDatabase::open_with_self_healing(
+        &dir.path().join("vortex.db"),
+        &[],
+        &dl_dir,
+        clock.clone(),
+        trace,
+    )
+    .unwrap();
+    let repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
+    let ev_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
+    let secrets = Arc::new(DpapiSecretStore::new(db, clock.clone()));
+    let (cfg_mgr, _) = ConfigManager::load_or_init(&dir.path().join("config.toml"), trace).unwrap();
+    let cfg_mgr = Arc::new(cfg_mgr);
+    cfg_mgr
+        .update(
+            AppConfig {
+                max_connections_per_download: 4,
+                max_retries: 1,
+                default_download_dir: dl_dir.clone(),
+                ..AppConfig::default()
+            },
+            trace,
+        )
+        .await
+        .unwrap();
+
+    let platform = Arc::new(MockPlatform {
+        online: Arc::new(AtomicBool::new(true)),
+    });
+    let http = Arc::new(
+        HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap(),
+    );
+    let sink_factory = Arc::new(SparseFileSinkFactory::default());
+    let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
+    let sup = EngineSupervisor::start(
+        http,
+        sink_factory,
+        repo.clone(),
+        ev_repo,
+        secrets,
+        platform,
+        cfg_mgr,
+        bus,
+        clock,
+        None,
+    );
+
+    // 1a. Automatic RFC 9530 `Repr-Digest: sha-256=:...:` capture & verification pass
+    let size_sha: u64 = 1_048_576;
+    let url_sha = format!(
+        "{}/repr-digest/{size_sha}?seed=41&algo=sha256",
+        lab.base_url()
+    );
+    let (dl_sha, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url_sha.clone()),
+        url_sha,
+        dl_dir.clone(),
+        "auto-sha256.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_000,
+        trace,
+    );
+    let sha_id = dl_sha.id;
+    let sha_final_path = dl_sha.final_path();
+    repo.save(&dl_sha, trace).await.unwrap();
+    sup.start_download(dl_sha, None, trace).await.unwrap();
+
+    let done_sha = wait_download_state(&repo, sha_id, |s| s == "completed" || s == "failed").await;
+    let expected_sha = deterministic_sha256(41, size_sha);
+    match &done_sha.state {
+        DownloadState::Completed {
+            verified_checksum: Some(cs),
+            final_size_bytes,
+            ..
+        } => {
+            assert_eq!(*final_size_bytes, size_sha);
+            assert_eq!(cs.algorithm, HashAlgorithm::Sha256);
+            assert_eq!(cs.hex_digest, expected_sha);
+        }
+        other => panic!("Expected Completed with verified SHA-256 Repr-Digest, got {other:?}"),
+    }
+    assert!(sha_final_path.exists());
+    // On-demand EngineControlPort::compute_file_hash matches exact finalized disk bytes
+    let on_demand = sup
+        .compute_file_hash(&sha_final_path, HashAlgorithm::Sha256, trace)
+        .await
+        .unwrap();
+    assert_eq!(on_demand, expected_sha);
+
+    // 1b. Automatic RFC 9530 `Repr-Digest: blake3=:...:` capture & multi-core `update_rayon` pass
+    let size_b3: u64 = 524_288;
+    let url_b3 = format!(
+        "{}/repr-digest/{size_b3}?seed=42&algo=blake3",
+        lab.base_url()
+    );
+    let (dl_b3, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url_b3.clone()),
+        url_b3,
+        dl_dir.clone(),
+        "auto-blake3.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        2_000,
+        trace,
+    );
+    let b3_id = dl_b3.id;
+    repo.save(&dl_b3, trace).await.unwrap();
+    sup.start_download(dl_b3, None, trace).await.unwrap();
+
+    let done_b3 = wait_download_state(&repo, b3_id, |s| s == "completed" || s == "failed").await;
+    let expected_b3 = deterministic_blake3(42, size_b3);
+    match &done_b3.state {
+        DownloadState::Completed {
+            verified_checksum: Some(cs),
+            ..
+        } => {
+            assert_eq!(cs.algorithm, HashAlgorithm::Blake3);
+            assert_eq!(cs.hex_digest, expected_b3);
+        }
+        other => panic!("Expected Completed with verified BLAKE3 Repr-Digest, got {other:?}"),
+    }
+
+    // 2. Tampered `Repr-Digest` MUST fail with `VTX-INTG-001` and NEVER create `final_path` on disk!
+    let size_bad: u64 = 524_288;
+    let url_bad = format!(
+        "{}/repr-digest/{size_bad}?seed=43&algo=sha256&tamper=1",
+        lab.base_url()
+    );
+    let (dl_bad, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url_bad.clone()),
+        url_bad,
+        dl_dir.clone(),
+        "tampered-artifact.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        3_000,
+        trace,
+    );
+    let bad_id = dl_bad.id;
+    let bad_final_path = dl_bad.final_path();
+    let bad_temp_path = dl_bad.temp_path();
+    repo.save(&dl_bad, trace).await.unwrap();
+    sup.start_download(dl_bad, None, trace).await.unwrap();
+
+    let failed = wait_download_state(&repo, bad_id, |s| s == "failed" || s == "completed").await;
+    match &failed.state {
+        DownloadState::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::IntgHashMismatch);
+        }
+        other => panic!("Expected Failed(VTX-INTG-001) on tampered Repr-Digest, got {other:?}"),
+    }
+    assert!(
+        !bad_final_path.exists(),
+        "Corrupted file MUST NEVER be renamed to final_path on VTX-INTG-001 mismatch!"
+    );
+    assert!(
+        bad_temp_path.exists(),
+        "Temp .vortex file remains un-finalized when pre-rename verification fails"
+    );
+
+    // 3. User-provided `expected_hash` ALWAYS takes precedence over a tampered server `Repr-Digest`!
+    let size_user: u64 = 262_144;
+    let url_user = format!(
+        "{}/repr-digest/{size_user}?seed=44&algo=sha256&tamper=1",
+        lab.base_url()
+    );
+    let user_cs =
+        Checksum::new(HashAlgorithm::Sha256, &deterministic_sha256(44, size_user)).unwrap();
+    let (dl_user, _) = Download::new_pending(
+        DownloadId::new(),
+        Resource::new(url_user.clone()),
+        url_user,
+        dl_dir.clone(),
+        "user-hash-wins.bin".to_owned(),
+        CategoryId::default(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        Some(user_cs.clone()),
+        4_000,
+        trace,
+    );
+    let user_id = dl_user.id;
+    let user_final_path = dl_user.final_path();
+    repo.save(&dl_user, trace).await.unwrap();
+    sup.start_download(dl_user, None, trace).await.unwrap();
+
+    let done_user =
+        wait_download_state(&repo, user_id, |s| s == "completed" || s == "failed").await;
+    match &done_user.state {
+        DownloadState::Completed {
+            verified_checksum: Some(cs),
+            ..
+        } => {
+            assert_eq!(cs, &user_cs);
+        }
+        other => {
+            panic!("Expected user-provided hash to override tampered Repr-Digest, got {other:?}")
+        }
+    }
+    assert!(user_final_path.exists());
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+}

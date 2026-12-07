@@ -11,6 +11,8 @@
 
 mod bootstrap;
 mod commands;
+mod link_refresh_commands;
+mod queue_commands;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -297,9 +299,11 @@ fn main() -> ExitCode {
             }
             let tray_icon = tray_builder.build(&handle)?;
 
-            // Forward `<= 10Hz` Progress Deltas, live Tray tooltip (`UX-M12`), Domain Completions (Toast!), and `BringToFront` to WebView2 when open
+            // Forward `<= 10Hz` Progress Deltas, live Tray tooltip (`UX-M12`), Domain Completions (Toast!), `PostActionCountdown` (`P2-T13`), and `BringToFront` to WebView2 when open
             let mut rx = vortex_application::EventBus::subscribe(event_bus.as_ref());
             let fwd_handle = handle.clone();
+            let event_shutdown = Arc::clone(&shutdown_coord);
+            let event_quit_flag = Arc::clone(&user_quit_requested);
             tauri::async_runtime::spawn(async move {
                 let mut last_tray_update = std::time::Instant::now()
                     .checked_sub(Duration::from_secs(2))
@@ -373,6 +377,39 @@ fn main() -> ExitCode {
                                     let _ = fwd_handle.emit("vortex://open-url", u);
                                 }
                             }
+                        }
+                        AppEvent::PostActionCountdown {
+                            queue_id,
+                            action,
+                            seconds_remaining,
+                        } => {
+                            let _ = fwd_handle.emit(
+                                "vortex://post-action-countdown",
+                                vortex_application::PostActionCountdownDto {
+                                    queue_id,
+                                    action,
+                                    seconds_remaining,
+                                },
+                            );
+                            if seconds_remaining == 0
+                                && action == vortex_domain::PostCompleteAction::ExitVortex
+                            {
+                                event_quit_flag.store(true, Ordering::SeqCst);
+                                let _ = event_shutdown.execute(TraceId::new()).await;
+                                fwd_handle.exit(0);
+                            }
+                        }
+                        AppEvent::PostActionCancelled { queue_id } => {
+                            let _ = fwd_handle
+                                .emit("vortex://post-action-cancelled", queue_id.as_str());
+                        }
+                        AppEvent::MeteredNetworkChanged { metered } => {
+                            let _ = fwd_handle.emit("vortex://metered-network-changed", metered);
+                        }
+                        AppEvent::ClipboardUrlDetected(payload)
+                            if fwd_handle.get_webview_window("main").is_some() =>
+                        {
+                            let _ = fwd_handle.emit("vortex://clipboard-url-detected", &payload);
                         }
                         _ => {}
                     }

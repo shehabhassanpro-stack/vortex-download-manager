@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use vortex_domain::{
     CategorizationPolicy, CategoryId, Checksum, Clock, ContentSecurityAssessment,
-    ContentSecurityInspector, Download, DownloadCommand, DownloadId, FilenameSanitizer, Priority,
-    QueueId, Resource, UrlCanonicalizer,
+    ContentSecurityInspector, DomainEvent, DomainEventEnvelope, Download, DownloadCommand,
+    DownloadId, DownloadState, FilenameSanitizer, Priority, QueueId, Resource, UrlCanonicalizer,
+    parse_checksum_manifest,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::{RedactedUrl, SecretString};
@@ -32,15 +33,18 @@ use vortex_observability::{RedactedUrl, SecretString};
 use crate::AppResult;
 use crate::config::AppConfig;
 use crate::dto::{
-    AddDownloadPreviewDto, BrowserHandoffResultDto, DiagnosticBundleReportDto, DownloadDetailsDto,
-    DownloadSummaryDto, DuplicateMatchDto, HealthStatusDto, LogEntryDto, ProgressSnapshotDto,
-    StagedDownloadDto,
+    AddDownloadPreviewDto, BrowserHandoffResultDto, ChecksumVerificationDto,
+    DiagnosticBundleReportDto, DownloadDetailsDto, DownloadSummaryDto, DuplicateMatchDto,
+    HealthStatusDto, LogEntryDto, ProgressSnapshotDto, StagedDownloadDto,
 };
+use crate::media_port::MediaEnginePort;
 use crate::ports::{
     AppEvent, ByteSource, ByteStream, CategoryRepository, ConfigPort, DiagnosticsPort,
-    DownloadRepository, EngineControlPort, EventBus, EventLogRepository, PlatformIntegration,
-    ProbeOutcome, ResourceInfo, ResourceRequest, SecretCredentials, SecretStore, TransportMetrics,
+    DownloadRepository, EngineControlPort, EventBus, EventLogRepository, FileSinkFactory,
+    PlatformIntegration, ProbeOutcome, QueueRepository, ResourceInfo, ResourceRequest,
+    SecretCredentials, SecretStore, TransportMetrics,
 };
+use crate::queue_use_cases::InMemoryQueueRepository;
 
 /// Strict Core probe budget during live browser handoff (`1,400ms` inside Extension's `2,000ms` `SafeSuggestGuard` — `Protocol-Spec.md` §4).
 pub const BROWSER_PROBE_BUDGET: Duration = Duration::from_millis(1_400);
@@ -66,9 +70,15 @@ const MAGIC_PEEK_TIMEOUT: Duration = Duration::from_millis(120);
 /// Internal source tag distinguishing manual Add-Dialog warm previews from queued browser captures.
 const MANUAL_PREVIEW_SOURCE: &str = "manual_preview";
 
-struct PrependByteStream {
+pub(crate) struct PrependByteStream {
     prefix: VecDeque<Bytes>,
     inner: Box<dyn ByteStream>,
+}
+
+impl PrependByteStream {
+    pub(crate) fn new(prefix: VecDeque<Bytes>, inner: Box<dyn ByteStream>) -> Self {
+        Self { prefix, inner }
+    }
 }
 
 #[async_trait]
@@ -175,6 +185,7 @@ impl StagedProbeEntry {
             burst_quarantined: self.burst_quarantined,
             created_at_ms: self.created_at_ms,
             expires_at_ms: self.expires_at_ms,
+            server_checksum: self.info.server_checksum.clone(),
         }
     }
 }
@@ -280,17 +291,21 @@ pub struct DownloadFilterDto {
 
 /// Primary CQRS-lite Application Service orchestrating Domain, Engine, Storage, and Diagnostics (`P1-T21`).
 pub struct ApplicationService {
-    byte_source: Arc<dyn ByteSource>,
-    engine: Arc<dyn EngineControlPort>,
-    download_repo: Arc<dyn DownloadRepository>,
+    pub(crate) byte_source: Arc<dyn ByteSource>,
+    pub(crate) engine: Arc<dyn EngineControlPort>,
+    pub(crate) download_repo: Arc<dyn DownloadRepository>,
     category_repo: Arc<dyn CategoryRepository>,
-    event_repo: Arc<dyn EventLogRepository>,
-    secret_store: Arc<dyn SecretStore>,
+    pub(crate) queue_repo: Arc<dyn QueueRepository>,
+    pub(crate) event_repo: Arc<dyn EventLogRepository>,
+    pub(crate) secret_store: Arc<dyn SecretStore>,
     config_port: Arc<dyn ConfigPort>,
-    platform: Arc<dyn PlatformIntegration>,
+    pub(crate) platform: Arc<dyn PlatformIntegration>,
     diagnostics: Arc<dyn DiagnosticsPort>,
-    event_bus: Arc<dyn EventBus>,
-    clock: Arc<dyn Clock>,
+    pub(crate) event_bus: Arc<dyn EventBus>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) media_engine: Option<Arc<dyn MediaEnginePort>>,
+    pub(crate) sink_factory: Option<Arc<dyn FileSinkFactory>>,
+    pub(crate) link_refresh: crate::link_refresh::LinkRefreshCoordinator,
     staged_seq: AtomicU64,
     staged_probes: AsyncMutex<AHashMap<DownloadId, StagedProbeEntry>>,
     recent_handoff_timestamps: AsyncMutex<VecDeque<i64>>,
@@ -325,6 +340,7 @@ impl ApplicationService {
             engine,
             download_repo,
             category_repo,
+            queue_repo: Arc::new(InMemoryQueueRepository::new_with_main()),
             event_repo,
             secret_store,
             config_port,
@@ -332,11 +348,28 @@ impl ApplicationService {
             diagnostics,
             event_bus,
             clock,
+            media_engine: None,
+            sink_factory: None,
+            link_refresh: crate::link_refresh::LinkRefreshCoordinator::new(),
             staged_seq: AtomicU64::new(1),
             staged_probes: AsyncMutex::new(AHashMap::new()),
             recent_handoff_timestamps: AsyncMutex::new(VecDeque::new()),
             undo_trash: AsyncMutex::new(AHashMap::new()),
         }
+    }
+
+    /// Attaches an optional Level 3 [`MediaEnginePort`] adapter (`P2-T09`).
+    #[must_use]
+    pub fn with_media_engine(mut self, media_engine: Arc<dyn MediaEnginePort>) -> Self {
+        self.media_engine = Some(media_engine);
+        self
+    }
+
+    /// Attaches an optional [`FileSinkFactory`] for direct `64 KiB` Link Refresh byte-prefix checks (`P2-T14`).
+    #[must_use]
+    pub fn with_sink_factory(mut self, sink_factory: Arc<dyn FileSinkFactory>) -> Self {
+        self.sink_factory = Some(sink_factory);
+        self
     }
 
     // ========================================================================
@@ -419,6 +452,7 @@ impl ApplicationService {
         let display_url = RedactedUrl::parse(&info.final_url).to_string();
         let total_size = info.total_size;
         let supports_range = info.supports_range;
+        let server_checksum = info.server_checksum.clone();
         let now_ms = self.clock.now_unix_ms();
         let origin_key = SecretCredentials::origin_key_from_url(&info.final_url);
 
@@ -477,6 +511,7 @@ impl ApplicationService {
             duplicate,
             canonical_url_transformed: canonical.transformed,
             url_provider_hint: canonical.provider_hint.map(str::to_owned),
+            server_checksum,
         })
     }
 
@@ -594,6 +629,12 @@ impl ApplicationService {
             resource.validators.clone_from(&st.info.validators);
         }
 
+        let effective_expected_hash = cmd.expected_hash.or_else(|| {
+            staged_opt
+                .as_ref()
+                .and_then(|s| s.info.server_checksum.clone())
+        });
+
         let now_ms = self.clock.now_unix_ms();
         let redacted = RedactedUrl::parse(&effective_url).to_string();
         let (mut download, added_ev) = Download::new_pending(
@@ -605,7 +646,7 @@ impl ApplicationService {
             category_id,
             cmd.queue_id.unwrap_or_else(QueueId::main_queue),
             cmd.priority,
-            cmd.expected_hash,
+            effective_expected_hash,
             now_ms,
             trace_id,
         );
@@ -1106,6 +1147,7 @@ impl ApplicationService {
         let updated = self.config_port.update(new_config, trace_id).await?;
         self.event_bus
             .publish(AppEvent::ConfigChanged(Arc::clone(&updated)));
+        let _ = self.engine.tick_scheduler(trace_id).await;
         Ok(updated)
     }
 
@@ -1592,7 +1634,100 @@ impl ApplicationService {
         self.platform.open_url_in_browser(trimmed, trace_id)
     }
 
-    async fn resolve_category_dir(&self, category_id: &CategoryId, trace_id: TraceId) -> PathBuf {
+    /// Performs on-demand cryptographic integrity verification of a downloaded file on disk against
+    /// a user-pasted checksum (`<algo>:<hex>`, bare hex, GNU/BSD snippet, or multi-line manifest — `P2-T04`).
+    ///
+    /// When verification succeeds on a completed download, persists `expected_hash` and
+    /// `verified_checksum` so the verified badge survives app restarts.
+    ///
+    /// # Errors
+    /// Returns `VTX-RES-001` if `id` or its final file on disk does not exist, `VTX-SEC-001` if
+    /// `expected_raw` cannot be parsed as a valid checksum, or `VTX-DISK-*` on disk I/O errors.
+    pub async fn verify_download_checksum(
+        &self,
+        id: DownloadId,
+        expected_raw: &str,
+        trace_id: TraceId,
+    ) -> AppResult<ChecksumVerificationDto> {
+        let Some(mut dl) = self.download_repo.find(id, trace_id).await? else {
+            return Err(VortexError::coded(
+                ErrorCode::ResNotFound,
+                trace_id,
+                format!("Download {id} not found"),
+            ));
+        };
+
+        let expected = Checksum::parse_user_input(expected_raw).or_else(|parse_err| {
+            parse_checksum_manifest(expected_raw, &dl.file_name, None).ok_or(parse_err)
+        })?;
+
+        let final_path = dl.final_path();
+        if !final_path.exists() {
+            return Err(VortexError::coded(
+                ErrorCode::ResNotFound,
+                trace_id,
+                format!(
+                    "Completed file does not exist on disk for verification: {}",
+                    final_path.display()
+                ),
+            ));
+        }
+
+        let actual_hex = self
+            .engine
+            .compute_file_hash(&final_path, expected.algorithm, trace_id)
+            .await?;
+        let matched = expected.matches_hex(&actual_hex);
+        let now_ms = self.clock.now_unix_ms();
+
+        let event = if matched {
+            dl.expected_hash = Some(expected.clone());
+            dl.times.updated_at_ms = now_ms;
+            if let DownloadState::Completed {
+                verified_checksum, ..
+            } = &mut dl.state
+            {
+                *verified_checksum = Some(expected.clone());
+            }
+            self.download_repo.save(&dl, trace_id).await?;
+            DomainEventEnvelope::new(
+                id,
+                trace_id,
+                now_ms,
+                DomainEvent::VerificationPassed {
+                    checksum: expected.clone(),
+                },
+            )
+        } else {
+            DomainEventEnvelope::new(
+                id,
+                trace_id,
+                now_ms,
+                DomainEvent::VerificationFailed {
+                    expected: expected.clone(),
+                    actual_hex: actual_hex.clone(),
+                },
+            )
+        };
+
+        self.event_repo
+            .append(std::slice::from_ref(&event), trace_id)
+            .await?;
+        self.event_bus.publish(AppEvent::Domain(event));
+
+        Ok(ChecksumVerificationDto {
+            algorithm: expected.algorithm,
+            expected_hex: expected.hex_digest,
+            actual_hex,
+            matched,
+        })
+    }
+
+    pub(crate) async fn resolve_category_dir(
+        &self,
+        category_id: &CategoryId,
+        trace_id: TraceId,
+    ) -> PathBuf {
         if let Ok(Some(rec)) = self.category_repo.find(category_id, trace_id).await
             && !rec.folder.as_os_str().is_empty()
         {
@@ -1622,6 +1757,16 @@ impl ApplicationService {
             map.insert(s.download_id.clone(), s);
         }
         map
+    }
+
+    pub(crate) async fn contains_staged_url(&self, normalized_target_url: &str) -> bool {
+        let _ = self.evict_expired_staged_probes().await;
+        let guard = self.staged_probes.lock().await;
+        guard.values().any(|entry| {
+            normalize_url_key(&entry.url).eq_ignore_ascii_case(normalized_target_url)
+                || normalize_url_key(&entry.info.final_url)
+                    .eq_ignore_ascii_case(normalized_target_url)
+        })
     }
 
     /// Actively evicts expired staged probes (`> 120s` TTL), closing their sockets and zeroizing

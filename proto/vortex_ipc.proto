@@ -28,6 +28,9 @@ message Envelope {
     HealthCheckReq        health_req           = 24;
     HealthCheckResp       health_resp          = 25;
     BringToFront          bring_to_front       = 26;
+    MediaInspectRequest   media_inspect        = 27;
+    MediaInspectResp      media_inspect_resp   = 28;
+    MediaDownloadAck      media_download_ack   = 29;
     ApiError              error                = 99;
   }
 }
@@ -45,6 +48,7 @@ message HelloAck {
   string core_version       = 2;
   repeated string capabilities = 3;
   CaptureRules capture_rules = 4;    // Latest capture rules pushed to extension
+  optional string language   = 5;    // Synced UI language ("en" | "ar", default "en")
 }
 
 message CaptureRules {
@@ -95,9 +99,17 @@ message DownloadBatch {
 message MediaStreamOption {
   string format_id     = 1;          // e.g. "2160p60-av1", "1080p60-vp9", "mp3-320"
   string label         = 2;
-  string container     = 3;          // "mp4" | "mkv" | "mp3" | "m4a"
+  string container     = 3;          // "mp4" | "mkv" | "mp3" | "m4a" | "webm" | "opus"
   optional uint64 approx_size_bytes = 4;
   bool audio_only      = 5;
+  optional uint32 height = 6;        // Vertical resolution in pixels (e.g. 2160, 1440, 1080, 720)
+  optional uint32 fps    = 7;        // Rounded frame rate (e.g. 60, 30)
+}
+
+message MediaSubtitleOption {
+  string language        = 1;        // BCP-47/ISO language tag (e.g. "en", "ar")
+  string label           = 2;        // Human-readable display label
+  bool is_auto_generated = 3;
 }
 
 message MediaDetected {
@@ -106,6 +118,34 @@ message MediaDetected {
   string title         = 3;
   string mime_type     = 4;
   repeated MediaStreamOption options = 5;
+  optional string media_kind = 6;    // "hls" | "dash" | "youtube" | "playlist" | "direct"
+  optional uint64 size_bytes = 7;    // Known direct stream size in bytes
+  optional int32 tab_id      = 8;    // Originating browser tab identifier
+}
+
+message MediaInspectRequest {
+  string page_url       = 1;         // <= 8192 bytes, http/https or empty
+  string media_url      = 2;         // <= 8192 bytes, http/https
+  string referrer       = 3;         // <= 8192 bytes, http/https or empty
+  string user_agent     = 4;
+  string cookies        = 5;         // Sensitive (normal + CHIPS) — wrap in SecretString immediately
+  string top_level_site = 6;         // CHIPS partitionKey context
+  bool is_playlist      = 7;
+  optional string media_kind = 8;    // Hint: "hls" | "dash" | "youtube" | "playlist" | "direct"
+}
+
+message MediaInspectResp {
+  string page_url                        = 1;
+  string media_url                       = 2;
+  string title                           = 3;
+  optional uint64 duration_secs          = 4;
+  optional string uploader               = 5;
+  optional string thumbnail_url          = 6;
+  bool is_playlist                       = 7;
+  uint32 playlist_count                  = 8;
+  repeated MediaStreamOption options     = 9;
+  repeated MediaSubtitleOption subtitles = 10;
+  string resolved_kind                   = 11; // "hls" | "dash" | "youtube" | "playlist" | "direct"
 }
 
 message MediaDownloadRequest {
@@ -117,6 +157,17 @@ message MediaDownloadRequest {
   string cookies       = 6;          // Sensitive — wrap in SecretString immediately
   string top_level_site = 7;
   bool is_playlist     = 8;
+  optional string referrer    = 9;   // Sanitized Referer URL
+  optional string title       = 10;  // Preferred sanitized output title
+  optional string media_kind  = 11;  // Hint: "hls" | "dash" | "youtube" | "playlist" | "direct"
+}
+
+message MediaDownloadAck {
+  string job_id               = 1;   // UUIDv7 tracking ID for dispatched media job
+  bool accepted               = 2;
+  string format_id            = 3;
+  string title                = 4;
+  optional string target_path = 5;   // Predicted sanitized output path, if available
 }
 
 message LinkRefreshBegin {
@@ -134,6 +185,7 @@ message LinkRefreshCandidate {
 
 message SettingsChanged {
   CaptureRules capture_rules = 1;
+  optional string language   = 2;    // Synced UI language ("en" | "ar", default "en")
 }
 
 message DiagnosticsDumpReq {

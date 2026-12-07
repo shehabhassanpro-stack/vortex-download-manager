@@ -26,6 +26,7 @@ use vortex_error::{ApiError, ErrorCode, Recoverability, TraceId, VortexError};
 use vortex_observability::{ExposeSecret, RedactedUrl};
 
 use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey, TransportPool};
+use crate::digest::extract_server_checksum;
 use crate::headers::{
     ParsedContentRange, extract_resume_validators, is_same_origin, parse_content_range,
     parse_disposition_raw_and_sanitized, parse_http_date_epoch_secs, parse_retry_after_ms,
@@ -352,8 +353,15 @@ impl HttpByteSource {
 #[allow(clippy::too_many_lines)]
 impl ByteSource for HttpByteSource {
     async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        let probe_cap = req
+            .max_chunk_lease_bytes
+            .map(vortex_domain::effective_lease_ceiling);
+        let probe_range = probe_cap.map_or_else(
+            || "bytes=0-".to_owned(),
+            |cap| format!("bytes=0-{}", cap.saturating_sub(1)),
+        );
         let (final_url, status, headers, body, conn, origin) =
-            self.execute_with_redirects(req, "bytes=0-", None).await?;
+            self.execute_with_redirects(req, &probe_range, None).await?;
         let now_ms = self.clock.now_unix_ms();
 
         // 1. WAF TLS JA3/JA4 / Single-Use Token Auto-Fallback (`§8.2` & `P1-T15`)!
@@ -375,6 +383,11 @@ impl ByteSource for HttpByteSource {
             self.pool.checkin(origin, conn);
             let (raw_suggested_filename, suggested_filename) =
                 parse_disposition_raw_and_sanitized(&headers);
+            let server_checksum = extract_server_checksum(
+                &headers,
+                status,
+                Some(ParsedContentRange::Unsatisfied { total: 0 }),
+            );
             let info = ResourceInfo {
                 final_url: final_url.to_string(),
                 total_size: Some(0),
@@ -383,7 +396,7 @@ impl ByteSource for HttpByteSource {
                 suggested_filename,
                 raw_suggested_filename,
                 validators: extract_resume_validators(&headers, Some(0)),
-                server_checksum: None,
+                server_checksum,
                 transport_metrics: metrics,
             };
             return Ok(ProbeOutcome::Transferable {
@@ -406,37 +419,44 @@ impl ByteSource for HttpByteSource {
         // Reject forced `Content-Encoding` (e.g. `gzip` despite `Accept-Encoding: identity` — `§11.3`)
         ensure_identity_encoding(&headers, req.trace_id)?;
 
-        let (supports_range, total_size) = if status == StatusCode::PARTIAL_CONTENT {
-            let Some(cr_val) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) else {
-                return Err(VortexError::coded(
-                    ErrorCode::NetMalformedResponse,
-                    req.trace_id,
-                    "206 Partial Content response missing Content-Range header",
-                ));
-            };
-            match parse_content_range(cr_val, req.trace_id)? {
-                ParsedContentRange::ByteInterval {
-                    start: 0, total, ..
-                } => (true, total),
-                other => {
+        let (supports_range, total_size, probe_body_len, parsed_content_range) =
+            if status == StatusCode::PARTIAL_CONTENT {
+                let Some(cr_val) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) else {
                     return Err(VortexError::coded(
                         ErrorCode::NetMalformedResponse,
                         req.trace_id,
-                        format!("Probe requested bytes=0-, but server returned {other:?}"),
+                        "206 Partial Content response missing Content-Range header",
                     ));
+                };
+                match parse_content_range(cr_val, req.trace_id)? {
+                    parsed @ ParsedContentRange::ByteInterval {
+                        start: 0,
+                        end_inclusive,
+                        total,
+                    } => {
+                        let body_len = end_inclusive.checked_add(1);
+                        (true, total, body_len, Some(parsed))
+                    }
+                    other => {
+                        return Err(VortexError::coded(
+                            ErrorCode::NetMalformedResponse,
+                            req.trace_id,
+                            format!("Probe requested {probe_range}, but server returned {other:?}"),
+                        ));
+                    }
                 }
-            }
-        } else {
-            let len = headers
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            (false, len)
-        };
+            } else {
+                let len = headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                (false, len, len, None)
+            };
 
         let metrics_probe = conn.metrics_probe().clone();
         let initial_metrics = metrics_probe.sample(now_ms);
         let validators = extract_resume_validators(&headers, total_size);
+        let server_checksum = extract_server_checksum(&headers, status, parsed_content_range);
         let (raw_suggested_filename, suggested_filename) =
             parse_disposition_raw_and_sanitized(&headers);
         let mime_type = clean_mime(&headers);
@@ -448,10 +468,17 @@ impl ByteSource for HttpByteSource {
             origin,
             self.pool.clone(),
             Arc::clone(&self.clock),
-            total_size,
+            probe_body_len,
             self.cfg.idle_read_timeout,
             req.trace_id,
         );
+        // Guard against servers ignoring bounded `Range: bytes=0-{cap-1}` on capped requests (`P2-T08a`).
+        if supports_range
+            && let Some(cap) = probe_cap
+            && probe_body_len.is_none_or(|len| len > cap)
+        {
+            buffered_stream.set_stop_offset(cap);
+        }
 
         let info = ResourceInfo {
             final_url: final_url.to_string(),
@@ -461,7 +488,7 @@ impl ByteSource for HttpByteSource {
             suggested_filename,
             raw_suggested_filename,
             validators,
-            server_checksum: None,
+            server_checksum,
             transport_metrics: initial_metrics,
         };
 

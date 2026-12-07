@@ -183,10 +183,28 @@ async fn windows_sid_single_instance_mutex_owner_pipe_and_hkcu_registry_work() {
             trace,
         )
         .unwrap();
-    assert_eq!(registered.len(), 3);
+    assert_eq!(registered.len(), 4);
     assert!(registered.iter().all(|b| b.registered));
+    assert!(registered.iter().any(|b| b.browser == "Firefox"));
+
+    let firefox_manifest = dir
+        .path()
+        .join("manifests")
+        .join("com.vortex.bridge.firefox.json");
+    let firefox_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&firefox_manifest).unwrap()).unwrap();
+    assert!(firefox_json.get("allowed_origins").is_none());
+    assert_eq!(
+        firefox_json
+            .get("allowed_extensions")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str),
+        Some("vortex@vortex-dm.org")
+    );
 
     let after = platform.check_native_hosts();
+    assert_eq!(after.len(), 4);
     assert!(after.iter().all(|b| b.registered));
 
     let sleep_guard = platform.acquire_sleep_inhibitor(trace).unwrap();

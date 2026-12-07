@@ -12,11 +12,12 @@ use bytes::BytesMut;
 use vortex_application::{AppConfig, TransportMetrics};
 use vortex_domain::{
     AdaptiveConcurrencyConfig, AdaptiveConcurrencyController, ByteRange, ConcurrencyDecision,
-    ConcurrencyObservation, Download, RttEwma, WorkerId, extract_url_host, worth_hedging,
+    ConcurrencyObservation, Download, RttEwma, StepDownReason, WorkerId, extract_url_host,
+    worth_hedging,
 };
 use vortex_error::ErrorCode;
 
-use super::io_pipeline::flush_coalesced_slab;
+use super::io_pipeline::{flush_coalesced_slab, read_chunk_paced};
 use super::session::{LaunchPhase, SessionState, SharedWorkerEnv, WorkerReport};
 use super::{
     EngineContext, MAX_CONCURRENT_HEDGES, SLOW_EDGE_MIN_MEDIAN_BPS, SLOW_EDGE_SPEED_RATIO,
@@ -243,10 +244,12 @@ pub(super) fn apply_concurrency_step_down(
     error_code: ErrorCode,
     ctx: &EngineContext,
 ) {
+    let sc = &mut state.scaling;
+    let env = &state.worker_env;
     if error_code == ErrorCode::NetRateLimited {
-        state.scaling.interval_rate_limited = true;
+        sc.interval_rate_limited = true;
     }
-    state.scaling.step_down_locked = true;
+    sc.step_down_locked = true;
     state.launch_phase = LaunchPhase::FullLaunched;
     let surviving = u16::try_from(state.active_workers_set.len())
         .unwrap_or(1)
@@ -256,36 +259,34 @@ pub(super) fn apply_concurrency_step_down(
     } else {
         surviving
     };
-    state.scaling.effective_max_workers = state.scaling.effective_max_workers.min(safe_cap).max(1);
-    state.scaling.hard_cap_active = Some(state.scaling.effective_max_workers);
-    state
-        .worker_env
-        .target_workers_atomic
-        .store(state.scaling.effective_max_workers, Ordering::Release);
-    if !state.scaling.origin_host.is_empty() {
-        ctx.host_capabilities.record_concurrency_cap(
-            &state.scaling.origin_host,
-            state.scaling.effective_max_workers,
-        );
+    sc.effective_max_workers = sc.effective_max_workers.min(safe_cap).max(1);
+    sc.hard_cap_active = Some(sc.effective_max_workers);
+    env.target_workers_atomic
+        .store(sc.effective_max_workers, Ordering::Release);
+    if !sc.origin_host.is_empty() {
+        ctx.host_capabilities
+            .record_concurrency_cap(&sc.origin_host, sc.effective_max_workers);
     }
-    if state.scaling.effective_max_workers <= 1 {
-        state
-            .worker_env
-            .hard_cap_single_stream
-            .store(true, Ordering::Release);
+    if sc.effective_max_workers <= 1 {
+        env.hard_cap_single_stream.store(true, Ordering::Release);
     }
     tracing::info!(
         error_code = %ErrorCode::ResConcurrencyCapped,
         worker_id = worker_id.get(),
         original_code = %error_code,
-        new_max_workers = state.scaling.effective_max_workers,
-        host = %state.scaling.origin_host,
+        new_max_workers = sc.effective_max_workers,
+        host = %sc.origin_host,
         "Non-fatal concurrency step-down applied; reclaimed aborted lease and continuing seamlessly"
     );
 }
 
 /// Evaluates one periodic `BBRv3 PROBE_CRUISE / Gradient2 + AIMD` concurrency tick (`1.5s`).
-pub(super) fn evaluate_bbr_tick(state: &mut SessionState, download: &Download, cfg: &AppConfig) {
+pub(super) fn evaluate_bbr_tick(
+    state: &mut SessionState,
+    download: &Download,
+    cfg: &AppConfig,
+    ctx: &EngineContext,
+) {
     if !download.supports_range
         || download.total_size.is_none()
         || state.launch_phase != LaunchPhase::FullLaunched
@@ -301,62 +302,56 @@ pub(super) fn evaluate_bbr_tick(state: &mut SessionState, download: &Download, c
     } else {
         state.ewma.speed_fast_bps()
     };
+    let env = &state.worker_env;
+    let sc = &mut state.scaling;
+    let user_throttled = env
+        .rate_limiter
+        .is_throttled(&download.queue_id, download.id);
     let obs = ConcurrencyObservation {
         active_workers: active_cnt,
         throughput_bps: smoothed_throughput,
-        rtt_us: state
-            .scaling
-            .rtt_ewma
-            .current_us()
-            .or(state.scaling.latest_rtt_us),
-        min_rtt_us: state.scaling.min_rtt_us,
-        rate_limited: state.scaling.interval_rate_limited,
-        hard_cap: state.scaling.hard_cap_active,
+        rtt_us: sc.rtt_ewma.current_us().or(sc.latest_rtt_us),
+        min_rtt_us: sc.min_rtt_us,
+        rate_limited: sc.interval_rate_limited,
+        hard_cap: sc.hard_cap_active,
         auto_scale_enabled: cfg.auto_scale_connections,
+        user_throttled,
     };
-    state.scaling.interval_rate_limited = false;
+    sc.interval_rate_limited = false;
 
-    match state.scaling.concurrency_ctrl.evaluate(obs) {
+    match sc.concurrency_ctrl.evaluate(obs) {
         ConcurrencyDecision::ScaleUp {
             target_workers,
             utility,
             gradient,
         } => {
-            let bounded = target_workers.min(state.scaling.auto_scale_ceiling);
-            if bounded > state.scaling.effective_max_workers {
-                let to_add = bounded.saturating_sub(state.scaling.effective_max_workers);
-                state.scaling.effective_max_workers = bounded;
-                state
-                    .worker_env
-                    .target_workers_atomic
-                    .store(bounded, Ordering::Release);
+            let bounded = target_workers.min(sc.auto_scale_ceiling);
+            if bounded > sc.effective_max_workers {
+                let to_add = bounded.saturating_sub(sc.effective_max_workers);
+                sc.effective_max_workers = bounded;
+                env.target_workers_atomic.store(bounded, Ordering::Release);
+                tracing::info!(
+                    new_target = bounded, utility, gradient, host = %sc.origin_host,
+                    "BBRv3/Gradient2 scaled concurrency up cleanly"
+                );
                 for _ in 0..to_add {
                     let _ = state.spawn_one_worker();
                 }
-                tracing::info!(
-                    new_target = bounded,
-                    utility,
-                    gradient,
-                    host = %state.scaling.origin_host,
-                    "BBRv3/Gradient2 scaled concurrency up cleanly"
-                );
             }
         }
         ConcurrencyDecision::StepDown {
             target_workers,
             reason,
         } => {
+            if reason == StepDownReason::ProbeSaturationRollback {
+                ctx.bbr_saturation_rollbacks.fetch_add(1, Ordering::Relaxed);
+            }
             let bounded = target_workers.max(1);
-            if bounded < state.scaling.effective_max_workers {
-                state.scaling.effective_max_workers = bounded;
-                state
-                    .worker_env
-                    .target_workers_atomic
-                    .store(bounded, Ordering::Release);
+            if bounded < sc.effective_max_workers {
+                sc.effective_max_workers = bounded;
+                env.target_workers_atomic.store(bounded, Ordering::Release);
                 tracing::info!(
-                    new_target = bounded,
-                    ?reason,
-                    host = %state.scaling.origin_host,
+                    new_target = bounded, ?reason, host = %sc.origin_host,
                     "BBRv3/Gradient2 stepped concurrency down cleanly"
                 );
             }
@@ -425,6 +420,14 @@ fn evaluate_slow_edge_quarantine(
     now_ms: i64,
     median_bps: f64,
 ) {
+    let env = &state.worker_env;
+    if env
+        .rate_limiter
+        .is_throttled(&env.queue_id, env.download_id)
+    {
+        state.scaling.slow_worker_since.clear();
+        return;
+    }
     let sc = &mut state.scaling;
     if state.active_workers_set.len() < 3
         || sc.hard_cap_active == Some(1)
@@ -571,12 +574,11 @@ pub(super) async fn run_hedged_race_worker(
     let send_done = |succeeded: bool| {
         let tx = env.report_tx.clone();
         async move {
-            let _ = tx
-                .send(WorkerReport::HedgeFinished {
-                    victim_id,
-                    succeeded,
-                })
-                .await;
+            let msg = WorkerReport::HedgeFinished {
+                victim_id,
+                succeeded,
+            };
+            let _ = tx.send(msg).await;
         }
     };
 
@@ -591,16 +593,17 @@ pub(super) async fn run_hedged_race_worker(
     };
 
     let mut coalesced = BytesMut::with_capacity(WORKER_COALESCE_BYTES);
-    let mut cursor = race_range.start();
-    let mut slab_start = cursor;
-    let end = race_range.end();
-    let t0 = Instant::now();
+    let (mut cursor, mut slab_start, end) =
+        (race_range.start(), race_range.start(), race_range.end());
+    let (t0, mut last_chunk_len) = (Instant::now(), 16_384_u64);
 
     while cursor < end {
-        let chunk_res = tokio::select! {
-            biased;
-            () = env.cancel.cancelled() => { send_done(false).await; return; }
-            r = stream.next_chunk() => r,
+        let rem = Some(end.saturating_sub(cursor));
+        let Some(chunk_res) =
+            read_chunk_paced(stream.as_mut(), &mut last_chunk_len, rem, &env).await
+        else {
+            send_done(false).await;
+            return;
         };
         let Ok(Some(mut chunk)) = chunk_res else {
             if !coalesced.is_empty() {

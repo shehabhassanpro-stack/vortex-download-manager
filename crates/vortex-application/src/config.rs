@@ -150,6 +150,8 @@ pub struct AppConfig {
     /// Allow direct downloads from private/loopback networks (`false` by default for `TH-26` SSRF defense;
     /// advanced users downloading from a local NAS or test harness may explicitly enable it).
     pub allow_private_network: bool,
+    /// Automatically pause active/scheduled downloads on Windows Metered Connections and resume when unmetered (`SADD §8.10`).
+    pub pause_on_metered_network: bool,
     /// Browser extension capture rules.
     pub capture_rules: CaptureRulesConfig,
     /// Local feature flags.
@@ -184,6 +186,7 @@ impl Default for AppConfig {
             language: "en".to_owned(),
             global_speed_limit_bps: None,
             allow_private_network: false,
+            pause_on_metered_network: false,
             capture_rules: CaptureRulesConfig::default(),
             feature_flags: FeatureFlags::default(),
         }

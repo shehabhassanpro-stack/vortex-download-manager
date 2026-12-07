@@ -402,14 +402,20 @@ pub enum HashAlgorithm {
 }
 
 impl HashAlgorithm {
+    /// Expected raw digest length in bytes (`32` for `BLAKE3`/`SHA-256`, `20` for `SHA-1`, `16` for `MD5`).
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::Blake3 | Self::Sha256 => 32,
+            Self::Sha1 => 20,
+            Self::Md5 => 16,
+        }
+    }
+
     /// Expected lowercase hexadecimal digest character length.
     #[must_use]
     pub const fn hex_len(self) -> usize {
-        match self {
-            Self::Blake3 | Self::Sha256 => 64,
-            Self::Sha1 => 40,
-            Self::Md5 => 32,
-        }
+        self.byte_len() * 2
     }
 
     /// Canonical prefix name (`"blake3"`, `"sha256"`, `"sha1"`, `"md5"`).
@@ -420,6 +426,30 @@ impl HashAlgorithm {
             Self::Sha256 => "sha256",
             Self::Sha1 => "sha1",
             Self::Md5 => "md5",
+        }
+    }
+
+    /// Parses a case-insensitive algorithm identifier (`"blake3"`, `"sha256"`, `"sha-256"`, `"sha1"`, `"sha-1"`, `"md5"`).
+    #[must_use]
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blake3" => Some(Self::Blake3),
+            "sha256" | "sha-256" => Some(Self::Sha256),
+            "sha1" | "sha-1" => Some(Self::Sha1),
+            "md5" => Some(Self::Md5),
+            _ => None,
+        }
+    }
+
+    /// Infers the default [`HashAlgorithm`] from a bare hexadecimal digest character length
+    /// (`64` -> `SHA-256`, `40` -> `SHA-1`, `32` -> `MD5`).
+    #[must_use]
+    pub const fn infer_from_hex_len(hex_len: usize) -> Option<Self> {
+        match hex_len {
+            64 => Some(Self::Sha256),
+            40 => Some(Self::Sha1),
+            32 => Some(Self::Md5),
+            _ => None,
         }
     }
 }
@@ -459,6 +489,36 @@ impl Checksum {
         })
     }
 
+    /// Creates a validated [`Checksum`] from raw digest bytes (`32` for `BLAKE3`/`SHA-256`,
+    /// `20` for `SHA-1`, `16` for `MD5`), normalizing into lowercase hexadecimal.
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `bytes.len()` does not match `algorithm.byte_len()`.
+    pub fn from_raw_bytes(algorithm: HashAlgorithm, bytes: &[u8]) -> DomainResult<Self> {
+        use std::fmt::Write as _;
+
+        if bytes.len() != algorithm.byte_len() {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                format!(
+                    "Expected {} raw digest bytes for {}, got {}",
+                    algorithm.byte_len(),
+                    algorithm.as_str(),
+                    bytes.len()
+                ),
+            ));
+        }
+        let mut hex_digest = String::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            let _ = write!(hex_digest, "{byte:02x}");
+        }
+        Ok(Self {
+            algorithm,
+            hex_digest,
+        })
+    }
+
     /// Parses `"sha256:<hex>"`, `"blake3:<hex>"`, `"sha1:<hex>"`, or `"md5:<hex>"`.
     ///
     /// # Errors
@@ -471,20 +531,73 @@ impl Checksum {
                 "Checksum must use `<algo>:<hex>` format",
             ));
         };
-        let algorithm = match algo_raw.trim().to_ascii_lowercase().as_str() {
-            "blake3" => HashAlgorithm::Blake3,
-            "sha256" | "sha-256" => HashAlgorithm::Sha256,
-            "sha1" | "sha-1" => HashAlgorithm::Sha1,
-            "md5" => HashAlgorithm::Md5,
-            other => {
-                return Err(VortexError::coded(
-                    ErrorCode::SecPolicyViolation,
-                    TraceId::new(),
-                    format!("Unsupported hash algorithm `{other}`"),
-                ));
-            }
+        let Some(algorithm) = HashAlgorithm::parse_name(algo_raw) else {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                format!(
+                    "Unsupported hash algorithm `{}`",
+                    algo_raw.trim().to_ascii_lowercase()
+                ),
+            ));
         };
         Self::new(algorithm, hex_part)
+    }
+
+    /// Parses flexible single-line user-pasted checksum inputs:
+    /// - Prefixed: `"sha256:<hex>"`, `"blake3:<hex>"`, `"sha-1:<hex>"`, `"md5:<hex>"`
+    /// - Bare hex auto-detected by length: `64` -> `SHA-256`, `40` -> `SHA-1`, `32` -> `MD5`
+    /// - GNU/coreutils lines: `"<hex>  filename"` or `"<hex> *filename"`
+    /// - BSD tag lines: `"SHA256 (file) = <hex>"`, `"BLAKE3 (file) = <hex>"`
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if the input cannot be parsed as a valid supported digest.
+    pub fn parse_user_input(raw: &str) -> DomainResult<Self> {
+        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                "Checksum input cannot be empty",
+            ));
+        }
+
+        // 1. BSD tag format: `SHA256 (file) = <hex>` / `BLAKE3 (file) = <hex>`
+        if let Some((algo, _, hex_str)) = parse_bsd_tag_line(trimmed) {
+            return Self::new(algo, hex_str);
+        }
+
+        // 2. Prefixed `<algo>:<hex>` (only when prefix before `:` contains no whitespace, so
+        //    GNU lines referencing Windows drive paths like `<hex>  C:\foo\bar` fall through cleanly)
+        if let Some((prefix, _)) = trimmed.split_once(':')
+            && !prefix.trim().is_empty()
+            && !prefix.trim().chars().any(char::is_whitespace)
+        {
+            return Self::parse_prefixed(trimmed);
+        }
+
+        // 3. Bare hex or GNU/coreutils `<hex>  filename` / `<hex> *filename`
+        let unescaped = trimmed.strip_prefix('\\').unwrap_or(trimmed);
+        let Some(first_token) = unescaped.split_whitespace().next() else {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                "Checksum input cannot be empty",
+            ));
+        };
+
+        let Some(algorithm) = HashAlgorithm::infer_from_hex_len(first_token.len()) else {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                format!(
+                    "Unrecognized checksum format or digest length ({} chars); expected 64 (SHA-256), 40 (SHA-1), 32 (MD5), or `<algo>:<hex>`",
+                    first_token.len()
+                ),
+            ));
+        };
+
+        Self::new(algorithm, first_token)
     }
 
     /// Compares `computed_hex` against `self.hex_digest` in fixed-length XOR loop.
@@ -500,6 +613,118 @@ impl Checksum {
             diff |= a.to_ascii_lowercase() ^ b;
         }
         diff == 0
+    }
+}
+
+/// Parses a multi-line `.sha256`, `SHA256SUMS`, `.b3sum`, or BSD checksum manifest and returns the
+/// [`Checksum`] matching `target_filename`'s basename (case-insensitive on Windows).
+///
+/// When `default_algo` is provided (e.g., `Some(HashAlgorithm::Blake3)` for `.b3sum` files) and a
+/// GNU line's digest length matches `default_algo.hex_len()`, `default_algo` takes precedence over
+/// length-based inference.
+#[must_use]
+pub fn parse_checksum_manifest(
+    contents: &str,
+    target_filename: &str,
+    default_algo: Option<HashAlgorithm>,
+) -> Option<Checksum> {
+    let target_base = extract_manifest_basename(target_filename)?;
+    let cleaned = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        // 1. BSD tag format: `ALGO (path/to/file) = <hex>`
+        if let Some((algo, raw_path, hex_str)) = parse_bsd_tag_line(line) {
+            if let Some(entry_base) = extract_manifest_basename(raw_path)
+                && manifest_basenames_match(entry_base, target_base)
+                && let Ok(cs) = Checksum::new(algo, hex_str)
+            {
+                return Some(cs);
+            }
+            continue;
+        }
+
+        // 2. GNU/coreutils format: `<hex>  path` / `<hex> *path` / `<algo>:<hex>  path`
+        let unescaped = line.strip_prefix('\\').unwrap_or(line);
+        let Some((digest_token, rest)) = split_first_whitespace(unescaped) else {
+            continue;
+        };
+        let raw_path = rest.trim_start();
+        let raw_path = raw_path.strip_prefix('*').unwrap_or(raw_path).trim();
+        let Some(entry_base) = extract_manifest_basename(raw_path) else {
+            continue;
+        };
+        if !manifest_basenames_match(entry_base, target_base) {
+            continue;
+        }
+
+        if digest_token.contains(':') {
+            if let Ok(cs) = Checksum::parse_prefixed(digest_token) {
+                return Some(cs);
+            }
+            continue;
+        }
+
+        let algo = match default_algo {
+            Some(explicit) if digest_token.len() == explicit.hex_len() => explicit,
+            _ => match HashAlgorithm::infer_from_hex_len(digest_token.len()) {
+                Some(inferred) => inferred,
+                None => continue,
+            },
+        };
+        if let Ok(cs) = Checksum::new(algo, digest_token) {
+            return Some(cs);
+        }
+    }
+
+    None
+}
+
+fn parse_bsd_tag_line(line: &str) -> Option<(HashAlgorithm, &str, &str)> {
+    let (lhs, rhs) = line.rsplit_once('=')?;
+    let lhs_trimmed = lhs.trim();
+    let without_close = lhs_trimmed.strip_suffix(')')?;
+    let (algo_raw, path_raw) = without_close.split_once('(')?;
+    let algo = HashAlgorithm::parse_name(algo_raw)?;
+    let path_trimmed = path_raw.trim();
+    let hex_trimmed = rhs.trim();
+    if path_trimmed.is_empty() || hex_trimmed.is_empty() {
+        return None;
+    }
+    Some((algo, path_trimmed, hex_trimmed))
+}
+
+fn split_first_whitespace(s: &str) -> Option<(&str, &str)> {
+    let split_idx = s.find(char::is_whitespace)?;
+    let (head, tail) = s.split_at(split_idx);
+    if head.is_empty() {
+        return None;
+    }
+    Some((head, tail))
+}
+
+fn extract_manifest_basename(raw_path: &str) -> Option<&str> {
+    let trimmed = raw_path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+}
+
+fn manifest_basenames_match(candidate: &str, target: &str) -> bool {
+    #[cfg(windows)]
+    {
+        candidate.to_lowercase() == target.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == target
     }
 }
 
@@ -813,6 +1038,151 @@ mod tests {
         assert!(cs.matches_hex(&"A".repeat(64)));
         assert!(!cs.matches_hex(&"b".repeat(64)));
         assert!(Checksum::parse_prefixed("sha256:nothex").is_err());
+    }
+
+    #[test]
+    fn checksum_from_raw_bytes_validates_exact_lengths() {
+        let b3 = Checksum::from_raw_bytes(HashAlgorithm::Blake3, &[0xAB; 32]).unwrap();
+        assert_eq!(b3.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(b3.hex_digest, "ab".repeat(32));
+
+        let sha256 = Checksum::from_raw_bytes(HashAlgorithm::Sha256, &[0x0F; 32]).unwrap();
+        assert_eq!(sha256.hex_digest, "0f".repeat(32));
+
+        let sha1 = Checksum::from_raw_bytes(HashAlgorithm::Sha1, &[0x12; 20]).unwrap();
+        assert_eq!(sha1.hex_digest, "12".repeat(20));
+
+        let md5 = Checksum::from_raw_bytes(HashAlgorithm::Md5, &[0xFE; 16]).unwrap();
+        assert_eq!(md5.hex_digest, "fe".repeat(16));
+
+        // Wrong byte lengths rejected with VTX-SEC-001
+        assert_eq!(
+            Checksum::from_raw_bytes(HashAlgorithm::Blake3, &[0; 31])
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+        assert_eq!(
+            Checksum::from_raw_bytes(HashAlgorithm::Sha256, &[0; 33])
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+        assert_eq!(
+            Checksum::from_raw_bytes(HashAlgorithm::Sha1, &[0; 16])
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+        assert_eq!(
+            Checksum::from_raw_bytes(HashAlgorithm::Md5, &[0; 20])
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+    }
+
+    #[test]
+    fn checksum_parse_user_input_supports_prefixed_bare_gnu_and_bsd() {
+        let h64 = "0123456789abcdef".repeat(4);
+        let h40 = "a1b2c3d4e5".repeat(4);
+        let h32 = "deadbeef".repeat(4);
+
+        // Prefixed
+        let p_b3 = Checksum::parse_user_input(&format!("BLAKE3:{}", h64.to_uppercase())).unwrap();
+        assert_eq!(p_b3.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(p_b3.hex_digest, h64);
+
+        let p_s256 = Checksum::parse_user_input(&format!("sha-256:{h64}")).unwrap();
+        assert_eq!(p_s256.algorithm, HashAlgorithm::Sha256);
+
+        // Bare hex auto-detection (64 -> SHA-256, 40 -> SHA-1, 32 -> MD5)
+        assert_eq!(
+            Checksum::parse_user_input(&h64).unwrap().algorithm,
+            HashAlgorithm::Sha256
+        );
+        assert_eq!(
+            Checksum::parse_user_input(&h40).unwrap().algorithm,
+            HashAlgorithm::Sha1
+        );
+        assert_eq!(
+            Checksum::parse_user_input(&h32).unwrap().algorithm,
+            HashAlgorithm::Md5
+        );
+
+        // GNU / coreutils lines (two-space, `*` binary marker, Windows drive colon in path)
+        let gnu_two_space =
+            Checksum::parse_user_input(&format!("{h64}  ubuntu-26.04.iso")).unwrap();
+        assert_eq!(gnu_two_space.algorithm, HashAlgorithm::Sha256);
+        assert_eq!(gnu_two_space.hex_digest, h64);
+
+        let gnu_star =
+            Checksum::parse_user_input(&format!("{h40} *C:\\Users\\Alice\\My Archive.zip"))
+                .unwrap();
+        assert_eq!(gnu_star.algorithm, HashAlgorithm::Sha1);
+        assert_eq!(gnu_star.hex_digest, h40);
+
+        // BSD tag lines
+        let bsd_sha256 = Checksum::parse_user_input(&format!(
+            "SHA256 (ubuntu-26.04.iso) = {}",
+            h64.to_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(bsd_sha256.algorithm, HashAlgorithm::Sha256);
+        assert_eq!(bsd_sha256.hex_digest, h64);
+
+        let bsd_b3 =
+            Checksum::parse_user_input(&format!("BLAKE3 (release.tar.zst) = {h64}")).unwrap();
+        assert_eq!(bsd_b3.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(bsd_b3.hex_digest, h64);
+
+        // Invalid inputs rejected
+        assert!(Checksum::parse_user_input("   ").is_err());
+        assert!(Checksum::parse_user_input("crc32:deadbeef").is_err());
+        assert!(Checksum::parse_user_input("123456").is_err());
+    }
+
+    #[test]
+    fn parse_checksum_manifest_matches_gnu_bsd_and_b3sum_basenames() {
+        let h_iso = "1".repeat(64);
+        let h_zip = "2".repeat(64);
+        let h_b3 = "3".repeat(64);
+        let h_bsd = "4".repeat(64);
+
+        let sha256sums = format!(
+            "\u{feff}# Official release checksums\n\
+             {h_iso}  ./releases/Ubuntu-26.04-Desktop.ISO\n\
+             {h_zip} *sub/dir/tools.zip\n\
+             BLAKE3 (pkg/kernel.tar.zst) = {h_bsd}\n"
+        );
+
+        let matched_zip = parse_checksum_manifest(&sha256sums, "tools.zip", None).unwrap();
+        assert_eq!(matched_zip.algorithm, HashAlgorithm::Sha256);
+        assert_eq!(matched_zip.hex_digest, h_zip);
+
+        let matched_bsd =
+            parse_checksum_manifest(&sha256sums, "C:\\Downloads\\kernel.tar.zst", None).unwrap();
+        assert_eq!(matched_bsd.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(matched_bsd.hex_digest, h_bsd);
+
+        // Windows case-insensitive basename match
+        #[cfg(windows)]
+        {
+            let matched_ci =
+                parse_checksum_manifest(&sha256sums, "ubuntu-26.04-desktop.iso", None).unwrap();
+            assert_eq!(matched_ci.hex_digest, h_iso);
+        }
+
+        // `.b3sum` manifest with explicit `default_algo = Some(HashAlgorithm::Blake3)`
+        let b3sums = format!("{h_b3}  vortex-setup.exe\n");
+        let matched_b3 =
+            parse_checksum_manifest(&b3sums, "vortex-setup.exe", Some(HashAlgorithm::Blake3))
+                .unwrap();
+        assert_eq!(matched_b3.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(matched_b3.hex_digest, h_b3);
+
+        // Missing file returns None
+        assert!(parse_checksum_manifest(&sha256sums, "nonexistent.bin", None).is_none());
     }
 
     #[test]

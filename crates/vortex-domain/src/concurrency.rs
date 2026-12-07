@@ -188,6 +188,9 @@ pub struct ConcurrencyObservation {
     pub hard_cap: Option<u16>,
     /// Whether dynamic auto-scaling beyond the initial configured worker count is enabled.
     pub auto_scale_enabled: bool,
+    /// `true` when any user-configured `HierarchicalRateLimiter` tier (`Global`/`Queue`/`Download`)
+    /// is actively throttling this download (`P2-T03`).
+    pub user_throttled: bool,
 }
 
 /// Sub-5ms (`5_000 µs`) kernel scheduling jitter floor ignored by `compute_delay_gradient` so
@@ -304,6 +307,26 @@ impl AdaptiveConcurrencyController {
             };
         }
 
+        let gradient = compute_delay_gradient(obs.min_rtt_us, obs.rtt_us);
+        let throughput = if obs.throughput_bps.is_finite() && obs.throughput_bps > 0.0 {
+            obs.throughput_bps
+        } else {
+            0.0
+        };
+        let utility = compute_utility(throughput, gradient);
+
+        // 1b. User-configured bandwidth cap active (`P2-T03`): hold steady without probing,
+        //     false Bufferbloat/ProbeSaturationRollback, or corrupting `baseline_throughput_bps`!
+        if obs.user_throttled {
+            self.pending_probe = None;
+            self.cruise_drop_ticks = 0;
+            return ConcurrencyDecision::Hold {
+                target_workers: self.current_target,
+                utility,
+                gradient,
+            };
+        }
+
         // 2. AIMD Multiplicative Decrease on `429` / `503` rate-limit pressure
         if obs.rate_limited {
             let reduced = (self.current_target / 2).max(self.cfg.min_workers);
@@ -317,14 +340,6 @@ impl AdaptiveConcurrencyController {
                 reason: StepDownReason::AimdRateLimit,
             };
         }
-
-        let gradient = compute_delay_gradient(obs.min_rtt_us, obs.rtt_us);
-        let throughput = if obs.throughput_bps.is_finite() && obs.throughput_bps > 0.0 {
-            obs.throughput_bps
-        } else {
-            0.0
-        };
-        let utility = compute_utility(throughput, gradient);
 
         // 3. Bufferbloat brake (`g < 0.72` without strong compensating speed gain)
         let strong_gain =
@@ -580,21 +595,32 @@ mod tests {
 
     use super::*;
 
+    fn mk_obs(
+        active_workers: u16,
+        throughput_bps: f64,
+        rtt_us: u64,
+        rate_limited: bool,
+        hard_cap: Option<u16>,
+    ) -> ConcurrencyObservation {
+        ConcurrencyObservation {
+            active_workers,
+            throughput_bps,
+            rtt_us: Some(rtt_us),
+            min_rtt_us: Some(25_000),
+            rate_limited,
+            hard_cap,
+            auto_scale_enabled: true,
+            user_throttled: false,
+        }
+    }
+
     #[test]
     fn scales_up_on_uncapped_improving_host_and_brakes_on_bufferbloat_and_aimd() {
         let mut ctrl = AdaptiveConcurrencyController::new(4, AdaptiveConcurrencyConfig::default());
         assert_eq!(ctrl.current_target(), 4);
 
         // First probe scales 4 -> 6 when RTT is healthy (`g = 1.0`)
-        let d1 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 4,
-            throughput_bps: 4_000_000.0,
-            rtt_us: Some(25_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: false,
-            hard_cap: None,
-            auto_scale_enabled: true,
-        });
+        let d1 = ctrl.evaluate(mk_obs(4, 4_000_000.0, 25_000, false, None));
         assert!(matches!(
             d1,
             ConcurrencyDecision::ScaleUp {
@@ -604,15 +630,7 @@ mod tests {
         ));
 
         // +50% throughput gain scales 6 -> 8
-        let d2 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 6,
-            throughput_bps: 6_000_000.0,
-            rtt_us: Some(26_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: false,
-            hard_cap: None,
-            auto_scale_enabled: true,
-        });
+        let d2 = ctrl.evaluate(mk_obs(6, 6_000_000.0, 26_000, false, None));
         assert!(matches!(
             d2,
             ConcurrencyDecision::ScaleUp {
@@ -622,15 +640,7 @@ mod tests {
         ));
 
         // +50% throughput gain scales 8 -> 12
-        let d3 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 8,
-            throughput_bps: 9_000_000.0,
-            rtt_us: Some(27_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: false,
-            hard_cap: None,
-            auto_scale_enabled: true,
-        });
+        let d3 = ctrl.evaluate(mk_obs(8, 9_000_000.0, 27_000, false, None));
         assert!(matches!(
             d3,
             ConcurrencyDecision::ScaleUp {
@@ -640,15 +650,7 @@ mod tests {
         ));
 
         // Bufferbloat (`RTT` doubles: `g = 0.50 < 0.72`) brakes cleanly (`12 -> 11`)
-        let d4 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 12,
-            throughput_bps: 9_100_000.0,
-            rtt_us: Some(50_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: false,
-            hard_cap: None,
-            auto_scale_enabled: true,
-        });
+        let d4 = ctrl.evaluate(mk_obs(12, 9_100_000.0, 50_000, false, None));
         assert_eq!(
             d4,
             ConcurrencyDecision::StepDown {
@@ -658,15 +660,7 @@ mod tests {
         );
 
         // `429`/`503` rate limit triggers AIMD multiplicative decrease (`11 -> 5`)
-        let d5 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 11,
-            throughput_bps: 5_000_000.0,
-            rtt_us: Some(25_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: true,
-            hard_cap: None,
-            auto_scale_enabled: true,
-        });
+        let d5 = ctrl.evaluate(mk_obs(11, 5_000_000.0, 25_000, true, None));
         assert_eq!(
             d5,
             ConcurrencyDecision::StepDown {
@@ -676,15 +670,7 @@ mod tests {
         );
 
         // Host hard cap (`Some(1)` e.g. Pixeldrain) clamps unconditionally
-        let d6 = ctrl.evaluate(ConcurrencyObservation {
-            active_workers: 5,
-            throughput_bps: 5_000_000.0,
-            rtt_us: Some(25_000),
-            min_rtt_us: Some(25_000),
-            rate_limited: false,
-            hard_cap: Some(1),
-            auto_scale_enabled: true,
-        });
+        let d6 = ctrl.evaluate(mk_obs(5, 5_000_000.0, 25_000, false, Some(1)));
         assert_eq!(
             d6,
             ConcurrencyDecision::StepDown {
@@ -756,6 +742,7 @@ mod tests {
             rate_limited: false,
             hard_cap: None,
             auto_scale_enabled: true,
+            user_throttled: false,
         });
         assert!(matches!(
             d1,
@@ -774,6 +761,7 @@ mod tests {
             rate_limited: false,
             hard_cap: None,
             auto_scale_enabled: true,
+            user_throttled: false,
         });
         assert!(matches!(
             d2,
@@ -792,6 +780,7 @@ mod tests {
             rate_limited: false,
             hard_cap: None,
             auto_scale_enabled: true,
+            user_throttled: false,
         });
         assert_eq!(
             d3,
@@ -812,6 +801,7 @@ mod tests {
                 rate_limited: false,
                 hard_cap: None,
                 auto_scale_enabled: true,
+                user_throttled: false,
             });
             assert!(matches!(
                 hold,
@@ -831,6 +821,7 @@ mod tests {
             rate_limited: false,
             hard_cap: None,
             auto_scale_enabled: true,
+            user_throttled: false,
         });
         assert!(matches!(drop1, ConcurrencyDecision::Hold { .. }));
         let drop2 = ctrl.evaluate(ConcurrencyObservation {
@@ -841,6 +832,7 @@ mod tests {
             rate_limited: false,
             hard_cap: None,
             auto_scale_enabled: true,
+            user_throttled: false,
         });
         assert!(matches!(
             drop2,
@@ -863,6 +855,57 @@ mod tests {
         assert_eq!(ewma.observe(20_000), Some(35_000));
     }
 
+    #[test]
+    fn user_throttled_suppresses_probe_saturation_rollback_and_connection_hunting() {
+        let mut ctrl = AdaptiveConcurrencyController::new(8, AdaptiveConcurrencyConfig::default());
+
+        // 1. Trigger a ScaleUp probe (8 -> 12) at 20 MB/s unthrottled
+        let d1 = ctrl.evaluate(ConcurrencyObservation {
+            active_workers: 8,
+            throughput_bps: 20_000_000.0,
+            rtt_us: Some(25_000),
+            min_rtt_us: Some(25_000),
+            rate_limited: false,
+            hard_cap: None,
+            auto_scale_enabled: true,
+            user_throttled: false,
+        });
+        assert!(matches!(
+            d1,
+            ConcurrencyDecision::ScaleUp {
+                target_workers: 12,
+                ..
+            }
+        ));
+
+        // 2. User enables a 2 MB/s cap while the ScaleUp probe is in-flight:
+        //    must NEVER roll back (`ProbeSaturationRollback`), NEVER hunt, and preserve baseline!
+        for _ in 0..5 {
+            let hold = ctrl.evaluate(ConcurrencyObservation {
+                active_workers: 12,
+                throughput_bps: 2_000_000.0,
+                rtt_us: Some(80_000),
+                min_rtt_us: Some(25_000),
+                rate_limited: false,
+                hard_cap: None,
+                auto_scale_enabled: true,
+                user_throttled: true,
+            });
+            assert!(matches!(
+                hold,
+                ConcurrencyDecision::Hold {
+                    target_workers: 12,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(ctrl.current_target(), 12);
+        assert!(
+            ctrl.baseline_throughput_bps >= 19_999_999.0,
+            "user throttling must not corrupt baseline_throughput_bps"
+        );
+    }
+
     proptest! {
         #[test]
         fn proptest_controller_never_exceeds_hard_cap_or_max_workers(
@@ -874,6 +917,7 @@ mod tests {
             cur_rtt in 1_u64..1_000_000,
             rate_limited in any::<bool>(),
             auto_scale in any::<bool>(),
+            user_throttled in any::<bool>(),
         ) {
             let cfg = AdaptiveConcurrencyConfig {
                 min_workers: 1,
@@ -889,6 +933,7 @@ mod tests {
                 rate_limited,
                 hard_cap,
                 auto_scale_enabled: auto_scale,
+                user_throttled,
             });
             let ceiling = hard_cap.map_or(max_w, |c| c.min(max_w).max(1));
             prop_assert!(decision.target_workers() >= 1);

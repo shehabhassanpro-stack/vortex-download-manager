@@ -11,7 +11,7 @@
 1. **قاعدة الاعتمادية (Dependency Rule — Hexagonal / Clean):**
    - `vortex-domain` ← **صفر اعتماديات خارجية على I/O** (ممنوع `tokio`, `hyper`, `rusqlite`, `std::fs`, `std::net`). يعتمد فقط على `std` و`vortex-error` و`serde` (اختيارياً) وهياكل بيانات نقية.
    - `vortex-application` ← يعتمد فقط على `vortex-domain` و`vortex-error` و`vortex-observability`. يعرّف الـ **Ports (Traits)** ولا يعرف تفاصيل أي Adapter.
-   - `vortex-net` / `vortex-storage` / `vortex-io` / `vortex-platform` / `vortex-ipc` (ولاحقاً `vortex-proto-ftp` / `vortex-media` / `vortex-plugin-host`) ← تنفّذ الـ Ports؛ ممنوع احتواؤها على منطق أعمال (Business Logic).
+   - `vortex-net` / `vortex-proto-ftp` / `vortex-media` / `vortex-storage` / `vortex-io` / `vortex-platform` / `vortex-ipc` (ولاحقاً `vortex-plugin-host`) ← تنفّذ الـ Ports؛ ممنوع احتواؤها على منطق أعمال (Business Logic).
    - **Composition Root واحد فقط:** الربط بين الـ Ports والـ Adapters يتم حصرياً في `apps/desktop/src-tauri/src/bootstrap.rs` (يُستدعى من `main.rs`، وكذلك في `apps/cli` و`apps/bridge`).
    - يتم فرض هذه القواعد تلقائياً في CI عبر `tools/arch-check`.
 

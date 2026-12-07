@@ -215,7 +215,13 @@ export function SmartConfirmModal({
       return;
     }
     const trimmed = url.trim();
-    if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+    const lower = trimmed.toLowerCase();
+    if (
+      !lower.startsWith("http://") &&
+      !lower.startsWith("https://") &&
+      !lower.startsWith("ftp://") &&
+      !lower.startsWith("ftps://")
+    ) {
       setManualPreview(null);
       return;
     }
@@ -248,6 +254,8 @@ export function SmartConfirmModal({
   const effectiveSupportsRange: boolean =
     activeStaged?.supports_range ?? manualPreview?.supports_range ?? false;
   const effectiveDuplicate = activeStaged?.duplicate ?? manualPreview?.duplicate ?? null;
+  const effectiveServerChecksum =
+    activeStaged?.server_checksum ?? manualPreview?.server_checksum ?? null;
   const effectiveCategory = activeStaged?.category_id ?? manualPreview?.category_id ?? "others";
   const originalFileName =
     activeStaged?.suggested_file_name ?? manualPreview?.suggested_file_name ?? "";
@@ -371,6 +379,17 @@ export function SmartConfirmModal({
               )}
               {effectiveSupportsRange && (
                 <span className="vtx-pill vtx-pill-success">{t("confirm.rangeSupported")}</span>
+              )}
+              {effectiveServerChecksum !== null && (
+                <span
+                  className="vtx-pill vtx-pill-cyan"
+                  title={`${effectiveServerChecksum.algorithm}:${effectiveServerChecksum.hex_digest}`}
+                >
+                  <ShieldCheck size={12} />{" "}
+                  {t("confirm.serverDigestBadge", {
+                    algo: effectiveServerChecksum.algorithm.toUpperCase(),
+                  })}
+                </span>
               )}
             </div>
           </div>
@@ -587,7 +606,7 @@ export function SmartConfirmModal({
                 <input
                   type="text"
                   className="vtx-input vtx-ltr-isolate"
-                  placeholder="sha256:... / blake3:..."
+                  placeholder={t("addDialog.hashPlaceholder")}
                   value={expectedHash}
                   onChange={(e) => setExpectedHash(e.target.value)}
                 />

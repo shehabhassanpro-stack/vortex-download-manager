@@ -59,6 +59,7 @@ fn channel_a_json_round_trips_all_phase1_envelope_types_and_enforces_1mib_cap() 
                 excluded_hosts: vec!["localhost".to_owned()],
                 capture_in_incognito: false,
             }),
+            language: Some("en".to_owned()),
         }),
         proto::envelope::Body::HealthResp(proto::HealthCheckResp {
             core_ok: true,
