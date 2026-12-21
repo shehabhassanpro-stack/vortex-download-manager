@@ -82,8 +82,7 @@ export class MockNode {
   private rect: VideoRectLike = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
   private readonly listeners = new Map<string, ListenerFn[]>();
   private readonly onAttachShadow:
-    | ((host: MockNode, mode: "open" | "closed", root: MockShadowRoot) => void)
-    | undefined;
+    ((host: MockNode, mode: "open" | "closed", root: MockShadowRoot) => void) | undefined;
 
   public constructor(
     tagName: string,
@@ -254,9 +253,7 @@ function matchesSimpleSelector(node: MockNode, selector: string): boolean {
       return node.type === val;
     }
     if (attr?.startsWith("data-")) {
-      const dsKey = attr
-        .slice(5)
-        .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      const dsKey = attr.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
       if (node.dataset[dsKey] === val) {
         return true;
       }
@@ -269,7 +266,9 @@ function matchesSimpleSelector(node: MockNode, selector: string): boolean {
     if (tag !== undefined && node.tagName !== tag.toUpperCase()) {
       return false;
     }
-    return attr === "src" ? node.src.length > 0 : attr !== undefined && node.getAttribute(attr) !== null;
+    return attr === "src"
+      ? node.src.length > 0
+      : attr !== undefined && node.getAttribute(attr) !== null;
   }
   return node.tagName === s.toUpperCase();
 }
@@ -427,7 +426,8 @@ export function createMockBrowserEnv(
     MutationObserver: FakeMutationObserver,
     requestAnimationFrame: (cb: FrameRequestCallback) =>
       setTimeout(() => cb(Date.now()), 0) as unknown as number,
-    cancelAnimationFrame: (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
+    cancelAnimationFrame: (id: number) =>
+      clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
     setTimeout,
     addEventListener: (type: string, fn: ListenerFn) => {
       const list = winListeners.get(type) ?? [];
@@ -457,7 +457,11 @@ export function createMockBrowserEnv(
       body.append(video);
       return video;
     },
-    emitIntersection: (target: MockNode, isIntersecting: boolean, ratio = isIntersecting ? 0.8 : 0) => {
+    emitIntersection: (
+      target: MockNode,
+      isIntersecting: boolean,
+      ratio = isIntersecting ? 0.8 : 0,
+    ) => {
       for (const obs of intersectionObservers) {
         if (obs.targets.has(target)) {
           obs.cb(

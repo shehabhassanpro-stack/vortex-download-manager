@@ -7,11 +7,7 @@
  */
 
 import { isAllowedTransferUrl, type MediaKind } from "@vortex/protocol";
-import {
-  canonicalizePageUrl,
-  detectPageMedia,
-  type DetectedMediaItem,
-} from "./media-detector";
+import { canonicalizePageUrl, detectPageMedia, type DetectedMediaItem } from "./media-detector";
 
 export const MAX_TRACKED_TABS = 32;
 export const MAX_MEDIA_ITEMS_PER_TAB = 12;
@@ -293,7 +289,9 @@ function validateRestoredItem(raw: unknown, fallbackTabId: number): DetectedMedi
     return null;
   }
   const sizeBytes =
-    typeof obj["sizeBytes"] === "number" && Number.isFinite(obj["sizeBytes"]) && obj["sizeBytes"] > 0
+    typeof obj["sizeBytes"] === "number" &&
+    Number.isFinite(obj["sizeBytes"]) &&
+    obj["sizeBytes"] > 0
       ? obj["sizeBytes"]
       : undefined;
   return {
@@ -312,10 +310,6 @@ function validateRestoredItem(raw: unknown, fallbackTabId: number): DetectedMedi
 
 function isValidMediaKind(val: unknown): val is MediaKind {
   return (
-    val === "hls" ||
-    val === "dash" ||
-    val === "youtube" ||
-    val === "playlist" ||
-    val === "direct"
+    val === "hls" || val === "dash" || val === "youtube" || val === "playlist" || val === "direct"
   );
 }

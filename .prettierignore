@@ -13,5 +13,6 @@ pnpm-lock.yaml
 *.nsh
 apps/desktop/src-tauri/gen/
 apps/desktop/ui/src/bindings/generated.ts
+crates/vortex-ipc/tests/golden/*.json
 LICENSE
 extension/LICENSE

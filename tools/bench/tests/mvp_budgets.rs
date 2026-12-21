@@ -213,10 +213,17 @@ impl ByteSource for SpyByteSource {
 }
 
 fn sha256_file(path: &Path) -> String {
+    use std::fmt::Write as _;
+
     let bytes = std::fs::read(path).unwrap();
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    format!("{:x}", hasher.finalize())
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 #[tokio::test]

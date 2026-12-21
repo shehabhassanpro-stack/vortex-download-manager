@@ -27,7 +27,7 @@ rustls-platform-verifier.workspace = true
 secrecy.workspace = true
 socket2.workspace = true
 time.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
@@ -41,4 +41,5 @@ vortex-storage.workspace = true
 hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-util.workspace = true

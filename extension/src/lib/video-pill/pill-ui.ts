@@ -58,10 +58,7 @@ export interface PillUiCallbacks {
   readonly onTriggerActivate: () => void;
   readonly onClose: () => void;
   readonly onRetry: () => void;
-  readonly onSelectQuality: (
-    option: MediaStreamOption,
-    subtitleLangs: readonly string[],
-  ) => void;
+  readonly onSelectQuality: (option: MediaStreamOption, subtitleLangs: readonly string[]) => void;
   readonly onExcludeSite: () => void;
   readonly onHoverChange: (hovered: boolean) => void;
 }

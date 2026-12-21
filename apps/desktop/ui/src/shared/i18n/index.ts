@@ -192,7 +192,8 @@ export const resources = {
         applyBtn: "تحقق 64 KiB واستأنف",
         verifyingBtn: "جارٍ فحص أول 64 KiB...",
         cancelBtn: "إلغاء",
-        successNotice: "تطابقت أول 64 KiB بنجاح — تم تحديث الرابط واستئناف التحميل دون فقدان أي بايت.",
+        successNotice:
+          "تطابقت أول 64 KiB بنجاح — تم تحديث الرابط واستئناف التحميل دون فقدان أي بايت.",
         failedError: "تعذر التحقق من الرابط الجديد",
       },
       settings: {
@@ -211,7 +212,8 @@ export const resources = {
         confirmAutoSafe:
           "بدء فوري للملفات الآمنة غير التنفيذية فقط (الملفات التنفيذية والمشبوهة تُعرض للتأكيد دائماً)",
         captureIncognito: "السماح بالالتقاط في نوافذ التصفح الخفي (مغلق افتراضياً للخصوصية)",
-        clipboardMonitor: "مراقبة الحافظة لروابط التحميل والفيديو (يتجاهل مديري كلمات المرور تلقائياً)",
+        clipboardMonitor:
+          "مراقبة الحافظة لروابط التحميل والفيديو (يتجاهل مديري كلمات المرور تلقائياً)",
         excludedHosts: "النطاقات المستثناة من الالتقاط",
         excludedPlaceholder: "أدخل نطاقاً مثل ads.example.com ثم اضغط إضافة",
         addHost: "إضافة نطاق",
@@ -492,7 +494,8 @@ export const resources = {
         applyBtn: "Verify 64 KiB & Resume",
         verifyingBtn: "Verifying 64 KiB prefix...",
         cancelBtn: "Cancel",
-        successNotice: "64 KiB prefix matched — link updated and download resumed from saved progress.",
+        successNotice:
+          "64 KiB prefix matched — link updated and download resumed from saved progress.",
         failedError: "Could not apply refreshed link",
       },
       settings: {
@@ -626,7 +629,7 @@ export function ensureI18n(): I18nInstance {
       lng: "en",
       fallbackLng: "en",
       resources,
-      initImmediate: false,
+      initAsync: false,
       interpolation: {
         escapeValue: false,
       },

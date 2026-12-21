@@ -269,10 +269,25 @@ type StringMessageKey = {
   [K in keyof ExtensionMessages]: ExtensionMessages[K] extends string ? K : never;
 }[keyof ExtensionMessages];
 
+interface LocaleElementLike {
+  readonly dataset?: Readonly<Record<string, string | undefined>>;
+  textContent: string | null;
+  title?: string;
+  setAttribute(name: string, value: string): void;
+}
+
+interface LocaleDocumentLike {
+  readonly documentElement: { lang: string; dir: string };
+  querySelectorAll(selectors: string): ArrayLike<LocaleElementLike>;
+}
+
 /**
  * Applies `lang`, `dir` (`ltr` / `rtl`), and static `data-i18n*` text labels to an Extension UI document.
  */
-export function applyDocumentLocale(doc: Document, locale: ExtensionLocale): ExtensionMessages {
+export function applyDocumentLocale(
+  doc: LocaleDocumentLike,
+  locale: ExtensionLocale,
+): ExtensionMessages {
   const dict = getMessages(locale);
   doc.documentElement.lang = locale;
   doc.documentElement.dir = localeDirection(locale);
@@ -285,20 +300,35 @@ export function applyDocumentLocale(doc: Document, locale: ExtensionLocale): Ext
     return typeof val === "string" ? val : undefined;
   };
 
-  for (const el of doc.querySelectorAll<HTMLElement>("[data-i18n]")) {
-    const text = lookup(el.dataset["i18n"] ?? null);
+  const textEls = doc.querySelectorAll("[data-i18n]");
+  for (let i = 0; i < textEls.length; i += 1) {
+    const el = textEls[i];
+    if (el === undefined) {
+      continue;
+    }
+    const text = lookup(el.dataset?.["i18n"] ?? null);
     if (text !== undefined) {
       el.textContent = text;
     }
   }
-  for (const el of doc.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
-    const text = lookup(el.dataset["i18nAria"] ?? null);
+  const ariaEls = doc.querySelectorAll("[data-i18n-aria]");
+  for (let i = 0; i < ariaEls.length; i += 1) {
+    const el = ariaEls[i];
+    if (el === undefined) {
+      continue;
+    }
+    const text = lookup(el.dataset?.["i18nAria"] ?? null);
     if (text !== undefined) {
       el.setAttribute("aria-label", text);
     }
   }
-  for (const el of doc.querySelectorAll<HTMLElement>("[data-i18n-title]")) {
-    const text = lookup(el.dataset["i18nTitle"] ?? null);
+  const titleEls = doc.querySelectorAll("[data-i18n-title]");
+  for (let i = 0; i < titleEls.length; i += 1) {
+    const el = titleEls[i];
+    if (el === undefined) {
+      continue;
+    }
+    const text = lookup(el.dataset?.["i18nTitle"] ?? null);
     if (text !== undefined) {
       el.title = text;
     }

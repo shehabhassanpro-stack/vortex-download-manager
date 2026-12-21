@@ -1,21 +1,24 @@
 # ✅ Vortex Download Manager — خطة التنفيذ وشجرة البناء المتسلسلة (Master Topological Execution Plan)
 
 > **المراجع الهندسية المعتمدة:**
-> - [Vortex-Architecture-Design.md](./Vortex-Architecture-Design.md) (الإصدار `0.8 — Post-Phase 1.8 Verified ✅ Steady Line-Rate & Zero-Stall Architecture`)
+> - [Vortex-Architecture-Design.md](./Vortex-Architecture-Design.md) (الإصدار `0.8 — Post-Phase 1.8 + Phase 2 Core (P2-T03..P2-T15) · Phase 1.9 Remediation Gate Active`)
 > - [Engineering-Standards.md](./Engineering-Standards.md) · [Protocol-Spec.md](./Protocol-Spec.md) · [Threat-Model.md](./Threat-Model.md) (`TH-01` → `TH-33`) · [Design-System.md](./Design-System.md) · [ADRs](./adr/README.md) (`ADR-001` → `ADR-022`)
 > - **مراجع Phase 1.5 المنجزة ✅:** [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) · [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md)
 > - **مراجع Phase 1.6 المنجزة ✅:** [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) · [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md)
 > - **مراجع Phase 1.7 المنجزة ✅:** [Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) · [ADR-021](./adr/0021-ultra-high-throughput-iocp-and-adaptive-transport.md)
 > - **مراجع Phase 1.8 المنجزة ✅ (`v0.1.1`):** [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md) · [ADR-022](./adr/0022-zero-stall-pipelined-io-and-steady-line-rate.md)
+> - **مراجع Phase 1.9 — مخططات المعالجة الجذرية (`339/339` عيب — مكتملة التصميم ✅ وجاهزة للتنفيذ):** [00-MASTER-REMEDIATION-PLAN.md](./remediation/00-MASTER-REMEDIATION-PLAN.md) · [BP01 Security](./remediation/01-SECURITY-AND-ZERO-LEAKAGE-BLUEPRINT.md) · [BP02 Concurrency/FFI/Durability](./remediation/02-CONCURRENCY-UNSAFE-AND-DURABILITY-BLUEPRINT.md) · [BP03 Transport/Engine/Media](./remediation/03-TRANSPORT-ENGINE-AND-MEDIA-BLUEPRINT.md) · [BP04 Contracts/UI/Extension](./remediation/04-CONTRACTS-DESKTOP-UI-AND-EXTENSION-BLUEPRINT.md) · [BP05 Tooling/Installers/Modularization/Docs](./remediation/05-TOOLING-INSTALLERS-MODULARIZATION-AND-DOCS-BLUEPRINT.md)
 >
-> **📊 ملخص الحالة الراهنة (تحديث اكتمال Phase 1.8 بالكامل ✅ — جاهز لـ Phase 2):**
-> - ✅ **ما أُنجز بالكامل ومُتحقَّق منه آلياً وعملياً:**
+> **📊 ملخص الحالة الراهنة (Phase 0 → Phase 1.8 + Phase 2 Backend/Extension Core `P2-T03..P2-T15` منفّذة | بوابة Phase 1.9 إلزامية ومغلقة قبل استكمال Phase 2):**
+> - ✅ **Phase 0 → Phase 1.8 + Phase 2 Backend/Extension Core (`P2-T03..P2-T15`) Implemented:**
 >   1. **Phase 0** (`P0-T01` → `P0-T18`) + **Phase 1 MVP** (`P1-T01` → `P1-T37`: النطاق النقي، SQLite WAL، DPAPI، الملفات المتناثرة `FSCTL_SET_SPARSE`، محرك HTTP/TLS و`WSAIoctl`، شجرة الـ Actors وتعذيب `100×`، الوسيط `vortex-bridge.exe` بـ `FILE_FLAG_OVERLAPPED`).
->   2. **Phase 1.5** (`P1.5-T01` → `P1.5-T12`: تأكيد التحميل الذكي، الفاحص السحري لأول `512` بايت بدون فقد بايتات عبر `PrependByteStream`، حارس عواصف الإعلانات `Burst Quarantine`، نافذة الـ Tray المدمجة `580×520`، تكامل Win32 COM الأصلي، شعار Vortex الشعاعي وحزمة الأيقونات، ومساحة العمل المكتبية `Edge-to-Edge Mica`).
->   3. **Phase 1.6** (`P1.6-T01` → `P1.6-T14`: التدرج البطيء الموزون + الخفض السلس غير القاتل للتوازي واسترداد العقود + الحفاظ المستمر على دفق `Worker #1` + `HostCapabilityCache`، توحيد عقد `ApiError` بصيغة `camelCase` وتوليد `tauri-specta` الآلي في `generated.ts` + فحص الانحراف في CI، الطبقات الأمنية الخمس `TH-26` → `TH-33` ومنظومة منع أخطاء الاستخدام `UX-M01` → `UX-M12`).
->   4. **Phase 1.7** (`P1.7-T01` → `P1.7-T12`: `Per-Worker 2 MiB Coalescing` + `FILE_FLAG_OVERLAPPED` IOCP + `32 MiB` Semaphore، `512 KiB` HTTP/1.1 Read Buf، `High-BDP HTTP/2 (16/64 MiB)`، `Multi-IP CDN Striping`، `SmartHostProfileCache`، `BBR/Gradient2 + AIMD Auto-Scaler (1..32)`، `End-Game Hedged Requests`، وبث البروتوكول ووضع التوازي حياً في الواجهة).
->   5. **Phase 1.8 (`v0.1.1`)** (`P1.8-T01` → `P1.8-T09`: تثبيت خلفي غير حاجب باللقطة الزمنية `Epoch-Snapshot` عبر `FileSink::flush_durable_concurrent (RwLock::read())` + إيقاع تفريغ مكيّف `10s / 128 MiB (min 4s)`، أنبوب الكتابة المزدوج غير المتزامن `depth = 2` بترتيب FIFO صارم مع `advance_active_lease`، عقود طويلة مُزاحة الطور `12s` H1.1 / `25s` H2 + استباق `HTTP/2` عند `85%` بفجوة `0.0 ms`، متحكم `Google BBRv3 PROBE_CRUISE` بالتراجع عند الإشباع + مسح `WSAIoctl` حي كل `500ms` و`RttEwma` + عزل الـ Edge IP البطيء، عدّاد `2.5s SlidingWindowSpeed`، وإصلاح حد تقسيم `compute_equal_work_split_point`؛ اجتياز `6/6` اختبارات `steady_line_rate` (`CV < 8%` و`0ms` checkpoint stall) + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets` + تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%` + `22/22` TS + أحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.07 MiB` / `MSI 8.67 MiB`).
-> - 🚀 **المرحلة القادمة الجاهزة للتنفيذ:** **Phase 2** (`v1.0` — YouTube 4K/MP3 + FTP + Queues + Link Refresh + Firefox + Signing) وما يليها.
+>   2. **Phase 1.5** (`P1.5-T01` → `P1.5-T12`: تأكيد التحميل الذكي، الفاحص السحري، حارس عواصف الإعلانات `Burst Quarantine`، نافذة الـ Tray المدمجة `580×520`، تكامل Win32 COM الأصلي، شعار Vortex الشعاعي وحزمة الأيقونات، ومساحة العمل المكتبية `Edge-to-Edge Mica`).
+>   3. **Phase 1.6** (`P1.6-T01` → `P1.6-T14`: التدرج البطيء الموزون + الخفض السلس غير القاتل للتوازي واسترداد العقود + `HostCapabilityCache`، توحيد عقد `ApiError` وتوليد `tauri-specta` في `generated.ts`، الطبقات الأمنية الخمس `TH-26` → `TH-33` ومنظومة منع أخطاء الاستخدام `UX-M01` → `UX-M12`).
+>   4. **Phase 1.7** (`P1.7-T01` → `P1.7-T12`: `Per-Worker 2 MiB Coalescing` + `FILE_FLAG_OVERLAPPED` IOCP + `32 MiB` Semaphore، `512 KiB` HTTP/1.1 Read Buf، `High-BDP HTTP/2 (16/64 MiB)`، `Multi-IP CDN Striping`، `SmartHostProfileCache`، `BBR/Gradient2 + AIMD Auto-Scaler (1..32)`، `End-Game Hedged Requests`).
+>   5. **Phase 1.8 (`v0.1.1`)** (`P1.8-T01` → `P1.8-T11`: التثبيت الخلفي غير الحاجب `Epoch-Snapshot`، أنبوب الكتابة المزدوج `depth = 2`، عقود `12s`/`25s` مُزاحة الطور + استباق `HTTP/2 85%`، `BBRv3 PROBE_CRUISE`، تفكيك `worker/`، عزل الـ Panic عبر `worker_joins` `VTX-BUG-001`، والسياسة الثنائية الافتراضية `"en"` LTR).
+>   6. **Phase 2 Backend/Extension Core (`P2-T03`, `P2-T04`, `P2-T06` → `P2-T15`):** `HierarchicalRateLimiter`، `IntegrityVerifier` (BLAKE3/SHA-NI)، `vortex-proto-ftp` (FTP/FTPS)، `MediaToolchainManager` + `tools/ffmpeg-min-build/`، `vortex-media` (YouTube/HLS/DASH + `AES-128`)، مكتشف الوسائط وربط `media.*`، الكبسولة العائمة المعزولة `Closed Shadow DOM`، `Batch Grabber` (`Aho-Corasick`)، دعم **Firefox MV3**، `MultiQueueScheduler`، `Link Refresh` مع فحص `64 KiB`، و`Clipboard Monitor`.
+> - 🔬 **Forensic Audit COMPLETE (`348/348` files, `339` defects) & Remediation Blueprints COMPLETE (`docs/remediation/00..05-*.md`):** اكتمل التدقيق الجنائي الشامل لكامل المستودع (`docs/audit/00..05-*.md`) وتصميم مخططات المعالجة الجذرية لـ `339/339` عيباً (`66 P0` · `181 P1` · `65 P2` · `27 P3`) موزعة على `6` موجات طوبولوجية مقفلة (`Wave 0` → `Wave 5`).
+> - 🛑 **HARD BLOCKING EXECUTION GATE:** **`Phase 1.9` (`Waves 0–5` | `339` Defects | `R0-T01` → `R5-T14`) MUST close green BEFORE starting `P2-T16` or the Charcoal/Copper Visual Overhaul + `P2-T17` (Stages `PR-1` → `PR-4`).**
 >
 > **الترخيص الرسمي:** `GPL-3.0-or-later` للمحرك والتطبيق، و`MPL-2.0 OR GPL-3.0-or-later` لغلاف الإضافة (انظر `ADR-013`).
 > **متصفح التطوير الأساسي:** Brave (Chromium MV3) + مصفوفة اختبار Chrome / Edge / Firefox قبل الإصدار.
@@ -82,13 +85,18 @@ flowchart LR
         L2 --> L3["1.8.3 H2 85% Lookahead Prefetch + Live 500ms RTT EWMA + Slow-IP Quarantine + CV<8% Gate"]
     end
 
-    subgraph P2["Phase 2: v1.0 Public"]
-        V1["2.1 Rate Limiter + SIMD BLAKE3/SHA-NI Integrity"] --> V2["2.2 YouTube/HLS/DASH Hybrid Engine + FTP"]
-        V2 --> V3["2.3 Video Floating Pill + Firefox + 2.4 Queues & Link Refresh"]
-        V3 --> V4["2.5 Fuzzing + Signing + Auto-Updater + Stores"]
+    subgraph P19["Phase 1.9: Forensic Audit Remediation (Waves 0-5 | 339 Defects | HARD GATE)"]
+        R01["W0 Unblockers & Supply-Chain -> W1 L0-L2 Core & Protocol"] --> R23["W2 Storage/IO/Engine -> W3 Net/FTP/Media/IPC/Platform"]
+        R23 --> R45["W4 Desktop Shell/UI/MV3 Ext -> W5 Installers/Modularization/Docs Truth"]
     end
 
-    P0 --> P1 --> P15 --> P16 --> P17 --> P18 --> P2 --> P3["Phase 3: v1.x (HTTP/3, SFTP, Metalink, CLI, WASM Plugins, Portable)"] --> P4["Phase 4: v2.0 (BitTorrent, macOS/Linux, Safari, LEDBAT++, IoRing)"]
+    subgraph P2["Phase 2: v1.0 Public (T03-T15 Done; T16-T23 Blocked by Phase 1.9)"]
+        V1["2.1 Rate Limiter + SIMD BLAKE3/SHA-NI (Done)"] --> V2["2.2 YouTube/HLS/DASH + FTP + Ext MV3 + Queues/LinkRefresh/Clipboard (Done)"]
+        V2 --> V3["PR-1 P2-T16 Proxy/Auth -> PR-2 Charcoal/Copper UI + P2-T17"]
+        V3 --> V4["PR-3 P2-T18 WCAG 2.2 AA/Visual -> PR-4 P2-T19..P2-T23 Fuzz/Sign/Release"]
+    end
+
+    P0 --> P1 --> P15 --> P16 --> P17 --> P18 --> P19 --> P2 --> P3["Phase 3: v1.x (HTTP/3, SFTP, Metalink, CLI, WASM Plugins, Portable)"] --> P4["Phase 4: v2.0 (BitTorrent, macOS/Linux, Safari, LEDBAT++, IoRing)"]
 ```
 
 ---
@@ -510,6 +518,406 @@ flowchart LR
 
 ---
 
+## Phase 1.9 — Forensic Audit Root-Cause Remediation (Waves 0–5 | 339 Defects | HARD GATE)
+
+> **Execution Control Contract:** Single lightweight blocking execution plan translating `docs/remediation/00-MASTER-REMEDIATION-PLAN.md` (`339 / 339` verified defects across `BP01`–`BP05`, `C1: 93`, `C2: 60`, `C3: 81`, `C4: 57`, `C5: 48`) into **`52` file-cohesive, shift-sized atomic tasks (`R0-T01` → `R5-T14`)** and **`6` locked Wave Exit Gates** strictly respecting the 5-level crate DAG (`L0 → L1 → L2 → L3 → L4 → Modularization/Installers/Docs`).
+
+> **Cross-Blueprint Errata & Execution Guardrails (Mandatory for Every Shift):**
+> 1. **Hard Gate:** Do NOT start `P2-T16..P2-T23` or the Charcoal/Copper UI visual overhaul until every `Phase 1.9` task (`R0-T01` → `R5-T14`) and every Wave Exit Gate (`Wave 0` → `Wave 5`) passes green.
+> 2. **Context Discipline:** Each shift reads `docs/HANDOFF.md` + its single `R*-T*` row in `docs/Tasks.md` + **ONLY** the referenced `BP0x §2.x` section(s) — never load all 6 blueprints at once.
+> 3. **No Unlisted Deps / Canonical Types:** Use `std::collections::HashMap` (do NOT add `rustc-hash`/`FxHashMap`); use **ONLY** real `ErrorCode` variants from `crates/vortex-error/src/codes.rs` (disregarding shortened prose aliases in blueprint summaries); avoid `unreachable!` in `ValidatedUuidStr::to_uuid` (`BP04 §2.1.3` — return `Result` or safe parse); implement `specta::Type` on `SafeJsInt` via `<i32 as specta::Type>::definition(types)`.
+> 4. **Stack & Command Truth:** Desktop UI is **React 19** + Zustand + TanStack Virtual + vanilla CSS Logical Properties (disregard any incidental `"SolidJS"` mention in `BP02 §3.2`). Use `cargo run -p vortex-arch-check --locked` (not `xtask`), `git grep` (not `rg`), PowerShell 5.1 `;` chaining (never POSIX `&&`), and real root scripts (`pnpm build:ext:firefox`, `pnpm --dir apps/desktop/ui test`, `pnpm --dir extension test`).
+> 5. **Reviewer Numeric/Policy Fixes:** Enforce **`56`** high-risk executable extensions (`BP01 §2.2.3`) and **`2,048` B** `ApiError.technical_detail` cap (`BP01 §2.1.3`); align `deny.toml` `[licenses].allow` strictly to licenses actually present in `Cargo.lock` when setting `unused-allowed-license = "deny"`; and do NOT invent a personal email in `CODE_OF_CONDUCT.md` (use GitHub Private Reporting or ask the user for the exact contact email).
+> 6. **Red → Green Rule:** Every `P0`/`P1` fix starts with a deterministic failing regression test reproducing the defect (virtual clock / `tokio::time::pause()` / real contract assertions) before modifying production code.
+> 7. **Doc/FFmpeg Truth:** Canonical `HWND_MESSAGE` location (`C3-072`/`C5-045`/`ADR-017`) is `crates/vortex-platform/src/lifecycle.rs:267-280`. Retain `--enable-libmp3lame` + `--enable-libopus` with LAME/Opus/GPLv3 notices & CCS tarballs in `tools/ffmpeg-min-build` (`BP05 §2.2`). Real tracked doc names are `docs/Smart-Capture-And-Anti-Abuse-Spec.md` and `docs/Creative-UI-And-Brand-Overhaul-Spec.md`.
+
+### Wave 0 — Immediate Unblockers, Supply-Chain Lockdowns & Static Analysis (`12` Defects | `3` Shifts)
+
+- [x] **`R0-T01`** **Rust Standalone `vortex-bridge` Unblocker, Toolchain Pin, `deny.toml` & Cargo Feature/Lockfile Hardening** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-ipc/{Cargo.toml,src/{validation,lib}.rs,tests/link_refresh_ipc.rs}`, `rust-toolchain.toml`, `deny.toml`, `Cargo.toml`, `Cargo.lock`, `crates/vortex-{engine,net,storage,io,platform}/Cargo.toml`, `apps/bridge/Cargo.toml`.
+  - **Defects (`4`):** `C3-059`, `C5-001`, `C5-002`, `C5-004`
+  - **Blueprints & Gates:** `BP04 §2.1.3, §2.1.7` (`W0-R4-01`); `BP05 §2.1.3, §2.1.7` (`W0-G01`, `W0-G02`, `BP05 §5.1`)
+  - **Verify (PS 5.1):** `cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo check -p vortex-ipc --no-default-features --features client --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-ipc --test link_refresh_ipc --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo deny check advisories licenses bans sources`
+- [x] **`R0-T02`** **JS/TS Toolchain, ESLint FSD/`invoke()` & CSS Logical RTL Linters, Prettier/LF Hygiene & SHA-Pinned CI Workflows** *(Tier: `Neon high`)*
+  - **Scope:** `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `apps/desktop/ui/package.json`, `extension/package.json`, `tsconfig.base.json`, `packages/protocol/tsconfig.json`, `extension/tsconfig.json`, `tsconfig.e2e.json`, `eslint.config.mjs`, `eslint.config.d.mts`, `scripts/check-css-logical.mjs`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.prettierignore`, `crates/vortex-ipc/src/server.rs` (LF only), 19 Prettier-drifted files, `.github/workflows/{ci,bench,security}.yml`.
+  - **Defects (`6`):** `C5-003`, `C5-005`, `C5-006`, `C5-008`, `C5-009`, `C5-012`
+  - **Blueprints & Gates:** `BP05 §2.1.3, §2.1.4, §2.1.5, §2.1.7` (`W0-G03`, `W0-G04`, `W0-G05`, `W0-G06`, `BP05 §5.1`)
+  - **Verify (PS 5.1):** `pnpm format:check; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm lint; if ($LASTEXITCODE -ne 0) { exit 1 }; node scripts/check-css-logical.mjs; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm typecheck`
+- [x] **`R0-T03`** **Token-Lexed `tools/arch-check` Fitness Function, `<= 650` Prod LOC Ratchet Allowlist & Full Unit Suite** *(Tier: `Neon high`)*
+  - **Scope:** `tools/arch-check/{Cargo.toml,src/{main,lexer,manifest,size_gate,rules}.rs}`.
+  - **Defects (`2`):** `C5-019`, `C5-020`
+  - **Blueprints & Gates:** `BP05 §2.1.6, §2.1.7` (`W0-G07`, `BP05 §5.1`)
+  - **Verify (PS 5.1):** `cargo test -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo run -p vortex-arch-check --locked`
+- [x] **Wave 0 Exit Gate (`12 / 12` Defects Green — Unblocks Wave 1):**
+  ```powershell
+  cargo fmt --all -- --check; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm format:check; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo check -p vortex-ipc --no-default-features --features client --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo test -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo deny check advisories licenses bans sources; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm lint; if ($LASTEXITCODE -ne 0) { exit 1 }
+  node scripts/check-css-logical.mjs; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+### Wave 1 — `L0`–`L2` Core Foundations & `@vortex/protocol` Wire Contracts (`77` Defects | `11` Shifts)
+
+- [ ] **`R1-T01`** **Level 0 `vortex-error` Single-Source Taxonomy (`define_error_codes!`), Validated `ApiError` & Deterministic `TraceId`** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-error/src/{lib,codes,api_error,trace_id,sanitize}.rs`, `crates/vortex-error/tests/public_api.rs`.
+  - **Defects (`8`):** `C1-001`, `C1-002`, `C1-003`, `C1-005`, `C1-006`, `C1-007`, `C1-008`, `C1-009`
+  - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.6`; `BP04 §2.1.4, §2.1.7` (`W1-R4-01`, `W1-R4-02`, `BP04 §5.2`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-error --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-error --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** Enforce `2,048` B `technical_detail` cap (`BP01 §2.1.3`) and keep `codes.rs <= 350` Prod LOC so Wave 5 (`C1-010`) only prunes test-only visibility.
+- [ ] **`R1-T02`** **Level 1A `vortex-observability` Zero-Leakage Redaction Engine, Bounded `< 2 MiB` `FlightRecorder` & Adversarial Suite** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-observability/src/redaction/{mod,scanner,url_scrub,header_scrub,path_scrub}.rs`, `crates/vortex-observability/src/flight_recorder.rs`, `crates/vortex-observability/tests/zero_leakage.rs`.
+  - **Defects (`10`):** `C1-022`, `C1-023`, `C1-024`, `C1-025`, `C1-026`, `C1-027`, `C1-028`, `C1-029`, `C1-030`, `C1-032`
+  - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.5` (`W1-T07`, `W1-T08`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-observability --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-observability --no-default-features --locked`
+  - **Cross-Wave Note:** Pre-split `redaction.rs` (`530` LOC) into `redaction/*` (`<= 250` LOC/file) per `BP01 §2.1.4`; Wave 5 (`C1-031`, `C1-033`) finalizes dedup and visibility.
+- [ ] **`R1-T03`** **Level 1A `vortex-observability` Crash-Safe Rotation, Condvar `NonBlockingLogSink`, Debug Timer, Panic Hook & Seqlock `LocalMetrics`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-observability/src/{rotation,logging,metrics,lib}.rs`, `crates/vortex-observability/tests/{panic_hook_isolation,public_api}.rs`.
+  - **Defects (`10`):** `C1-011`, `C1-012`, `C1-013`, `C1-014`, `C1-015`, `C1-016`, `C1-017`, `C1-018`, `C1-019`, `C1-020`
+  - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.1..§2.1.4` (`W1-T01`..`W1-T06`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-observability --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-observability --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** Keep `logging.rs`/`rotation.rs` clean for Wave 5 `flate2`/`thiserror` feature gating (`C1-021`) so `vortex-bridge.exe` drops `~140 KiB`.
+- [ ] **`R1-T04`** **Level 1B `vortex-domain` Value Objects, Deterministic `Clock`/Events, Checksums & RFC 9110 `ETag`/`If-Range` Validators** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-domain/src/{value_objects.rs,clock.rs,events.rs}` (plus `download.rs:124-130` `TraceId` propagation).
+  - **Defects (`8`):** `C1-034`, `C1-035`, `C1-036`, `C1-037`, `C1-038`, `C1-039`, `C1-041`, `C1-042`
+  - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP02 §2.1.6` (`W1-T09`, `W1-T10`); `BP03 §2.1.3, §2.1.4, §2.1.9` (`W1-R3-01`, `W1-R3-02`); `BP04 §2.1.5, §2.1.7` (`W1-R4-03`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `value_objects.rs` (`961` LOC) is scheduled for final submodule decomposition in Wave 5 (`C1-040`, `C1-043`, `C1-044`); keep new helpers modular (`<= 80` LOC fns) within Wave 0's ratchet allowlist.
+- [ ] **`R1-T05`** **Level 1B `vortex-domain` Canonical Security Classifiers (`56` Exec Exts, `4 KiB` Sniffer, NAT64/SIIT SSRF, PSL, Sanitizer, URL & Clipboard)** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-domain/src/security/*`, `crates/vortex-domain/src/sanitization/*`, `crates/vortex-domain/src/{url_canonicalizer,clipboard}.rs`, `crates/vortex-domain/tests/adversarial_security.rs`.
+  - **Defects (`8`):** `C1-062`, `C1-063`, `C1-064`, `C1-065`, `C1-066`, `C1-067`, `C1-068`, `C1-069`
+  - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP03 §2.1.8, §2.1.9` (`BP03 §5.1`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** Pre-split `security.rs` & `sanitization.rs` into `< 250`-LOC submodules per `BP01 §2.2.4` (enforcing `56` exec exts); Wave 5 (`C1-070`) finalizes category dedup & hygiene.
+- [ ] **`R1-T06`** **Level 1B `vortex-domain` `Download` Aggregate FSM, `SegmentMap`, `RangeSet` & Adaptive `SegmentationPolicy`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-domain/src/{download.rs,range_set.rs,segmentation.rs}`.
+  - **Defects (`7`):** `C1-045`, `C1-046`, `C1-047`, `C1-048`, `C1-049`, `C1-050`, `C1-051`
+  - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP03 §2.1.5, §2.1.6, §2.1.9` (`W1-R3-03`, `W1-R3-04`, `W1-R3-05`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `download.rs` (`1,153` LOC) & `segmentation.rs` (`612` LOC) finish modular split and `< 320 B` `Download` boxing in Wave 5 (`C1-052`, `C1-053`); stay within Wave 0's ratchet allowlist.
+- [ ] **`R1-T07`** **Level 1B `vortex-domain` Kathleen Nichols `WindowedMinFilter`, `BBRv3` Controller, `Queue` DST/Heap & Exhaustive `proptest`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-domain/src/{concurrency.rs,queue.rs}`, `crates/vortex-domain/tests/domain_exhaustive.rs`.
+  - **Defects (`6`):** `C1-054`, `C1-055`, `C1-056`, `C1-057`, `C1-058`, `C1-060`
+  - **Blueprints & Gates:** `BP03 §2.1.6, §2.1.7, §2.1.9` (`W1-R3-06`, `W1-R3-07`, `W1-R3-08`, `W1-R3-09`, `BP03 §5.1`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `concurrency.rs` (`591` LOC) & `queue.rs` (`564` LOC) undergo final submodule split in Wave 5 (`C1-059`, `C1-061`); keep new phase evaluators `<= 80` LOC.
+- [ ] **`R1-T08`** **Level 2 `vortex-application` Hexagonal Ports, `OriginPinnedCredentials`, Validated `AppConfig`, Safe-Int Specta DTOs & Zero-Box `ProtocolRouter`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-application/src/{ports.rs,origin_credentials.rs,config.rs,dto.rs,media_port.rs,router.rs}`, `crates/vortex-application/tests/{security_ports_contract,specta_contracts}.rs`.
+  - **Defects (`6`):** `C1-071`, `C1-072`, `C1-073`, `C1-074`, `C1-076`, `C1-077`
+  - **Blueprints & Gates:** `BP01 §2.1, §2.3` (`BP01 §4.1`); `BP03 §2.1.8, §2.1.9`; `BP04 §2.1.5, §2.1.7` (`W1-R4-04`, `W1-R4-05`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-application --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-application --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `ports.rs` (`1,031` LOC) & `dto.rs` (`508` LOC) are decomposed into ISP sub-traits & boxed `AppEvent` in Wave 5 (`C1-075`, `C1-078`); implement `SafeJsInt` via `<i32 as specta::Type>::definition(types)`.
+- [ ] **`R1-T09`** **Level 2 `vortex-application` Core `use_cases.rs` (`TH-28` Pinning, Undo Rollback, `< 1.4s` Handoff, `spawn_blocking` & Indexed Queries)** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-application/src/use_cases.rs`, `crates/vortex-application/tests/{th28_credential_pinning,use_cases_contracts}.rs`.
+  - **Defects (`6`):** `C1-079`, `C1-080`, `C1-081`, `C1-082`, `C1-083`, `C1-085`
+  - **Blueprints & Gates:** `BP01 §2.3` (`BP01 §4.1`); `BP02 §2.1.7..§2.1.9` (`W1-T11`..`W1-T13`); `BP03 §2.1.8, §2.1.9`; `BP04 §2.1.5, §2.1.7` (`W1-R4-06`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-application --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-application --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `use_cases.rs` (`1,839` LOC `#2` God-File) is decomposed into bounded-context modules in Wave 5 (`C1-084`, `C1-086`); keep edits clean and respect Wave 0's ratchet allowlist.
+- [ ] **`R1-T10`** **Level 2 `vortex-application` `LinkRefresh`, `Queue`, `Media` & `ClipboardMonitor` Services + Unit Test Suites** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-application/src/{link_refresh,link_refresh_session,queue_use_cases,media_use_cases,clipboard_monitor}.rs`.
+  - **Defects (`6`):** `C1-087`, `C1-088`, `C1-089`, `C1-090`, `C1-091`, `C1-092`
+  - **Blueprints & Gates:** `BP01 §2.3` (`BP01 §4.1`); `BP02 §2.1.10..§2.1.12` (`W1-T14`..`W1-T16`); `BP03 §2.1.8, §2.1.9` (`W1-R3-10`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-application --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-application --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `link_refresh.rs` (`614` LOC) finishes modular split & visibility cleanup in Wave 5 (`C1-093`).
+- [ ] **`R1-T11`** **`@vortex/protocol` UTF-8 Validators, Runtime Taxonomy & Channel A `json_bridge` `Option`/`Recoverability` Wire Parity** *(Tier: `Neon high`)*
+  - **Scope:** `packages/protocol/src/{index.ts,protocol.test.ts}`, `crates/vortex-ipc/src/{json_bridge,json_bridge_link_refresh}.rs`.
+  - **Defects (`2`):** `C4-034`, `C4-035`
+  - **Blueprints & Gates:** `BP04 §2.1.4, §2.1.6, §2.1.7` (`W1-R4-07`, `W1-R4-08`, `BP04 §5.2`)
+  - **Verify (PS 5.1):** `pnpm --filter @vortex/protocol test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --filter @vortex/protocol typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-ipc --all-features --locked`
+  - **Cross-Wave Note:** `json_bridge.rs` (`596` LOC) receives Wave 3 RPC additions (`R3-T09`) and Wave 5 modular split (`C3-066`); scope Wave 1 edits strictly to `skip_serializing_if` & unified `ApiError`/`Recoverability` wire JSON.
+- [ ] **Wave 1 Exit Gate (`77 / 77` Defects Green — Unblocks Wave 2):**
+  ```powershell
+  cargo nextest run -p vortex-error -p vortex-observability -p vortex-domain -p vortex-application --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo test -p vortex-observability --no-default-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm --filter @vortex/protocol test; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm --filter @vortex/protocol typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo clippy -p vortex-error -p vortex-observability -p vortex-domain -p vortex-application --all-targets --all-features --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+### Wave 2 — `L3` Storage, Disk I/O & Engine Core (`53` Defects | `7` Shifts)
+
+- [ ] **`R2-T01`** **Level 3 `vortex-storage` SQLite WAL Reader Pool, `schema v3`, Safe Self-Healing, Volatile DPAPI/AEAD Secrets & Serialized `ConfigManager`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-storage/src/{db,repos,sidecar_recovery,secrets,config_manager}.rs`, `crates/vortex-storage/tests/secrets_crypto_and_cascade.rs`.
+  - **Defects (`7`):** `C2-053`, `C2-054`, `C2-055`, `C2-056`, `C2-057`, `C2-058`, `C2-059`
+  - **Blueprints & Gates:** `BP01 §2.3` (`BP01 §4.2`); `BP02 §2.4.1..§2.4.5` (`W2-T23`..`W2-T27`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-storage --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-storage --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** Decompose `881`-LOC `repos.rs` (`C2-059`) into `<= 500` Prod LOC modules here per `BP02 §2.4`; Wave 5 (`C2-060`) only prunes dead exports & aligns manifests.
+- [ ] **`R2-T02`** **Level 3 `vortex-io` Win32 IOCP Overlapped FFI, Fail-Closed `TH-29` Handle Guard, `AlignedSlabPool`, Delete Duplicate `motw.rs` & Gated `failpoints`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-io/src/{sink,iocp,fs_guard,sidecar_io,space,integrity,failpoints,slab,lib}.rs`, delete `crates/vortex-io/src/motw.rs`, `crates/vortex-io/Cargo.toml`, `crates/vortex-io/tests/{ntfs_reparse_and_toctou,no_duplicate_motw_guard}.rs`.
+  - **Defects (`8`):** `C2-044`, `C2-045`, `C2-046`, `C2-047`, `C2-048`, `C2-049`, `C2-050`, `C2-051`
+  - **Blueprints & Gates:** `BP01 §2.4` (`BP01 §4.2`); `BP02 §2.3.1..§2.3.5` (`W2-T18`..`W2-T22`); `BP03 §2.2.6, §2.2.7` (`BP03 §5.2`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-io --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-io --no-default-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-io --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** Pre-split `1,148`-LOC `sink.rs` into `sink`/`iocp`/`fs_guard`/`sidecar_io` (`<= 500` Prod LOC each) per `BP01`/`BP02`/`BP03`; Wave 5 (`C2-052`) prunes dead exports & gates test helpers.
+- [ ] **`R2-T03`** **Level 3 `vortex-engine` Deadlock-Free Supervision, Dual-Plane `EventBus`, `HierarchicalRateLimiter` & `SmartHostProfileCache`** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-engine/src/{supervisor,actors,rate_limiter,host_capability}.rs`.
+  - **Defects (`11`):** `C2-001`, `C2-002`, `C2-003`, `C2-004`, `C2-005`, `C2-006`, `C2-007`, `C2-008`, `C2-009`, `C2-010`, `C2-011`
+  - **Blueprints & Gates:** `BP02 §2.2.2..§2.2.5` (`W2-T01`..`W2-T06`); `BP03 §2.2.3, §2.2.4, §2.2.7` (`W2-R3-01`..`W2-R3-04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --lib --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `supervisor.rs` (`612` LOC) is decomposed in Wave 5 (`C2-012`, `C2-013`); keep edits cohesive and within Wave 0's ratchet allowlist.
+- [ ] **`R2-T04`** **Level 3 `vortex-engine` `MultiQueueScheduler` Two-Phase Promotion, Background Metered Watcher, `30s` Post-Action Safety & Parallel Queue Control** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-engine/src/{scheduler,supervisor_scheduler}.rs` (plus control-timeout/metered wiring in `supervisor.rs:413-485` & `worker/session.rs:230-250`).
+  - **Defects (`5`):** `C2-014`, `C2-017`, `C2-018`, `C2-019`, `C2-020`
+  - **Blueprints & Gates:** `BP02 §2.2.3, §2.2.9, §2.2.10` (`W2-T07`, `W2-T09`, `W2-T10`); `BP03 §2.2.4, §2.2.7` (`W2-R3-06`, `W2-R3-07`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --lib --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `scheduler.rs` (`647` LOC) & `supervisor_scheduler.rs` (`527` LOC) receive final modular split in Wave 5 (`C2-027`, `C2-028`).
+- [ ] **`R2-T05`** **Level 3 `vortex-engine` `worker/{session,scaling,endgame}` (`BBRv3` CAS Scaling, Victim-Cancelling End-Game, Seqlock Tracker & Livelock/Deadlock Fixes)** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-engine/src/worker/{session,scaling,endgame}.rs` (plus `worker/mod.rs:344-428` closed-`ctrl_rx` guard & `scheduler.rs:365-430` aging).
+  - **Defects (`9`):** `C2-015`, `C2-016`, `C2-021`, `C2-022`, `C2-023`, `C2-024`, `C2-025`, `C2-026`, `C2-030`
+  - **Blueprints & Gates:** `BP02 §2.2.6, §2.2.11` (`W2-T08`, `W2-T11`, `W2-T12`); `BP03 §2.2.5, §2.2.7` (`W2-R3-05`, `W2-R3-08`..`W2-R3-11`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --lib --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `worker/session.rs` (`650` LOC) & `worker/scaling.rs` (`648` LOC) undergo final split in Wave 5 (`C2-027`); extract `worker/endgame.rs` here per `BP03 §2.2.7`.
+- [ ] **`R2-T06`** **Level 3 `vortex-engine` `worker/{mod,checkpoint,io_pipeline,range_loop}` (`TH-28`, Pre-Rename MotW, Ordered Slabs, `100%` Keep-Alive, Global `32 MiB` Budget & Gated Failpoints)** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-engine/src/worker/{mod,checkpoint,io_pipeline,range_loop}.rs`, `crates/vortex-engine/src/lib.rs`, `crates/vortex-engine/tests/{th28_redirect_range_isolation,pre_rename_motw_and_quarantine}.rs`.
+  - **Defects (`10`):** `C2-029`, `C2-031`, `C2-032`, `C2-033`, `C2-034`, `C2-035`, `C2-036`, `C2-037`, `C2-038`, `C2-040`
+  - **Blueprints & Gates:** `BP01 §2.3, §2.4` (`BP01 §4.2`); `BP02 §2.2.7, §2.2.8, §2.2.12` (`W2-T13`..`W2-T16`); `BP03 §2.2.6, §2.2.7` (`W2-R3-12`, `W2-R3-13`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo nextest run -p vortex-engine --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `worker/mod.rs` (`626` LOC) & `worker/range_loop.rs` (`645` LOC) finish modular split in Wave 5 (`C2-039`).
+- [ ] **`R2-T07`** **Level 3 `vortex-engine` Deterministic Integration/Torture Harness Overhaul & Missing Scheduler/Checkpoint/Pipeline Unit Suites** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-engine/tests/*.rs`, `crates/vortex-engine/src/{scheduler,supervisor_scheduler,worker/checkpoint,worker/io_pipeline,worker/tests}.rs`.
+  - **Defects (`3`):** `C2-041`, `C2-042`, `C2-043`
+  - **Blueprints & Gates:** `BP02 §2.2.3, §2.2.8, §2.2.12` (`W2-T17`); `BP03 §2.2.6, §2.2.7` (`BP03 §5.2`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
+- [ ] **Wave 2 Exit Gate (`53 / 53` Defects Green — Unblocks Wave 3):**
+  ```powershell
+  cargo nextest run -p vortex-storage -p vortex-io -p vortex-engine --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo test -p vortex-io --no-default-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo test -p vortex-engine --no-default-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo clippy -p vortex-storage -p vortex-io -p vortex-engine --all-targets --all-features --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+### Wave 3 — `L3` Network, FTP/FTPS, `ffmpeg-min`, Media, IPC/Bridge & Win32 Platform (`69` Defects | `11` Shifts)
+
+- [ ] **`R3-T01`** **Level 3 `vortex-net` `connector.rs` & `metrics.rs` (SSRF Pool Re-Check, Safe `WSAIoctl` Socket, `16/64 MiB` H2, `BoundedLruMap` & Happy Eyeballs v2)** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-net/src/{connector,metrics,lru_pin}.rs`, `crates/vortex-net/tests/{ssrf_pool_isolation,dns_rebinding_lru}.rs`.
+  - **Defects (`7`):** `C3-001`, `C3-002`, `C3-004`, `C3-005`, `C3-008`, `C3-011`, `C3-015`
+  - **Blueprints & Gates:** `BP01 §2.5` (`BP01 §4.3`); `BP02 §2.6.1` (`W3-T01`); `BP03 §2.3.3..§2.3.6` (`W3-R3-01`, `W3-R3-02`, `W3-R3-06`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-net --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-net --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `connector.rs` (`774` LOC) finishes modular split in Wave 5 (`C3-016`, `C3-017`); pre-extract `lru_pin.rs` per `BP01 §2.5.4`.
+- [ ] **`R3-T02`** **Level 3 `vortex-net` `client.rs`, `headers.rs`, `digest.rs` & `resilience.rs` (Redirect Policy, `TH-27` Bounds, `16 MiB` Probe Pump, Circuit Breaker & RFC Parsers)** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-net/src/{client,redirect_policy,probe_pump,error_classify,headers,digest,resilience}.rs`, `crates/vortex-net/tests/{redirect_hardening,header_and_range_bounds}.rs`.
+  - **Defects (`8`):** `C3-003`, `C3-006`, `C3-007`, `C3-009`, `C3-010`, `C3-012`, `C3-013`, `C3-014`
+  - **Blueprints & Gates:** `BP01 §2.5` (`BP01 §4.3`); `BP03 §2.3.4..§2.3.6` (`W3-R3-03`..`W3-R3-05`, `W3-R3-07`..`W3-R3-09`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-net --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-net --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `client.rs` (`1,136` LOC) finishes modular split in Wave 5 (`C3-016`, `C3-017`); pre-extract `redirect_policy.rs`, `probe_pump.rs` & `error_classify.rs` per `BP01`/`BP03`.
+- [ ] **`R3-T03`** **Level 3 `vortex-proto-ftp` STARTTLS Injection Defense, `226`/`ABOR` Fidelity, Per-Session FTPS Resumption, Control Pool & E2E** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-proto-ftp/src/{client,protocol,ssrf,transfer_stream,tls_session}.rs`, `crates/vortex-proto-ftp/tests/{ftps_starttls_injection,control_reply_framing,ftp_ssrf_and_secret_hygiene,ftps_e2e}.rs`.
+  - **Defects (`8`):** `C3-018`, `C3-019`, `C3-020`, `C3-021`, `C3-022`, `C3-023`, `C3-024`, `C3-025`
+  - **Blueprints & Gates:** `BP01 §2.5` (`BP01 §4.3`); `BP03 §2.4.3..§2.4.6` (`W3-R3-10`..`W3-R3-13`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-proto-ftp --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-proto-ftp --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `client.rs` (`899` LOC) & `protocol.rs` (`595` LOC) undergo final submodule split in Wave 5 (`C3-026`, `C3-027`).
+- [ ] **`R3-T04`** **Reproducible GPLv3-Only `tools/ffmpeg-min-build` Recipe (`ffmetadata`/`opus`/`mov_text`/`ttml`, LAME/Opus/CCS) & Compliance Gate** *(Tier: `Neon high`)*
+  - **Scope:** `tools/ffmpeg-min-build/{build-ffmpeg-min.sh,verify-gpl-compliance.ps1,versions.env,README.md}`, `crates/vortex-media/tests/toolchain_verification.rs`, `justfile`, `.github/workflows/{ci,security}.yml`.
+  - **Defects (`2`):** `C5-025`, `C5-026`
+  - **Blueprints & Gates:** `BP05 §2.2.3, §2.2.4` (`W3-G01`, `W3-G02`, `BP05 §5.2`)
+  - **Verify (PS 5.1):** `powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-media --test toolchain_verification --locked`
+- [ ] **`R3-T05`** **Level 3 `vortex-media` Signed Ed25519 Toolchain, `TH-29` Handle Guard, Job-Object `yt-dlp` Sandbox & Ephemeral Cookies** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-media/src/{toolchain,fs_guard,trust_state,manifest,ytdlp,cookies,models}.rs`, `crates/vortex-media/tests/{toolchain_th29_and_ed25519,ytdlp_sandbox_and_ssrf,ephemeral_cookies_security,manifest_validation}.rs`.
+  - **Defects (`7`):** `C3-028`, `C3-029`, `C3-030`, `C3-032`, `C3-033`, `C3-034`, `C3-035`
+  - **Blueprints & Gates:** `BP01 §2.4, §2.5` (`BP01 §4.3`); `BP02 §2.6.2` (`W3-T02`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-media --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-media --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `toolchain.rs` (`1,325` LOC `#4` God-File) & `ytdlp.rs` (`503` LOC) finish modular split & drop duplicate `sha2` in Wave 5 (`C3-031`, `C3-041`, `C3-042`); pre-extract `fs_guard.rs` & `trust_state.rs` per `BP01`.
+- [ ] **`R3-T06`** **Level 3 `vortex-media` HLS/DASH Parsers, Lazy `u128` DASH Engine, Fail-Closed `ADR-011` DRM Guard & `32 MiB` Encrypted Segment Fetcher** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-media/src/{hls,hls_crypto,segment_fetcher,dash,dash_xml,dash_segments}.rs`, `crates/vortex-media/tests/{hls_credential_and_key_security,dash_drm_guard}.rs`.
+  - **Defects (`6`):** `C3-043`, `C3-044`, `C3-045`, `C3-046`, `C3-047`, `C3-048`
+  - **Blueprints & Gates:** `BP01 §2.3, §2.5` (`BP01 §4.3`); `BP03 §2.5.4, §2.5.5, §2.5.7` (`W3-R3-18`..`W3-R3-21`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-media --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-media --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `hls.rs` (`584` LOC) & `segment_fetcher.rs` (`550` LOC) undergo final submodule split in Wave 5 (`C3-054`, `C3-055`).
+- [ ] **`R3-T07`** **Level 3 `vortex-media` First-Class Supervision, Auth-Partitioned `InspectionCache`, Playlists, Subtitles & Multi-Period Catalogs** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-media/src/{port_adapter,supervisor_bridge,port_mapping,catalog,stream_catalog}.rs`, `crates/vortex-media/tests/{first_class_supervision,inspection_cache_and_direct_ext}.rs`.
+  - **Defects (`5`):** `C3-036`, `C3-037`, `C3-038`, `C3-039`, `C3-040`
+  - **Blueprints & Gates:** `BP01 §2.5` (`BP01 §4.3`); `BP03 §2.5.3, §2.5.7` (`W3-R3-14`..`W3-R3-17`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-media --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-media --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `catalog.rs`, `stream_catalog.rs` & `port_adapter.rs` finish modular split in Wave 5 (`C3-041`); `C3-039`'s WebM-to-Opus `-f opus` `muxer.rs` step completes immediately in `R3-T08`.
+- [ ] **`R3-T08`** **Level 3 `vortex-media` Track Transfer `TH-28`, Sandboxed `FFmpeg` Muxer (`-c:s mov_text`/`-f opus`), Dynamic `2×` Space & Contract Shims** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-media/src/{track_transfer,muxer,orchestrator,streaming}.rs`, `crates/vortex-media/tests/{ffmpeg_sandbox_hardening,track_transfer_security,muxer_and_streaming_contracts,support/contract_shims}.rs`.
+  - **Defects (`5`):** `C3-049`, `C3-050`, `C3-051`, `C3-052`, `C3-053`
+  - **Blueprints & Gates:** `BP01 §2.3, §2.5` (`BP01 §4.3`); `BP03 §2.5.6, §2.5.7` (`W3-R3-22`..`W3-R3-24`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-media --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-media --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `orchestrator.rs` (`642` LOC) & `muxer.rs` (`628` LOC) receive final submodule split in Wave 5 (`C3-054`, `C3-055`).
+- [ ] **`R3-T09`** **Level 3 `vortex-ipc` & `apps/bridge` Cancel-Safe `LengthDelimitedCodec`, RPC Multiplexing, `CancelIoEx`, `SQOS`/`TH-32`, `DownloadBatch` & `21/21` Golden Fixtures** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-ipc/src/{server,client,framing,rate_limit,validation,json_bridge,json_bridge_media,media_rpc,link_refresh_rpc}.rs`, `crates/vortex-ipc/tests/{golden_wire,golden/*,bridge_and_pipe_roundtrip,link_refresh_ipc,media_ipc_roundtrip,pipe_sqos_and_sid_security,handshake_and_rate_limit_dos,ipc_validation_and_secret_hygiene}.rs`, `apps/bridge/src/main.rs`.
+  - **Defects (`9`):** `C3-056`, `C3-057`, `C3-058`, `C3-060`, `C3-061`, `C3-062`, `C3-063`, `C3-064`, `C3-065`
+  - **Blueprints & Gates:** `BP01 §2.6` (`BP01 §4.3`); `BP02 §2.5.1..§2.5.4` (`W3-T03`..`W3-T06`); `BP04 §2.1.6, §2.1.7` (`W3-R4-01`, `W3-R4-02`, `BP04 §5.3`)
+  - **Verify (PS 5.1):** `cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo nextest run -p vortex-ipc -p vortex-bridge --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-ipc -p vortex-bridge --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `vortex-ipc/src/{server,json_bridge}.rs` & `apps/bridge/src/main.rs` undergo final modular split & `< 760 KB` bridge trim in Wave 5 (`C3-066`, `C3-067`).
+- [ ] **`R3-T10`** **Level 3 `vortex-platform` Win32 SID/Handle DACLs, Dedicated STA COM Shell, Fail-Closed `IAttachmentExecute` MotW/AV, Native Manifests & Live Security Suite** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-platform/src/{windows_os,win32_security,com_sta,motw}.rs`, `crates/vortex-platform/tests/{platform_and_cqrs,win32_security_invariants,native_host_manifest_tamper,motw_fail_closed_and_ads}.rs`.
+  - **Defects (`5`):** `C3-068`, `C3-069`, `C3-071`, `C3-074`, `C3-079`
+  - **Blueprints & Gates:** `BP01 §2.4` (`BP01 §4.3`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-platform --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `windows_os.rs` (`1,215` LOC `#6` God-File) completes decomposition into `win32/*` in Wave 5 (`C3-080`, `C3-081`); pre-extract `win32_security.rs` & `com_sta.rs` per `BP01 §2.4.4`.
+- [ ] **`R3-T11`** **Level 3 `vortex-platform` Top-Level `WM_QUERYENDSESSION` Window (`lifecycle.rs:267-280`), Safe Self-Healing, Power/MTA Threads, Zeroized Clipboard & Diagnostics ZIP** *(Tier: `Neon extra high`)*
+  - **Scope:** `crates/vortex-platform/src/{lifecycle,power_worker,power_network,clipboard,diagnostics}.rs`, `crates/vortex-platform/src/windows_os.rs` (sleep/power delegations), `crates/vortex-platform/tests/diagnostic_bundle_zero_leakage.rs`.
+  - **Defects (`7`):** `C3-070`, `C3-072`, `C3-073`, `C3-075`, `C3-076`, `C3-077`, `C3-078`
+  - **Blueprints & Gates:** `BP01 §2.1, §2.3` (`BP01 §4.3`); `BP02 §2.1.3, §2.4.3, §2.6.3, §2.6.4, §2.7.1` (`W3-T07`..`W3-T11`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-platform --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `diagnostics.rs` (`502` LOC) & remaining `windows_os.rs` split finalize in Wave 5 (`C3-080`, `C3-081`).
+- [ ] **Wave 3 Exit Gate (`69 / 69` Defects Green — Unblocks Wave 4):**
+  ```powershell
+  cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo nextest run -p vortex-net -p vortex-proto-ftp -p vortex-media -p vortex-ipc -p vortex-bridge -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo clippy -p vortex-net -p vortex-proto-ftp -p vortex-media -p vortex-ipc -p vortex-bridge -p vortex-platform --all-targets --all-features --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+### Wave 4 — `L4` Desktop Tauri Shell, Design Tokens, React 19 UI & Dual-Browser MV3 Extension (`44` Defects | `6` Shifts)
+
+- [ ] **`R4-T01`** **Level 4 `apps/desktop/src-tauri` WebView2 Origin Lock, Split Capabilities/CSP, `WindowAuthorizationGuard`, Lag-Safe Events & Exit Flush** *(Tier: `Neon extra high`)*
+  - **Scope:** `apps/desktop/src-tauri/src/{main,bootstrap,commands,queue_commands,link_refresh_commands,authz,events}.rs`, `apps/desktop/src-tauri/tauri.conf.json`, replace `capabilities/default.json` with `capabilities/{main,confirm}.json`, `apps/desktop/src-tauri/tests/capabilities_and_csp_audit.rs`.
+  - **Defects (`8`):** `C4-001`, `C4-002`, `C4-003`, `C4-004`, `C4-005`, `C4-006`, `C4-007`, `C4-008`
+  - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP02 §2.7.2` (`W4-T01`, `W4-T02`); `BP04 §2.2.3, §2.2.4, §2.2.6` (`W4-R4-02`, `W4-R4-03`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-desktop --all-targets --all-features --locked -- -D warnings`
+  - **Cross-Wave Note:** `commands.rs` (`619` LOC) & `bootstrap`/`main` finish modular split in Wave 5 (`C4-014`, `C4-015`).
+- [ ] **`R4-T02`** **`tauri-specta` Non-Split Generated Bindings, Typed Events, Failing `AssertExact` Gate & `DEV`-Only Mock Tree-Shake** *(Tier: `Neon high`)*
+  - **Scope:** `apps/desktop/ui/src/bindings/{generated,client,errors,events,devMock,contracts.test,errorNormalizer.test}.ts`, `apps/desktop/ui/src/segmentMap.ts`, `apps/desktop/ui/vite.config.ts`, `apps/desktop/src-tauri/src/{commands,queue_commands,main}.rs` (Specta registration & read-only drift test).
+  - **Defects (`4`):** `C4-010`, `C4-011`, `C4-012`, `C4-013`
+  - **Blueprints & Gates:** `BP04 §2.2.5, §2.2.6` (`W4-R4-04`..`W4-R4-07`, `BP04 §5.4`)
+  - **Verify (PS 5.1):** `cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test`
+  - **Cross-Wave Note:** Split `1,197`-LOC `bindings/client.ts` into `bindings/{client,errors,events,devMock}.ts` (`<= 280` LOC each) here per `BP04 §2.2.6`; Wave 5 (`C4-014`) verifies final LOC & unit coverage.
+- [ ] **`R4-T03`** **`@vortex/design-tokens` WCAG 2.2 AA Contrast, `29/29` Bilingual `i18n`, Honest `UX-M09` Formatters, Shared UI & `56`-Ext `TH-23` Launch Guard** *(Tier: `Neon high`)*
+  - **Scope:** `packages/design-tokens/{tokens.css,src/{index,contrast.test}.ts}`, `apps/desktop/ui/{index.html,src/styles.css}`, `apps/desktop/ui/src/shared/{i18n/index.ts,lib/format.ts,security/{executable-policy.ts,ExecutableLaunchDialog.tsx},ui/{ErrorBoundaries,VtxErrorCard,FileTypeBadge,SpeedChartCanvas,SpeedSparkline,VortexLogo}.tsx}`.
+  - **Defects (`7`):** `C4-016`, `C4-018`, `C4-028`, `C4-029`, `C4-030`, `C4-031`, `C4-033`
+  - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP04 §2.3.5, §2.3.6` (`W4-R4-08`, `W4-R4-15`..`W4-R4-18`, `W4-R4-20`)
+  - **Verify (PS 5.1):** `pnpm --filter @vortex/design-tokens test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test`
+  - **Cross-Wave Note:** `styles.css` (`1,510` LOC `#3` God-File) & `shared/i18n/index.ts` (`638` LOC) undergo final modular split in Wave 5 (`C4-017`, `C4-036`, `C4-037`); avoid adding inline styles.
+- [ ] **`R4-T04`** **Level 4 `apps/desktop/ui` React 19 Lifecycle, `10 Hz` Zustand Isolation, WAI-ARIA `role="grid"`, `SmartConfirmModal` `TH-20`, `16/16` Actions & Mounted `axe-core` Suites** *(Tier: `Neon high`)*
+  - **Scope:** `apps/desktop/ui/src/{main,App,SegmentBarCanvas}.tsx`, `apps/desktop/ui/src/features/{downloads/{store.ts,VirtualizedDownloadsTable.tsx},capture/{SmartConfirmModal.tsx,useGraceLock.ts,ClipboardBanner.tsx},progress/{LiveInspectorDrawer.tsx,LinkRefreshPanel.tsx},settings/SettingsModal.tsx,diagnostics/DiagnosticsPanel.tsx}`, `apps/desktop/ui/src/{a11y,clipboardBanner,errorCard,virtualization}.test.tsx`.
+  - **Defects (`9`):** `C1-004`, `C4-019`, `C4-020`, `C4-021`, `C4-022`, `C4-023`, `C4-024`, `C4-025`, `C4-032`
+  - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP04 §2.3.3..§2.3.6` (`W4-R4-01`, `W4-R4-09`..`W4-R4-14`, `W4-R4-19`)
+  - **Verify (PS 5.1):** `pnpm --dir apps/desktop/ui typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ui`
+  - **Cross-Wave Note:** `App.tsx` (`836` LOC) & `SmartConfirmModal.tsx` (`701` LOC) undergo final FSD decomposition in Wave 5 (`C4-026`, `C4-027`); keep new helpers `<= 80` LOC.
+- [ ] **`R4-T05`** **Level 4 `extension/` MV3 Cold-Wake Hydration Barrier, `storeId`/Confused-Deputy/Link-Refresh Security, `SafeSuggestGuard`, Firefox MV3 & Batch** *(Tier: `Neon extra high`)*
+  - **Scope:** `extension/wxt.config.ts`, `extension/src/entrypoints/{background,content}.ts`, `extension/src/lib/{cookies,cookie-isolation,sender-guard,background-router,live-handoff,safe-suggest-guard,firefox-capture,capture-engine,context-menus,batch-dispatch,batch-grabber,aho-corasick,link-refresh-state,ring-buffer}.ts`.
+  - **Defects (`9`):** `C4-038`, `C4-039`, `C4-040`, `C4-043`, `C4-044`, `C4-045`, `C4-046`, `C4-047`, `C4-050`
+  - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP02 §2.7.3` (`W4-T03`); `BP04 §2.4.3..§2.4.5, §2.4.7` (`W4-R4-21`, `W4-R4-22`, `W4-R4-25`..`W4-R4-27`)
+  - **Verify (PS 5.1):** `pnpm --dir extension typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir extension test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext:firefox`
+  - **Cross-Wave Note:** `background-router.ts` (`585` LOC) & `live-handoff.ts` (`584` LOC) finish modular split & type-guard cleanup in Wave 5 (`C4-048`, `C4-049`).
+- [ ] **`R4-T06`** **Level 4 `extension/` Popup/Options Core Sync & WCAG 2.2 AA, Media Catalog, Link-Refresh UX, Closed Shadow DOM Video Pill & W3C Test Harness** *(Tier: `Neon high`)*
+  - **Scope:** `extension/src/entrypoints/{popup,options}/{main.ts,style.css,index.html}`, `extension/src/lib/{media-detector,tab-media-catalog,media-target-selector,link-refresh-banner,i18n}.ts`, `extension/src/lib/video-pill/{pill-controller,pill-ui,pill-styles,pill-icons,pill-geometry,pill-format}.ts`, `extension/tests/*`.
+  - **Defects (`7`):** `C4-041`, `C4-042`, `C4-051`, `C4-052`, `C4-053`, `C4-054`, `C4-055`
+  - **Blueprints & Gates:** `BP04 §2.4.4, §2.4.6, §2.4.7` (`W4-R4-23`, `W4-R4-24`, `W4-R4-28`..`W4-R4-32`)
+  - **Verify (PS 5.1):** `pnpm --dir extension typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir extension test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext:firefox`
+  - **Cross-Wave Note:** `popup/main.ts` (`537` LOC), `pill-controller.ts` (`572` LOC) & `pill-ui.ts` (`569` LOC) finish modular split in Wave 5 (`C4-048`, `C4-056`, `C4-057`).
+- [ ] **Wave 4 Exit Gate (`44 / 44` Defects Green — Unblocks Wave 5):**
+  ```powershell
+  cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm test; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm lint; if ($LASTEXITCODE -ne 0) { exit 1 }
+  node scripts/check-css-logical.mjs; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ui; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ext:firefox; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+### Wave 5 — Installers/E2E, `test-lab`/`bench`/CI, Layer Modularization & Automated Zero-Stale-Docs Truth Sync (`84` Defects | `14` Shifts)
+
+- [ ] **`R5-T01`** **Wave 5A Unified Windows Native Messaging, Compile-Time Signable No-UAC WiX MSI, Brand Assets, Orphan Purge & Safe 4-Browser E2E** *(Tier: `Neon high`)*
+  - **Scope:** `installer/windows/{main.wxs,native-hosts.wxs,nsis-hooks.nsh,com.vortex.bridge.json,com.vortex.bridge.firefox.json}`, `scripts/verify-installers.ps1`, delete `scripts/generate-icons.mjs`, `assets/vortex-logo.svg`, `apps/desktop/src-tauri/{tauri.conf.json,icons/*,gen/schemas/*}`, `crates/vortex-platform/src/windows_os.rs` (registry), `apps/desktop/src-tauri/src/bootstrap.rs`, `tests/e2e/brave-and-desktop.e2e.ts`, `tsconfig.e2e.json`, `vitest.e2e.config.ts`.
+  - **Defects (`6`):** `C4-009`, `C5-010`, `C5-011`, `C5-016`, `C5-017`, `C5-018`
+  - **Blueprints & Gates:** `BP05 §2.3.3..§2.3.6` (`W5-G01`..`W5-G04`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `powershell -NoLogo -ExecutionPolicy Bypass -File scripts/verify-installers.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }; tsc -p tsconfig.e2e.json --noEmit`
+- [ ] **`R5-T02`** **Wave 5A `tools/test-lab` `#1` God-File Split + `100%` `35/35`+`H2` Self-Tests & `tools/bench` Portable Budgets + Criterion Hot-Path Suite** *(Tier: `Neon high`)*
+  - **Scope:** `tools/test-lab/{Cargo.toml,src/{lib,main,state,range,streaming,h2,routes/*}.rs,tests/self_test.rs}`, `tools/bench/{Cargo.toml,tests/mvp_budgets.rs,benches/{observability_redaction,engine_hot_paths,ipc_and_io}.rs}`.
+  - **Defects (`4`):** `C5-021`, `C5-022`, `C5-023`, `C5-024`
+  - **Blueprints & Gates:** `BP05 §2.4.3, §2.4.4, §2.4.6, §2.5.3` (`W5-G05`..`W5-G07`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-test-lab --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-bench --test mvp_budgets --release --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo bench -p vortex-bench --no-run --locked`
+- [ ] **`R5-T03`** **Wave 5A Full 14-Crate CI Parity, `justfile`, `ci.yml`/`bench.yml`/`security.yml`, `dependabot.yml` & GitHub Governance** *(Tier: `Neon high`)*
+  - **Scope:** `justfile`, `.github/workflows/{ci,bench,security}.yml`, `.github/dependabot.yml`, `.github/{CODEOWNERS,PULL_REQUEST_TEMPLATE.md,ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml}`.
+  - **Defects (`4`):** `C5-007`, `C5-013`, `C5-014`, `C5-015`
+  - **Blueprints & Gates:** `BP05 §2.4.5, §2.4.6` (`W5-G08`..`W5-G10`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; just --summary`
+- [ ] **`R5-T04`** **Wave 5B `L0`–`L1` Modularization & `P3` Pruning (`vortex-error`, `vortex-observability` `flate2` Gate & `vortex-domain` `< 320 B` `Download` Boxing)** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-error/**`, `crates/vortex-observability/**`, `crates/vortex-domain/**`.
+  - **Defects (`12`):** `C1-010`, `C1-021`, `C1-031`, `C1-033`, `C1-040`, `C1-043`, `C1-044`, `C1-052`, `C1-053`, `C1-059`, `C1-061`, `C1-070`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`..`INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-error -p vortex-observability -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-observability --no-default-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-error -p vortex-observability -p vortex-domain --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T05`** **Wave 5B `L2` `vortex-application` `#2` God-File `use_cases.rs`, ISP `ports.rs`, Boxed `AppEvent <= 96 B` & `P3` Pruning** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-application/{Cargo.toml,src/{lib,ports/*,dto/*,use_cases/*,link_refresh/*,queue_use_cases,clipboard_monitor,config,media_port}.rs}`.
+  - **Defects (`5`):** `C1-075`, `C1-078`, `C1-084`, `C1-086`, `C1-093`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`..`INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-application --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-application --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T06`** **Wave 5B `L3` Engine/IO/Storage Modularization (`vortex-engine` `supervisor`/`scheduler`/`worker/*`) & `P3` Pruning (`vortex-io`, `vortex-storage`)** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-engine/**`, `crates/vortex-io/**`, `crates/vortex-storage/**`.
+  - **Defects (`7`):** `C2-012`, `C2-013`, `C2-027`, `C2-028`, `C2-039`, `C2-052`, `C2-060`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine -p vortex-io -p vortex-storage --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine -p vortex-io -p vortex-storage --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T07`** **Wave 5B `L3` Transport Modularization & `P3` Pruning (`vortex-net` `client`/`connector` & `vortex-proto-ftp` `client`/`protocol`)** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-net/**`, `crates/vortex-proto-ftp/**`.
+  - **Defects (`4`):** `C3-016`, `C3-017`, `C3-026`, `C3-027`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-net -p vortex-proto-ftp --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-net -p vortex-proto-ftp --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T08`** **Wave 5B `L3` `vortex-media` Modularization (`#4` God-File `toolchain.rs`, `8` `WARN-SIZE` Streaming Modules) & `P3` Pruning** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-media/{Cargo.toml,src/{lib,toolchain/*,ytdlp/*,catalog/*,stream_catalog/*,port_adapter/*,hls/*,segment_fetcher/*,orchestrator/*,muxer/*,media_paths,cookies,dash,dash_xml,models}.rs,tests/media_port_adapter.rs}`.
+  - **Defects (`5`):** `C3-031`, `C3-041`, `C3-042`, `C3-054`, `C3-055`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-media --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-media --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T09`** **Wave 5B `L3` `vortex-ipc`/`apps/bridge` & `vortex-platform` (`#6` God-File `windows_os.rs` → `win32/*`, `< 760 KB` Bridge) Modularization & `P3` Pruning** *(Tier: `Neon high`)*
+  - **Scope:** `crates/vortex-ipc/**`, `apps/bridge/**`, `crates/vortex-platform/**`.
+  - **Defects (`4`):** `C3-066`, `C3-067`, `C3-080`, `C3-081`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo nextest run -p vortex-ipc -p vortex-bridge -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-ipc -p vortex-bridge -p vortex-platform --all-targets --all-features --locked -- -D warnings`
+- [ ] **`R5-T10`** **Wave 5B `L4` Desktop Modularization (`src-tauri`, `#3` God-File `styles.css`, `App.tsx`, `SmartConfirmModal`, `i18n` & FSD Barrels) & `P3` Pruning** *(Tier: `Neon high`)*
+  - **Scope:** `apps/desktop/src-tauri/{Cargo.toml,src/{commands/*,bootstrap/*,main/*}.rs}`, `apps/desktop/ui/{package.json,index.html,src/{styles/*,App*,bindings/*,features/*,shared/*}}`, `packages/{design-tokens,protocol}/{package.json,src/index.ts}`.
+  - **Defects (`7`):** `C4-014`, `C4-015`, `C4-017`, `C4-026`, `C4-027`, `C4-036`, `C4-037`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD03`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --filter @vortex/design-tokens test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --filter @vortex/protocol test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ui`
+- [ ] **`R5-T11`** **Wave 5B `L4` `extension/` Modularization, Type-Guard Cleanup, `P3` Pruning & Final `0`-Entry `arch-check` `<= 650` Prod LOC Gate Activation** *(Tier: `Neon high`)*
+  - **Scope:** `extension/{package.json,wxt.config.ts,src/**,tests/test-barrel.ts}`, `tools/arch-check/src/size_gate.rs` (`GOD_FILE_ALLOWLIST = &[]`).
+  - **Defects (`4`):** `C4-048`, `C4-049`, `C4-056`, `C4-057`
+  - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
+  - **Verify (PS 5.1):** `pnpm --dir extension typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir extension test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext:firefox; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo run -p vortex-arch-check --locked`
+- [ ] **`R5-T12`** **Wave 5C Root Governance Docs (`README`, `CHANGELOG`, `CODE_OF_CONDUCT`, `SECURITY`, `CONTRIBUTING`) & Core Architecture/Control Docs Truth Sync** *(Tier: `Neon high`)*
+  - **Scope:** `README.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md` *(use GitHub Private Reporting or ask user for contact email — never invent one)*, `SECURITY.md`, `CONTRIBUTING.md`, `docs/Vortex-Architecture-Design.md`, `docs/Engineering-Standards.md`, `docs/Tasks.md`, `docs/HANDOFF.md`.
+  - **Defects (`8`):** `C5-027`, `C5-028`, `C5-029`, `C5-030`, `C5-031`, `C5-032`, `C5-033`, `C5-034`
+  - **Blueprints & Gates:** `BP05 §2.6.3` (`D5-G01`..`D5-G06`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `git grep -nE "CopyDiag|RestartFromScratch|log_frontend_event|tracing-appender" README.md CONTRIBUTING.md docs/Vortex-Architecture-Design.md docs/Engineering-Standards.md docs/HANDOFF.md; if ($LASTEXITCODE -eq 0) { exit 1 } else { $global:LASTEXITCODE = 0 }`
+- [ ] **`R5-T13`** **Wave 5C Protocol, Threat Model, Security, Resilience, Performance & UI Specifications Truth Sync** *(Tier: `Neon high`)*
+  - **Scope:** `docs/Protocol-Spec.md`, `docs/Threat-Model.md`, `docs/Cybersecurity-Layers-And-Misuse-Prevention-Spec.md`, `docs/Smart-Capture-And-Anti-Abuse-Spec.md`, `docs/Host-Resilience-And-Contract-Integrity-Spec.md`, `docs/Ultra-High-Throughput-Engine-Spec.md`, `docs/Steady-Line-Rate-And-Zero-Stall-Spec.md`, `docs/Design-System.md`, `docs/Creative-UI-And-Brand-Overhaul-Spec.md`.
+  - **Defects (`6`):** `C5-035`, `C5-036`, `C5-037`, `C5-038`, `C5-039`, `C5-040`
+  - **Blueprints & Gates:** `BP05 §2.6.3` (`D5-G07`..`D5-G11`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `git grep -nE "UnsupportedCapability|cmd_confirm_staged_download|VortexConnector::call|ProgressPanel\.tsx" docs/Protocol-Spec.md docs/Threat-Model.md docs/Cybersecurity-Layers-And-Misuse-Prevention-Spec.md docs/Smart-Capture-And-Anti-Abuse-Spec.md docs/Host-Resilience-And-Contract-Integrity-Spec.md; if ($LASTEXITCODE -eq 0) { exit 1 } else { $global:LASTEXITCODE = 0 }`
+- [ ] **`R5-T14`** **Wave 5C `docs/adr/README.md` + `ADR-0001..0022` Truth Sync & Automated `scripts/check-docs-truth.ps1` Final CI Gate** *(Tier: `Neon high`)*
+  - **Scope:** `docs/adr/README.md`, `docs/adr/0001-*.md` through `docs/adr/0022-*.md` *(canonical `crates/vortex-platform/src/lifecycle.rs:267-280` for `C5-045`/`ADR-017`)*, new `scripts/check-docs-truth.ps1`, wire into `justfile` & `.github/workflows/ci.yml`.
+  - **Defects (`8`):** `C5-041`, `C5-042`, `C5-043`, `C5-044`, `C5-045`, `C5-046`, `C5-047`, `C5-048`
+  - **Blueprints & Gates:** `BP05 §2.6.3, §2.6.4` (`D5-G12`..`D5-G18`, `BP05 §5.3`)
+  - **Verify (PS 5.1):** `powershell -NoLogo -ExecutionPolicy Bypass -File scripts/check-docs-truth.ps1`
+- [ ] **Wave 5 Final Master Exit Gate (`84 / 84` Wave 5 Defects | `339 / 339` Remediation Complete — Unblocks Stage `PR-1` / `P2-T16`):**
+  ```powershell
+  cargo fmt --all -- --check; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm format:check; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo check -p vortex-ipc --no-default-features --features client --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo nextest run --workspace --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo bench -p vortex-bench --no-run --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
+  cargo deny check advisories licenses bans sources; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm lint; if ($LASTEXITCODE -ne 0) { exit 1 }
+  node scripts/check-css-logical.mjs; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm test; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ui; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }
+  pnpm build:ext:firefox; if ($LASTEXITCODE -ne 0) { exit 1 }
+  powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }
+  powershell -NoLogo -ExecutionPolicy Bypass -File scripts/verify-installers.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }
+  powershell -NoLogo -ExecutionPolicy Bypass -File scripts/check-docs-truth.ps1; if ($LASTEXITCODE -ne 0) { exit 1 }
+  ```
+
+---
+
 # 🌟 Phase 2 — الإصدار العام الكامل (v1.0 — YouTube 4K + Full IDM Superiority)
 
 > **الهدف:** التفوّق الساحق على IDM في كل الميزات اليومية — وعلى رأسها تحميل فيديوهات وقوائم تشغيل **YouTube** بجودات `4K/8K 60fps` والترجمات والصوت النقي — مع الجدولة، وتحديث الروابط المنتهية، ودعم Firefox، والتحصين الأمني الكامل وتوقيع الكود.
@@ -561,16 +969,20 @@ flowchart LR
   - **Pure Domain Classifier (`crates/vortex-domain/src/clipboard.rs`, `#![forbid(unsafe_code)]`):** Bounded `<= 8 KiB` classification rejecting empty/whitespace/prose/multiline code, enforcing `FilenameSanitizer` `TH-03` (`http`/`https`/`ftp`/`ftps` only, blocking `file`/`javascript`/`data`/`blob`, UNC `\\`, and `user:pass@` credentials), applying `UrlCanonicalizer` (`UX-M01`), rejecting `localhost`/`.local`/`is_forbidden_ssrf_ip` (`TH-26`) & case-insensitive exact/subdomain `excluded_hosts`, and returning `ClipboardUrlMatch::{DirectFile, MediaUrl, Ignore}` (YouTube watch/shorts/playlist/`youtu.be`/`music.youtube` & `.m3u8`/`.mpd` over `http`/`https`).
   - **Win32 Privacy-First Adapter (`crates/vortex-platform/src/clipboard.rs`, `ports.rs`, `windows_os.rs`):** Added `PlatformIntegration::{clipboard_sequence_number, read_clipboard_unprotected_text}`, enabled existing `windows-sys` `Win32_System_DataExchange` & `Win32_System_Memory`, fast-path `GetClipboardSequenceNumber()`, non-blocking `OpenClipboard(NULL)` with RAII `CloseClipboard` guard, mandatory `OnceLock`-cached ADR-019 gate strictly BEFORE `GetClipboardData(CF_UNICODETEXT)` (aborting on `ExcludeClipboardContentFromMonitorProcessing`, `ClipboardViewerIgnore`, or `CanIncludeInClipboardHistory` null / `< 4B` / `u32 == 0`), and bounded UTF-16 read via RAII `GlobalLock`/`GlobalUnlock` guard into zeroized `SecretString` with ZERO raw clipboard logging.
   - **Monitor Service, Tauri Forwarding & Bilingual UI (`crates/vortex-application/src/clipboard_monitor.rs`, `apps/desktop`):** `AppConfig::clipboard_monitor_enabled` (default `true`), startup & `false -> true` hot-reload baseline seeding (0 stale popups), `750ms` `tokio::select!` loop with root `CancellationToken` + `ConfigPort::subscribe()`, random-keyed `blake3::keyed_hash` `64`-entry / `120s` `Clock`-TTL LRU (zero raw retention), active/queued/staged duplicate skipping, `AppEvent::ClipboardUrlDetected` (`autoStart: false`) forwarded on `vortex://clipboard-url-detected`, regenerated `generated.ts` + `client.ts`, EN/AR toggle in `SettingsModal.tsx`, calm OKLCH Logical-Properties `ClipboardBanner.tsx` (`[Add Download]` prefills Add-Download modal, `[Dismiss]`), and `+13` Rust + `+2` Vitest/`axe-core` tests (`224/224` Rust & `53/53` TS/Vitest passing).
-- [ ] **`P2-T16`** تنفيذ **البروكسي والمصادقة الكاملة**: HTTP / HTTPS / SOCKS5 + اكتشاف بروكسي النظام وملفات PAC + مصادقة Basic / Digest / NTLM / Bearer محفوظة في Windows Credential Manager.
-- [ ] **`P2-T17`** استكمال شاشات الواجهة لـ v1.0: نافذة **تحميل فيديو وقوائم تشغيل YouTube**، نافذة **التحميل المجمّع (Batch)** بالأنماط (`file[001-100].jpg`)، صفحة **الإعدادات الكاملة القابلة للبحث**، **معالج الترحيب (3 خطوات)**، **الحالات الفارغة**، وكبسولة التقدم المصغّرة العائمة.
-- [ ] **`P2-T18`** تدقيق إتاحة الوصول (**WCAG 2.2 AA** عبر `axe-core` + قارئ الشاشة Narrator/NVDA) + اختبارات **Visual Regression** للثيمين واللغتين (عربي RTL / إنجليزي LTR).
+> **🛑 Post-Remediation `v1.0` Sequencing Note (`P2-T16` → `P2-T23` — Strictly Blocked Until Phase 1.9 Wave 5 Exit Gate Closes Green):**
+> Per `docs/remediation/00-MASTER-REMEDIATION-PLAN.md §3.8`, remaining Phase 2 tasks execute in four dependency-ordered stages **strictly after Wave 5** so zero throwaway UI styling, unstable-parser fuzzing, or post-signing MSI mutation occurs:
+> **`Stage PR-1` (`P2-T16`: Full Proxy & Auth)** → **`Stage PR-2` (Charcoal/Copper Visual Overhaul + `P2-T17`: Remaining `v1.0` UI Screens in one combined pass)** → **`Stage PR-3` (`P2-T18`: Full WCAG 2.2 AA & Bilingual Visual Regression)** → **`Stage PR-4` (`P2-T19` → `P2-T23`: Fuzzing, Chaos/Mutants, Crash Minidumps, Signed Auto-Updater & Public `v1.0` Signing/Release)**.
 
-## 2.5 التحصين الأمني، الاختبار العميق، وعمليات الإطلاق (Hardening & Release Ops)
-- [ ] **`P2-T19`** بناء أهداف **Fuzzing (`cargo-fuzz`)** على كل محلل خارجي: `Content-Disposition`، `Content-Range`، `m3u8`، `mpd`، إطارات Protobuf/IPC، و`FilenameSanitizer`.
-- [ ] **`P2-T20`** تشغيل **Chaos / Network Emulation** (Toxiproxy / clumsy) + **Mutation Testing (`cargo-mutants`)** على `vortex-domain` و`vortex-engine`.
-- [ ] **`P2-T21`** تنفيذ **نظام تقارير الأعطال الاختياري (Crash Minidumps — Opt-in)** مع نافذة معاينة وموافقة صريحة، وأرشفة رموز التصحيح (**PDB**) في CI.
-- [ ] **`P2-T22`** تنفيذ **التحديث التلقائي الموقّع (`tauri-plugin-updater`)** بتوقيع **Ed25519** وقنوات **Nightly / Beta / Stable** مع **Staged Rollout** (5% ← 25% ← 100%).
-- [ ] **`P2-T23`** تجهيز **إطلاق الإنتاج الآمن**: توقيع الكود (Azure Trusted Signing)، تقديم الملفات مسبقاً لـ Microsoft Defender، توليد **SBOM (CycloneDX)** + **SLSA Level 3 Provenance**، والنشر على الموقع الرسمي و`winget` و`Scoop` و`Chocolatey` ومتاجر Chrome وEdge وFirefox.
+- [ ] **`P2-T16`** **`[Stage PR-1 — Post-Wave-5]`** تنفيذ **البروكسي والمصادقة الكاملة**: HTTP / HTTPS / SOCKS5 + اكتشاف بروكسي النظام وملفات PAC + مصادقة Basic / Digest / NTLM / Bearer محفوظة في Windows Credential Manager.
+- [ ] **`P2-T17`** **`[Stage PR-2 — Post-Wave-5: Combined with Charcoal/Copper Visual Overhaul]`** استكمال شاشات الواجهة لـ v1.0: نافذة **تحميل فيديو وقوائم تشغيل YouTube**، نافذة **التحميل المجمّع (Batch)** بالأنماط (`file[001-100].jpg`)، صفحة **الإعدادات الكاملة القابلة للبحث**، **معالج الترحيب (3 خطوات)**، **الحالات الفارغة**، وكبسولة التقدم المصغّرة العائمة.
+- [ ] **`P2-T18`** **`[Stage PR-3 — Post-Wave-5]`** تدقيق إتاحة الوصول (**WCAG 2.2 AA** عبر `axe-core` + قارئ الشاشة Narrator/NVDA) + اختبارات **Visual Regression** للثيمين واللغتين (عربي RTL / إنجليزي LTR).
+
+## 2.5 التحصين الأمني، الاختبار العميق، وعمليات الإطلاق (Hardening & Release Ops — `Stage PR-4`)
+- [ ] **`P2-T19`** **`[Stage PR-4 — Post-Wave-5]`** بناء أهداف **Fuzzing (`cargo-fuzz`)** على كل محلل خارجي: `Content-Disposition`، `Content-Range`، `m3u8`، `mpd`، إطارات Protobuf/IPC، و`FilenameSanitizer`.
+- [ ] **`P2-T20`** **`[Stage PR-4 — Post-Wave-5]`** تشغيل **Chaos / Network Emulation** (Toxiproxy / clumsy) + **Mutation Testing (`cargo-mutants`)** على `vortex-domain` و`vortex-engine`.
+- [ ] **`P2-T21`** **`[Stage PR-4 — Post-Wave-5]`** تنفيذ **نظام تقارير الأعطال الاختياري (Crash Minidumps — Opt-in)** مع نافذة معاينة وموافقة صريحة، وأرشفة رموز التصحيح (**PDB**) في CI.
+- [ ] **`P2-T22`** **`[Stage PR-4 — Post-Wave-5]`** تنفيذ **التحديث التلقائي الموقّع (`tauri-plugin-updater`)** بتوقيع **Ed25519** وقنوات **Nightly / Beta / Stable** مع **Staged Rollout** (5% ← 25% ← 100%).
+- [ ] **`P2-T23`** **`[Stage PR-4 — Post-Wave-5]`** تجهيز **إطلاق الإنتاج الآمن**: توقيع الكود (Azure Trusted Signing)، تقديم الملفات مسبقاً لـ Microsoft Defender، توليد **SBOM (CycloneDX)** + **SLSA Level 3 Provenance**، والنشر على الموقع الرسمي و`winget` و`Scoop` و`Chocolatey` ومتاجر Chrome وEdge وFirefox.
 
 ### 🚦 بوابة الخروج من Phase 2 — v1.0 (Exit Gate)
 - [ ] تحميل فيديوهات وقوائم تشغيل YouTube (`4K 60fps` + ترجمات + `MP3`) يعمل بسرعة قصوى وبضغطة واحدة، مع بقاء حجم المُثبّت الأساسي **< 15 MB**.
@@ -614,17 +1026,18 @@ flowchart LR
 
 ---
 
-## 📌 ملخص عدد المهام حسب المرحلة
+## 📌 ملخص عدد المهام حسب المرحلة (Reconciled Checkbox Ledger — `0` Arithmetic Discrepancy)
 
-| المرحلة | عدد المهام الرئيسية | البوابة الرئيسية |
-|---|---|---|
-| **Phase 0: الأساسات** | 18 مهمة (`P0-T01` → `P0-T18`) — **مكتملة 100% ✅** | Error + Observability + Zero-Leak + Test Lab + CI أخضر |
-| **Phase 1: MVP** | 37 مهمة متسلسلة طوبولوجياً (`P1-T01` → `P1-T37`) — **مكتملة 100% ✅** | تحميل 10GB + 100× Kill-9 + Brave Live-Stream E2E + < 15MB Installer |
-| **Phase 1.5: التأكيد الذكي والهوية الإبداعية** | 12 مهمة (`P1.5-T01` → `P1.5-T12`) — **مكتملة 100% ✅** | Smart Confirm + Magic-Byte/Burst Shield + Kinetic Vortex UI + Brave E2E |
-| **Phase 1.6: مرونة الخوادم، تكامل العقود، والأمن المتعمق** | 14 مهمة (`P1.6-T01` → `P1.6-T14`) — **مكتملة 100% ✅** | Slow-Start & Non-Fatal 403 Step-Down + Specta CI Gate + `TH-26..TH-33` + `UX-M01..M12` |
-| **Phase 1.7: محرك السرعة القصوى ونزع اختناقات I/O والشبكة** | 12 مهمة (`P1.7-T01` → `P1.7-T12`) — **مكتملة 100% ✅** | Per-Worker IOCP (`≤ 64` Syscalls لـ `64 MiB`) + High-BDP HTTP/2 + Multi-IP + BBR/Gradient2 (`1..32`) + End-Game |
-| **Phase 1.8: استقرار السرعة القصوى ومنع التذبذب (`v0.1.1`)** | 11 مهمة (`P1.8-T01` → `P1.8-T11`) — **مكتملة 100% ✅** | `CV < 8%` خط ثابت + Non-Blocking Checkpoint (`0ms` stall) + Async Write Pipeline (`depth=2`) + H2 `85%` Prefetch + `BBRv3 PROBE_CRUISE` + Modular `worker/` + Bulkhead `worker_joins` `VTX-BUG-001` |
-| **Phase 2: v1.0** | 8 مهام متبقية (`P2-T16` → `P2-T23`؛ مع إكمال `P2-T03` و`P2-T04` و`P2-T06` و`P2-T07` و`P2-T08` و`P2-T09` و`P2-T10` و`P2-T11` و`P2-T12` و`P2-T13` و`P2-T14` و`P2-T15` ✅ — القسم `2.3` مكتمل 100% — وترقية `T01/T02/T05` لـ `Phase 1.7`) | YouTube 4K/MP3 + HLS/DASH + FTP + Queues + Link Refresh + Clipboard + Firefox + Beta 100+ مستخدم + توقيع |
-| **Phase 3: v1.x** | 8 مهام (`P3-T01` → `P3-T08`) | HTTP/3 + WASM Plugins + CLI + Portable |
-| **Phase 4: v2.0** | 8 مهام (`P4-T01` → `P4-T08`) | BitTorrent + macOS + Linux + Safari + LEDBAT++ + `IoRing` |
-| **الإجمالي** | **140 مهمة هندسية متسلسلة بالكامل (دون أي تكرار)** | — |
+| Phase | Total Rows | Completed `[x]` | Promoted `[~]` | Remaining `[ ]` | Status |
+|---|---:|---:|---:|---:|---|
+| **Phase 0: Foundations** | 22 | 22 | 0 | 0 | **Complete ✅** (`18` tasks `P0-T01..P0-T18` + `4` Exit Gates) |
+| **Phase 1: MVP** | 41 | 41 | 0 | 0 | **Complete ✅** (`37` tasks `P1-T01..P1-T37` + `4` Exit Gates) |
+| **Phase 1.5: Smart Capture & Brand UI** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.5-T01..P1.5-T12` + `3` Exit Gates) |
+| **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
+| **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
+| **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 4 | 0 | 54 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
+| **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
+| **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
+| **Grand Total** | **229** | **140** | **3** | **86** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

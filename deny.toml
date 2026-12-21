@@ -9,15 +9,24 @@ targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin",
 ]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]
-ignore = []
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+ignore = [
+    # Linux-only Tauri v2 GTK3 stack (tauri 2.12.7 -> tray-icon/wry/tao -> gtk 0.18 -> glib 0.18.5).
+    # No non-breaking Tauri v2 upgrade resolves glib < 0.20; keep global `unsound = "all"` active
+    # and review quarterly until Tauri migrates off GTK3 (gtk4 / Tauri v3).
+    { id = "RUSTSEC-2024-0429", reason = "Linux-only Tauri v2 GTK3 transitive glib 0.18.5; tracked for Tauri GTK4 migration (review quarterly)" },
+]
 
 [licenses]
 # Explicitly allowed licenses compatible with GPL-3.0-or-later (Engineering-Standards.md §6).
-# Any license not listed here (including GPL-2.0-only, AGPL, SSPL, BSL, or unlicensed) is denied.
+# Strictly aligned to licenses present in Cargo.lock (`unused-allowed-license = "deny"`).
+# Any license not listed here (including OpenSSL, CDLA-Permissive-2.0, GPL-2.0-only, AGPL, SSPL, or unlicensed) is denied.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -31,22 +40,21 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "GPL-3.0-or-later",
-    "LGPL-3.0-or-later",
-    "CDLA-Permissive-2.0",
-    "OpenSSL",
 ]
 confidence-threshold = 0.8
-unused-allowed-license = "allow"
+unused-allowed-license = "deny"
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-allow-wildcard-paths = true
+allow-wildcard-paths = false
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
-deny = []
+deny = [
+    { name = "openssl-sys", wrappers = [], reason = "GPL-3.0-or-later incompatible OpenSSL C linkage banned by ADR-013 & TH-16" },
+]
 
 [sources]
 unknown-registry = "deny"

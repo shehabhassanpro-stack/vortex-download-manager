@@ -17,13 +17,14 @@ bytes.workspace = true
 flate2.workspace = true
 futures-core.workspace = true
 hex.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy"] }
 proptest.workspace = true

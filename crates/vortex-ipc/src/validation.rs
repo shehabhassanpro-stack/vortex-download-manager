@@ -375,32 +375,108 @@ pub fn validate_media_download(
     )
 }
 
+/// Validated canonical 36-byte RFC 9562 hyphenated UUID string
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), normalized to lowercase and guaranteed non-nil
+/// (`!= 00000000-0000-0000-0000-000000000000`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ValidatedUuidStr(String);
+
+impl ValidatedUuidStr {
+    /// Const-time 36-byte ASCII hyphenated UUID validator (`0` heap allocations on failure).
+    #[must_use]
+    pub const fn is_valid_rfc9562_non_nil(bytes: &[u8]) -> bool {
+        if bytes.len() != 36 {
+            return false;
+        }
+        let mut rem = bytes;
+        let mut i = 0usize;
+        let mut any_nonzero = false;
+        while let [b, rest @ ..] = rem {
+            let byte = *b;
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if byte != b'-' {
+                    return false;
+                }
+            } else {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+                if byte != b'0' {
+                    any_nonzero = true;
+                }
+            }
+            rem = rest;
+            i += 1;
+        }
+        any_nonzero
+    }
+
+    /// Parses and normalizes a canonical 36-byte non-nil RFC 9562 UUID string.
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `raw` is empty, nil, or not a valid hyphenated 36-byte UUID.
+    pub fn parse(raw: &str, trace_id: TraceId) -> Result<Self, VortexError> {
+        if !Self::is_valid_rfc9562_non_nil(raw.as_bytes()) {
+            return Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                trace_id,
+                "Expected non-nil canonical 36-char RFC 9562 UUID",
+            ));
+        }
+        Ok(Self(raw.to_ascii_lowercase()))
+    }
+
+    /// Returns the normalized lowercase canonical UUID string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Converts this pre-validated UUID string into a [`uuid::Uuid`] (server feature only).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if parsing unexpectedly fails.
+    #[cfg(feature = "server")]
+    pub fn to_uuid(&self, trace_id: TraceId) -> Result<uuid::Uuid, VortexError> {
+        uuid::Uuid::parse_str(&self.0).map_err(|_| {
+            VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                trace_id,
+                "Expected non-nil canonical 36-char RFC 9562 UUID",
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for ValidatedUuidStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ValidatedUuidStr {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// Validates a [`proto::LinkRefreshCandidate`] message (`Protocol-Spec.md` §2.2 & §5 / `P2-T14`).
 ///
 /// # Errors
-/// Returns `VTX-SEC-001` if `download_id` is not a valid UUID, `candidate` is missing, or the
-/// nested [`proto::DownloadHandoff`] violates URL/header/cookie bounds.
+/// Returns `VTX-SEC-001` if `download_id` is not a valid non-nil RFC 9562 UUID, `candidate` is
+/// missing, or the nested [`proto::DownloadHandoff`] violates URL/header/cookie bounds.
 pub fn validate_link_refresh_candidate(
     cand: &proto::LinkRefreshCandidate,
     trace_id: TraceId,
-) -> Result<uuid::Uuid, VortexError> {
-    if cand.download_id.is_empty()
-        || cand.download_id.len() > MAX_ENVELOPE_ID_BYTES
-        || contains_ctl(&cand.download_id)
-    {
+) -> Result<ValidatedUuidStr, VortexError> {
+    if cand.download_id.len() > MAX_ENVELOPE_ID_BYTES || contains_ctl(&cand.download_id) {
         return Err(VortexError::coded(
             ErrorCode::SecPolicyViolation,
             trace_id,
-            "link_refresh_candidate.download_id empty, oversized, or contains control characters",
+            "link_refresh_candidate.download_id invalid length or control characters",
         ));
     }
-    let parsed_id = uuid::Uuid::parse_str(&cand.download_id).map_err(|_| {
-        VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            "link_refresh_candidate.download_id must be a valid UUID",
-        )
-    })?;
+    let parsed_id = ValidatedUuidStr::parse(&cand.download_id, trace_id)?;
     let Some(handoff) = &cand.candidate else {
         return Err(VortexError::coded(
             ErrorCode::SecPolicyViolation,
@@ -575,14 +651,25 @@ mod tests {
     #[test]
     fn validates_link_refresh_candidate_uuid_and_nested_handoff() {
         let tid = TraceId::new();
-        let valid_id = uuid::Uuid::now_v7();
+        let valid_id = "0192f3a4-7000-7000-8000-000000000001";
         let good = proto::LinkRefreshCandidate {
-            download_id: valid_id.to_string(),
+            download_id: valid_id.to_owned(),
+            candidate: Some(valid_handoff()),
+        };
+        let parsed = validate_link_refresh_candidate(&good, tid).unwrap();
+        assert_eq!(parsed.as_str(), valid_id);
+        #[cfg(feature = "server")]
+        assert_eq!(parsed.to_uuid(tid).unwrap().to_string(), valid_id);
+
+        let nil_id = proto::LinkRefreshCandidate {
+            download_id: "00000000-0000-0000-0000-000000000000".to_owned(),
             candidate: Some(valid_handoff()),
         };
         assert_eq!(
-            validate_link_refresh_candidate(&good, tid).unwrap(),
-            valid_id
+            validate_link_refresh_candidate(&nil_id, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
         );
 
         let bad_id = proto::LinkRefreshCandidate {
@@ -597,7 +684,7 @@ mod tests {
         );
 
         let missing_cand = proto::LinkRefreshCandidate {
-            download_id: valid_id.to_string(),
+            download_id: valid_id.to_owned(),
             candidate: None,
         };
         assert_eq!(
@@ -610,7 +697,7 @@ mod tests {
         let mut evil = valid_handoff();
         evil.url = "javascript:alert(1)".to_owned();
         let bad_scheme = proto::LinkRefreshCandidate {
-            download_id: valid_id.to_string(),
+            download_id: valid_id.to_owned(),
             candidate: Some(evil),
         };
         assert_eq!(

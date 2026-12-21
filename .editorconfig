@@ -22,3 +22,9 @@ trim_trailing_whitespace = false
 
 [justfile]
 indent_size = 4
+
+[*.{ps1,sh}]
+indent_size = 4
+
+[*.{wxs,nsh}]
+indent_size = 2

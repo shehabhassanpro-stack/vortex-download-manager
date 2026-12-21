@@ -100,8 +100,14 @@ function normalizeMime(raw?: string): string {
 }
 
 function sanitizeHeaderFilename(raw: string): string {
-  const unquoted = raw.trim().replace(/^"(.*)"$/, "$1").trim();
-  const segments = unquoted.replace(/\\/g, "/").split("/").filter((s) => s.length > 0);
+  const unquoted = raw
+    .trim()
+    .replace(/^"(.*)"$/, "$1")
+    .trim();
+  const segments = unquoted
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s.length > 0);
   const base = segments[segments.length - 1] ?? "";
   let clean = "";
   for (let i = 0; i < base.length; i += 1) {

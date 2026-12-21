@@ -212,7 +212,9 @@ function renderMediaList(): void {
     titleEl.className = "media-item-title";
     const dur = formatDuration(inspected?.durationSecs);
     titleEl.textContent =
-      dur.length > 0 ? `${inspected?.title ?? item.title} (${dur})` : (inspected?.title ?? item.title);
+      dur.length > 0
+        ? `${inspected?.title ?? item.title} (${dur})`
+        : (inspected?.title ?? item.title);
     titleEl.title = item.mediaUrl;
 
     top.append(kindPill, titleEl);
@@ -488,8 +490,7 @@ grabLinksBtn?.addEventListener("click", (ev) => {
       const r = res as GrabLinksReply | undefined;
       if (feedbackEl === null) return;
       if (r?.ok === true) {
-        feedbackEl.textContent =
-          r.sent > 0 ? msg.grabSentFeedback(r.sent) : msg.grabEmptyFeedback;
+        feedbackEl.textContent = r.sent > 0 ? msg.grabSentFeedback(r.sent) : msg.grabEmptyFeedback;
       } else {
         feedbackEl.textContent = formatFriendlyError(r?.error, msg);
       }

@@ -104,11 +104,7 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
   return svg;
 }
 
-function createStrokeIcon(
-  doc: Document,
-  size: number,
-  paths: readonly string[],
-): SVGElement {
+function createStrokeIcon(doc: Document, size: number, paths: readonly string[]): SVGElement {
   const svg = createSvgElement(doc, "svg", {
     class: "vtx-inline-icon",
     viewBox: "0 0 24 24",
@@ -128,11 +124,7 @@ function createStrokeIcon(
 }
 
 export function createDownloadIconSvg(doc: Document, size = 14): SVGElement {
-  return createStrokeIcon(doc, size, [
-    "M12 3v12",
-    "M7 10l5 5 5-5",
-    "M5 20h14",
-  ]);
+  return createStrokeIcon(doc, size, ["M12 3v12", "M7 10l5 5 5-5", "M5 20h14"]);
 }
 
 export function createCloseIconSvg(doc: Document, size = 14): SVGElement {

@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["chrome"]
+  },
+  "include": [
+    "src/env.d.ts",
+    "src/entrypoints/content.ts",
+    "src/entrypoints/popup/**/*.ts",
+    "src/entrypoints/options/**/*.ts",
+    "src/lib/video-pill/**/*.ts",
+    "src/lib/link-refresh-banner.ts"
+  ]
+}

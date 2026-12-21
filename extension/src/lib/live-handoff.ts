@@ -54,7 +54,9 @@ export function detectExtensionClientKind(
   if (target === "firefox") {
     return "extension-firefox";
   }
-  const ua = (userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")).toLowerCase();
+  const ua = (
+    userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")
+  ).toLowerCase();
   if (ua.includes("firefox/")) {
     return "extension-firefox";
   }
@@ -67,8 +69,7 @@ export function detectExtensionClientKind(
   if (ua.includes("opr/") || ua.includes("opera")) {
     return "extension-opera";
   }
-  const braveDetected =
-    hasBraveApi ?? (typeof navigator !== "undefined" && "brave" in navigator);
+  const braveDetected = hasBraveApi ?? (typeof navigator !== "undefined" && "brave" in navigator);
   if (braveDetected || ua.includes("brave")) {
     return "extension-brave";
   }
@@ -100,8 +101,7 @@ export class NativeBridgeClient {
   private readonly onRulesUpdated: ((rules: CaptureRules) => void) | undefined;
   private readonly onLanguageUpdated: ((language: UiLanguage) => void) | undefined;
   private readonly onLinkRefreshBegin:
-    | ((req: LinkRefreshBegin, traceId: string) => void)
-    | undefined;
+    ((req: LinkRefreshBegin, traceId: string) => void) | undefined;
   private readonly clientKind: HelloRequest["clientKind"];
 
   public constructor(
@@ -138,7 +138,14 @@ export class NativeBridgeClient {
         clientVersion: "0.1.1",
         minSupportedV: PROTOCOL_VERSION,
         maxSupportedV: PROTOCOL_VERSION,
-        capabilities: ["handoff", "batch-grabber", "media", "link-refresh", "diag-dump", "health-check"],
+        capabilities: [
+          "handoff",
+          "batch-grabber",
+          "media",
+          "link-refresh",
+          "diag-dump",
+          "health-check",
+        ],
       });
 
       const ack = await this.awaitExpectedReply(port, helloEnv, "hello.ack", 1_600);
@@ -166,7 +173,13 @@ export class NativeBridgeClient {
     traceId: string,
     timeoutMs: number = PROBE_BUDGET_MS + 350,
   ): Promise<DownloadHandoffAck> {
-    return this.sendTypedRpc("download.handoff", handoff, "download.handoffAck", traceId, timeoutMs);
+    return this.sendTypedRpc(
+      "download.handoff",
+      handoff,
+      "download.handoffAck",
+      traceId,
+      timeoutMs,
+    );
   }
 
   public async sendDownloadBatch(
@@ -193,7 +206,13 @@ export class NativeBridgeClient {
     traceId: string,
     timeoutMs: number = PROBE_BUDGET_MS + 350,
   ): Promise<DownloadHandoffAck> {
-    return this.sendTypedRpc("linkRefresh.candidate", candidate, "download.handoffAck", traceId, timeoutMs);
+    return this.sendTypedRpc(
+      "linkRefresh.candidate",
+      candidate,
+      "download.handoffAck",
+      traceId,
+      timeoutMs,
+    );
   }
 
   public notifyMediaDetectedIfConnected(detected: MediaDetected, traceId: string): void {
@@ -224,10 +243,7 @@ export class NativeBridgeClient {
     return this.sendTypedRpc("media.download", request, "media.downloadAck", traceId, timeoutMs);
   }
 
-  private async sendTypedRpc<
-    TReq extends ProtocolMessageType,
-    TResp extends ProtocolMessageType,
-  >(
+  private async sendTypedRpc<TReq extends ProtocolMessageType, TResp extends ProtocolMessageType>(
     reqType: TReq,
     payload: ProtocolMessageMap[TReq],
     expectedRespType: TResp,
@@ -549,7 +565,8 @@ export function handleDeterminingFilename(
         if (
           latest !== undefined &&
           (latest.state === "complete" ||
-            (latest.totalBytes > 0 && latest.bytesReceived / latest.totalBytes >= NEARLY_DONE_RATIO))
+            (latest.totalBytes > 0 &&
+              latest.bytesReceived / latest.totalBytes >= NEARLY_DONE_RATIO))
         ) {
           deps.ring.push("INFO", traceId, "handoff.browser_finished_during_probe", item.url);
           guard.releaseToBrowser();

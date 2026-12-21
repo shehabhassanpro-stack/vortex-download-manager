@@ -328,8 +328,7 @@ export function createBackgroundMessageHandler(
 
     if (msg.kind === "vortex.getTabMedia") {
       const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
-      const items: readonly DetectedMediaItem[] =
-        tabId >= 0 ? deps.catalog.getTabItems(tabId) : [];
+      const items: readonly DetectedMediaItem[] = tabId >= 0 ? deps.catalog.getTabItems(tabId) : [];
       sendResponse({ items, language: deps.getLanguage() });
       return false;
     }
@@ -509,11 +508,7 @@ function executeMediaInspect(
     try {
       // On-demand normal + CHIPS cookie collection ONLY when user clicks Inspect (`TH-08` / `TH-28`)
       const topLevelSite = deriveTopLevelSite(resolved.pageUrl);
-      const cookies = await collectMergedCookies(
-        deps.cookiesApi,
-        resolved.mediaUrl,
-        topLevelSite,
-      );
+      const cookies = await collectMergedCookies(deps.cookiesApi, resolved.mediaUrl, topLevelSite);
       const resp: MediaInspectResp = await deps.bridge.sendMediaInspect(
         {
           pageUrl: resolved.pageUrl,
@@ -551,11 +546,7 @@ function executeMediaDownload(
     try {
       // On-demand normal + CHIPS cookie collection ONLY when user confirms Download (`TH-08` / `TH-28`)
       const topLevelSite = deriveTopLevelSite(resolved.pageUrl);
-      const cookies = await collectMergedCookies(
-        deps.cookiesApi,
-        resolved.mediaUrl,
-        topLevelSite,
-      );
+      const cookies = await collectMergedCookies(deps.cookiesApi, resolved.mediaUrl, topLevelSite);
       const ack: MediaDownloadAck = await deps.bridge.sendMediaDownload(
         {
           pageUrl: resolved.pageUrl,

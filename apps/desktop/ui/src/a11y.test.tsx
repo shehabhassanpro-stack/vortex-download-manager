@@ -8,6 +8,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import eslintConfig from "../../../../eslint.config.mjs";
+import {
+  checkCssText,
+  checkEmbeddedTsCss,
+  runWorkspaceCssLogicalCheck,
+} from "../../../../scripts/check-css-logical.mjs";
 import { App } from "./App.js";
 import type { StagedDownloadDto } from "./bindings/client.js";
 import { SmartConfirmModal } from "./features/capture/SmartConfirmModal.js";
@@ -151,25 +156,175 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
     }
   });
 
-  it("ESLint vortex-rtl/no-physical-directions blocks physical classes and allows logical ones", () => {
-    const linter = new Linter({ configType: "flat" });
+  it("ESLint vortex-rtl/no-physical-directions blocks physical classes, extracted styles, dynamic className & vanilla DOM (W0-G06)", () => {
+    const repoRoot = path.resolve(currentDir, "../../../..");
+    const linter = new Linter({ configType: "flat", cwd: repoRoot });
 
-    const badMessages = linter.verify(
-      `export const Bad = () => <div className="ml-4 text-left" style={{ marginLeft: 8 }} />;`,
-      eslintConfig,
-      { filename: "Bad.tsx" },
-    );
+    const rtlErrors = (code: string, filename = "apps/desktop/ui/src/Sample.tsx") =>
+      linter
+        .verify(code, eslintConfig, { filename })
+        .filter((m) => m.ruleId === "vortex-rtl/no-physical-directions");
+
+    // 1. Inline physical className & inline style
     expect(
-      badMessages.filter((m) => m.ruleId === "vortex-rtl/no-physical-directions").length,
+      rtlErrors(
+        `export const Bad = () => <div className="ml-4 text-left" style={{ marginLeft: 8 }} />;`,
+      ).length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // 2. Extracted React.CSSProperties object & string-literal keys + physical textAlign value
+    expect(
+      rtlErrors(
+        `import type { CSSProperties } from "react";\nexport const s: CSSProperties = { marginLeft: 8, left: 0, "padding-right": "4px", textAlign: "left" };`,
+      ).length,
+    ).toBeGreaterThanOrEqual(4);
+
+    // 3. Dynamic className (ternary, logical &&, helper calls)
+    expect(
+      rtlErrors(
+        `export const Dyn = ({ ok }: { ok: boolean }) => <div className={ok ? "ml-4" : ["p-2", ok && "text-right"].join(" ")} />;`,
+      ).length,
     ).toBeGreaterThanOrEqual(2);
 
-    const goodMessages = linter.verify(
-      `export const Good = () => <div className="ms-4 text-start" style={{ marginInlineStart: 8 }} />;`,
-      eslintConfig,
-      { filename: "Good.tsx" },
+    // 4. Vanilla DOM mutations (extension/ style.*, setProperty, classList, className)
+    expect(
+      rtlErrors(
+        [
+          `export function mutate(el: HTMLElement): void {`,
+          `  el.style.left = "0";`,
+          `  el.style.marginRight = "8px";`,
+          `  el.style.textAlign = "right";`,
+          `  el.style.setProperty("padding-left", "12px");`,
+          `  el.classList.add("pl-4");`,
+          `  el.className = "border-l";`,
+          `}`,
+        ].join("\n"),
+        "extension/src/lib/sample.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(6);
+
+    // 5. Positive: logical properties, CSS custom properties, and non-style geometry rects pass cleanly
+    expect(
+      rtlErrors(
+        [
+          `export const Good = () => <div className="ms-4 text-start" style={{ marginInlineStart: 8, textAlign: "start" }} />;`,
+          `export const rect = { top: 0, bottom: 100, left: 10, right: 200, width: 190, height: 100 };`,
+          `export function okDom(el: HTMLElement): void { el.style.setProperty("--vtx-anchor-block", "12px"); }`,
+        ].join("\n"),
+      ),
+    ).toEqual([]);
+  });
+
+  it("scripts/check-css-logical.mjs catches physical CSS & Shadow CSS while honoring viewport-anchor ignore (W0-G06)", () => {
+    const repoRoot = path.resolve(currentDir, "../../../..");
+
+    // Workspace passes cleanly
+    const live = runWorkspaceCssLogicalCheck(repoRoot);
+    expect(live.scannedFiles).toBeGreaterThanOrEqual(6);
+    expect(live.violations).toEqual([]);
+
+    // Adversarial CSS stylesheet
+    const cssViolations = checkCssText(
+      [
+        `/* margin-left: 8px; commented out must not trigger */`,
+        `.card {`,
+        `  margin-left: 8px;`,
+        `  text-align: right;`,
+        `  border-top-left-radius: 4px;`,
+        `  /* rtl-ignore: viewport-anchor */`,
+        `  left: 12px;`,
+        `}`,
+      ].join("\n"),
+      "test.css",
     );
-    expect(goodMessages.filter((m) => m.ruleId === "vortex-rtl/no-physical-directions")).toEqual(
-      [],
+    expect(cssViolations.map((v) => `${v.line}:${v.property}`)).toEqual([
+      "3:margin-left",
+      "4:text-align",
+      "5:border-top-left-radius",
+    ]);
+
+    // Adversarial embedded Shadow CSS in pill-styles.ts
+    const shadowViolations = checkEmbeddedTsCss(
+      [
+        `export const HOST = "position: fixed; right: 0;";`,
+        `export const SHADOW = \``,
+        `  .pill { padding-right: 6px; float: left; }`,
+        `\`;`,
+      ].join("\n"),
+      "extension/src/lib/video-pill/pill-styles.ts",
     );
+    expect(shadowViolations.map((v) => `${v.line}:${v.property}`)).toEqual([
+      "1:right",
+      "3:padding-right",
+      "3:float",
+    ]);
+  });
+
+  it("ESLint no-restricted-imports enforces Tauri invoke() ban & FSD boundaries in shared/** and features/** (W0-G05)", () => {
+    const repoRoot = path.resolve(currentDir, "../../../..");
+    const linter = new Linter({ configType: "flat", cwd: repoRoot });
+
+    const restrictedErrors = (code: string, filename: string) =>
+      linter
+        .verify(code, eslintConfig, { filename })
+        .filter((m) => m.ruleId === "no-restricted-imports");
+
+    // 1. invoke() MUST remain banned in shared/** (non-clobbered flat-config merge)
+    expect(
+      restrictedErrors(
+        `import { invoke } from "@tauri-apps/api/core";\nexport const x = invoke;`,
+        "apps/desktop/ui/src/shared/ui/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // 2. invoke() MUST remain banned in features/**
+    expect(
+      restrictedErrors(
+        `import { invoke } from "@tauri-apps/api/core";\nexport const x = invoke;`,
+        "apps/desktop/ui/src/features/downloads/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // 3. shared/ MUST NOT import upward from ../../App or from features/
+    expect(
+      restrictedErrors(
+        `import { App } from "../../App";\nexport const x = App;`,
+        "apps/desktop/ui/src/shared/ui/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      restrictedErrors(
+        `import { SmartConfirmModal } from "../../features/capture/SmartConfirmModal.js";\nexport const x = SmartConfirmModal;`,
+        "apps/desktop/ui/src/shared/ui/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // 4. features/<slice> MUST NOT import upward from ../../App or deep into another feature
+    expect(
+      restrictedErrors(
+        `import { App } from "../../App.js";\nexport const x = App;`,
+        "apps/desktop/ui/src/features/downloads/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      restrictedErrors(
+        `import { SmartConfirmModal } from "../capture/SmartConfirmModal.js";\nexport const x = SmartConfirmModal;`,
+        "apps/desktop/ui/src/features/downloads/foo.ts",
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // 5. Cross-feature public barrel import & bindings/ invoke() remain allowed
+    expect(
+      restrictedErrors(
+        `import { captureApi } from "../capture/index.js";\nexport const x = captureApi;`,
+        "apps/desktop/ui/src/features/downloads/foo.ts",
+      ),
+    ).toEqual([]);
+    expect(
+      restrictedErrors(
+        `import { invoke } from "@tauri-apps/api/core";\nexport const x = invoke;`,
+        "apps/desktop/ui/src/bindings/client.ts",
+      ),
+    ).toEqual([]);
   });
 });

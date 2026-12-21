@@ -39,7 +39,10 @@ export interface LinkRefreshMatchInput {
 
 export interface TabsApiLike {
   query(queryInfo: chrome.tabs.QueryInfo): Promise<chrome.tabs.Tab[]>;
-  update(tabId: number, updateProperties: chrome.tabs.UpdateProperties): Promise<chrome.tabs.Tab | undefined>;
+  update(
+    tabId: number,
+    updateProperties: chrome.tabs.UpdateProperties,
+  ): Promise<chrome.tabs.Tab | undefined>;
   create(createProperties: chrome.tabs.CreateProperties): Promise<chrome.tabs.Tab>;
 }
 
@@ -199,7 +202,10 @@ export class LinkRefreshRegistry {
     this.clock = clock;
   }
 
-  public begin(req: LinkRefreshBegin, nowMs: number = this.clock()): PendingLinkRefreshEntry | null {
+  public begin(
+    req: LinkRefreshBegin,
+    nowMs: number = this.clock(),
+  ): PendingLinkRefreshEntry | null {
     this.pruneExpired(nowMs);
     const downloadId = req.downloadId.trim().slice(0, 128);
     if (downloadId.length === 0) {
@@ -321,8 +327,7 @@ export class LinkRefreshRegistry {
         candRefOrigin === entryOrigin &&
         isExtensionOrMimeCompatible(expParts, entry.expectedMime, primaryCandParts, candMime);
 
-      const nameMatch =
-        isNameMatch(expParts, candFileParts) || isNameMatch(expParts, candUrlParts);
+      const nameMatch = isNameMatch(expParts, candFileParts) || isNameMatch(expParts, candUrlParts);
 
       if (originAndTypeMatch || nameMatch) {
         return entry;

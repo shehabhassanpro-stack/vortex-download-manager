@@ -32,7 +32,9 @@ export interface ContextMenusApiLike {
   ): void;
 }
 
-export function buildVortexContextMenuSpecs(locale: ExtensionLocale): readonly ContextMenuCreateSpec[] {
+export function buildVortexContextMenuSpecs(
+  locale: ExtensionLocale,
+): readonly ContextMenuCreateSpec[] {
   const labels = CONTEXT_MENU_LABELS[locale];
   return [
     {

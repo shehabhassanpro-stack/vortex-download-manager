@@ -1,476 +1,273 @@
-//! Vortex Architecture Fitness Function (`tools/arch-check` — `P0-T08`).
+#![forbid(unsafe_code)]
+//! Vortex Architecture Fitness Function (`tools/arch-check` — `P0-T08` / `R0-T03`).
 //!
-//! Enforces at CI time:
-//! 1. Strict 5-Level Topological Crate DAG across `[dependencies]`, `[build-dependencies]`,
-//!    and all `[target.*.dependencies]` tables (`Vortex-Architecture-Design.md` §6.4).
-//! 2. Zero I/O or async dependencies inside `vortex-domain` (`ADR-003`).
-//! 3. Thin-binary isolation for `apps/bridge` and `apps/cli` (never pulling `vortex-engine`,
-//!    SQLite, or enabling the `server` feature on `vortex-ipc`).
-//! 4. Mandatory `[lints] workspace = true` inheritance on every workspace member and preservation
-//!    of Zero-Panic `deny` lints in `[workspace.lints.clippy]` (`Engineering-Standards.md` §2.1).
-//! 5. `unsafe` prohibition in forbidden crates and mandatory `// SAFETY:` comments elsewhere (`§2.2`).
-//! 6. Preservation of `panic = "unwind"` in `[profile.release]` (`ADR-004` / `ADR-015`).
+//! Enforces: 5-level crate DAG with `package = "..."` rename resolution & glob expansion,
+//! `vortex-ipc` `client`/`server` split, token-lexed Rust `unsafe`/purity/waiver rules,
+//! CI SHA-pinning, and the monotonic `<= 650` Prod LOC ratchet gate.
 
-use std::collections::BTreeMap;
+mod lexer;
+mod manifest;
+mod rules;
+mod size_gate;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// Workspace dependency layer classification (5-level strict DAG).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Layer {
-    /// Level 0: `vortex-error` — zero internal dependencies.
-    Level0Error,
-    /// Level 1A: `vortex-observability` — may only depend on Level 0.
-    Level1Observability,
-    /// Level 1B: `vortex-domain` — pure Rust, zero I/O, may only depend on Level 0.
-    Level1Domain,
-    /// Level 2: `vortex-application` — may only depend on Levels 0 & 1.
-    Level2Application,
-    /// Level 3 Transport: `vortex-ipc` — client deps Level 0/1; optional server may use Level 2.
-    Level3Ipc,
-    /// Level 3 Engine & Adapters — may only depend on Levels 0, 1, 2.
-    Level3Impl,
-    /// Level 4 Thin Apps: `vortex-bridge`, `vortex-cli` — only Level 0, 1A, and `vortex-ipc` (`client`).
-    Level4ThinApp,
-    /// Level 4 Composition Root: `vortex-desktop` — may depend on Levels 0..3.
-    Level4CompositionRoot,
-    /// Engineering/testing tools outside the runtime DAG.
-    Tool,
-}
-
-/// External crates strictly banned in `vortex-domain` (pure domain invariant).
-const DOMAIN_BANNED_EXTERNAL_DEPS: &[&str] = &[
-    "tokio",
-    "hyper",
-    "hyper-util",
-    "reqwest",
-    "quinn",
-    "h3",
-    "hickory-resolver",
-    "rusqlite",
-    "sqlx",
-    "rustls",
-    "socket2",
-    "windows",
-    "windows-sys",
-    "tauri",
-    "wasmtime",
-    "prost",
-    "axum",
-    "suppaftp",
-    "russh",
-    "librqbit",
-];
-
-/// Standard library I/O modules banned in `vortex-domain` production code.
-const DOMAIN_BANNED_STD_MODULES: &[&str] = &["std::fs", "std::net", "std::process", "tokio::"];
-
-/// Crates where `unsafe` code is strictly prohibited (`Engineering-Standards.md` §2.2).
-const UNSAFE_BANNED_CRATES: &[&str] = &[
-    "vortex-error",
-    "vortex-domain",
-    "vortex-application",
-    "vortex-engine",
-    "vortex-ipc",
-    "vortex-media",
-    "vortex-proto-ftp",
-];
-
-/// Crates forbidden from being depended on by `vortex-ipc` or thin apps (`bridge`/`cli`).
-const HEAVY_ENGINE_DEPS: &[&str] = &[
-    "vortex-engine",
-    "vortex-storage",
-    "vortex-io",
-    "vortex-net",
-    "vortex-platform",
-    "vortex-media",
-    "vortex-proto-ftp",
-    "vortex-plugin-host",
-    "rusqlite",
-    "tauri",
-    "wasmtime",
-];
-
-/// Mandatory Zero-Panic Clippy lints that must remain `"deny"` in `[workspace.lints.clippy]`.
-const REQUIRED_DENY_CLIPPY_LINTS: &[&str] = &[
-    "unwrap_used",
-    "expect_used",
-    "panic",
-    "indexing_slicing",
-    "await_holding_lock",
-];
-
 /// Describes a single architectural rule violation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Violation {
+pub(crate) struct Violation {
+    pub(crate) rule: &'static str,
+    pub(crate) location: String,
+    pub(crate) message: String,
+}
+
+/// Parsed workspace member metadata shared across manifest and source audits.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceMember {
+    pub(crate) crate_name: String,
+    pub(crate) manifest_rel: String,
+    pub(crate) member_dir: PathBuf,
+    pub(crate) manifest: toml::Value,
+}
+
+/// Appends a rule violation to `out`.
+pub(crate) fn err(
+    out: &mut Vec<Violation>,
     rule: &'static str,
-    location: String,
-    message: String,
-}
-
-fn classify_crate(name: &str) -> Option<Layer> {
-    match name {
-        "vortex-error" => Some(Layer::Level0Error),
-        "vortex-observability" => Some(Layer::Level1Observability),
-        "vortex-domain" => Some(Layer::Level1Domain),
-        "vortex-application" => Some(Layer::Level2Application),
-        "vortex-ipc" => Some(Layer::Level3Ipc),
-        "vortex-engine" | "vortex-net" | "vortex-storage" | "vortex-io" | "vortex-platform"
-        | "vortex-media" | "vortex-proto-ftp" | "vortex-plugin-host" => Some(Layer::Level3Impl),
-        "vortex-bridge" | "vortex-cli" => Some(Layer::Level4ThinApp),
-        "vortex-desktop" => Some(Layer::Level4CompositionRoot),
-        "vortex-arch-check" | "vortex-test-lab" | "vortex-bench" => Some(Layer::Tool),
-        _ => None,
-    }
-}
-
-fn is_internal_dep_allowed(from: Layer, to: Layer, to_name: &str) -> bool {
-    match from {
-        Layer::Level0Error => false,
-        Layer::Level1Observability | Layer::Level1Domain => to == Layer::Level0Error,
-        Layer::Level2Application => matches!(
-            to,
-            Layer::Level0Error | Layer::Level1Observability | Layer::Level1Domain
-        ),
-        Layer::Level3Ipc => matches!(
-            to,
-            Layer::Level0Error | Layer::Level1Observability | Layer::Level2Application
-        ),
-        Layer::Level3Impl => matches!(
-            to,
-            Layer::Level0Error
-                | Layer::Level1Observability
-                | Layer::Level1Domain
-                | Layer::Level2Application
-        ),
-        Layer::Level4ThinApp => {
-            matches!(to, Layer::Level0Error | Layer::Level1Observability) || to_name == "vortex-ipc"
-        }
-        Layer::Level4CompositionRoot => !matches!(to, Layer::Level4ThinApp | Layer::Tool),
-        Layer::Tool => true,
-    }
-}
-
-/// Collects dependency keys across `[dependencies]`, `[build-dependencies]`, and all `[target.*.dependencies]`.
-fn collect_all_non_dev_deps(doc: &toml::Value) -> BTreeMap<String, toml::Value> {
-    let mut deps = BTreeMap::new();
-    for section in ["dependencies", "build-dependencies"] {
-        if let Some(table) = doc.get(section).and_then(toml::Value::as_table) {
-            for (k, v) in table {
-                deps.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
-        for (_, target_cfg) in targets {
-            for section in ["dependencies", "build-dependencies"] {
-                if let Some(table) = target_cfg.get(section).and_then(toml::Value::as_table) {
-                    for (k, v) in table {
-                        deps.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-    }
-    deps
-}
-
-fn check_root_manifest_invariants(root_manifest: &toml::Value, violations: &mut Vec<Violation>) {
-    let panic_setting = root_manifest
-        .get("profile")
-        .and_then(|p| p.get("release"))
-        .and_then(|r| r.get("panic"))
-        .and_then(toml::Value::as_str);
-
-    if panic_setting != Some("unwind") {
-        violations.push(Violation {
-            rule: "RELEASE_PANIC_UNWIND",
-            location: "Cargo.toml".to_owned(),
-            message: format!(
-                "[profile.release].panic must be \"unwind\" to preserve Actor Bulkhead isolation (found: {panic_setting:?})"
-            ),
-        });
-    }
-
-    let clippy_lints = root_manifest
-        .get("workspace")
-        .and_then(|w| w.get("lints"))
-        .and_then(|l| l.get("clippy"))
-        .and_then(toml::Value::as_table);
-
-    for &lint_name in REQUIRED_DENY_CLIPPY_LINTS {
-        let level = clippy_lints.and_then(|t| t.get(lint_name)).and_then(|v| {
-            v.as_str()
-                .or_else(|| v.get("level").and_then(toml::Value::as_str))
-        });
-        if level != Some("deny") {
-            violations.push(Violation {
-                rule: "ZERO_PANIC_LINT_TAMPERED",
-                location: "Cargo.toml".to_owned(),
-                message: format!(
-                    "[workspace.lints.clippy].{lint_name} must be \"deny\" (found: {level:?})"
-                ),
-            });
-        }
-    }
-}
-
-fn check_member_lints_inheritance(
-    crate_name: &str,
-    manifest_rel: &str,
-    manifest: &toml::Value,
-    violations: &mut Vec<Violation>,
+    location: impl Into<String>,
+    message: impl Into<String>,
 ) {
-    let inherits_workspace_lints = manifest
-        .get("lints")
-        .and_then(|l| l.get("workspace"))
-        .and_then(toml::Value::as_bool)
-        == Some(true);
-
-    if !inherits_workspace_lints {
-        violations.push(Violation {
-            rule: "MISSING_WORKSPACE_LINTS",
-            location: manifest_rel.to_owned(),
-            message: format!("`{crate_name}` must declare `[lints] workspace = true`"),
-        });
-    }
+    out.push(Violation {
+        rule,
+        location: location.into(),
+        message: message.into(),
+    });
 }
 
-fn check_crate_dependencies(
-    crate_name: &str,
-    manifest_rel: &str,
-    manifest: &toml::Value,
-    workspace_crates: &BTreeMap<String, Layer>,
-    violations: &mut Vec<Violation>,
-) {
-    check_member_lints_inheritance(crate_name, manifest_rel, manifest, violations);
-
-    let Some(from_layer) = classify_crate(crate_name) else {
-        violations.push(Violation {
-            rule: "UNKNOWN_CRATE",
-            location: manifest_rel.to_owned(),
-            message: format!(
-                "Workspace crate `{crate_name}` is not classified in tools/arch-check 5-level DAG"
-            ),
-        });
-        return;
+macro_rules! fail {
+    ($out:expr, $rule:expr, $loc:expr, $($arg:tt)+) => {
+        crate::err($out, $rule, $loc, format!($($arg)+))
     };
+}
+pub(crate) use fail;
 
-    if from_layer == Layer::Tool {
-        return;
+/// Parses a TOML document via `toml::from_str` (ready for `toml 1.x`).
+pub(crate) fn parse_toml(text: &str, label: &str) -> Result<toml::Value, String> {
+    toml::from_str::<toml::Value>(text).map_err(|e| format!("parse {label}: {e}"))
+}
+
+/// Navigates nested TOML tables by key path.
+pub(crate) fn toml_path<'a>(mut val: &'a toml::Value, keys: &[&str]) -> Option<&'a toml::Value> {
+    for &key in keys {
+        val = val.get(key)?;
     }
+    Some(val)
+}
 
-    let runtime_deps = collect_all_non_dev_deps(manifest);
+/// Reads a string array at `keys` from a TOML value.
+pub(crate) fn toml_strs<'a>(val: &'a toml::Value, keys: &[&str]) -> Vec<&'a str> {
+    toml_path(val, keys)
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .collect()
+}
 
-    for (dep, dep_spec) in &runtime_deps {
-        if let Some(&to_layer) = workspace_crates.get(dep)
-            && !is_internal_dep_allowed(from_layer, to_layer, dep)
-        {
-            violations.push(Violation {
-                rule: "DAG_VIOLATION",
-                location: manifest_rel.to_owned(),
-                message: format!(
-                    "`{crate_name}` ({from_layer:?}) must NOT depend on `{dep}` ({to_layer:?})"
-                ),
-            });
+/// Reads a boolean at `keys` from a TOML value.
+pub(crate) fn toml_bool(val: &toml::Value, keys: &[&str]) -> Option<bool> {
+    toml_path(val, keys).and_then(toml::Value::as_bool)
+}
+
+/// Converts `path` relative to `root` into a forward-slash string.
+pub(crate) fn rel_slash(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/")
+}
+
+fn glob_match(pat: &[u8], txt: &[u8]) -> bool {
+    match (pat.split_first(), txt.split_first()) {
+        (None, None) => true,
+        (Some((b'*', pr)), _) => {
+            glob_match(pr, txt) || txt.split_first().is_some_and(|(_, tr)| glob_match(pat, tr))
         }
-
-        if from_layer == Layer::Level1Domain && DOMAIN_BANNED_EXTERNAL_DEPS.contains(&dep.as_str())
-        {
-            violations.push(Violation {
-                rule: "DOMAIN_IO_BAN",
-                location: manifest_rel.to_owned(),
-                message: format!(
-                    "`vortex-domain` must have zero I/O/async dependencies; found banned crate `{dep}`"
-                ),
-            });
-        }
-
-        if matches!(from_layer, Layer::Level3Ipc | Layer::Level4ThinApp)
-            && HEAVY_ENGINE_DEPS.contains(&dep.as_str())
-        {
-            violations.push(Violation {
-                rule: "THIN_BINARY_ISOLATION",
-                location: manifest_rel.to_owned(),
-                message: format!(
-                    "`{crate_name}` must remain lightweight and never depend on `{dep}`"
-                ),
-            });
-        }
-
-        // Thin apps (bridge / cli) must only use `vortex-ipc` `client`, never `server`
-        if from_layer == Layer::Level4ThinApp && dep == "vortex-ipc" {
-            let enables_server = dep_spec
-                .get("features")
-                .and_then(toml::Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("server")));
-            if enables_server {
-                violations.push(Violation {
-                    rule: "THIN_BINARY_ISOLATION",
-                    location: manifest_rel.to_owned(),
-                    message: format!(
-                        "`{crate_name}` must not enable the `server` feature on `vortex-ipc`"
-                    ),
-                });
-            }
-        }
+        (Some((p, pr)), Some((t, tr))) if p == t => glob_match(pr, tr),
+        _ => false,
     }
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            let is_target = path.file_name().is_some_and(|n| n == "target");
-            if !is_target {
-                collect_rs_files(&path, out)?;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
+fn expand_glob(base: &Path, segs: &[&str], pfx: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let Some((&seg, rest)) = segs.split_first() else {
+        if base.join("Cargo.toml").is_file() {
+            out.push(pfx.to_owned());
         }
+        return Ok(());
+    };
+    let join = |n: &str| {
+        if pfx.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{pfx}/{n}")
+        }
+    };
+    if !seg.contains('*') {
+        return expand_glob(&base.join(seg), rest, &join(seg), out);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(base).map_err(|e| format!("read {}: {e}", base.display()))? {
+        let p = entry.map_err(|e| format!("dir entry: {e}"))?.path();
+        if p.is_dir()
+            && let Some(n) = p.file_name().and_then(|s| s.to_str())
+            && glob_match(seg.as_bytes(), n.as_bytes())
+        {
+            names.push(n.to_owned());
+        }
+    }
+    names.sort();
+    for n in names {
+        expand_glob(&base.join(&n), rest, &join(&n), out)?;
     }
     Ok(())
 }
 
-fn contains_unsafe_keyword(code_part: &str) -> bool {
-    let bytes = code_part.as_bytes();
-    let needle = b"unsafe";
-    if bytes.len() < needle.len() {
-        return false;
+/// Expands `[workspace].members` (including Cargo globs) and parses all member manifests.
+pub(crate) fn load_workspace_members(
+    root: &Path,
+    doc: &toml::Value,
+) -> Result<Vec<WorkspaceMember>, String> {
+    let members = toml_strs(doc, &["workspace", "members"]);
+    if members.is_empty() {
+        return Err("root Cargo.toml missing [workspace].members".to_owned());
     }
-
-    let mut idx = 0;
-    while idx + needle.len() <= bytes.len() {
-        if bytes.get(idx..idx + needle.len()) == Some(needle) {
-            let before_ok = idx == 0
-                || bytes
-                    .get(idx - 1)
-                    .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-            let after_ok = idx + needle.len() == bytes.len()
-                || bytes
-                    .get(idx + needle.len())
-                    .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-            if before_ok && after_ok {
-                return true;
-            }
+    let excl: BTreeSet<String> = toml_strs(doc, &["workspace", "exclude"])
+        .into_iter()
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    let mut rels = Vec::new();
+    for raw in members {
+        let norm = raw.replace('\\', "/");
+        if norm.contains('*') {
+            let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+            expand_glob(root, &segs, "", &mut rels)?;
+        } else {
+            rels.push(norm);
         }
-        idx += 1;
     }
-    false
-}
-
-fn strip_comments_and_string_literals(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while let Some(ch) = chars.next() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
+    let (mut loaded, mut seen) = (Vec::new(), BTreeSet::new());
+    for rel in rels {
+        if excl.contains(&rel) || !seen.insert(rel.clone()) {
             continue;
         }
-        if ch == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(' ');
-            continue;
-        }
-        out.push(ch);
+        let dir = root.join(&rel);
+        let manifest_rel = format!("{rel}/Cargo.toml");
+        let text = fs::read_to_string(dir.join("Cargo.toml"))
+            .map_err(|e| format!("read {manifest_rel}: {e}"))?;
+        let manifest = parse_toml(&text, &manifest_rel)?;
+        let crate_name = toml_path(&manifest, &["package", "name"])
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("{manifest_rel} missing [package].name"))?
+            .to_owned();
+        loaded.push(WorkspaceMember {
+            crate_name,
+            manifest_rel,
+            member_dir: dir,
+            manifest,
+        });
     }
-
-    out
+    Ok(loaded)
 }
 
-fn check_source_file(
-    crate_name: &str,
-    rel_path: &str,
-    content: &str,
+/// Recursively collects files matching `exts`, skipping `ignored_dirs`, sorted deterministically.
+pub(crate) fn walk_files(
+    dir: &Path,
+    ignored_dirs: &[&str],
+    exts: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| ignored_dirs.contains(&name));
+            if !skip {
+                walk_files(&path, ignored_dirs, exts, out)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| exts.contains(&ext))
+        {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+fn scan_member_sources(
+    root: &Path,
+    member: &WorkspaceMember,
     violations: &mut Vec<Violation>,
-) {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut in_cfg_test = false;
-
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#[cfg(test)]") {
-            in_cfg_test = true;
-        }
-
-        let code_only = strip_comments_and_string_literals(trimmed);
-
-        if crate_name == "vortex-domain" && !in_cfg_test {
-            for banned in DOMAIN_BANNED_STD_MODULES {
-                if code_only.contains(banned) {
-                    violations.push(Violation {
-                        rule: "DOMAIN_IO_BAN",
-                        location: format!("{rel_path}:{}", index + 1),
-                        message: format!(
-                            "`vortex-domain` production code must not reference `{banned}`"
-                        ),
-                    });
-                }
-            }
-        }
-
-        if code_only.contains("unsafe_code") || code_only.starts_with("#!") {
-            continue;
-        }
-
-        if contains_unsafe_keyword(&code_only) {
-            if UNSAFE_BANNED_CRATES.contains(&crate_name) {
-                violations.push(Violation {
-                    rule: "UNSAFE_BANNED",
-                    location: format!("{rel_path}:{}", index + 1),
-                    message: format!(
-                        "`unsafe` is strictly prohibited in `{crate_name}` (Engineering-Standards.md §2.2)"
-                    ),
-                });
-            } else {
-                let has_safety_same_line = line.contains("// SAFETY:");
-                let has_safety_prev_lines = (1..=3).any(|offset| {
-                    index
-                        .checked_sub(offset)
-                        .and_then(|i| lines.get(i))
-                        .is_some_and(|prev| prev.contains("// SAFETY:"))
-                });
-                if !has_safety_same_line && !has_safety_prev_lines {
-                    violations.push(Violation {
-                        rule: "UNSAFE_MISSING_SAFETY_COMMENT",
-                        location: format!("{rel_path}:{}", index + 1),
-                        message:
-                            "Every `unsafe` usage must have an adjacent `// SAFETY:` justification"
-                                .to_owned(),
-                    });
-                }
-            }
+) -> Result<(), String> {
+    let mut targets = Vec::new();
+    for (sub, is_test_dir) in [
+        ("src", false),
+        ("tests", true),
+        ("benches", true),
+        ("examples", false),
+    ] {
+        let mut found = Vec::new();
+        walk_files(
+            &member.member_dir.join(sub),
+            &["target"],
+            &["rs"],
+            &mut found,
+        )
+        .map_err(|e| format!("scan {sub}: {e}"))?;
+        for path in found {
+            let is_test = is_test_dir
+                || path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "tests.rs" || n.ends_with("_test.rs"));
+            targets.push((path, is_test));
         }
     }
+    let build_rs = member.member_dir.join("build.rs");
+    if build_rs.is_file() {
+        targets.push((build_rs, false));
+    }
+    for (path, is_test) in targets {
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        rules::check_source_file(
+            &member.crate_name,
+            &rel_slash(root, &path),
+            &text,
+            is_test,
+            violations,
+        );
+    }
+    Ok(())
 }
 
 fn find_workspace_root() -> io::Result<PathBuf> {
     let mut dir = std::env::current_dir()?;
     loop {
         let candidate = dir.join("Cargo.toml");
-        if candidate.is_file() {
-            let text = fs::read_to_string(&candidate)?;
-            if text.contains("[workspace]") {
-                return Ok(dir);
-            }
+        if candidate.is_file() && fs::read_to_string(&candidate)?.contains("[workspace]") {
+            return Ok(dir);
         }
         if !dir.pop() {
             return Err(io::Error::new(
@@ -481,82 +278,24 @@ fn find_workspace_root() -> io::Result<PathBuf> {
     }
 }
 
-fn run_audit(workspace_root: &Path) -> Result<Vec<Violation>, String> {
-    let root_toml_path = workspace_root.join("Cargo.toml");
-    let root_text = fs::read_to_string(&root_toml_path)
+/// Runs the complete architecture, static-analysis, CI-pinning, and size-gate audit.
+pub(crate) fn run_audit(workspace_root: &Path) -> Result<Vec<Violation>, String> {
+    let root_text = fs::read_to_string(workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("failed to read root Cargo.toml: {e}"))?;
-    let root_doc: toml::Value = root_text
-        .parse()
-        .map_err(|e| format!("failed to parse root Cargo.toml: {e}"))?;
+    let root_doc = parse_toml(&root_text, "root Cargo.toml")?;
 
     let mut violations = Vec::new();
-    check_root_manifest_invariants(&root_doc, &mut violations);
+    manifest::check_root_manifest_invariants(&root_doc, &mut violations);
 
-    let members = root_doc
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| "root Cargo.toml missing [workspace].members".to_owned())?;
+    let members = load_workspace_members(workspace_root, &root_doc)?;
+    manifest::check_workspace_manifests(&root_doc, &members, &mut violations);
 
-    let mut member_manifests: Vec<(String, String, PathBuf, toml::Value)> = Vec::new();
-    let mut workspace_crates: BTreeMap<String, Layer> = BTreeMap::new();
-
-    for member in members {
-        let Some(member_rel) = member.as_str() else {
-            continue;
-        };
-        let member_dir = workspace_root.join(member_rel);
-        let manifest_path = member_dir.join("Cargo.toml");
-        let manifest_text = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("failed to read {member_rel}/Cargo.toml: {e}"))?;
-        let manifest_doc: toml::Value = manifest_text
-            .parse()
-            .map_err(|e| format!("failed to parse {member_rel}/Cargo.toml: {e}"))?;
-        let crate_name = manifest_doc
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| format!("{member_rel}/Cargo.toml missing [package].name"))?
-            .to_owned();
-
-        if let Some(layer) = classify_crate(&crate_name) {
-            workspace_crates.insert(crate_name.clone(), layer);
-        }
-        member_manifests.push((
-            crate_name,
-            format!("{member_rel}/Cargo.toml"),
-            member_dir,
-            manifest_doc,
-        ));
+    for member in &members {
+        scan_member_sources(workspace_root, member, &mut violations)?;
     }
 
-    for (crate_name, manifest_rel, member_dir, manifest_doc) in &member_manifests {
-        check_crate_dependencies(
-            crate_name,
-            manifest_rel,
-            manifest_doc,
-            &workspace_crates,
-            &mut violations,
-        );
-
-        let src_dir = member_dir.join("src");
-        let mut rs_files = Vec::new();
-        collect_rs_files(&src_dir, &mut rs_files)
-            .map_err(|e| format!("failed to scan {}: {e}", src_dir.display()))?;
-
-        for rs_file in rs_files {
-            let content = fs::read_to_string(&rs_file)
-                .map_err(|e| format!("failed to read {}: {e}", rs_file.display()))?;
-            let rel = rs_file
-                .strip_prefix(workspace_root)
-                .unwrap_or(&rs_file)
-                .display()
-                .to_string()
-                .replace('\\', "/");
-            check_source_file(crate_name, &rel, &content, &mut violations);
-        }
-    }
-
+    rules::check_ci_workflows(workspace_root, &mut violations)?;
+    size_gate::check_workspace_sizes(workspace_root, &mut violations)?;
     Ok(violations)
 }
 
@@ -566,8 +305,8 @@ fn main() -> ExitCode {
 
     let root = match find_workspace_root() {
         Ok(path) => path,
-        Err(err) => {
-            let _ = writeln!(stderr, "arch-check error: {err}");
+        Err(err_msg) => {
+            let _ = writeln!(stderr, "arch-check error: {err_msg}");
             return ExitCode::FAILURE;
         }
     };
@@ -576,7 +315,7 @@ fn main() -> ExitCode {
         Ok(violations) if violations.is_empty() => {
             let _ = writeln!(
                 stdout,
-                "vortex-arch-check: OK (5-level crate DAG, target-deps, workspace lints, pure domain, unsafe policy, and release panic=unwind verified)"
+                "vortex-arch-check: OK (5-level crate DAG, package renames, ipc feature split, token-lexed unsafe/domain/waiver rules, CI SHA pins, and <= 650 Prod LOC ratchet verified)"
             );
             ExitCode::SUCCESS
         }
@@ -591,8 +330,8 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
-        Err(err) => {
-            let _ = writeln!(stderr, "vortex-arch-check internal error: {err}");
+        Err(err_msg) => {
+            let _ = writeln!(stderr, "vortex-arch-check internal error: {err_msg}");
             ExitCode::FAILURE
         }
     }
@@ -606,168 +345,275 @@ fn main() -> ExitCode {
     clippy::indexing_slicing
 )]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
-    fn sample_workspace_map() -> BTreeMap<String, Layer> {
-        BTreeMap::from([
-            ("vortex-error".to_owned(), Layer::Level0Error),
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "vortex-arch-check-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn build_17_member_fixture(ws: &TempWorkspace) {
+        ws.write(
+            "Cargo.toml",
+            r#"
+[workspace]
+members = ["crates/*", "apps/bridge", "apps/desktop/src-tauri", "tools/*"]
+exclude = ["crates/ignored-scratch"]
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+rust_2024_compatibility = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+await_holding_lock = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[workspace.dependencies]
+vortex-ipc = { path = "crates/vortex-ipc", default-features = false }
+
+[profile.release]
+panic = "unwind"
+"#,
+        );
+
+        let members: &[(&str, &str, &str, &str)] = &[
             (
-                "vortex-observability".to_owned(),
-                Layer::Level1Observability,
+                "crates/vortex-error",
+                "vortex-error",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
             ),
-            ("vortex-domain".to_owned(), Layer::Level1Domain),
-            ("vortex-application".to_owned(), Layer::Level2Application),
-            ("vortex-engine".to_owned(), Layer::Level3Impl),
-            ("vortex-net".to_owned(), Layer::Level3Impl),
-            ("vortex-proto-ftp".to_owned(), Layer::Level3Impl),
-            ("vortex-storage".to_owned(), Layer::Level3Impl),
-            ("vortex-ipc".to_owned(), Layer::Level3Ipc),
-            ("vortex-bridge".to_owned(), Layer::Level4ThinApp),
-            ("vortex-desktop".to_owned(), Layer::Level4CompositionRoot),
-        ])
-    }
+            (
+                "crates/vortex-observability",
+                "vortex-observability",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-domain",
+                "vortex-domain",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-application",
+                "vortex-application",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-engine",
+                "vortex-engine",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-net",
+                "vortex-net",
+                "src/lib.rs",
+                "pub fn net() {}\n",
+            ),
+            (
+                "crates/vortex-proto-ftp",
+                "vortex-proto-ftp",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-media",
+                "vortex-media",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "crates/vortex-storage",
+                "vortex-storage",
+                "src/lib.rs",
+                "pub fn storage() {}\n",
+            ),
+            (
+                "crates/vortex-io",
+                "vortex-io",
+                "src/lib.rs",
+                "mod integrity;\n",
+            ),
+            (
+                "crates/vortex-platform",
+                "vortex-platform",
+                "src/lib.rs",
+                "pub fn plat() {}\n",
+            ),
+            (
+                "apps/desktop/src-tauri",
+                "vortex-desktop",
+                "src/main.rs",
+                "#![forbid(unsafe_code)]\nfn main() {}\n",
+            ),
+            (
+                "tools/arch-check",
+                "vortex-arch-check",
+                "src/main.rs",
+                "#![forbid(unsafe_code)]\nfn main() {}\n",
+            ),
+            (
+                "tools/test-lab",
+                "vortex-test-lab",
+                "src/lib.rs",
+                "#![forbid(unsafe_code)]\n",
+            ),
+            (
+                "tools/bench",
+                "vortex-bench",
+                "src/lib.rs",
+                "pub fn bench() {}\n",
+            ),
+        ];
 
-    #[test]
-    fn domain_cannot_depend_on_tokio_or_target_specific_windows_sys() {
-        let map = sample_workspace_map();
-        let manifest: toml::Value = r#"
-            [lints]
-            workspace = true
-
-            [dependencies]
-            vortex-error = { path = "../vortex-error" }
-            vortex-application = { path = "../vortex-application" }
-
-            [target.'cfg(windows)'.dependencies]
-            windows-sys = "0.61"
-        "#
-        .parse()
-        .unwrap();
-
-        let mut violations = Vec::new();
-        check_crate_dependencies(
-            "vortex-domain",
-            "crates/vortex-domain/Cargo.toml",
-            &manifest,
-            &map,
-            &mut violations,
+        for &(dir, name, entry, code) in members {
+            ws.write(
+                &format!("{dir}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n"),
+            );
+            ws.write(&format!("{dir}/{entry}"), code);
+        }
+        ws.write(
+            "crates/vortex-io/src/integrity.rs",
+            "#![forbid(unsafe_code)]\n",
+        );
+        ws.write(
+            "crates/ignored-scratch/Cargo.toml",
+            "[package]\nname = \"ignored\"\n",
         );
 
-        assert!(violations.iter().any(|v| v.rule == "DAG_VIOLATION"));
-        assert!(violations.iter().any(|v| v.rule == "DOMAIN_IO_BAN"));
-    }
+        ws.write(
+            "crates/vortex-ipc/Cargo.toml",
+            r#"
+[package]
+name = "vortex-ipc"
+version = "0.1.0"
 
-    #[test]
-    fn bridge_cannot_enable_ipc_server_or_omit_workspace_lints() {
-        let map = sample_workspace_map();
-        let manifest: toml::Value = r#"
-            [dependencies]
-            vortex-ipc = { path = "../../crates/vortex-ipc", features = ["server"] }
-        "#
-        .parse()
-        .unwrap();
+[lints]
+workspace = true
 
-        let mut violations = Vec::new();
-        check_crate_dependencies(
-            "vortex-bridge",
+[features]
+default = ["client"]
+client = []
+server = ["dep:vortex-application", "dep:tokio"]
+
+[dependencies]
+vortex-error = { path = "../vortex-error" }
+vortex-application = { path = "../vortex-application", optional = true }
+tokio = { version = "1", optional = true }
+"#,
+        );
+        ws.write("crates/vortex-ipc/src/lib.rs", "#![forbid(unsafe_code)]\n");
+
+        ws.write(
             "apps/bridge/Cargo.toml",
-            &manifest,
-            &map,
-            &mut violations,
+            r#"
+[package]
+name = "vortex-bridge"
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+vortex-ipc = { workspace = true, features = ["client"] }
+"#,
         );
+        ws.write("apps/bridge/src/main.rs", "fn main() {}\n");
 
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.rule == "MISSING_WORKSPACE_LINTS")
-        );
-        assert!(violations.iter().any(|v| v.rule == "THIN_BINARY_ISOLATION"));
-    }
+        ws.write(
+            ".github/workflows/ci.yml",
+            r"
+permissions:
+  contents: read
 
-    #[test]
-    fn unsafe_policy_ignores_string_literals_and_enforces_safety_comments() {
-        let mut string_literal_ok = Vec::new();
-        check_source_file(
-            "vortex-domain",
-            "crates/vortex-domain/src/lib.rs",
-            "const MSG: &str = \"unsafe is just a word inside quotes\";",
-            &mut string_literal_ok,
-        );
-        assert_eq!(string_literal_ok.len(), 0);
-
-        let mut banned_violations = Vec::new();
-        check_source_file(
-            "vortex-domain",
-            "crates/vortex-domain/src/lib.rs",
-            "// SAFETY: not allowed in domain\nunsafe fn bad() {}",
-            &mut banned_violations,
-        );
-        assert_eq!(banned_violations.len(), 1);
-        assert_eq!(banned_violations[0].rule, "UNSAFE_BANNED");
-
-        let mut justified = Vec::new();
-        check_source_file(
-            "vortex-io",
-            "crates/vortex-io/src/win.rs",
-            "// SAFETY: valid handle checked above\nunsafe { do_win32(); }",
-            &mut justified,
-        );
-        assert_eq!(justified.len(), 0);
-    }
-
-    #[test]
-    fn root_manifest_requires_unwind_and_zero_panic_clippy_denies() {
-        let bad: toml::Value = r#"
-            [profile.release]
-            panic = "abort"
-
-            [workspace.lints.clippy]
-            unwrap_used = "warn"
-        "#
-        .parse()
-        .unwrap();
-        let mut violations = Vec::new();
-        check_root_manifest_invariants(&bad, &mut violations);
-        assert!(violations.iter().any(|v| v.rule == "RELEASE_PANIC_UNWIND"));
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.rule == "ZERO_PANIC_LINT_TAMPERED")
+jobs:
+  rust:
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+",
         );
     }
 
     #[test]
-    fn level3_proto_ftp_cannot_depend_on_sibling_vortex_net_or_use_unsafe() {
-        let map = sample_workspace_map();
-        let manifest: toml::Value = r#"
-            [lints]
-            workspace = true
+    fn run_audit_passes_clean_17_member_glob_fixture_and_catches_injected_bypasses() {
+        let ws = TempWorkspace::new("full-audit");
+        build_17_member_fixture(&ws);
 
-            [dependencies]
-            vortex-domain = { path = "../vortex-domain" }
-            vortex-application = { path = "../vortex-application" }
-            vortex-net = { path = "../vortex-net" }
-        "#
-        .parse()
-        .unwrap();
+        let clean = run_audit(&ws.root).unwrap();
+        assert_eq!(clean, [] as [Violation; 0]);
 
-        let mut violations = Vec::new();
-        check_crate_dependencies(
-            "vortex-proto-ftp",
-            "crates/vortex-proto-ftp/Cargo.toml",
-            &manifest,
-            &map,
-            &mut violations,
+        ws.write(
+            "crates/vortex-domain/Cargo.toml",
+            r#"
+[package]
+name = "vortex-domain"
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+rt = { package = "tokio", version = "1" }
+"#,
         );
-        assert!(violations.iter().any(|v| v.rule == "DAG_VIOLATION"));
-
-        let mut unsafe_violations = Vec::new();
-        check_source_file(
-            "vortex-proto-ftp",
-            "crates/vortex-proto-ftp/src/client.rs",
-            "// SAFETY: forbidden in proto-ftp\nunsafe { std::hint::unreachable_unchecked(); }",
-            &mut unsafe_violations,
+        ws.write(
+            "crates/vortex-domain/src/bypass.rs",
+            "/* \" */ unsafe { evil(); }\n#[cfg(test)] fn t(){} fn p(){ std::fs::read(\"x\"); }\n",
         );
-        assert!(unsafe_violations.iter().any(|v| v.rule == "UNSAFE_BANNED"));
+        let bloated = "const LINE: u8 = 1;\n".repeat(651);
+        ws.write("crates/vortex-engine/src/bloated.rs", &bloated);
+        ws.write(
+            ".github/workflows/security.yml",
+            "permissions:\n  contents: read\njobs:\n  s:\n    steps:\n      - uses: actions/checkout@v4\n",
+        );
+
+        let dirty = run_audit(&ws.root).unwrap();
+        let rules: Vec<&str> = dirty.iter().map(|v| v.rule).collect();
+        assert!(rules.contains(&"DOMAIN_IO_BAN"), "rules: {rules:?}");
+        assert!(rules.contains(&"UNSAFE_BANNED"), "rules: {rules:?}");
+        assert!(rules.contains(&"GOD_FILE_LIMIT"), "rules: {rules:?}");
+        assert!(rules.contains(&"CI_UNPINNED_ACTION"), "rules: {rules:?}");
     }
 }

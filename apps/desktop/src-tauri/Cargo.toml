@@ -40,6 +40,6 @@ specta-typescript.workspace = true
 tauri.workspace = true
 tauri-plugin-notification.workspace = true
 tauri-specta.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true

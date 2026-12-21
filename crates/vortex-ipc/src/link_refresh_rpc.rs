@@ -45,7 +45,9 @@ pub(crate) async fn handle_link_refresh_candidate(
     cand: proto::LinkRefreshCandidate,
     app: &ApplicationService,
 ) -> proto::Envelope {
-    let download_uuid = match validate_link_refresh_candidate(&cand, trace_id) {
+    let download_uuid = match validate_link_refresh_candidate(&cand, trace_id)
+        .and_then(|validated| validated.to_uuid(trace_id))
+    {
         Ok(id) => id,
         Err(err) => return make_error_reply(req_msg_id, trace_id, err.as_api_error()),
     };

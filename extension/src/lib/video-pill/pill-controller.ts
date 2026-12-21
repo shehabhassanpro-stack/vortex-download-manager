@@ -16,12 +16,7 @@ import type {
   MediaStreamOption,
 } from "@vortex/protocol";
 import { DEFAULT_CAPTURE_RULES } from "../capture-engine";
-import {
-  DEFAULT_LOCALE,
-  localeDirection,
-  normalizeLocale,
-  type ExtensionLocale,
-} from "../i18n";
+import { DEFAULT_LOCALE, localeDirection, normalizeLocale, type ExtensionLocale } from "../i18n";
 import {
   VideoCandidateTracker,
   computePillAnchorCoords,

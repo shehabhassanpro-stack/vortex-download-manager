@@ -28,10 +28,45 @@ export interface ScannedBatchLink {
   readonly suggestedName: string;
 }
 
+interface BatchNodeLike {
+  readonly nodeType: number;
+  readonly parentElement: BatchElementLike | null;
+}
+
+interface BatchElementLike extends BatchNodeLike {
+  readonly tagName: string;
+  getAttribute(qualifiedName: string): string | null;
+  closest?(selector: string): BatchElementLike | null;
+  querySelectorAll(selectors: string): ArrayLike<BatchElementLike>;
+}
+
+interface BatchRangeLike {
+  readonly commonAncestorContainer: BatchNodeLike;
+  intersectsNode?(node: BatchNodeLike): boolean;
+}
+
+interface BatchSelectionLike {
+  readonly rangeCount: number;
+  getRangeAt(index: number): BatchRangeLike;
+  containsNode?(node: BatchNodeLike, allowPartialContainment?: boolean): boolean;
+  toString(): string;
+}
+
+interface BatchWindowLike {
+  getSelection(): BatchSelectionLike | null;
+}
+
+interface BatchDocumentLike {
+  readonly baseURI: string;
+  readonly location?: { readonly href: string } | null;
+  readonly defaultView?: BatchWindowLike | null;
+  querySelectorAll(selectors: string): ArrayLike<BatchElementLike>;
+}
+
 export interface ScanLinksOptions {
   readonly excludedHosts?: readonly string[];
   readonly maxLinks?: number;
-  readonly win?: Pick<Window, "getSelection"> | null;
+  readonly win?: BatchWindowLike | null;
 }
 
 const HTTP_PREFIX_PAT_ID = 0;
@@ -53,7 +88,11 @@ export function createBatchLinkMatcher(extensions: readonly string[]): AhoCorasi
   return new AhoCorasickMatcher(patterns);
 }
 
-function matchesSuffixExtension(matcher: AhoCorasickMatcher, text: string, minDotPos: number): boolean {
+function matchesSuffixExtension(
+  matcher: AhoCorasickMatcher,
+  text: string,
+  minDotPos: number,
+): boolean {
   if (matcher.patternCount <= 2 || text.length === 0) {
     return false;
   }
@@ -241,7 +280,11 @@ export function deriveFilenameFromUrl(urlStr: string): string {
   }
 }
 
-function rangeIntersectsElement(range: Range, selection: Selection, el: Element): boolean {
+function rangeIntersectsElement(
+  range: BatchRangeLike,
+  selection: BatchSelectionLike,
+  el: BatchElementLike,
+): boolean {
   if (typeof range.intersectsNode === "function") {
     try {
       return range.intersectsNode(el);
@@ -265,7 +308,7 @@ function rangeIntersectsElement(range: Range, selection: Selection, el: Element)
  * rejecting non-http(s)/UNC/excluded hosts (`TH-03`), and enforcing `MAX_BATCH_LINKS = 500` (`TH-14`).
  */
 export function scanLinksInScope(
-  doc: Document,
+  doc: BatchDocumentLike,
   scope: BatchScanScope,
   allowedExtensions?: readonly string[],
   options?: ScanLinksOptions,
@@ -325,7 +368,7 @@ export function scanLinksInScope(
     });
   };
 
-  const visitElement = (el: Element): void => {
+  const visitElement = (el: BatchElementLike): void => {
     const tag = el.tagName.toLowerCase();
     if (tag === "a" || tag === "area") {
       const href = el.getAttribute("href");
@@ -342,8 +385,11 @@ export function scanLinksInScope(
 
   if (scope === "page") {
     const elements = doc.querySelectorAll(LINK_SELECTOR);
-    for (const el of elements) {
-      visitElement(el);
+    for (let i = 0; i < elements.length; i += 1) {
+      const el = elements[i];
+      if (el !== undefined) {
+        visitElement(el);
+      }
       if (results.length >= limit) {
         break;
       }
@@ -352,7 +398,10 @@ export function scanLinksInScope(
   }
 
   // Selection scope: DOM elements intersecting ranges + plain-text URLs via single-pass Aho-Corasick
-  const winRef = options?.win ?? doc.defaultView ?? (typeof window !== "undefined" ? window : null);
+  const globalWin = globalThis as unknown as Partial<BatchWindowLike>;
+  const fallbackWin =
+    typeof globalWin.getSelection === "function" ? (globalWin as BatchWindowLike) : null;
+  const winRef = options?.win ?? doc.defaultView ?? fallbackWin;
   const selection = winRef?.getSelection?.() ?? null;
   if (selection === null || selection === undefined) {
     return results;
@@ -362,13 +411,12 @@ export function scanLinksInScope(
   for (let i = 0; i < rangeCount && results.length < limit; i += 1) {
     const range = selection.getRangeAt(i);
     const ancestor = range.commonAncestorContainer;
-    const rootEl: Element | null =
-      ancestor.nodeType === 1 ? (ancestor as Element) : ancestor.parentElement;
+    const rootEl: BatchElementLike | null =
+      ancestor.nodeType === 1 ? (ancestor as BatchElementLike) : ancestor.parentElement;
     if (rootEl === null) {
       continue;
     }
-    const closestLink =
-      typeof rootEl.closest === "function" ? rootEl.closest(LINK_SELECTOR) : null;
+    const closestLink = typeof rootEl.closest === "function" ? rootEl.closest(LINK_SELECTOR) : null;
     if (closestLink !== null) {
       visitElement(closestLink);
     }
@@ -376,8 +424,9 @@ export function scanLinksInScope(
       break;
     }
     const candidates = rootEl.querySelectorAll(LINK_SELECTOR);
-    for (const el of candidates) {
-      if (rangeIntersectsElement(range, selection, el)) {
+    for (let j = 0; j < candidates.length; j += 1) {
+      const el = candidates[j];
+      if (el !== undefined && rangeIntersectsElement(range, selection, el)) {
         visitElement(el);
         if (results.length >= limit) {
           break;

@@ -24,10 +24,7 @@ import {
   type FirefoxHeadersReceivedDetails,
   type FirefoxWebRequestApiLike,
 } from "../src/index";
-import wxtConfig, {
-  VORTEX_EXTENSION_PUBLIC_KEY,
-  VORTEX_FIREFOX_EXTENSION_ID,
-} from "../wxt.config";
+import wxtConfig, { VORTEX_EXTENSION_PUBLIC_KEY, VORTEX_FIREFOX_EXTENSION_ID } from "../wxt.config";
 
 const MAX_BUNDLE_BYTES = 200 * 1024;
 
@@ -38,10 +35,7 @@ interface RecordedBridgeTraffic {
 }
 
 function createMockFirefoxBridge(
-  ackOrBehavior:
-    | DownloadHandoffAck
-    | "hang"
-    | "disconnect",
+  ackOrBehavior: DownloadHandoffAck | "hang" | "disconnect",
 ): RecordedBridgeTraffic {
   const listeners: Array<(msg: unknown) => void> = [];
   const disconnectListeners: Array<() => void> = [];
@@ -158,9 +152,7 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
     });
     const ring = new ExtensionRingBuffer(50);
 
-    let registeredListener:
-      | ((details: FirefoxHeadersReceivedDetails) => unknown)
-      | undefined;
+    let registeredListener: ((details: FirefoxHeadersReceivedDetails) => unknown) | undefined;
     const addListener = vi.fn((cb, filter, extra) => {
       registeredListener = cb;
       expect(filter.urls).toEqual([...FIREFOX_CAPTURE_URLS]);
@@ -435,7 +427,9 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
       {
         engine: new CaptureDecisionEngine(DEFAULT_CAPTURE_RULES),
         bridge: traffic.bridge,
-        cookiesApi: { getAll: async () => [{ name: "auth", value: "fresh_cookie" } as chrome.cookies.Cookie] },
+        cookiesApi: {
+          getAll: async () => [{ name: "auth", value: "fresh_cookie" } as chrome.cookies.Cookie],
+        },
         ring: new ExtensionRingBuffer(50),
         userAgent: "Firefox/136.0",
         isAltBypassActive: () => false,
@@ -567,7 +561,11 @@ describe("Cross-Browser TH-33 Sender Validation, ClientKind & Cookie Resilience 
       "extension-firefox",
     );
     expect(
-      detectExtensionClientKind("Mozilla/5.0 (Windows NT 10.0; rv:136.0) Gecko/20100101 Firefox/136.0", "chrome", false),
+      detectExtensionClientKind(
+        "Mozilla/5.0 (Windows NT 10.0; rv:136.0) Gecko/20100101 Firefox/136.0",
+        "chrome",
+        false,
+      ),
     ).toBe("extension-firefox");
     expect(
       detectExtensionClientKind("Mozilla/5.0 Chrome/135.0 Safari/537.36", "chrome", true),
@@ -576,7 +574,11 @@ describe("Cross-Browser TH-33 Sender Validation, ClientKind & Cookie Resilience 
       detectExtensionClientKind("Mozilla/5.0 Chrome/135.0 Safari/537.36", "chrome", false),
     ).toBe("extension-chrome");
     expect(
-      detectExtensionClientKind("Mozilla/5.0 Chrome/135.0 Safari/537.36 Edg/135.0", "chrome", false),
+      detectExtensionClientKind(
+        "Mozilla/5.0 Chrome/135.0 Safari/537.36 Edg/135.0",
+        "chrome",
+        false,
+      ),
     ).toBe("extension-edge");
   });
 
@@ -584,7 +586,9 @@ describe("Cross-Browser TH-33 Sender Validation, ClientKind & Cookie Resilience 
     const throwingSyncApi = {
       getAll: vi.fn((details: chrome.cookies.GetAllDetails) => {
         if (details.partitionKey !== undefined) {
-          throw new TypeError("Type error for parameter details (Unexpected property partitionKey)");
+          throw new TypeError(
+            "Type error for parameter details (Unexpected property partitionKey)",
+          );
         }
         return Promise.resolve([
           { name: "httponly_sid", value: "abc123" } as chrome.cookies.Cookie,

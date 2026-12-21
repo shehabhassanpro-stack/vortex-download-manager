@@ -296,10 +296,9 @@ export function LiveInspectorDrawer({
               >
                 <ShieldCheck size={12} />
                 <span>
-                  {t(
-                    storedVerified ? "progress.integrityVerified" : "progress.integrityExpected",
-                    { algo: storedChecksum.algorithm.toUpperCase() },
-                  )}
+                  {t(storedVerified ? "progress.integrityVerified" : "progress.integrityExpected", {
+                    algo: storedChecksum.algorithm.toUpperCase(),
+                  })}
                 </span>
               </span>
             ) : null}

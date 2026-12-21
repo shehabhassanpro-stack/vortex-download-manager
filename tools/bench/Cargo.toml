@@ -18,7 +18,7 @@ bytes.workspace = true
 criterion.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-util.workspace = true
 vortex-application.workspace = true
 vortex-domain.workspace = true
@@ -33,7 +33,11 @@ vortex-storage.workspace = true
 vortex-test-lab.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [[bench]]
 name = "observability_redaction"

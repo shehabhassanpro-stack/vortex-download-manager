@@ -154,21 +154,17 @@ describe("P2-T10 Untrusted Event Rejection (TH-13) & One-Click Quality/Subtitle 
     let currentLang: ExtensionLocale = "en";
     const persistedSnapshots: unknown[] = [];
 
-    const sendMediaInspect = vi.fn(
-      async (req: MediaInspectRequest): Promise<MediaInspectResp> => ({
-        ...SAMPLE_INSPECT_RESP,
-        pageUrl: req.pageUrl,
-        mediaUrl: req.mediaUrl,
-      }),
-    );
-    const sendMediaDownload = vi.fn(
-      async (req): Promise<MediaDownloadAck> => ({
-        jobId: generateUuidV7(),
-        accepted: true,
-        formatId: req.formatId,
-        title: req.title ?? "Vortex 4K Demo Showcase",
-      }),
-    );
+    const sendMediaInspect = vi.fn(async (req: MediaInspectRequest): Promise<MediaInspectResp> => ({
+      ...SAMPLE_INSPECT_RESP,
+      pageUrl: req.pageUrl,
+      mediaUrl: req.mediaUrl,
+    }));
+    const sendMediaDownload = vi.fn(async (req): Promise<MediaDownloadAck> => ({
+      jobId: generateUuidV7(),
+      accepted: true,
+      formatId: req.formatId,
+      title: req.title ?? "Vortex 4K Demo Showcase",
+    }));
 
     const router = createBackgroundMessageHandler({
       runtimeId: RUNTIME_ID,
@@ -321,11 +317,7 @@ describe("P2-T10 Untrusted Event Rejection (TH-13) & One-Click Quality/Subtitle 
 
     // TH-19 / TH-33 defense-in-depth on pill router: reject flag-like `--exec` formatId & foreign extension ID
     const flagResp = vi.fn();
-    router(
-      { kind: "vortex.pillDownload", formatId: "--exec=calc" },
-      contentSender,
-      flagResp,
-    );
+    router({ kind: "vortex.pillDownload", formatId: "--exec=calc" }, contentSender, flagResp);
     expect(flagResp).toHaveBeenCalledWith({
       ok: false,
       error: "VTX-SEC-001: Invalid media format",
@@ -365,9 +357,9 @@ describe("P2-T10 Untrusted Event Rejection (TH-13) & One-Click Quality/Subtitle 
     env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 400, clientY: 200 }));
 
     const shadowRoot = env.capturedShadowRoots[0]?.root;
-    shadowRoot?.querySelector(".vtx-pill-btn")?.dispatchEvent(
-      new MockDomEvent("click", { isTrusted: true }),
-    );
+    shadowRoot
+      ?.querySelector(".vtx-pill-btn")
+      ?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
     await Promise.resolve();
     await Promise.resolve();
 
@@ -489,9 +481,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
 
     // Move pointer again and open popover -> stays visible well past 2,500 ms!
     env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
-    shadowRoot?.querySelector(".vtx-pill-btn")?.dispatchEvent(
-      new MockDomEvent("click", { isTrusted: true }),
-    );
+    shadowRoot
+      ?.querySelector(".vtx-pill-btn")
+      ?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
     await flushMicrotasks();
     expect(controller.isPopoverOpen()).toBe(true);
 
@@ -528,9 +520,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     env.setLocationHref("https://www.youtube.com/watch?v=nextVideo999");
     controller.handleUrlChange("https://www.youtube.com/watch?v=nextVideo999");
     env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
-    shadowRoot?.querySelector(".vtx-pill-btn")?.dispatchEvent(
-      new MockDomEvent("click", { isTrusted: true }),
-    );
+    shadowRoot
+      ?.querySelector(".vtx-pill-btn")
+      ?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
     await flushMicrotasks();
     expect(sendMessage).toHaveBeenCalledTimes(2);
     expect(sendMessage.mock.calls[1]?.[0]).toMatchObject({

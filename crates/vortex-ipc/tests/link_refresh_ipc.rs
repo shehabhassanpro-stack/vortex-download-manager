@@ -20,19 +20,20 @@
 
 use std::collections::BTreeMap;
 
-use vortex_error::TraceId;
+use vortex_error::{ErrorCode, TraceId};
 use vortex_ipc::{
-    PROTOCOL_VERSION, json_bytes_to_proto_envelope, proto, proto_envelope_to_json_bytes,
+    PROTOCOL_VERSION, ValidatedUuidStr, json_bytes_to_proto_envelope, proto,
+    proto_envelope_to_json_bytes, validate_link_refresh_candidate,
 };
 
 #[test]
 fn channel_a_json_roundtrips_link_refresh_begin_and_candidate_faithfully() {
     let tid = TraceId::new().to_string();
-    let dl_id = uuid::Uuid::now_v7().to_string();
+    let dl_id = "0192f3a4-7000-7000-8000-000000000001".to_owned();
 
     let begin_env = proto::Envelope {
         protocol_version: PROTOCOL_VERSION,
-        message_id: uuid::Uuid::now_v7().to_string(),
+        message_id: "0192f3a4-7000-7000-8000-000000000002".to_owned(),
         reply_to: String::new(),
         trace_id: tid.clone(),
         timestamp_ms: 1_764_000_000_000,
@@ -59,7 +60,7 @@ fn channel_a_json_roundtrips_link_refresh_begin_and_candidate_faithfully() {
 
     let cand_env = proto::Envelope {
         protocol_version: PROTOCOL_VERSION,
-        message_id: uuid::Uuid::now_v7().to_string(),
+        message_id: "0192f3a4-7000-7000-8000-000000000003".to_owned(),
         reply_to: String::new(),
         trace_id: tid,
         timestamp_ms: 1_764_000_001_000,
@@ -92,6 +93,83 @@ fn channel_a_json_roundtrips_link_refresh_begin_and_candidate_faithfully() {
 
     let decoded_cand = json_bytes_to_proto_envelope(&cand_json).unwrap();
     assert_eq!(decoded_cand, cand_env);
+}
+
+#[test]
+fn client_feature_validates_link_refresh_uuid_without_uuid_crate() {
+    let tid = TraceId::new();
+    let base_handoff = || proto::DownloadHandoff {
+        url: "https://cdn.example.test/archive.iso?token=fresh".to_owned(),
+        final_url: "https://cdn.example.test/edge/archive.iso?token=fresh".to_owned(),
+        referrer: "https://example.test/downloads".to_owned(),
+        suggested_name: "archive.iso".to_owned(),
+        mime_type: "application/octet-stream".to_owned(),
+        size_bytes: Some(2_097_152),
+        user_agent: "Mozilla/5.0".to_owned(),
+        cookies: String::new(),
+        headers: BTreeMap::new(),
+        incognito: false,
+        source: "determining-filename".to_owned(),
+        auto_start: true,
+        top_level_site: "https://example.test".to_owned(),
+    };
+
+    // Nil UUID MUST be rejected with VTX-SEC-001
+    assert!(!ValidatedUuidStr::is_valid_rfc9562_non_nil(
+        b"00000000-0000-0000-0000-000000000000"
+    ));
+    let nil_cand = proto::LinkRefreshCandidate {
+        download_id: "00000000-0000-0000-0000-000000000000".to_owned(),
+        candidate: Some(base_handoff()),
+    };
+    assert_eq!(
+        validate_link_refresh_candidate(&nil_cand, tid)
+            .unwrap_err()
+            .code(),
+        ErrorCode::SecPolicyViolation
+    );
+
+    // Malformed UUIDs MUST be rejected with VTX-SEC-001
+    for bad in [
+        "",
+        "not-a-uuid",
+        "0192f3a4700070008000000000000001",
+        "0192f3a4-7000-7000-8000-00000000000g",
+        "0192f3a4-7000-7000-8000-000000000001\n",
+    ] {
+        let cand = proto::LinkRefreshCandidate {
+            download_id: bad.to_owned(),
+            candidate: Some(base_handoff()),
+        };
+        assert_eq!(
+            validate_link_refresh_candidate(&cand, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation,
+            "must reject malformed UUID `{bad}`"
+        );
+    }
+
+    // Valid RFC 9562 UUID (lowercase & uppercase normalization) MUST succeed without `uuid` crate
+    assert!(ValidatedUuidStr::is_valid_rfc9562_non_nil(
+        b"0192f3a4-7000-7000-8000-000000000001"
+    ));
+    let valid_lower = proto::LinkRefreshCandidate {
+        download_id: "0192f3a4-7000-7000-8000-000000000001".to_owned(),
+        candidate: Some(base_handoff()),
+    };
+    let parsed_lower = validate_link_refresh_candidate(&valid_lower, tid).unwrap();
+    assert_eq!(
+        parsed_lower.as_str(),
+        "0192f3a4-7000-7000-8000-000000000001"
+    );
+
+    let valid_upper = proto::LinkRefreshCandidate {
+        download_id: "0192F3A4-7000-7000-8000-000000000001".to_owned(),
+        candidate: Some(base_handoff()),
+    };
+    let parsed_upper = validate_link_refresh_candidate(&valid_upper, tid).unwrap();
+    assert_eq!(parsed_upper, parsed_lower);
 }
 
 #[cfg(feature = "server")]

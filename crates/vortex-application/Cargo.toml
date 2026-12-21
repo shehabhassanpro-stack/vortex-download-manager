@@ -23,7 +23,7 @@ bytes.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 ring.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "fs"] }
 tokio-util.workspace = true
 tracing.workspace = true
 ahash.workspace = true
@@ -31,4 +31,5 @@ nucleo-matcher.workspace = true
 specta = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber.workspace = true

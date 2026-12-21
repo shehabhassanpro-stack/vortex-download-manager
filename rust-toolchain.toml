@@ -1,4 +1,4 @@
 [toolchain]
-# Uses the installed stable Rust toolchain (MSRV 1.100.0, Edition 2024).
-channel = "stable"
+# Exact pinned Rust toolchain matching workspace MSRV (rust-version = "1.100", Edition 2024).
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]

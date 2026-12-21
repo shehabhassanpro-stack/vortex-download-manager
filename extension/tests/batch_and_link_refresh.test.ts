@@ -88,13 +88,20 @@ function makeDoc(
 describe("Aho-Corasick Automaton & Single-Pass Link Scanner (P2-T11)", () => {
   it("matches overlapping extensions and URL prefixes case-insensitively in one linear pass", () => {
     const matcher = createBatchLinkMatcher(["zip", "tar.gz", "gz", "mp4", "pdf"]);
-    const sample = "Visit HTTPS://cdn.example.com/archive.TAR.GZ and http://dl.org/clip.MP4 plus doc.pdf";
+    const sample =
+      "Visit HTTPS://cdn.example.com/archive.TAR.GZ and http://dl.org/clip.MP4 plus doc.pdf";
     const matched = matcher.findAll(sample).map((h) => h.pattern);
-    expect(matched).toEqual(expect.arrayContaining(["https://", "http://", ".tar.gz", ".gz", ".mp4", ".pdf"]));
+    expect(matched).toEqual(
+      expect.arrayContaining(["https://", "http://", ".tar.gz", ".gz", ".mp4", ".pdf"]),
+    );
 
     // Failure + dictionary suffix links on overlapping patterns
     const ac = new AhoCorasickMatcher(["he", "she", "his", "hers"]);
-    expect(ac.findAll("ushers").map((m) => `${m.pattern}@${m.start}`)).toEqual(["she@1", "he@2", "hers@2"]);
+    expect(ac.findAll("ushers").map((m) => `${m.pattern}@${m.start}`)).toEqual([
+      "she@1",
+      "he@2",
+      "hers@2",
+    ]);
 
     const plain = extractPlainTextDownloadUrls(
       "Mirrors: (https://a.example/pack.ZIP?sig=1), http://b.example/movie_(1).mp4. Skip https://files.zip/page and file:///C:/evil.zip",
@@ -124,9 +131,14 @@ describe("Aho-Corasick Automaton & Single-Pass Link Scanner (P2-T11)", () => {
       el("a", { href: "https://secret.internal.corp/dump.iso" }),
     ];
 
-    const pageLinks = scanLinksInScope(makeDoc(base, els), "page", DEFAULT_CAPTURE_RULES.extensions, {
-      excludedHosts: ["localhost", "*.internal.corp"],
-    });
+    const pageLinks = scanLinksInScope(
+      makeDoc(base, els),
+      "page",
+      DEFAULT_CAPTURE_RULES.extensions,
+      {
+        excludedHosts: ["localhost", "*.internal.corp"],
+      },
+    );
     expect(pageLinks.map((l) => l.url)).toEqual([
       "https://releases.example.com/v2/app-v2.zip",
       "https://releases.example.com/shared/manual.pdf?lang=en",
@@ -188,7 +200,12 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
         { url: "https://domain-b.other/cdn/two.iso", suggestedName: "two.iso" },
         { url: "https://domain-c.clean/public/three.pdf", suggestedName: "three.pdf" },
       ],
-      { tabUrl: "https://site-a.example/downloads", incognito: false, userAgent: "VortexTest/1.0", cookiesApi },
+      {
+        tabUrl: "https://site-a.example/downloads",
+        incognito: false,
+        userAgent: "VortexTest/1.0",
+        cookiesApi,
+      },
     );
 
     expect(built.items).toHaveLength(3);
@@ -211,7 +228,9 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
         userAgent: "VortexTest/1.0",
         cookiesApi: {
           getAll: async (d) =>
-            d.partitionKey !== undefined ? [] : [{ name: "big", value: huge } as chrome.cookies.Cookie],
+            d.partitionKey !== undefined
+              ? []
+              : [{ name: "big", value: huge } as chrome.cookies.Cookie],
         },
       },
     );
@@ -234,11 +253,22 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
     const sentBatches: (readonly unknown[])[] = [];
     const res = await dispatchOriginSafeBatch(
       ["https://site-a.example/files/one.zip"],
-      { tabUrl: "https://site-a.example/downloads", incognito: false, userAgent: "VortexTest/1.0", cookiesApi },
+      {
+        tabUrl: "https://site-a.example/downloads",
+        incognito: false,
+        userAgent: "VortexTest/1.0",
+        cookiesApi,
+      },
       {
         sendDownloadBatch: async (items): Promise<DownloadHandoffAck> => {
           sentBatches.push([...items]);
-          return { downloadId: generateUuidV7(), accepted: true, duplicateFound: false, fallbackToBrowser: false, fallbackReason: "" };
+          return {
+            downloadId: generateUuidV7(),
+            accepted: true,
+            duplicateFound: false,
+            fallbackToBrowser: false,
+            fallbackReason: "",
+          };
         },
       },
       generateUuidV7(),
@@ -249,7 +279,8 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
   });
 
   it("registers 3 MV3 context menus idempotently and syncs titles live between en and ar", () => {
-    const created: Array<{ id: string | undefined; title: string | undefined; contexts: unknown }> = [];
+    const created: Array<{ id: string | undefined; title: string | undefined; contexts: unknown }> =
+      [];
     const updated: Array<{ id: string | number; title: string | undefined }> = [];
     const removeAll = vi.fn((cb?: () => void) => cb?.());
     const api: ContextMenusApiLike = {
@@ -270,7 +301,11 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
     expect(created).toEqual([
       { id: CONTEXT_MENU_LINK_ID, title: "Download with Vortex", contexts: ["link"] },
       { id: CONTEXT_MENU_GRAB_ALL_ID, title: "Download all links with Vortex", contexts: ["page"] },
-      { id: CONTEXT_MENU_GRAB_SELECTED_ID, title: "Download selected links with Vortex", contexts: ["selection"] },
+      {
+        id: CONTEXT_MENU_GRAB_SELECTED_ID,
+        title: "Download selected links with Vortex",
+        contexts: ["selection"],
+      },
     ]);
 
     updateVortexContextMenuTitles(api, "ar");
@@ -292,7 +327,11 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
 describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P2-T11)", () => {
   it("persists zero-cookie session state, enforces 10m TTL & 16-entry cap, and blocks non-http(s) referrer tabs (TH-03/TH-08)", async () => {
     let now = 1_000_000;
-    const registry = new LinkRefreshRegistry(LINK_REFRESH_TTL_MS, MAX_PENDING_LINK_REFRESHES, () => now);
+    const registry = new LinkRefreshRegistry(
+      LINK_REFRESH_TTL_MS,
+      MAX_PENDING_LINK_REFRESHES,
+      () => now,
+    );
     for (let i = 0; i < 18; i += 1) {
       registry.begin({
         downloadId: `dl-${i}`,
@@ -308,7 +347,11 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
 
     const snap = registry.toSessionSnapshot();
     expect(JSON.stringify(snap)).not.toContain("cookie");
-    const restored = new LinkRefreshRegistry(LINK_REFRESH_TTL_MS, MAX_PENDING_LINK_REFRESHES, () => now);
+    const restored = new LinkRefreshRegistry(
+      LINK_REFRESH_TTL_MS,
+      MAX_PENDING_LINK_REFRESHES,
+      () => now,
+    );
     restored.hydrateFromSession(snap);
     expect(restored.countActive()).toBe(16);
 
@@ -351,7 +394,12 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
               traceId: env.traceId,
               timestampMs: Date.now(),
               type: "hello.ack",
-              payload: { negotiatedVersion: 1, coreVersion: "0.1.1", capabilities: ["handoff", "link-refresh"], captureRules: DEFAULT_CAPTURE_RULES },
+              payload: {
+                negotiatedVersion: 1,
+                coreVersion: "0.1.1",
+                capabilities: ["handoff", "link-refresh"],
+                captureRules: DEFAULT_CAPTURE_RULES,
+              },
             };
             for (const l of listeners) l(reply);
           } else if (env.type === "linkRefresh.candidate" && ackMode !== "hang") {
@@ -364,8 +412,20 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
               type: "download.handoffAck",
               payload:
                 ackMode === "accept"
-                  ? { downloadId: "dl-refresh-001", accepted: true, duplicateFound: false, fallbackToBrowser: false, fallbackReason: "" }
-                  : { downloadId: "", accepted: false, duplicateFound: false, fallbackToBrowser: true, fallbackReason: "prefix_mismatch" },
+                  ? {
+                      downloadId: "dl-refresh-001",
+                      accepted: true,
+                      duplicateFound: false,
+                      fallbackToBrowser: false,
+                      fallbackReason: "",
+                    }
+                  : {
+                      downloadId: "",
+                      accepted: false,
+                      duplicateFound: false,
+                      fallbackToBrowser: true,
+                      fallbackReason: "prefix_mismatch",
+                    },
             };
             for (const l of listeners) l(reply);
           }
@@ -381,25 +441,67 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     const registry = new LinkRefreshRegistry();
     const persisted: unknown[] = [];
 
-    const bridge = new NativeBridgeClient({ connect: () => fakePort }, engine, ring, undefined, undefined, (req) => {
-      registry.begin(req);
-      persisted.push(registry.toSessionSnapshot());
-    });
+    const bridge = new NativeBridgeClient(
+      { connect: () => fakePort },
+      engine,
+      ring,
+      undefined,
+      undefined,
+      (req) => {
+        registry.begin(req);
+        persisted.push(registry.toSessionSnapshot());
+      },
+    );
     await bridge.ensureHandshake(generateUuidV7());
 
     // 1. Core pushes `linkRefresh.begin`
     for (const l of listeners) {
       l({
-        v: 1, id: generateUuidV7(), replyTo: "", traceId: generateUuidV7(), timestampMs: Date.now(), type: "linkRefresh.begin",
-        payload: { downloadId: "dl-refresh-001", referrerUrl: "https://drive.example.com/folder/42", expectedName: "ubuntu-26.04.iso", expectedMime: "application/x-iso9660-image", expectedSizeBytes: 250_000_000 },
+        v: 1,
+        id: generateUuidV7(),
+        replyTo: "",
+        traceId: generateUuidV7(),
+        timestampMs: Date.now(),
+        type: "linkRefresh.begin",
+        payload: {
+          downloadId: "dl-refresh-001",
+          referrerUrl: "https://drive.example.com/folder/42",
+          expectedName: "ubuntu-26.04.iso",
+          expectedMime: "application/x-iso9660-image",
+          expectedSizeBytes: 250_000_000,
+        },
       } satisfies Envelope<"linkRefresh.begin">);
     }
     expect(registry.countActive()).toBe(1);
 
     // 2. Size mismatch rejected; origin+compatible ext matches renamed mirror; mismatched ext rejected
-    expect(registry.findMatchingEntry({ url: "https://cdn-new.example.net/dl?tok=fresh", referrer: "https://drive.example.com/folder/42", filename: "ubuntu-26.04.iso", mime: "application/x-iso9660-image", fileSize: 999_999 })).toBeNull();
-    expect(registry.findMatchingEntry({ url: "https://cdn-new.example.net/blob/998877", referrer: "https://drive.example.com/other-path", filename: "renamed-mirror.iso", mime: "application/octet-stream", fileSize: 250_000_000 })?.downloadId).toBe("dl-refresh-001");
-    expect(registry.findMatchingEntry({ url: "https://cdn-new.example.net/readme.pdf", referrer: "https://drive.example.com/folder/42", filename: "readme.pdf", mime: "application/pdf", fileSize: -1 })).toBeNull();
+    expect(
+      registry.findMatchingEntry({
+        url: "https://cdn-new.example.net/dl?tok=fresh",
+        referrer: "https://drive.example.com/folder/42",
+        filename: "ubuntu-26.04.iso",
+        mime: "application/x-iso9660-image",
+        fileSize: 999_999,
+      }),
+    ).toBeNull();
+    expect(
+      registry.findMatchingEntry({
+        url: "https://cdn-new.example.net/blob/998877",
+        referrer: "https://drive.example.com/other-path",
+        filename: "renamed-mirror.iso",
+        mime: "application/octet-stream",
+        fileSize: 250_000_000,
+      })?.downloadId,
+    ).toBe("dl-refresh-001");
+    expect(
+      registry.findMatchingEntry({
+        url: "https://cdn-new.example.net/readme.pdf",
+        referrer: "https://drive.example.com/folder/42",
+        filename: "readme.pdf",
+        mime: "application/pdf",
+        fileSize: -1,
+      }),
+    ).toBeNull();
 
     const cookiesApi = {
       getAll: vi.fn(async (d: chrome.cookies.GetAllDetails) =>
@@ -423,12 +525,25 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     } as unknown as chrome.downloads.DownloadItem;
 
     // 3-5. Fallback, Timeout, and Accepted paths via shared base deps
-    const baseDeps = { engine, bridge, cookiesApi, ring, userAgent: "BraveTest/1.0", isAltBypassActive: () => false, linkRefreshRegistry: registry };
+    const baseDeps = {
+      engine,
+      bridge,
+      cookiesApi,
+      ring,
+      userAgent: "BraveTest/1.0",
+      isAltBypassActive: () => false,
+      linkRefreshRegistry: registry,
+    };
 
     ackMode = "fallback";
     const suggestFb = vi.fn();
     const cancelFb = vi.fn(async () => undefined);
-    expect(handleDeterminingFilename(item, suggestFb, { ...baseDeps, downloadsApi: { search: async () => [item], cancel: cancelFb, erase: async () => [] } })).toBe(true);
+    expect(
+      handleDeterminingFilename(item, suggestFb, {
+        ...baseDeps,
+        downloadsApi: { search: async () => [item], cancel: cancelFb, erase: async () => [] },
+      }),
+    ).toBe(true);
     await new Promise((r) => setTimeout(r, 25));
     expect(suggestFb).toHaveBeenCalledTimes(1);
     expect(cancelFb).not.toHaveBeenCalled();
@@ -437,7 +552,11 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     ackMode = "hang";
     const suggestTimeout = vi.fn();
     const cancelTimeout = vi.fn(async () => undefined);
-    handleDeterminingFilename(item, suggestTimeout, { ...baseDeps, guardTimeoutMs: 25, downloadsApi: { search: async () => [item], cancel: cancelTimeout, erase: async () => [] } });
+    handleDeterminingFilename(item, suggestTimeout, {
+      ...baseDeps,
+      guardTimeoutMs: 25,
+      downloadsApi: { search: async () => [item], cancel: cancelTimeout, erase: async () => [] },
+    });
     await new Promise((r) => setTimeout(r, 50));
     expect(suggestTimeout).toHaveBeenCalledTimes(1);
     expect(cancelTimeout).not.toHaveBeenCalled();
@@ -447,7 +566,11 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     const cancelOk = vi.fn(async () => undefined);
     const eraseOk = vi.fn(async () => [77]);
     const onChanged = vi.fn();
-    handleDeterminingFilename(item, suggestOk, { ...baseDeps, downloadsApi: { search: async () => [item], cancel: cancelOk, erase: eraseOk }, onLinkRefreshChanged: onChanged });
+    handleDeterminingFilename(item, suggestOk, {
+      ...baseDeps,
+      downloadsApi: { search: async () => [item], cancel: cancelOk, erase: eraseOk },
+      onLinkRefreshChanged: onChanged,
+    });
     await new Promise((r) => setTimeout(r, 25));
 
     const refreshMsgs = sentEnvelopes.filter((e) => e.type === "linkRefresh.candidate");
@@ -481,7 +604,12 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
       runtimeId: RUNTIME_ID,
       engine: new CaptureDecisionEngine(DEFAULT_CAPTURE_RULES),
       bridge: {
-        ensureHandshake: vi.fn(async () => ({ negotiatedVersion: 1, coreVersion: "0.1.1", capabilities: ["handoff", "link-refresh"], captureRules: DEFAULT_CAPTURE_RULES })),
+        ensureHandshake: vi.fn(async () => ({
+          negotiatedVersion: 1,
+          coreVersion: "0.1.1",
+          capabilities: ["handoff", "link-refresh"],
+          captureRules: DEFAULT_CAPTURE_RULES,
+        })),
         sendDownloadHandoff: vi.fn(),
         sendMediaInspect: vi.fn(),
         sendMediaDownload: vi.fn(),
@@ -501,12 +629,24 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     });
 
     const blocked = vi.fn();
-    expect(handler({ kind: "vortex.cancelLinkRefresh", downloadId: "dl-ui-1" }, { id: RUNTIME_ID, origin: "https://evil.example", url: "https://evil.example/" }, blocked)).toBe(false);
+    expect(
+      handler(
+        { kind: "vortex.cancelLinkRefresh", downloadId: "dl-ui-1" },
+        { id: RUNTIME_ID, origin: "https://evil.example", url: "https://evil.example/" },
+        blocked,
+      ),
+    ).toBe(false);
     expect(blocked).not.toHaveBeenCalled();
 
-    const popupSender = { id: RUNTIME_ID, origin: `chrome-extension://${RUNTIME_ID}`, url: `chrome-extension://${RUNTIME_ID}/popup.html` };
+    const popupSender = {
+      id: RUNTIME_ID,
+      origin: `chrome-extension://${RUNTIME_ID}`,
+      url: `chrome-extension://${RUNTIME_ID}/popup.html`,
+    };
     const grabResp = await new Promise<unknown>((resolve) => {
-      expect(handler({ kind: "vortex.grabTabLinks", tabId: 3, scope: "page" }, popupSender, resolve)).toBe(true);
+      expect(
+        handler({ kind: "vortex.grabTabLinks", tabId: 3, scope: "page" }, popupSender, resolve),
+      ).toBe(true);
     });
     expect(grabResp).toEqual({ ok: true, sent: 4 });
     expect(grabTabLinks).toHaveBeenCalledWith(3, "page");
@@ -518,14 +658,29 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     const fakeDoc = {
       createDocumentFragment: () => ({ append: vi.fn() }),
       createElement: () => {
-        const node = { className: "", textContent: "", title: "", type: "", append: vi.fn(), addEventListener: (_: string, cb: (ev: { isTrusted: boolean }) => void) => cancelListeners.push(cb) };
+        const node = {
+          className: "",
+          textContent: "",
+          title: "",
+          type: "",
+          append: vi.fn(),
+          addEventListener: (_: string, cb: (ev: { isTrusted: boolean }) => void) =>
+            cancelListeners.push(cb),
+        };
         createdNodes.push(node);
         return node;
       },
     } as unknown as Document;
 
     const cancelledIds: string[] = [];
-    renderLinkRefreshBanner(fakeDoc, cardEl, listEl, registry.listActive(), getMessages("ar"), (id) => cancelledIds.push(id));
+    renderLinkRefreshBanner(
+      fakeDoc,
+      cardEl,
+      listEl,
+      registry.listActive(),
+      getMessages("ar"),
+      (id) => cancelledIds.push(id),
+    );
     expect(cardEl.hidden).toBe(false);
     expect(createdNodes.some((n) => n.textContent === "إلغاء")).toBe(true);
     cancelListeners[0]?.({ isTrusted: false });
