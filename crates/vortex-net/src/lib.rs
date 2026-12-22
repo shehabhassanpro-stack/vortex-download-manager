@@ -312,7 +312,7 @@ mod tests {
         let rl_err = client.probe_and_stream(&rl_req).await.unwrap_err();
         assert_eq!(rl_err.code(), ErrorCode::NetRateLimited);
         assert_eq!(
-            rl_err.as_api_error().recoverability.retry_after_ms(),
+            rl_err.as_api_error().recoverability().retry_after_ms(),
             Some(3_000)
         );
         assert_eq!(compute_backoff_delay_ms(0, Some(3_000), 42), 3_000);

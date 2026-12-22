@@ -552,7 +552,7 @@ fn fallback_reason_for_refresh_error(err: &VortexError) -> &'static str {
         ErrorCode::DiskPartialFileMissing => "temp_file_missing",
         ErrorCode::ResNotFound => "download_not_found",
         ErrorCode::ResLinkExpired => {
-            let detail = err.as_api_error().technical_detail.as_str();
+            let detail = err.as_api_error().technical_detail();
             if detail.starts_with("waf_tls_bound") {
                 "waf_tls_bound"
             } else if detail.starts_with("single_use_token") {

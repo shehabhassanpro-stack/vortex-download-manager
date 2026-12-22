@@ -22,7 +22,7 @@ use vortex_application::{
     TransportMetrics,
 };
 use vortex_domain::{ByteRange, Clock, FilenameSanitizer, IfRangeDirective};
-use vortex_error::{ApiError, ErrorCode, Recoverability, TraceId, VortexError};
+use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 use vortex_observability::{ExposeSecret, RedactedUrl};
 
 use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey, TransportPool};
@@ -200,7 +200,7 @@ impl HttpByteSource {
             {
                 Ok(c) => c,
                 Err(err) => {
-                    if err.as_api_error().recoverability.is_retryable() {
+                    if err.as_api_error().recoverability().is_retryable() {
                         let _ = self
                             .breaker
                             .record_transient_failure(&origin.host, req.trace_id);
@@ -962,7 +962,7 @@ fn map_http_status_error(
             VortexError::new(
                 ApiError::new(ErrorCode::NetRateLimited, trace_id)
                     .with_recoverability(Recoverability::Transient {
-                        retry_after_ms: retry_ms,
+                        retry_after_ms: retry_ms.map(SafeJsUint::saturating_new),
                     })
                     .with_technical_detail(format!(
                         "HTTP 429 Too Many Requests (retry_after_ms={retry_ms:?})"
@@ -974,7 +974,7 @@ fn map_http_status_error(
             VortexError::new(
                 ApiError::new(ErrorCode::NetConnectionLost, trace_id)
                     .with_recoverability(Recoverability::Transient {
-                        retry_after_ms: retry_ms,
+                        retry_after_ms: retry_ms.map(SafeJsUint::saturating_new),
                     })
                     .with_technical_detail(format!("HTTP {} server error", s.as_u16())),
             )

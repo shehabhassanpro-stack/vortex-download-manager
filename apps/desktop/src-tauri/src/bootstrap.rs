@@ -26,7 +26,7 @@ use vortex_media::{
 };
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::{
-    FlightRecorder, ObservabilityConfig, ObservabilityHandle, init_observability,
+    FlightRecorder, LocalMetrics, ObservabilityConfig, ObservabilityHandle, init_observability,
 };
 use vortex_platform::{
     DiagnosticBundleBuilder, GracefulShutdownCoordinator, OFFICIAL_EXTENSION_ID, WindowsPlatform,
@@ -64,6 +64,8 @@ pub struct BootstrappedCore {
     pub shutdown: Arc<GracefulShutdownCoordinator>,
     /// Observability handle kept alive until exit so `core.jsonl` flushes cleanly.
     pub observability: Option<Arc<ObservabilityHandle>>,
+    /// Process-wide cache-line-padded local metrics registry shared with observability (`C1-019`).
+    pub metrics: Arc<LocalMetrics>,
     /// Active Named Pipe path (`\\.\pipe\vortex-core-<SID>`).
     pub pipe_path: String,
 }
@@ -72,6 +74,7 @@ impl std::fmt::Debug for BootstrappedCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BootstrappedCore")
             .field("pipe_path", &self.pipe_path)
+            .field("metrics", &self.metrics.snapshot())
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +113,10 @@ async fn boot_vortex_core_with_sid(
     let log_dir = data_dir.join("logs");
     let obs_cfg = ObservabilityConfig::production(log_dir.clone(), "core");
     let observability = init_observability(&obs_cfg).ok().map(Arc::new);
+    let metrics = observability.as_ref().map_or_else(
+        || Arc::new(LocalMetrics::default()),
+        |o| Arc::clone(o.metrics()),
+    );
     let flight_recorder = observability.as_ref().map_or_else(
         || FlightRecorder::new(2_000, None),
         |o| o.flight_recorder().clone(),
@@ -332,8 +339,10 @@ async fn boot_vortex_core_with_sid(
     // `< 300ms` Cold Start critical path (`TH-31`).
     let acl_platform = Arc::clone(&platform);
     let acl_dir = data_dir.to_path_buf();
+    let acl_metrics = Arc::clone(&metrics);
     tokio::task::spawn_blocking(move || {
         if let Err(err) = acl_platform.enforce_owner_only_dir_acl(&acl_dir, boot_trace) {
+            acl_metrics.record_error(err.code());
             tracing::warn!(
                 error_code = %err.code(),
                 dir = %acl_dir.display(),
@@ -347,6 +356,7 @@ async fn boot_vortex_core_with_sid(
         event_bus,
         shutdown,
         observability,
+        metrics,
         pipe_path,
     })
 }
@@ -355,8 +365,6 @@ async fn boot_vortex_core_with_sid(
 #[must_use]
 pub fn wired_layers() -> (u32, [&'static str; 8]) {
     let trace = TraceId::new();
-    let metrics = vortex_observability::LocalMetrics::default();
-    metrics.add_bytes_downloaded(0);
     let negotiated = vortex_ipc::negotiate_version(
         vortex_ipc::PROTOCOL_VERSION,
         vortex_ipc::PROTOCOL_VERSION,

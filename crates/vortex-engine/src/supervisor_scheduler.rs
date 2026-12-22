@@ -301,7 +301,7 @@ impl EngineSupervisor {
                 queue_id = %queue_id,
                 action = action.as_str(),
                 error_code = %err.code(),
-                detail = %err.as_api_error().technical_detail,
+                detail = %err.as_api_error().technical_detail(),
                 "Post-completion action failed cleanly without panicking"
             );
         }

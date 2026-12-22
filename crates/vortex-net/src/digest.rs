@@ -236,7 +236,7 @@ fn decode_base64_checksum(
                 header = header_name,
                 algorithm = algo.as_str(),
                 byte_len = decoded.len(),
-                detail = %err.as_api_error().technical_detail,
+                detail = %err.as_api_error().technical_detail(),
                 "Ignoring digest header with unexpected decoded byte length"
             );
             None

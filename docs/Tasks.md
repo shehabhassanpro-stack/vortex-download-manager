@@ -565,19 +565,19 @@ flowchart LR
 
 ### Wave 1 — `L0`–`L2` Core Foundations & `@vortex/protocol` Wire Contracts (`77` Defects | `11` Shifts)
 
-- [ ] **`R1-T01`** **Level 0 `vortex-error` Single-Source Taxonomy (`define_error_codes!`), Validated `ApiError` & Deterministic `TraceId`** *(Tier: `Neon high`)*
+- [x] **`R1-T01`** **Level 0 `vortex-error` Single-Source Taxonomy (`define_error_codes!`), Validated `ApiError` & Deterministic `TraceId`** *(Tier: `Neon high`)*
   - **Scope:** `crates/vortex-error/src/{lib,codes,api_error,trace_id,sanitize}.rs`, `crates/vortex-error/tests/public_api.rs`.
   - **Defects (`8`):** `C1-001`, `C1-002`, `C1-003`, `C1-005`, `C1-006`, `C1-007`, `C1-008`, `C1-009`
   - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.6`; `BP04 §2.1.4, §2.1.7` (`W1-R4-01`, `W1-R4-02`, `BP04 §5.2`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-error --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-error --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** Enforce `2,048` B `technical_detail` cap (`BP01 §2.1.3`) and keep `codes.rs <= 350` Prod LOC so Wave 5 (`C1-010`) only prunes test-only visibility.
-- [ ] **`R1-T02`** **Level 1A `vortex-observability` Zero-Leakage Redaction Engine, Bounded `< 2 MiB` `FlightRecorder` & Adversarial Suite** *(Tier: `Neon high`)*
+- [x] **`R1-T02`** **Level 1A `vortex-observability` Zero-Leakage Redaction Engine, Bounded `< 2 MiB` `FlightRecorder` & Adversarial Suite** *(Tier: `Neon high`)*
   - **Scope:** `crates/vortex-observability/src/redaction/{mod,scanner,url_scrub,header_scrub,path_scrub}.rs`, `crates/vortex-observability/src/flight_recorder.rs`, `crates/vortex-observability/tests/zero_leakage.rs`.
   - **Defects (`10`):** `C1-022`, `C1-023`, `C1-024`, `C1-025`, `C1-026`, `C1-027`, `C1-028`, `C1-029`, `C1-030`, `C1-032`
   - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.5` (`W1-T07`, `W1-T08`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-observability --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo test -p vortex-observability --no-default-features --locked`
   - **Cross-Wave Note:** Pre-split `redaction.rs` (`530` LOC) into `redaction/*` (`<= 250` LOC/file) per `BP01 §2.1.4`; Wave 5 (`C1-031`, `C1-033`) finalizes dedup and visibility.
-- [ ] **`R1-T03`** **Level 1A `vortex-observability` Crash-Safe Rotation, Condvar `NonBlockingLogSink`, Debug Timer, Panic Hook & Seqlock `LocalMetrics`** *(Tier: `Neon extra high`)*
+- [x] **`R1-T03`** **Level 1A `vortex-observability` Crash-Safe Rotation, Condvar `NonBlockingLogSink`, Debug Timer, Panic Hook & Seqlock `LocalMetrics`** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-observability/src/{rotation,logging,metrics,lib}.rs`, `crates/vortex-observability/tests/{panic_hook_isolation,public_api}.rs`.
   - **Defects (`10`):** `C1-011`, `C1-012`, `C1-013`, `C1-014`, `C1-015`, `C1-016`, `C1-017`, `C1-018`, `C1-019`, `C1-020`
   - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.1..§2.1.4` (`W1-T01`..`W1-T06`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 4 | 0 | 54 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 7 | 0 | 51 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **140** | **3** | **86** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **143** | **3** | **83** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

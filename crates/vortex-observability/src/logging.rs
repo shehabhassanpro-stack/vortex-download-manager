@@ -1,40 +1,39 @@
-//! Multi-layer `tracing` initialization, live dynamic reload (`INFO ↔ DEBUG` with automatic
-//! 30-min revert timer), Flight Recorder integration, and Global Panic Hook (`P0-T11` / `ADR-016`).
+//! Multi-layer `tracing` initialization, live dynamic reload (`INFO ↔ DEBUG` with generation-fenced
+//! auto-revert timer), Flight Recorder integration, and console redaction (`P0-T11`, `R1-T03`).
 
-use std::backtrace::Backtrace;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
-use tracing::Subscriber;
+use tracing::{Metadata, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::EnvFilter;
+use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
-use vortex_error::TraceId;
+use zeroize::Zeroize;
 
+pub use crate::debug_timer::{DEFAULT_DEBUG_MODE_DURATION, MAX_DEBUG_MODE_DURATION};
+use crate::debug_timer::{DebugTimer, ReloadFn};
 use crate::flight_recorder::{
     DEFAULT_FLIGHT_RECORDER_CAPACITY, FlightRecorder, FlightRecorderLayer,
 };
 use crate::metrics::LocalMetrics;
-use crate::redaction::redact_sensitive_text;
-use crate::rotation::{
-    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_RETENTION_DAYS, LogWorkerGuard,
-    NonBlockingLogSink, RotatingFileConfig,
+pub use crate::panic_hook::install_panic_hook;
+use crate::redaction::{
+    might_contain_unredacted_secret, redact_sensitive_bytes, redact_sensitive_text,
 };
-
-/// Default automatic revert duration for live `DEBUG` diagnostic mode (`30 minutes`).
-pub const DEFAULT_DEBUG_MODE_DURATION: Duration = Duration::from_mins(30);
+use crate::rotation::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_RETENTION_DAYS, RotatingFileConfig,
+};
+use crate::sink_worker::{LogWorkerGuard, NonBlockingLogSink};
 
 /// Initialization errors returned by [`init_observability`].
 #[derive(Debug, thiserror::Error)]
 pub enum ObservabilityError {
-    /// Failed to open or initialize rotating log files.
+    /// Failed to open or initialize rotating log files or worker threads.
     #[error("failed to initialize log sink: {0}")]
     Io(#[from] std::io::Error),
     /// Invalid `tracing` filter directive.
@@ -57,7 +56,7 @@ pub struct ObservabilityConfig {
     pub log_dir: PathBuf,
     /// Log file stem (e.g. `"core"`, `"bridge"`, `"cli"`).
     pub file_stem: String,
-    /// Enables human-readable colorized stdout output for local development (`false` in production).
+    /// Enables redacted, filter-bound pretty console output for local development (`false` in production).
     pub dev_pretty_console: bool,
     /// Base file filter directive (default: `"info"`).
     pub default_filter: String,
@@ -91,113 +90,49 @@ impl ObservabilityConfig {
     }
 }
 
-type ReloadFn = Arc<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync>;
-
-struct DebugTimerState {
-    expires_at: Option<Instant>,
-    shutdown: bool,
-    timer_running: bool,
-}
-
 /// Live handle returned by [`init_observability`].
 ///
-/// Must be kept alive for the duration of the process so logs are flushed cleanly on drop.
+/// Must be kept alive for the duration of the process so debug timer and logs shut down cleanly.
 pub struct ObservabilityHandle {
-    reload_filter: ReloadFn,
-    default_filter: String,
-    timer_state: Arc<(Mutex<DebugTimerState>, Condvar)>,
+    debug_timer: DebugTimer,
     flight_recorder: FlightRecorder,
-    metrics: LocalMetrics,
+    metrics: Arc<LocalMetrics>,
     log_dir: PathBuf,
     active_log_path: PathBuf,
     guard: LogWorkerGuard,
 }
 
-impl Drop for ObservabilityHandle {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.timer_state;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            state.expires_at = None;
-            cvar.notify_all();
-        }
-    }
-}
-
 impl ObservabilityHandle {
-    /// Dynamically reloads the file log filter without restarting the process.
+    /// Dynamically reloads the log filter without restarting the process and disarms any active
+    /// timed `DEBUG` revert window (`C1-013`).
     ///
     /// # Errors
     /// Returns [`ObservabilityError::InvalidFilter`] if `directive` is invalid.
     pub fn set_filter(&self, directive: &str) -> Result<(), ObservabilityError> {
-        let parsed =
-            EnvFilter::try_new(directive).map_err(|e| ObservabilityError::InvalidFilter {
-                directive: directive.to_owned(),
-                reason: e.to_string(),
-            })?;
-        (self.reload_filter)(parsed).map_err(|reason| ObservabilityError::InvalidFilter {
-            directive: directive.to_owned(),
-            reason,
-        })?;
-        Ok(())
+        self.debug_timer.set_filter(directive)
     }
 
-    /// Activates live `DEBUG` diagnostic mode for `duration` (default 30 min in Diagnostics UI)
-    /// and schedules an automatic background revert back to `default_filter` (`INFO`) upon expiry.
+    /// Activates live `DEBUG` diagnostic mode for `duration` (clamped to `<= 24h`) and arms a
+    /// single generation-fenced `vortex-debug-timer` thread to revert automatically (`C1-012`, `C1-013`).
     ///
     /// # Errors
-    /// Returns [`ObservabilityError`] if filter reload fails.
+    /// Returns [`ObservabilityError`] if thread spawn or filter reload fails (leaving filter unchanged).
     pub fn enable_debug_mode(&self, duration: Duration) -> Result<(), ObservabilityError> {
-        self.set_filter("debug")?;
-        let (lock, cvar) = &*self.timer_state;
-        if let Ok(mut state) = lock.lock() {
-            state.expires_at = Some(Instant::now() + duration);
-            if !state.timer_running {
-                state.timer_running = true;
-                let timer_pair = Arc::clone(&self.timer_state);
-                let reload_fn = Arc::clone(&self.reload_filter);
-                let default_filter = self.default_filter.clone();
-                let _ = thread::Builder::new()
-                    .name("vortex-debug-revert".to_owned())
-                    .spawn(move || {
-                        run_debug_revert_timer(&timer_pair, &reload_fn, &default_filter);
-                    });
-            }
-            cvar.notify_all();
-        }
-        Ok(())
+        self.debug_timer.enable_debug_mode(duration)
     }
 
-    /// Reverts the live filter back to `default_filter` (`INFO`) immediately if `now >= expires_at`.
+    /// Reverts the live filter back to the base filter immediately if `now >= deadline`.
     ///
     /// Returns `true` if a revert was performed.
     #[must_use]
     pub fn revert_debug_if_expired(&self, now: Instant) -> bool {
-        let (lock, cvar) = &*self.timer_state;
-        let expired = lock
-            .lock()
-            .ok()
-            .and_then(|g| g.expires_at)
-            .is_some_and(|deadline| now >= deadline);
-
-        if expired && self.set_filter(&self.default_filter).is_ok() {
-            if let Ok(mut state) = lock.lock() {
-                state.expires_at = None;
-                state.timer_running = false;
-                cvar.notify_all();
-            }
-            return true;
-        }
-        false
+        self.debug_timer.revert_debug_if_expired(now)
     }
 
-    /// Returns `true` while live debug diagnostic mode is active (until filter reload completes).
+    /// Lock-free check returning `true` while live debug diagnostic mode is active (`C1-013`).
     #[must_use]
     pub fn is_debug_mode_active(&self) -> bool {
-        self.timer_state
-            .0
-            .lock()
-            .is_ok_and(|g| g.expires_at.is_some() || g.timer_running)
+        self.debug_timer.is_debug_mode_active()
     }
 
     /// Accesses the in-memory [`FlightRecorder`].
@@ -206,9 +141,9 @@ impl ObservabilityHandle {
         &self.flight_recorder
     }
 
-    /// Accesses the local-only [`LocalMetrics`] registry.
+    /// Accesses the shared local-only [`LocalMetrics`] registry (`C1-019`).
     #[must_use]
-    pub const fn metrics(&self) -> &LocalMetrics {
+    pub const fn metrics(&self) -> &Arc<LocalMetrics> {
         &self.metrics
     }
 
@@ -224,55 +159,106 @@ impl ObservabilityHandle {
         &self.log_dir
     }
 
-    /// Synchronously flushes buffered JSONL logs to disk.
+    /// Synchronously flushes buffered JSONL logs to disk (bounded non-blocking signal).
     pub fn flush(&self) {
         self.guard.flush();
     }
 }
 
-fn run_debug_revert_timer(
-    timer_pair: &Arc<(Mutex<DebugTimerState>, Condvar)>,
-    reload_fn: &ReloadFn,
-    default_filter: &str,
-) {
-    let (lock, cvar) = &**timer_pair;
-    let Ok(mut state) = lock.lock() else {
-        return;
-    };
+fn parse_config_filter(directive: &str) -> Result<EnvFilter, ObservabilityError> {
+    EnvFilter::try_new(directive).map_err(|e| ObservabilityError::InvalidFilter {
+        directive: directive.to_owned(),
+        reason: e.to_string(),
+    })
+}
 
-    loop {
-        if state.shutdown {
-            state.timer_running = false;
+fn rotating_config_from(config: &ObservabilityConfig) -> RotatingFileConfig {
+    RotatingFileConfig {
+        log_dir: config.log_dir.clone(),
+        file_stem: config.file_stem.clone(),
+        max_file_bytes: config.max_file_bytes,
+        max_files: config.max_files,
+        retention_days: config.retention_days,
+    }
+}
+
+/// `MakeWriter` wrapper scrubbing every console event before forwarding (`C1-020`).
+#[derive(Clone)]
+struct RedactingMakeWriter<M> {
+    inner: M,
+}
+
+impl RedactingMakeWriter<fn() -> io::Stdout> {
+    fn stdout() -> Self {
+        Self { inner: io::stdout }
+    }
+}
+
+impl<M> RedactingMakeWriter<M> {
+    #[cfg(test)]
+    const fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+struct RedactingConsoleWriter<W: io::Write> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: io::Write> io::Write for RedactingConsoleWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<W: io::Write> Drop for RedactingConsoleWriter<W> {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
             return;
         }
-        let Some(deadline) = state.expires_at else {
-            state.timer_running = false;
-            return;
-        };
-        let now = Instant::now();
-        if now >= deadline {
-            // Reload subscriber filter FIRST before clearing `expires_at` / `timer_running`
-            // so `is_debug_mode_active()` becomes false strictly AFTER `INFO` is restored!
-            drop(state);
-            if let Ok(parsed) = EnvFilter::try_new(default_filter) {
-                let _ = reload_fn(parsed);
-            }
-            if let Ok(mut done) = lock.lock() {
-                if done.expires_at.is_some_and(|d| Instant::now() >= d) {
-                    done.expires_at = None;
-                }
-                if done.expires_at.is_none() {
-                    done.timer_running = false;
-                }
-                cvar.notify_all();
-            }
+        if !might_contain_unredacted_secret(&self.buf) {
+            let _ = self.inner.write_all(&self.buf);
+            let _ = self.inner.flush();
             return;
         }
-        let wait_dur = deadline.saturating_duration_since(now);
-        let Ok((next_state, _)) = cvar.wait_timeout(state, wait_dur) else {
-            return;
+        let had_newline = self.buf.ends_with(b"\n");
+        let mut scrubbed = match std::str::from_utf8(&self.buf) {
+            Ok(valid) => redact_sensitive_text(valid),
+            Err(_) => redact_sensitive_bytes(&self.buf),
         };
-        state = next_state;
+        if had_newline && !scrubbed.ends_with('\n') {
+            scrubbed.push('\n');
+        }
+        let _ = self.inner.write_all(scrubbed.as_bytes());
+        let _ = self.inner.flush();
+        self.buf.zeroize();
+    }
+}
+
+impl<'a, M> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter<M>
+where
+    M: tracing_subscriber::fmt::MakeWriter<'a>,
+{
+    type Writer = RedactingConsoleWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingConsoleWriter {
+            inner: self.inner.make_writer(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+        RedactingConsoleWriter {
+            inner: self.inner.make_writer_for(meta),
+            buf: Vec::with_capacity(256),
+        }
     }
 }
 
@@ -283,17 +269,23 @@ fn run_debug_revert_timer(
 pub fn build_subscriber(
     config: &ObservabilityConfig,
 ) -> Result<(impl Subscriber + Send + Sync, ObservabilityHandle), ObservabilityError> {
-    let rotating_cfg = RotatingFileConfig {
-        log_dir: config.log_dir.clone(),
-        file_stem: config.file_stem.clone(),
-        max_file_bytes: config.max_file_bytes,
-        max_files: config.max_files,
-        retention_days: config.retention_days,
-    };
+    build_subscriber_with_console(config, RedactingMakeWriter::stdout())
+}
+
+fn build_subscriber_with_console<M>(
+    config: &ObservabilityConfig,
+    console_writer: RedactingMakeWriter<M>,
+) -> Result<(impl Subscriber + Send + Sync, ObservabilityHandle), ObservabilityError>
+where
+    M: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let rotating_cfg = rotating_config_from(config);
     let active_log_path = rotating_cfg.active_path();
+    let file_env_filter = parse_config_filter(&config.default_filter)?;
+    let console_env_filter = parse_config_filter(&config.default_filter)?;
 
     let dropped_counter = Arc::new(AtomicU64::new(0));
-    let metrics = LocalMetrics::new(Arc::clone(&dropped_counter));
+    let metrics = Arc::new(LocalMetrics::new(Arc::clone(&dropped_counter)));
     let (sink, guard) = NonBlockingLogSink::spawn(rotating_cfg, dropped_counter)?;
 
     let flight_dump_path = config
@@ -301,61 +293,57 @@ pub fn build_subscriber(
         .join(format!("{}-flight-recorder.jsonl", config.file_stem));
     let flight_recorder =
         FlightRecorder::new(config.flight_recorder_capacity, Some(flight_dump_path));
-    let flight_layer = FlightRecorderLayer::new(flight_recorder.clone());
+    let flight_layer =
+        FlightRecorderLayer::new(flight_recorder.clone()).with_filter(LevelFilter::DEBUG);
 
-    let env_filter = EnvFilter::try_new(&config.default_filter).map_err(|e| {
-        ObservabilityError::InvalidFilter {
-            directive: config.default_filter.clone(),
-            reason: e.to_string(),
-        }
-    })?;
-    let (reloadable_filter, reload_handle) = reload::Layer::new(env_filter);
-
-    let json_file_layer = tracing_subscriber::fmt::layer()
+    let (file_filter_layer, file_reload_handle) = reload::Layer::new(file_env_filter);
+    let filtered_file_layer = tracing_subscriber::fmt::layer()
         .json()
         .with_current_span(true)
         .with_span_list(true)
         .with_target(true)
-        .with_writer(sink);
+        .with_writer(sink)
+        .with_filter(file_filter_layer);
 
-    let filtered_file_layer = json_file_layer.with_filter(reloadable_filter);
-
-    let console_layer = config
-        .dev_pretty_console
-        .then(|| tracing_subscriber::fmt::layer().pretty().with_target(true));
+    let (console_filter_layer, console_reload_handle) = reload::Layer::new(console_env_filter);
+    let console_layer = config.dev_pretty_console.then(|| {
+        tracing_subscriber::fmt::layer()
+            .pretty()
+            .with_target(true)
+            .with_writer(console_writer)
+            .with_filter(console_filter_layer)
+    });
 
     let subscriber = tracing_subscriber::registry()
         .with(flight_layer)
         .with(filtered_file_layer)
         .with(console_layer);
 
+    let console_enabled = config.dev_pretty_console;
     let reload_fn: ReloadFn = Arc::new(move |new_filter| {
-        reload_handle
+        let console_clone = console_enabled
+            .then(|| EnvFilter::try_new(new_filter.to_string()).ok())
+            .flatten();
+        file_reload_handle
             .reload(new_filter)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        if let Some(cf) = console_clone {
+            let _ = console_reload_handle.reload(cf);
+        }
+        Ok(())
     });
 
-    let timer_state = Arc::new((
-        Mutex::new(DebugTimerState {
-            expires_at: None,
-            shutdown: false,
-            timer_running: false,
-        }),
-        Condvar::new(),
-    ));
-
-    let handle = ObservabilityHandle {
-        reload_filter: reload_fn,
-        default_filter: config.default_filter.clone(),
-        timer_state,
-        flight_recorder,
-        metrics,
-        log_dir: config.log_dir.clone(),
-        active_log_path,
-        guard,
-    };
-
-    Ok((subscriber, handle))
+    Ok((
+        subscriber,
+        ObservabilityHandle {
+            debug_timer: DebugTimer::new(reload_fn, config.default_filter.clone()),
+            flight_recorder,
+            metrics,
+            log_dir: config.log_dir.clone(),
+            active_log_path,
+            guard,
+        },
+    ))
 }
 
 /// Initializes global structured logging, Flight Recorder, dynamic reload, and optional panic hook.
@@ -377,57 +365,38 @@ pub fn init_observability(
     Ok(handle)
 }
 
-/// Installs a global panic hook recording a redacted backtrace + `trace_id` and dumping the
-/// [`FlightRecorder`] to disk before terminating (`P0-T11` / `ADR-015`).
-pub fn install_panic_hook(flight_recorder: FlightRecorder, log_dir: PathBuf) {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let trace_id = TraceId::new();
-        let location = panic_info.location().map_or_else(
-            || "unknown".to_owned(),
-            |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
-        );
-        let raw_msg = panic_info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| panic_info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_owned());
-        let safe_msg = redact_sensitive_text(&raw_msg);
-        let backtrace = Backtrace::force_capture();
-
-        let _ = fs::create_dir_all(&log_dir);
-        let panic_log_path = log_dir.join("panic-report.jsonl");
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&panic_log_path)
-        {
-            let record = serde_json::json!({
-                "level": "FATAL_PANIC",
-                "error_code": "VTX-BUG-001",
-                "trace_id": trace_id.to_string(),
-                "location": location,
-                "message": safe_msg,
-                "backtrace": backtrace.to_string(),
-            });
-            if let Ok(line) = serde_json::to_string(&record) {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
-            }
-        }
-
-        let dump_path = log_dir.join(format!("panic-flight-{trace_id}.jsonl"));
-        let _ = flight_recorder.dump_jsonl_to(&dump_path);
-
-        previous(panic_info);
-    }));
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io;
+    use std::sync::Mutex;
+    use std::thread;
+
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedBufMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBufWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBufMakeWriter {
+        type Writer = SharedBufWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedBufWriter(Arc::clone(&self.0))
+        }
+    }
 
     #[test]
     fn dynamic_reload_enables_and_automatically_reverts_debug_mode() {
@@ -440,12 +409,10 @@ mod tests {
             tracing::debug!("hidden-at-info");
             tracing::info!("visible-at-info");
 
-            // Enable debug mode with a short 25ms duration to prove automatic background revert!
             handle.enable_debug_mode(Duration::from_millis(25)).unwrap();
             assert!(handle.is_debug_mode_active());
             tracing::debug!("visible-during-debug-window");
 
-            // Wait for automatic Condvar timer revert
             let deadline = Instant::now() + Duration::from_secs(2);
             while handle.is_debug_mode_active() && Instant::now() < deadline {
                 thread::yield_now();
@@ -455,18 +422,155 @@ mod tests {
         });
 
         handle.flush();
-        let content = fs::read_to_string(handle.active_log_path()).unwrap();
+        let content = std::fs::read_to_string(handle.active_log_path()).unwrap();
         assert!(!content.contains("hidden-at-info"));
         assert!(content.contains("visible-at-info"));
         assert!(content.contains("visible-during-debug-window"));
         assert!(!content.contains("hidden-after-auto-revert"));
 
-        // FlightRecorder still captured all DEBUG events in RAM!
         let snap = handle.flight_recorder().snapshot();
         assert!(snap.iter().any(|e| e.message.contains("hidden-at-info")));
         assert!(
             snap.iter()
                 .any(|e| e.message.contains("hidden-after-auto-revert"))
         );
+    }
+
+    #[test]
+    fn w1_t02_debug_timer_generation_fence_clamps_max_duration_and_joins_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ObservabilityConfig::production(tmp.path().to_path_buf(), "w1_t02");
+        cfg.install_panic_hook = false;
+
+        let (subscriber, handle) = build_subscriber(&cfg).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            // Duration::MAX clamps cleanly to 24h without overflow panic!
+            handle.enable_debug_mode(Duration::MAX).unwrap();
+            assert!(handle.is_debug_mode_active());
+
+            // Arm generation-1 timer for 80ms, wait 45ms, then renew to generation-2 for 500ms.
+            handle.enable_debug_mode(Duration::from_millis(80)).unwrap();
+            thread::sleep(Duration::from_millis(45));
+            handle
+                .enable_debug_mode(Duration::from_millis(500))
+                .unwrap();
+
+            // Wait 65ms (now at 110ms > generation-1's 80ms deadline, but < generation-2's 545ms).
+            thread::sleep(Duration::from_millis(65));
+            assert!(
+                handle.is_debug_mode_active(),
+                "stale generation-1 timer reverted freshly renewed generation-2 DEBUG window!"
+            );
+            tracing::debug!("still-debug-after-gen1-deadline");
+        });
+
+        handle.flush();
+        let content = std::fs::read_to_string(handle.active_log_path()).unwrap();
+        assert!(content.contains("still-debug-after-gen1-deadline"));
+
+        // Dropping handle while a 500ms timer is sleeping must wake Condvar and join cleanly fast!
+        let drop_start = Instant::now();
+        drop(handle);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(150),
+            "ObservabilityHandle::drop took too long joining vortex-debug-timer: {drop_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn w1_t03_set_filter_disarms_debug_timer_and_spawn_failure_rolls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ObservabilityConfig::production(tmp.path().to_path_buf(), "w1_t03");
+        cfg.install_panic_hook = false;
+
+        let (subscriber, handle) = build_subscriber(&cfg).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            // Part 1: Simulated thread-spawn failure leaves filter unchanged and debug inactive!
+            handle.debug_timer.inject_next_spawn_failure();
+            assert!(
+                handle
+                    .enable_debug_mode(DEFAULT_DEBUG_MODE_DURATION)
+                    .is_err()
+            );
+            assert!(
+                !handle.is_debug_mode_active(),
+                "failed timer spawn must leave is_debug_mode_active() == false"
+            );
+            tracing::debug!("must-stay-hidden-after-spawn-fail");
+
+            // Part 2: Enable debug (30m), immediately call set_filter("info"), and check from 8 readers.
+            handle
+                .enable_debug_mode(DEFAULT_DEBUG_MODE_DURATION)
+                .unwrap();
+            assert!(handle.is_debug_mode_active());
+            handle.set_filter("info").unwrap();
+            assert!(!handle.is_debug_mode_active());
+
+            let handle_ref = &handle;
+            thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(move || {
+                        for _ in 0..500 {
+                            assert!(!handle_ref.is_debug_mode_active());
+                        }
+                    });
+                }
+            });
+            tracing::debug!("hidden-after-manual-set-filter-info");
+        });
+
+        handle.flush();
+        let content = std::fs::read_to_string(handle.active_log_path()).unwrap();
+        assert!(!content.contains("must-stay-hidden-after-spawn-fail"));
+        assert!(!content.contains("hidden-after-manual-set-filter-info"));
+    }
+
+    #[test]
+    fn c1_020_dev_pretty_console_filters_and_redacts_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ObservabilityConfig::production(tmp.path().to_path_buf(), "console_c1020");
+        cfg.install_panic_hook = false;
+        cfg.dev_pretty_console = true;
+        cfg.default_filter = "info".to_owned();
+
+        let captured = SharedBufMakeWriter::default();
+        let (subscriber, handle) =
+            build_subscriber_with_console(&cfg, RedactingMakeWriter::new(captured.clone()))
+                .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!("console-debug-must-be-filtered-at-info");
+            tracing::info!(
+                "console info leak Bearer CONSOLE_SECRET_JWT_1 https://u:CONSOLE_PW_2@cdn.test/a?token=CONSOLE_TOK_3"
+            );
+
+            handle.enable_debug_mode(Duration::from_mins(1)).unwrap();
+            tracing::debug!("console-debug-visible-after-reload");
+            handle.set_filter("info").unwrap();
+            tracing::debug!("console-debug-hidden-again");
+        });
+
+        let raw = captured.0.lock().unwrap().clone();
+        let out = String::from_utf8_lossy(&raw);
+        assert!(
+            !out.contains("console-debug-must-be-filtered-at-info"),
+            "dev_pretty_console leaked DEBUG event under info filter: `{out}`"
+        );
+        assert!(
+            out.contains("console-debug-visible-after-reload"),
+            "dev_pretty_console failed to reload filter to DEBUG: `{out}`"
+        );
+        assert!(
+            !out.contains("console-debug-hidden-again"),
+            "dev_pretty_console failed to revert filter to INFO: `{out}`"
+        );
+        for secret in ["CONSOLE_SECRET_JWT_1", "CONSOLE_PW_2", "CONSOLE_TOK_3"] {
+            assert!(
+                !out.contains(secret),
+                "dev_pretty_console leaked secret `{secret}`: `{out}`"
+            );
+        }
+        assert!(out.contains("[REDACTED]"));
     }
 }

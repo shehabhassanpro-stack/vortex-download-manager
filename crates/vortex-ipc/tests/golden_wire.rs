@@ -84,6 +84,9 @@ fn canonical_api_error_envelope() -> proto::Envelope {
     let trace_id: TraceId = "0192f3a4-0000-7000-8000-000000000001".parse().unwrap();
     let api_err = ApiError::new(ErrorCode::ResLinkExpired, trace_id)
         .with_recoverability(Recoverability::UserActionRequired)
+        // Frozen v1 binary fixture (`v1_api_error.bin`) predates `C1-001` canonical `VTX-*` keys;
+        // refreshed in Wave 3 (`C3-065`) alongside the full 21/21 golden fixture suite.
+        .with_user_message_key("errors.res.link_expired")
         .with_actions(vec![SuggestedAction::RefreshLink])
         .with_param("host", "cdn.example.com")
         .with_technical_detail("HTTP 403 signed URL expired");
@@ -139,7 +142,7 @@ fn golden_v1_frozen_binary_fixtures_decode_identically() {
         }
         if let Some(proto::envelope::Body::Error(ref wire_err)) = decoded.body {
             let round_tripped = proto_error_to_api(wire_err).unwrap();
-            assert_eq!(round_tripped.code, ErrorCode::ResLinkExpired);
+            assert_eq!(round_tripped.code(), ErrorCode::ResLinkExpired);
         }
     }
 }

@@ -622,7 +622,7 @@ impl Download {
                     if let Err(mismatch_err) =
                         self.resource.validators.validate_on_resume(&validators)
                     {
-                        let detail = mismatch_err.as_api_error().technical_detail.clone();
+                        let detail = mismatch_err.as_api_error().technical_detail().to_owned();
                         self.segments.clear_active_workers();
                         self.state = DownloadState::NeedsAttention {
                             reason_code: ErrorCode::ResResourceChanged,

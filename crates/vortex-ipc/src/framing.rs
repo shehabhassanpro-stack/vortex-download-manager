@@ -1,6 +1,6 @@
 //! Binary length-delimited Protobuf framing, capability negotiation, and `ApiError` conversion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use prost::Message;
 use vortex_error::{ApiError, ErrorCode, Recoverability, SuggestedAction, TraceId, VortexError};
@@ -159,19 +159,19 @@ pub fn negotiate_capabilities(client_caps: &[String], core_caps: &[&str]) -> Vec
 #[must_use]
 pub fn proto_error_from_api(err: &ApiError) -> proto::ApiError {
     proto::ApiError {
-        code: err.code.as_str().to_owned(),
-        category: err.category.as_str().to_owned(),
-        recoverability: err.recoverability.kind_str().to_owned(),
-        retry_after_ms: err.recoverability.retry_after_ms(),
-        user_message_key: err.user_message_key.clone(),
-        message_params: err.message_params.clone(),
+        code: err.code().as_str().to_owned(),
+        category: err.category().as_str().to_owned(),
+        recoverability: err.recoverability().kind_str().to_owned(),
+        retry_after_ms: err.recoverability().retry_after_ms(),
+        user_message_key: err.user_message_key().to_owned(),
+        message_params: err.message_params().clone(),
         suggested_actions: err
-            .suggested_actions
+            .suggested_actions()
             .iter()
             .map(|a| a.as_str().to_owned())
             .collect(),
-        technical_detail: err.technical_detail.clone(),
-        trace_id: err.trace_id.to_string(),
+        technical_detail: err.technical_detail().to_owned(),
+        trace_id: err.trace_id().to_string(),
     }
 }
 
@@ -205,18 +205,16 @@ pub fn proto_error_to_api(wire: &proto::ApiError) -> Result<ApiError, VortexErro
             actions.push(parsed);
         }
     }
-    let message_params: BTreeMap<String, String> = wire.message_params.clone();
 
-    Ok(ApiError {
-        code,
-        category: code.category(),
-        recoverability,
-        user_message_key: wire.user_message_key.clone(),
-        message_params,
-        suggested_actions: actions,
-        technical_detail: wire.technical_detail.clone(),
-        trace_id,
-    })
+    let mut api = ApiError::new(code, trace_id)
+        .with_recoverability(recoverability)
+        .with_user_message_key(&wire.user_message_key)
+        .with_actions(actions)
+        .with_technical_detail(&wire.technical_detail);
+    for (k, v) in &wire.message_params {
+        api = api.with_param(k, v);
+    }
+    Ok(api)
 }
 
 #[cfg(test)]
@@ -301,7 +299,7 @@ mod tests {
         let tid = TraceId::new();
         let original = ApiError::new(ErrorCode::NetRateLimited, tid)
             .with_recoverability(Recoverability::Transient {
-                retry_after_ms: Some(5_000),
+                retry_after_ms: vortex_error::SafeJsUint::try_new(5_000),
             })
             .with_param("host", "cdn.example.com")
             .with_technical_detail("429 Too Many Requests");

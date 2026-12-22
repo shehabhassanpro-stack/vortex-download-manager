@@ -298,7 +298,7 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     // Download A isolated to `Failed(VTX-BUG-001)`, while Download B completed 100% with verified SHA-256!
     match bad_final.state {
         DownloadState::Failed { error, .. } => {
-            assert_eq!(error.code, ErrorCode::BugInternalIsolated);
+            assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }
         other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
     }
@@ -873,7 +873,7 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
     );
     match panic_final.state {
         DownloadState::Failed { error, .. } => {
-            assert_eq!(error.code, ErrorCode::BugInternalIsolated);
+            assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }
         other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
     }
@@ -933,7 +933,7 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
     );
     match final_dl.state {
         DownloadState::Failed { error, .. } => {
-            assert_eq!(error.code, ErrorCode::BugInternalIsolated);
+            assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }
         other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
     }

@@ -464,7 +464,7 @@ async fn reserve_download_space(
         let _ = mark_needs_attention(
             download,
             fs_err.code(),
-            fs_err.as_api_error().technical_detail.clone(),
+            fs_err.as_api_error().technical_detail().to_owned(),
             ctx,
             snapshot_tx,
             trace_id,
@@ -488,7 +488,7 @@ async fn reserve_download_space(
             let _ = mark_needs_attention(
                 download,
                 space_err.code(),
-                space_err.as_api_error().technical_detail.clone(),
+                space_err.as_api_error().technical_detail().to_owned(),
                 ctx,
                 snapshot_tx,
                 trace_id,
@@ -511,13 +511,13 @@ async fn handle_error_or_schedule_retry(
 
     // `UserActionRequired` (`403`/`410` expired link, `VTX-RES-003` validator mismatch, `VTX-DISK-001` full)
     if matches!(
-        api.recoverability,
+        api.recoverability(),
         vortex_error::Recoverability::UserActionRequired
     ) {
         mark_needs_attention(
             download,
-            api.code,
-            api.technical_detail.clone(),
+            api.code(),
+            api.technical_detail().to_owned(),
             ctx,
             retry_ctx.snapshot_tx,
             trace_id,
@@ -527,10 +527,10 @@ async fn handle_error_or_schedule_retry(
     }
 
     // Offline Network Freeze (`UX-M10`): wait for network restoration WITHOUT burning `max_retries`!
-    if api.recoverability.is_retryable() && !ctx.platform.is_internet_available() {
+    if api.recoverability().is_retryable() && !ctx.platform.is_internet_available() {
         tracing::info!(
             download_id = %download.id,
-            error_code = %api.code,
+            error_code = %api.code(),
             "Network offline; freezing retry counter until connectivity returns (UX-M10)"
         );
         loop {
@@ -544,18 +544,18 @@ async fn handle_error_or_schedule_retry(
     }
 
     // `Transient` retry with Full-Jitter Backoff (`<= cfg.max_retries`)
-    if api.recoverability.is_retryable() && *attempt < retry_ctx.cfg.max_retries {
+    if api.recoverability().is_retryable() && *attempt < retry_ctx.cfg.max_retries {
         *attempt += 1;
         let delay_ms = compute_jittered_backoff(
             *attempt,
-            api.recoverability.retry_after_ms(),
+            api.recoverability().retry_after_ms(),
             ctx.clock.monotonic_ns(),
         );
         let evs = download.apply(
             DownloadCommand::ScheduleRetry {
                 attempt: *attempt,
                 retry_after_ms: delay_ms,
-                code: api.code,
+                code: api.code(),
             },
             ctx.clock.now_unix_ms(),
             trace_id,

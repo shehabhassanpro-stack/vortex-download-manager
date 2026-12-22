@@ -34,7 +34,7 @@ use vortex_engine::{
     BroadcastEventBus, EngineSupervisor, PersistenceHandle, PriorityQueueScheduler,
     actors::child_token, layer_name,
 };
-use vortex_error::{ApiError, ErrorCode, Recoverability, TraceId, VortexError};
+use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 use vortex_io::{SparseFileSinkFactory, apply_mark_of_the_web_and_av_scan};
 use vortex_observability::{ExposeSecret, SecretString};
 use vortex_storage::{
@@ -176,7 +176,7 @@ impl ByteSource for ScriptedByteSource {
                     Some(Err(VortexError::new(
                         ApiError::new(ErrorCode::NetConnectionLost, req.trace_id)
                             .with_recoverability(Recoverability::Transient {
-                                retry_after_ms: Some(*retry_after_ms),
+                                retry_after_ms: Some(SafeJsUint::saturating_new(*retry_after_ms)),
                             })
                             .with_technical_detail("503 Service Unavailable"),
                     )))
@@ -690,7 +690,7 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "failed").await;
         if let DownloadState::Failed { error, .. } = res.state {
-            assert_eq!(error.code, ErrorCode::ResLinkExpired);
+            assert_eq!(error.code(), ErrorCode::ResLinkExpired);
         }
         sup.shutdown_gracefully(trace).await.unwrap();
     }

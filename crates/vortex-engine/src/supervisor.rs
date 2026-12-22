@@ -221,7 +221,7 @@ impl EngineSupervisor {
                                 if let Ok(Some(mut persisted)) = reaper_sup.download_repo.find(dl_id, tid).await {
                                     let now = reaper_sup.ctx.clock.now_unix_ms();
                                     let api_err = ApiError::new(ErrorCode::BugInternalIsolated, tid)
-                                        .with_technical_detail(err.as_api_error().technical_detail.clone());
+                                        .with_technical_detail(err.as_api_error().technical_detail());
                                     if let Ok(evs) = persisted.apply(DownloadCommand::Fail { error: api_err }, now, tid) {
                                         let _ = reaper_sup.ctx.persistence.save_and_wait(persisted, evs, tid).await;
                                     }

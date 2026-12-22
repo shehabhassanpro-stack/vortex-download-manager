@@ -250,7 +250,7 @@ async fn classifies_quota_captcha_clock_skew_header_bomb_and_over_delivery_under
     assert!(
         quota_err
             .as_api_error()
-            .suggested_actions
+            .suggested_actions()
             .contains(&SuggestedAction::OpenReferrerInBrowser)
     );
 
@@ -267,7 +267,7 @@ async fn classifies_quota_captcha_clock_skew_header_bomb_and_over_delivery_under
     assert!(
         skew_err
             .as_api_error()
-            .suggested_actions
+            .suggested_actions()
             .contains(&SuggestedAction::SyncSystemClock)
     );
 
@@ -862,7 +862,7 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
     let failed = wait_download_state(&repo, bad_id, |s| s == "failed" || s == "completed").await;
     match &failed.state {
         DownloadState::Failed { error, .. } => {
-            assert_eq!(error.code, ErrorCode::IntgHashMismatch);
+            assert_eq!(error.code(), ErrorCode::IntgHashMismatch);
         }
         other => panic!("Expected Failed(VTX-INTG-001) on tampered Repr-Digest, got {other:?}"),
     }

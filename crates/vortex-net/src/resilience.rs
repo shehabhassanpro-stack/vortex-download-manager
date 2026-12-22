@@ -9,7 +9,7 @@ use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::Clock;
-use vortex_error::{ApiError, ErrorCode, Recoverability, TraceId, VortexError};
+use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 
 /// Base retry delay (`500 ms` — `§8.6.2`).
 pub const BASE_BACKOFF_MS: u64 = 500;
@@ -110,7 +110,7 @@ impl HostCircuitBreaker {
                 return Err(VortexError::new(
                     ApiError::new(ErrorCode::NetConnectionLost, trace_id)
                         .with_recoverability(Recoverability::Transient {
-                            retry_after_ms: Some(wait_ms),
+                            retry_after_ms: Some(SafeJsUint::saturating_new(wait_ms)),
                         })
                         .with_technical_detail(format!(
                             "Circuit breaker OPEN for host `{host}` ({wait_ms}ms remaining)"
