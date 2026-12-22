@@ -19,7 +19,7 @@
     "@vortex/protocol": "workspace:*"
   },
   "devDependencies": {
-    "@types/chrome": "^0.0.320",
+    "@types/chrome": "^0.3.7",
     "fast-check": "^4.1.1",
     "vite": "^7.3.8",
     "vitest": "^4.1.12",
