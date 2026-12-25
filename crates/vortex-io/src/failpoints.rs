@@ -193,7 +193,7 @@ pub use active::{
 /// # Errors
 /// Never returns an error when the `failpoints` feature is disabled.
 #[cfg(not(feature = "failpoints"))]
-#[inline(always)]
+#[inline]
 pub const fn eval(_name: &str, _trace_id: TraceId) -> Result<(), VortexError> {
     Ok(())
 }
@@ -203,7 +203,7 @@ pub const fn eval(_name: &str, _trace_id: TraceId) -> Result<(), VortexError> {
 /// # Errors
 /// Never returns an error when the `failpoints` feature is disabled.
 #[cfg(not(feature = "failpoints"))]
-#[inline(always)]
+#[inline]
 pub const fn check_failpoint(_name: &'static str, _trace_id: TraceId) -> Result<(), VortexError> {
     Ok(())
 }
