@@ -1,28 +1,32 @@
-//! Channel A JSON (`camelCase`) ↔ Protobuf v3 codecs for `linkRefresh.*` IPC messages (`P2-T14`).
+//! Channel A JSON (`camelCase`) ↔ Protobuf v3 codecs for `linkRefresh.*` IPC messages (`P2-T14`, `C4-034`).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-use crate::json_bridge::DownloadHandoffJson;
+use crate::json_bridge::{DownloadHandoffJson, deserialize_present_non_null};
 use crate::proto;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LinkRefreshBeginJson {
     download_id: String,
     referrer_url: String,
     expected_name: String,
     expected_mime: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     expected_size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LinkRefreshCandidateJson {
     download_id: String,
-    candidate: Option<DownloadHandoffJson>,
+    candidate: DownloadHandoffJson,
 }
 
 fn parse_link_refresh_payload<T: serde::de::DeserializeOwned>(
@@ -34,6 +38,16 @@ fn parse_link_refresh_payload<T: serde::de::DeserializeOwned>(
             ErrorCode::IpcFrameInvalid,
             tid,
             format!("Invalid Channel A linkRefresh payload fields: {e}"),
+        )
+    })
+}
+
+fn to_link_refresh_value<T: Serialize>(value: &T, tid: TraceId) -> Result<Value, VortexError> {
+    serde_json::to_value(value).map_err(|e| {
+        VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            tid,
+            format!("Channel A linkRefresh JSON serialize error: {e}"),
         )
     })
 }
@@ -61,7 +75,7 @@ pub(crate) fn decode_link_refresh_json(
             let c: LinkRefreshCandidateJson = parse_link_refresh_payload(payload, tid)?;
             proto::envelope::Body::LinkRefreshCand(proto::LinkRefreshCandidate {
                 download_id: c.download_id,
-                candidate: c.candidate.map(Into::into),
+                candidate: Some(c.candidate.into()),
             })
         }
         _ => return Ok(None),
@@ -71,32 +85,43 @@ pub(crate) fn decode_link_refresh_json(
 
 /// Encodes `linkRefresh.*` [`proto::envelope::Body`] variants into `(msg_type, json_payload)`.
 ///
-/// Returns `None` for non-linkRefresh body variants.
+/// Rejects `LinkRefreshCandidate { candidate: None }` with `VTX-IPC-003` (`C4-034`) rather than
+/// emitting JSON `"candidate": null`. Returns `Ok(None)` for non-linkRefresh body variants.
 pub(crate) fn encode_link_refresh_json(
     body: &proto::envelope::Body,
-) -> Option<(&'static str, Value)> {
+    tid: TraceId,
+) -> Result<Option<(&'static str, Value)>, VortexError> {
     match body {
         proto::envelope::Body::LinkRefreshBegin(b) => {
-            let mut obj = json!({
-                "downloadId": b.download_id,
-                "referrerUrl": b.referrer_url,
-                "expectedName": b.expected_name,
-                "expectedMime": b.expected_mime,
-            });
-            if let Some(sz) = b.expected_size_bytes
-                && let Some(map) = obj.as_object_mut()
-            {
-                map.insert("expectedSizeBytes".to_owned(), Value::from(sz));
-            }
-            Some(("linkRefresh.begin", obj))
+            let wire = LinkRefreshBeginJson {
+                download_id: b.download_id.clone(),
+                referrer_url: b.referrer_url.clone(),
+                expected_name: b.expected_name.clone(),
+                expected_mime: b.expected_mime.clone(),
+                expected_size_bytes: b.expected_size_bytes,
+            };
+            Ok(Some((
+                "linkRefresh.begin",
+                to_link_refresh_value(&wire, tid)?,
+            )))
         }
-        proto::envelope::Body::LinkRefreshCand(c) => Some((
-            "linkRefresh.candidate",
-            json!({
-                "downloadId": c.download_id,
-                "candidate": c.candidate.clone().map(DownloadHandoffJson::from),
-            }),
-        )),
-        _ => None,
+        proto::envelope::Body::LinkRefreshCand(c) => {
+            let Some(cand) = &c.candidate else {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    tid,
+                    "LinkRefreshCandidate.candidate must be populated on Channel A JSON",
+                ));
+            };
+            let wire = LinkRefreshCandidateJson {
+                download_id: c.download_id.clone(),
+                candidate: DownloadHandoffJson::from(cand.clone()),
+            };
+            Ok(Some((
+                "linkRefresh.candidate",
+                to_link_refresh_value(&wire, tid)?,
+            )))
+        }
+        _ => Ok(None),
     }
 }

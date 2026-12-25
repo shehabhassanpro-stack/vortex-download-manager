@@ -67,7 +67,7 @@ describe("10,000-Row Virtualization 60 FPS Budget & ICU Arabic Localization (P1-
         error: {
           code: "VTX-RES-002",
           category: "Resource",
-          recoverability: "UserActionRequired",
+          recoverability: { kind: "UserActionRequired" },
           userMessageKey: "errors.res.link_expired",
           messageParams: {},
           suggestedActions: ["RefreshLink", "CopyDiagnostics"],

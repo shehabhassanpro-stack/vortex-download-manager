@@ -13,6 +13,7 @@ import type {
   ApiError,
   ErrorCategory,
   ErrorCode,
+  Recoverability,
   RecoverabilityKind,
   SuggestedAction,
 } from "@vortex/protocol";
@@ -33,10 +34,7 @@ import type {
 type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 export type _ContractErrorCodeSync = AssertExact<ErrorCode, GeneratedErrorCode>;
 export type _ContractSuggestedActionSync = AssertExact<SuggestedAction, GeneratedSuggestedAction>;
-export type _ContractApiErrorFieldsSync = AssertExact<
-  Exclude<keyof ApiError, "retryAfterMs">,
-  keyof GeneratedApiError
->;
+export type _ContractApiErrorFieldsSync = AssertExact<keyof ApiError, keyof GeneratedApiError>;
 
 export type RiskLevel = GeneratedRiskLevel;
 
@@ -51,7 +49,7 @@ export function normalizeApiError(raw: unknown): ApiError {
     return {
       code: "VTX-BUG-001",
       category: "Internal",
-      recoverability: "IsolatedBug",
+      recoverability: { kind: "IsolatedBug" },
       userMessageKey: "errors.fallback",
       messageParams: {},
       suggestedActions: ["CopyDiagnostics"],
@@ -75,51 +73,39 @@ export function normalizeApiError(raw: unknown): ApiError {
     }
   }
 
-  let recoverability: RecoverabilityKind = "Permanent";
-  let retryAfterMs: number | undefined;
+  let recovKind: RecoverabilityKind = "Permanent";
   const rawRecov = rec["recoverability"];
-  if (typeof rawRecov === "string") {
-    recoverability = rawRecov as RecoverabilityKind;
-  } else if (typeof rawRecov === "object" && rawRecov !== null) {
-    const rObj = rawRecov as Record<string, unknown>;
-    if (typeof rObj["kind"] === "string") {
-      recoverability = rObj["kind"] as RecoverabilityKind;
-    }
-    const retryRaw = rObj["retryAfterMs"] ?? rObj["retry_after_ms"];
-    if (typeof retryRaw === "number") {
-      retryAfterMs = retryRaw;
-    }
-  }
-  const topRetry = rec["retryAfterMs"] ?? rec["retry_after_ms"];
-  if (retryAfterMs === undefined && typeof topRetry === "number") {
-    retryAfterMs = topRetry;
-  }
+  const rObj =
+    typeof rawRecov === "object" && rawRecov !== null
+      ? (rawRecov as Record<string, unknown>)
+      : null;
+  if (typeof rawRecov === "string") recovKind = rawRecov as RecoverabilityKind;
+  else if (typeof rObj?.["kind"] === "string") recovKind = rObj["kind"] as RecoverabilityKind;
+  const retryRaw =
+    rObj?.["retryAfterMs"] ??
+    rObj?.["retry_after_ms"] ??
+    rec["retryAfterMs"] ??
+    rec["retry_after_ms"];
+  const retryAfterMs =
+    typeof retryRaw === "number" && Number.isFinite(retryRaw) && retryRaw >= 0
+      ? retryRaw
+      : undefined;
+  const recoverability: Recoverability =
+    recovKind === "Transient"
+      ? { kind: "Transient", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) }
+      : { kind: recovKind };
+  const pick = (a: string, b: string, fb: string): string =>
+    typeof rec[a] === "string" ? rec[a] : typeof rec[b] === "string" ? rec[b] : fb;
 
   return {
     code: (typeof rec["code"] === "string" ? rec["code"] : "VTX-BUG-001") as ErrorCode,
     category: (typeof rec["category"] === "string" ? rec["category"] : "Internal") as ErrorCategory,
     recoverability,
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    userMessageKey:
-      typeof rec["userMessageKey"] === "string"
-        ? rec["userMessageKey"]
-        : typeof rec["user_message_key"] === "string"
-          ? rec["user_message_key"]
-          : "errors.fallback",
+    userMessageKey: pick("userMessageKey", "user_message_key", "errors.fallback"),
     messageParams,
     suggestedActions,
-    technicalDetail:
-      typeof rec["technicalDetail"] === "string"
-        ? rec["technicalDetail"]
-        : typeof rec["technical_detail"] === "string"
-          ? rec["technical_detail"]
-          : "",
-    traceId:
-      typeof rec["traceId"] === "string"
-        ? rec["traceId"]
-        : typeof rec["trace_id"] === "string"
-          ? rec["trace_id"]
-          : "00000000-0000-0000-0000-000000000000",
+    technicalDetail: pick("technicalDetail", "technical_detail", ""),
+    traceId: pick("traceId", "trace_id", "00000000-0000-0000-0000-000000000000"),
   };
 }
 
@@ -450,7 +436,7 @@ const DEMO_FALLBACK_DOWNLOADS: DownloadSummaryDto[] = [
     error: {
       code: "VTX-RES-002",
       category: "Resource",
-      recoverability: "UserActionRequired",
+      recoverability: { kind: "UserActionRequired" },
       userMessageKey: "errors.res.link_expired",
       messageParams: { host: "cdn.example.com" },
       suggestedActions: ["RefreshLink", "CopyDiagnostics"],
@@ -723,7 +709,7 @@ export const vortexApi = {
       throw {
         code: "VTX-SEC-001",
         category: "Security",
-        recoverability: "Permanent",
+        recoverability: { kind: "Permanent" },
         userMessageKey: "errors.VTX-SEC-001",
         messageParams: {},
         suggestedActions: ["InspectUrl"],

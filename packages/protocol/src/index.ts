@@ -1,84 +1,102 @@
 /**
- * Shared TypeScript IPC & Native Messaging v1 Contracts (`packages/protocol` — `P0-T14`).
+ * Shared TypeScript IPC & Native Messaging v1 Contracts (`packages/protocol` — `P0-T14`, `R1-T11`).
  *
  * Mirrors `proto/vortex_ipc.proto` (`vortex.ipc.v1`) and `crates/vortex-error` 1:1 using
- * Channel A camelCase field names (`Protocol-Spec.md` §2.2).
+ * Channel A camelCase field names (`Protocol-Spec.md` §2.2) and unified tagged `Recoverability`.
  */
 
-export const PROTOCOL_VERSION = 1 as const;
-export const MIN_SUPPORTED_PROTOCOL_VERSION = 1 as const;
-export const MAX_NATIVE_HOST_TO_EXT_BYTES = 1024 * 1024; // 1 MiB
-export const MAX_PIPE_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
-export const SAFE_SUGGEST_GUARD_TIMEOUT_MS = 2000;
-export const PROBE_BUDGET_MS = 1400;
-export const MAX_URL_BYTES = 8192;
-export const MAX_SUGGESTED_NAME_BYTES = 512;
-export const MAX_HEADER_COUNT = 64;
-export const MAX_HEADER_VALUE_BYTES = 8192;
-export const MAX_COOKIES_BYTES = 64 * 1024;
+import type {
+  ErrorCategory,
+  ErrorCode,
+  HandoffSource,
+  MediaKind,
+  MediaStreamContainer,
+  Recoverability,
+  SuggestedAction,
+  UiLanguage,
+} from "./taxonomy.js";
 
-export type ErrorCode =
-  | "VTX-NET-001"
-  | "VTX-NET-002"
-  | "VTX-NET-003"
-  | "VTX-NET-004"
-  | "VTX-NET-005"
-  | "VTX-RES-001"
-  | "VTX-RES-002"
-  | "VTX-RES-003"
-  | "VTX-RES-004"
-  | "VTX-RES-005"
-  | "VTX-RES-006"
-  | "VTX-AUTH-001"
-  | "VTX-AUTH-002"
-  | "VTX-DISK-001"
-  | "VTX-DISK-002"
-  | "VTX-DISK-003"
-  | "VTX-DISK-004"
-  | "VTX-DISK-005"
-  | "VTX-DISK-006"
-  | "VTX-INTG-001"
-  | "VTX-DB-001"
-  | "VTX-IPC-001"
-  | "VTX-IPC-002"
-  | "VTX-IPC-003"
-  | "VTX-IPC-004"
-  | "VTX-SEC-001"
-  | "VTX-SEC-002"
-  | "VTX-SEC-003"
-  | "VTX-BUG-001";
+export {
+  ERROR_CATEGORIES,
+  ERROR_CATEGORY_SET,
+  ERROR_CODES,
+  ERROR_CODE_CATEGORY_MAP,
+  ERROR_CODE_SET,
+  HANDOFF_SOURCES,
+  HANDOFF_SOURCE_SET,
+  MAX_API_ERROR_ACTIONS,
+  MAX_API_ERROR_DETAIL_BYTES,
+  MAX_API_ERROR_PARAM_KEY_BYTES,
+  MAX_API_ERROR_PARAM_VAL_BYTES,
+  MAX_API_ERROR_PARAMS,
+  MAX_BATCH_ENVELOPE_BYTES,
+  MAX_BATCH_LINKS,
+  MAX_COOKIES_BYTES,
+  MAX_ENVELOPE_ID_BYTES,
+  MAX_HEADER_COUNT,
+  MAX_HEADER_NAME_BYTES,
+  MAX_HEADER_VALUE_BYTES,
+  MAX_MEDIA_FORMAT_ID_BYTES,
+  MAX_NATIVE_HOST_TO_EXT_BYTES,
+  MAX_PIPE_FRAME_BYTES,
+  MAX_SAFE_JS_UINT,
+  MAX_SUBTITLE_LANG_BYTES,
+  MAX_SUBTITLE_LANGS,
+  MAX_SUGGESTED_NAME_BYTES,
+  MAX_URL_BYTES,
+  MEDIA_KINDS,
+  MEDIA_KIND_SET,
+  MEDIA_STREAM_CONTAINERS,
+  MEDIA_STREAM_CONTAINER_SET,
+  MIN_SUPPORTED_PROTOCOL_VERSION,
+  PROBE_BUDGET_MS,
+  PROTOCOL_MESSAGE_TYPES,
+  PROTOCOL_MESSAGE_TYPE_SET,
+  PROTOCOL_VERSION,
+  RECOVERABILITY_KINDS,
+  RECOVERABILITY_KIND_SET,
+  SAFE_SUGGEST_GUARD_TIMEOUT_MS,
+  SUGGESTED_ACTIONS,
+  SUGGESTED_ACTION_SET,
+  UI_LANGUAGES,
+  UI_LANGUAGE_SET,
+  isErrorCategory,
+  isErrorCode,
+  isHandoffSource,
+  isMediaKind,
+  isMediaStreamContainer,
+  isProtocolMessageType,
+  isRecoverabilityKind,
+  isSuggestedAction,
+  isUiLanguage,
+  type ErrorCategory,
+  type ErrorCode,
+  type HandoffSource,
+  type MediaKind,
+  type MediaStreamContainer,
+  type Recoverability,
+  type RecoverabilityKind,
+  type SuggestedAction,
+  type UiLanguage,
+} from "./taxonomy.js";
 
-export type ErrorCategory =
-  | "Network"
-  | "Resource"
-  | "Auth"
-  | "Disk"
-  | "Integrity"
-  | "Database"
-  | "Ipc"
-  | "Security"
-  | "Internal";
+export {
+  hasAsciiControlChar,
+  isAllowedTransferUrl,
+  isNonNilUuid,
+  isSafeJsInt,
+  isSafeJsUint,
+  truncateUtf8Safe,
+  utf8ByteLength,
+} from "./validators.js";
 
-export type RecoverabilityKind =
-  "Transient" | "UserActionRequired" | "Permanent" | "SelfHealed" | "IsolatedBug";
-
-export type SuggestedAction =
-  | "Retry"
-  | "RefreshLink"
-  | "ChangeFolder"
-  | "FreeDiskSpace"
-  | "EnterCredentials"
-  | "ReconnectDrive"
-  | "RestartFromBeginning"
-  | "UpdateVortex"
-  | "ExportDiagnostics"
-  | "CopyDiagnostics"
-  | "CheckConnection"
-  | "InspectUrl"
-  | "RepairBrowserBridge"
-  | "OpenReferrerInBrowser"
-  | "SyncSystemClock"
-  | "OpenWindowsSecurity";
+export {
+  isValidApiError,
+  isValidCaptureRules,
+  isValidDownloadHandoff,
+  isValidEnvelope,
+  isValidRecoverability,
+} from "./wire-guards.js";
 
 export interface CaptureRules {
   readonly enabled: boolean;
@@ -104,10 +122,6 @@ export interface HelloRequest {
   readonly capabilities: readonly string[];
 }
 
-export type UiLanguage = "en" | "ar";
-
-export type MediaKind = "hls" | "dash" | "youtube" | "playlist" | "direct";
-
 export interface HelloAck {
   readonly negotiatedVersion: number;
   readonly coreVersion: string;
@@ -116,7 +130,13 @@ export interface HelloAck {
   readonly language?: UiLanguage;
 }
 
-export type HandoffSource = "determining-filename" | "context-menu" | "video-button" | "cli";
+export interface PingPayload {
+  readonly sentAtMs: number;
+}
+
+export interface PongPayload {
+  readonly echoSentAtMs: number;
+}
 
 export interface DownloadHandoff {
   readonly url: string;
@@ -142,10 +162,14 @@ export interface DownloadHandoffAck {
   readonly fallbackReason: string;
 }
 
+export interface DownloadBatch {
+  readonly items: readonly DownloadHandoff[];
+}
+
 export interface MediaStreamOption {
   readonly formatId: string;
   readonly label: string;
-  readonly container: "mp4" | "mkv" | "mp3" | "m4a" | "webm" | "opus" | (string & {});
+  readonly container: MediaStreamContainer;
   readonly approxSizeBytes?: number;
   readonly audioOnly: boolean;
   readonly height?: number;
@@ -229,11 +253,36 @@ export interface LinkRefreshCandidate {
   readonly candidate: DownloadHandoff;
 }
 
+export interface SettingsChanged {
+  readonly captureRules: CaptureRules;
+  readonly language?: UiLanguage;
+}
+
+export interface DiagnosticsDumpReq {
+  readonly maxEntries: number;
+}
+
+export interface DiagnosticsDumpResp {
+  readonly extensionLogsJsonl: string;
+}
+
+export type HealthCheckReq = Record<string, never>;
+
+export interface HealthCheckResp {
+  readonly coreOk: boolean;
+  readonly dbOk: boolean;
+  readonly pipeOk: boolean;
+  readonly freeDiskBytes: number;
+}
+
+export interface BringToFront {
+  readonly openUrl?: string;
+}
+
 export interface ApiError {
   readonly code: ErrorCode;
   readonly category: ErrorCategory;
-  readonly recoverability: RecoverabilityKind;
-  readonly retryAfterMs?: number;
+  readonly recoverability: Recoverability;
   readonly userMessageKey: string;
   readonly messageParams: Readonly<Record<string, string>>;
   readonly suggestedActions: readonly SuggestedAction[];
@@ -244,11 +293,11 @@ export interface ApiError {
 export interface ProtocolMessageMap {
   readonly hello: HelloRequest;
   readonly "hello.ack": HelloAck;
-  readonly ping: { readonly sentAtMs: number };
-  readonly pong: { readonly echoSentAtMs: number };
+  readonly ping: PingPayload;
+  readonly pong: PongPayload;
   readonly "download.handoff": DownloadHandoff;
   readonly "download.handoffAck": DownloadHandoffAck;
-  readonly "download.batch": { readonly items: readonly DownloadHandoff[] };
+  readonly "download.batch": DownloadBatch;
   readonly "media.detected": MediaDetected;
   readonly "media.inspect": MediaInspectRequest;
   readonly "media.inspectResp": MediaInspectResp;
@@ -256,20 +305,12 @@ export interface ProtocolMessageMap {
   readonly "media.downloadAck": MediaDownloadAck;
   readonly "linkRefresh.begin": LinkRefreshBegin;
   readonly "linkRefresh.candidate": LinkRefreshCandidate;
-  readonly "settings.changed": {
-    readonly captureRules: CaptureRules;
-    readonly language?: UiLanguage;
-  };
-  readonly "diagnostics.dumpReq": { readonly maxEntries: number };
-  readonly "diagnostics.dumpResp": { readonly extensionLogsJsonl: string };
-  readonly "health.checkReq": Record<string, never>;
-  readonly "health.checkResp": {
-    readonly coreOk: boolean;
-    readonly dbOk: boolean;
-    readonly pipeOk: boolean;
-    readonly freeDiskBytes: number;
-  };
-  readonly bringToFront: { readonly openUrl?: string };
+  readonly "settings.changed": SettingsChanged;
+  readonly "diagnostics.dumpReq": DiagnosticsDumpReq;
+  readonly "diagnostics.dumpResp": DiagnosticsDumpResp;
+  readonly "health.checkReq": HealthCheckReq;
+  readonly "health.checkResp": HealthCheckResp;
+  readonly bringToFront: BringToFront;
   readonly error: ApiError;
 }
 
@@ -283,17 +324,4 @@ export interface Envelope<T extends ProtocolMessageType = ProtocolMessageType> {
   readonly timestampMs: number;
   readonly type: T;
   readonly payload: ProtocolMessageMap[T];
-}
-
-/** Validates whether a raw URL is permitted by the Vortex http/https allowlist (TH-03). */
-export function isAllowedTransferUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_URL_BYTES) {
-    return false;
-  }
-  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
-    return false;
-  }
-  const lower = trimmed.toLowerCase();
-  return lower.startsWith("http://") || lower.startsWith("https://");
 }

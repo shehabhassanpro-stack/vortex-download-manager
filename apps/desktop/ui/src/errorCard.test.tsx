@@ -90,7 +90,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
         error: {
           code,
           category: "Resource",
-          recoverability: "UserActionRequired",
+          recoverability: { kind: "UserActionRequired" },
           userMessageKey: `errors.${code}`,
           messageParams: {},
           suggestedActions: [
@@ -296,7 +296,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
       error: {
         code: "VTX-RES-002",
         category: "Resource",
-        recoverability: "UserActionRequired",
+        recoverability: { kind: "UserActionRequired" },
         userMessageKey: "errors.res.link_expired",
         messageParams: {},
         suggestedActions: ["RefreshLink", "CopyDiagnostics"],
