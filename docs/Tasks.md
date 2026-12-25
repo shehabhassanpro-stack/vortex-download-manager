@@ -583,25 +583,25 @@ flowchart LR
   - **Blueprints & Gates:** `BP01 §2.1` (`BP01 §4.1`); `BP02 §2.1.1..§2.1.4` (`W1-T01`..`W1-T06`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-observability --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-observability --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** Keep `logging.rs`/`rotation.rs` clean for Wave 5 `flate2`/`thiserror` feature gating (`C1-021`) so `vortex-bridge.exe` drops `~140 KiB`.
-- [ ] **`R1-T04`** **Level 1B `vortex-domain` Value Objects, Deterministic `Clock`/Events, Checksums & RFC 9110 `ETag`/`If-Range` Validators** *(Tier: `Neon high`)*
+- [x] **`R1-T04`** **Level 1B `vortex-domain` Value Objects, Deterministic `Clock`/Events, Checksums & RFC 9110 `ETag`/`If-Range` Validators** *(Tier: `Neon high`)*
   - **Scope:** `crates/vortex-domain/src/{value_objects.rs,clock.rs,events.rs}` (plus `download.rs:124-130` `TraceId` propagation).
   - **Defects (`8`):** `C1-034`, `C1-035`, `C1-036`, `C1-037`, `C1-038`, `C1-039`, `C1-041`, `C1-042`
   - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP02 §2.1.6` (`W1-T09`, `W1-T10`); `BP03 §2.1.3, §2.1.4, §2.1.9` (`W1-R3-01`, `W1-R3-02`); `BP04 §2.1.5, §2.1.7` (`W1-R4-03`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `value_objects.rs` (`961` LOC) is scheduled for final submodule decomposition in Wave 5 (`C1-040`, `C1-043`, `C1-044`); keep new helpers modular (`<= 80` LOC fns) within Wave 0's ratchet allowlist.
-- [ ] **`R1-T05`** **Level 1B `vortex-domain` Canonical Security Classifiers (`56` Exec Exts, `4 KiB` Sniffer, NAT64/SIIT SSRF, PSL, Sanitizer, URL & Clipboard)** *(Tier: `Neon extra high`)*
+- [x] **`R1-T05`** **Level 1B `vortex-domain` Canonical Security Classifiers (`56` Exec Exts, `4 KiB` Sniffer, NAT64/SIIT SSRF, PSL, Sanitizer, URL & Clipboard)** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-domain/src/security/*`, `crates/vortex-domain/src/sanitization/*`, `crates/vortex-domain/src/{url_canonicalizer,clipboard}.rs`, `crates/vortex-domain/tests/adversarial_security.rs`.
   - **Defects (`8`):** `C1-062`, `C1-063`, `C1-064`, `C1-065`, `C1-066`, `C1-067`, `C1-068`, `C1-069`
   - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP03 §2.1.8, §2.1.9` (`BP03 §5.1`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** Pre-split `security.rs` & `sanitization.rs` into `< 250`-LOC submodules per `BP01 §2.2.4` (enforcing `56` exec exts); Wave 5 (`C1-070`) finalizes category dedup & hygiene.
-- [ ] **`R1-T06`** **Level 1B `vortex-domain` `Download` Aggregate FSM, `SegmentMap`, `RangeSet` & Adaptive `SegmentationPolicy`** *(Tier: `Neon extra high`)*
+- [x] **`R1-T06`** **Level 1B `vortex-domain` `Download` Aggregate FSM, `SegmentMap`, `RangeSet` & Adaptive `SegmentationPolicy`** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-domain/src/{download.rs,range_set.rs,segmentation.rs}`.
   - **Defects (`7`):** `C1-045`, `C1-046`, `C1-047`, `C1-048`, `C1-049`, `C1-050`, `C1-051`
   - **Blueprints & Gates:** `BP01 §2.2` (`BP01 §4.1`); `BP03 §2.1.5, §2.1.6, §2.1.9` (`W1-R3-03`, `W1-R3-04`, `W1-R3-05`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-domain --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-domain --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `download.rs` (`1,153` LOC) & `segmentation.rs` (`612` LOC) finish modular split and `< 320 B` `Download` boxing in Wave 5 (`C1-052`, `C1-053`); stay within Wave 0's ratchet allowlist.
-- [ ] **`R1-T07`** **Level 1B `vortex-domain` Kathleen Nichols `WindowedMinFilter`, `BBRv3` Controller, `Queue` DST/Heap & Exhaustive `proptest`** *(Tier: `Neon extra high`)*
+- [x] **`R1-T07`** **Level 1B `vortex-domain` Kathleen Nichols `WindowedMinFilter`, `BBRv3` Controller, `Queue` DST/Heap & Exhaustive `proptest`** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-domain/src/{concurrency.rs,queue.rs}`, `crates/vortex-domain/tests/domain_exhaustive.rs`.
   - **Defects (`6`):** `C1-054`, `C1-055`, `C1-056`, `C1-057`, `C1-058`, `C1-060`
   - **Blueprints & Gates:** `BP03 §2.1.6, §2.1.7, §2.1.9` (`W1-R3-06`, `W1-R3-07`, `W1-R3-08`, `W1-R3-09`, `BP03 §5.1`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 7 | 0 | 51 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 11 | 0 | 47 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **143** | **3** | **83** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **147** | **3** | **79** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

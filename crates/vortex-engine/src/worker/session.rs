@@ -15,7 +15,7 @@ use vortex_application::{
     SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
-    ByteRange, Clock, Download, DownloadId, DownloadState, DualHorizonEwma, QueueId, SegmentMap,
+    ByteRange, Clock, Download, DownloadId, DualHorizonEwma, QueueId, SegmentMap,
     SegmentationPolicy, SlidingWindowSpeed, WorkerId, compute_chunk_lease_bytes_for_protocol,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
@@ -149,9 +149,9 @@ impl SessionState {
 
         // If resuming with existing bytes > 0, discard byte-0 `initial_stream` unless `[0, ...)` is still needed!
         let dl = &args.download;
-        let needs_offset_zero = dl.total_size.is_none()
+        let needs_offset_zero = dl.total_size().is_none()
             || dl
-                .segments
+                .segments()
                 .unassigned_gaps()
                 .first()
                 .is_some_and(|g| g.start() == 0);
@@ -163,7 +163,7 @@ impl SessionState {
             byte_source: Arc::clone(&args.ctx.byte_source),
             sink: Arc::clone(sink),
             write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
-            shared_map: Arc::new(AsyncMutex::new(args.download.segments.clone())),
+            shared_map: Arc::new(AsyncMutex::new(args.download.segments().clone())),
             report_tx,
             cancel: args.shutdown_token.child_token(),
             preopened_holder: Arc::new(AsyncMutex::new(initial_stream_opt)),
@@ -175,14 +175,15 @@ impl SessionState {
             active_worker_count: Arc::new(AtomicU16::new(0)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(plan.hard_cap_active == Some(1))),
             rate_limiter: Arc::clone(&args.ctx.rate_limiter),
-            queue_id: args.download.queue_id.clone(),
-            download_id: args.download.id,
+            queue_id: args.download.queue_id().clone(),
+            download_id: args.download.id(),
             clock: Arc::clone(&args.ctx.clock),
-            supports_range: args.download.supports_range,
-            known_total: args.download.total_size,
+            supports_range: args.download.supports_range(),
+            known_total: args.download.total_size(),
             trace_id: args.trace_id,
         };
 
+        let start_ns = args.ctx.clock.monotonic_ns();
         let state = Self {
             launch_phase: LaunchPhase::FullLaunched,
             worker_env,
@@ -195,8 +196,8 @@ impl SessionState {
             session_start_ms: args.ctx.clock.now_unix_ms(),
             scaling: ScalingState::new(plan, args.initial_metrics),
             ewma: DualHorizonEwma::new(),
-            sliding_speed: SlidingWindowSpeed::new(),
-            last_rate_ns: args.ctx.clock.monotonic_ns(),
+            sliding_speed: SlidingWindowSpeed::new_at(start_ns),
+            last_rate_ns: start_ns,
             fatal_worker_err: None,
             pause_ack_opt: None,
             cancel_req_opt: None,
@@ -234,8 +235,8 @@ impl SessionState {
 
     fn is_finished(&self, download: &Download) -> bool {
         download
-            .total_size
-            .is_some_and(|total| download.segments.completed.is_complete(total))
+            .total_size()
+            .is_some_and(|total| download.segments().completed().is_complete(total))
             || (self.active_workers_set.is_empty() && self.scaling.active_hedges == 0)
     }
 }
@@ -247,7 +248,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
         .open(&temp_path, &meta_path, args.trace_id)
         .await?;
     let _is_sparse = sink
-        .prepare(args.download.total_size, args.trace_id)
+        .prepare(args.download.total_size(), args.trace_id)
         .await?;
 
     let (report_tx, mut report_rx) = mpsc::channel::<WorkerReport>(WORKER_EVENT_CAPACITY);
@@ -256,7 +257,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     launch_initial_workers(&mut state, args.download, needs_zero, has_proven).await;
 
     let mut cp_coord = CheckpointCoordinator::new(
-        args.download.segments.completed.clone(),
+        args.download.segments().completed().clone(),
         args.ctx.clock.monotonic_ns(),
     );
     let mut checkpoint_poll_ticker = tokio::time::interval(Duration::from_secs(1));
@@ -288,7 +289,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                 }
             }
             Some(join_res) = state.worker_joins.join_next(), if !state.worker_joins.is_empty() => {
-                if handle_worker_join_outcome(join_res, &mut state, args.download.id, args.trace_id).is_break() {
+                if handle_worker_join_outcome(join_res, &mut state, args.download.id(), args.trace_id).is_break() {
                     break;
                 }
             }
@@ -378,14 +379,14 @@ async fn launch_initial_workers(
         LaunchPhase::FullLaunched
     } else if has_proven_workers && state.scaling.hard_cap_active.is_none() {
         // Reserve Worker #1's byte-0 lease synchronously BEFORE launching the parallel burst!
-        if download.supports_range && needs_offset_zero {
+        if download.supports_range() && needs_offset_zero {
             let mut map = state.worker_env.shared_map.lock().await;
             let w1_span = compute_chunk_lease_bytes_for_protocol(
                 1_048_576.0,
                 state.scaling.saw_http2,
                 WorkerId::new(1),
                 true,
-                download.total_size,
+                download.total_size(),
             );
             let _ = SegmentationPolicy::acquire_next_lease_with_span(
                 &mut map,
@@ -410,7 +411,7 @@ fn maybe_launch_wave1_probe(state: &mut SessionState, download: &Download, ctx: 
     let sc = &state.scaling;
     if sc.step_down_locked
         || state.launch_phase != LaunchPhase::AwaitingWave1Probe
-        || !download.supports_range
+        || !download.supports_range()
         || sc.effective_max_workers < 2
     {
         return;
@@ -482,7 +483,7 @@ async fn handle_worker_report(
             let healthy_now = u16::try_from(state.workers_with_progress.len()).unwrap_or(1);
             state.peak_healthy_workers = state.peak_healthy_workers.max(healthy_now);
             ledger.record_written(space_reservation, len);
-            let _ = download.segments.record_written(worker_id, range);
+            let _ = download.record_completed_range(range, state.worker_env.trace_id);
         }
         WorkerReport::LeaseFinished {
             worker_id,
@@ -505,7 +506,7 @@ async fn handle_worker_report(
                 "Lease finished"
             );
             let map_snap = state.worker_env.shared_map.lock().await;
-            download.segments.active.clone_from(&map_snap.active);
+            download.sync_active_segments_from(&map_snap);
         }
         WorkerReport::WorkerExited { worker_id } => state.remove_worker_tracking(worker_id),
         WorkerReport::HedgeFinished {
@@ -558,13 +559,13 @@ async fn handle_worker_error(
         let mut map = state.worker_env.shared_map.lock().await;
         let _ = map.abort_and_reclaim_worker(worker_id);
         drop(map);
-        let _ = download.segments.abort_and_reclaim_worker(worker_id);
+        let _ = download.abort_and_reclaim_worker(worker_id);
 
         if is_transient_socket_drop {
             // DECOUPLED TRANSIENT DROP (`P1.7-T06`): NEVER poison `SmartHostProfileCache`!
             let is_done = download
-                .total_size
-                .is_some_and(|t| download.segments.completed.is_complete(t));
+                .total_size()
+                .is_some_and(|t| download.segments().completed().is_complete(t));
             if !is_done
                 && state.transient_respawns < MAX_TRANSIENT_WORKER_RESPAWNS
                 && state.active_workers_set.len() < usize::from(state.scaling.effective_max_workers)
@@ -603,27 +604,26 @@ async fn publish_rate_snapshot(
     if dt_s >= 0.045 {
         let delta_bytes = env.session_live_bytes.swap(0, Ordering::Relaxed);
         state.ewma.observe(delta_bytes, dt_s);
-        state.sliding_speed.observe(delta_bytes, dt_s);
+        state.sliding_speed.observe_at(delta_bytes, now_ns);
         state.last_rate_ns = now_ns;
     }
     let map_snap = env.shared_map.lock().await;
-    download.segments.active.clone_from(&map_snap.active);
+    download.sync_active_segments_from(&map_snap);
     drop(map_snap);
 
     let active_w = u8::try_from(state.active_workers_set.len()).map_or(1, |n| n.max(1));
     let display_speed = if state.sliding_speed.is_initialized() {
-        state.sliding_speed.bytes_per_sec()
+        state.sliding_speed.bytes_per_sec_at(now_ns)
     } else {
         state.ewma.speed_fast_bps()
     };
-    let eta = state.ewma.eta_secs(download.segments.remaining_bytes());
-    download.state = DownloadState::Downloading {
-        active_workers: active_w,
-        speed_fast_bps: display_speed,
-        speed_slow_bps: state.ewma.speed_slow_bps(),
-        eta_secs: eta,
-        supports_range: download.supports_range,
-    };
+    let eta = state.ewma.eta_secs(download.segments().remaining_bytes());
+    download.update_live_transfer_snapshot(
+        active_w,
+        display_speed,
+        state.ewma.speed_slow_bps(),
+        eta,
+    );
     let protocol_str = if state.scaling.saw_http2 {
         "HTTP/2"
     } else {
@@ -635,15 +635,15 @@ async fn publish_rate_snapshot(
         (None, false) => "fixed",
     };
     let _ = snapshot_tx.send(Some(ProgressSnapshotDto {
-        download_id: download.id.to_string(),
+        download_id: download.id().to_string(),
         state_slug: "downloading".to_owned(),
         downloaded_bytes: download.downloaded_bytes(),
-        total_size: download.total_size,
+        total_size: download.total_size(),
         speed_fast_bps: display_speed,
         speed_slow_bps: state.ewma.speed_slow_bps(),
         eta_secs: eta,
         active_workers: active_w,
-        bins: download.segments.render_512_bins().to_vec(),
+        bins: download.segments().render_512_bins().to_vec(),
         protocol: Some(protocol_str.to_owned()),
         concurrency_mode: Some(mode_str.to_owned()),
     }));

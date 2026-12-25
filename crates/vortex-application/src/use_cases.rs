@@ -24,7 +24,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use vortex_domain::{
     CategorizationPolicy, CategoryId, Checksum, Clock, ContentSecurityAssessment,
     ContentSecurityInspector, DomainEvent, DomainEventEnvelope, Download, DownloadCommand,
-    DownloadId, DownloadState, FilenameSanitizer, Priority, QueueId, Resource, UrlCanonicalizer,
+    DownloadId, FilenameSanitizer, Priority, QueueId, Resource, UrlCanonicalizer,
     parse_checksum_manifest,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
@@ -649,7 +649,7 @@ impl ApplicationService {
             effective_expected_hash,
             now_ms,
             trace_id,
-        );
+        )?;
         let mut events = vec![added_ev];
 
         if has_secrets {
@@ -959,7 +959,7 @@ impl ApplicationService {
             info.server_checksum.clone(),
             now_ms,
             trace_id,
-        );
+        )?;
         let events = vec![added_ev];
 
         if has_secrets {
@@ -1099,7 +1099,7 @@ impl ApplicationService {
                 format!("Undo window expired or download {id} not in trash"),
             ));
         };
-        if entry.download.state.is_active() {
+        if entry.download.state().is_active() {
             let _ =
                 entry
                     .download
@@ -1290,11 +1290,11 @@ impl ApplicationService {
         let mut by_name: AHashMap<String, &Download> = AHashMap::with_capacity(list.len());
 
         for dl in &list {
-            by_url.insert(normalize_url_key(&dl.resource.url), dl);
-            if let Some(fin) = &dl.resource.final_url {
+            by_url.insert(normalize_url_key(&dl.resource().url), dl);
+            if let Some(fin) = &dl.resource().final_url {
                 by_url.insert(normalize_url_key(fin), dl);
             }
-            by_name.insert(dl.file_name.to_lowercase(), dl);
+            by_name.insert(dl.file_name().to_lowercase(), dl);
         }
 
         let target_key = normalize_url_key(url);
@@ -1304,10 +1304,10 @@ impl ApplicationService {
             .or_else(|| file_name.and_then(|n| by_name.get(&n.to_lowercase()).copied()));
 
         Ok(matched.map(|d| DuplicateMatchDto {
-            existing_id: d.id.to_string(),
-            file_name: d.file_name.clone(),
-            save_dir: d.save_dir.display().to_string(),
-            state_slug: d.state.as_slug().to_owned(),
+            existing_id: d.id().to_string(),
+            file_name: d.file_name().to_owned(),
+            save_dir: d.save_dir().display().to_string(),
+            state_slug: d.state().as_slug().to_owned(),
             file_exists_on_disk: d.final_path().exists(),
         }))
     }
@@ -1565,7 +1565,7 @@ impl ApplicationService {
         } else if temp_path.exists() {
             temp_path
         } else {
-            dl.save_dir
+            dl.save_dir().to_path_buf()
         };
         self.platform.reveal_in_file_manager(&target, trace_id)
     }
@@ -1610,11 +1610,11 @@ impl ApplicationService {
             ));
         };
         let target = dl
-            .resource
+            .resource()
             .referrer
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(dl.resource.effective_url());
+            .unwrap_or(dl.resource().effective_url());
         self.open_external_url(target, trace_id)
     }
 
@@ -1658,7 +1658,7 @@ impl ApplicationService {
         };
 
         let expected = Checksum::parse_user_input(expected_raw).or_else(|parse_err| {
-            parse_checksum_manifest(expected_raw, &dl.file_name, None).ok_or(parse_err)
+            parse_checksum_manifest(expected_raw, dl.file_name(), None).ok_or(parse_err)
         })?;
 
         let final_path = dl.final_path();
@@ -1675,20 +1675,13 @@ impl ApplicationService {
 
         let actual_hex = self
             .engine
-            .compute_file_hash(&final_path, expected.algorithm, trace_id)
+            .compute_file_hash(&final_path, expected.algorithm(), trace_id)
             .await?;
         let matched = expected.matches_hex(&actual_hex);
         let now_ms = self.clock.now_unix_ms();
 
         let event = if matched {
-            dl.expected_hash = Some(expected.clone());
-            dl.times.updated_at_ms = now_ms;
-            if let DownloadState::Completed {
-                verified_checksum, ..
-            } = &mut dl.state
-            {
-                *verified_checksum = Some(expected.clone());
-            }
+            dl.record_verified_checksum(expected.clone(), now_ms);
             self.download_repo.save(&dl, trace_id).await?;
             DomainEventEnvelope::new(
                 id,
@@ -1716,8 +1709,8 @@ impl ApplicationService {
         self.event_bus.publish(AppEvent::Domain(event));
 
         Ok(ChecksumVerificationDto {
-            algorithm: expected.algorithm,
-            expected_hex: expected.hex_digest,
+            algorithm: expected.algorithm(),
+            expected_hex: expected.hex_digest().to_owned(),
             actual_hex,
             matched,
         })

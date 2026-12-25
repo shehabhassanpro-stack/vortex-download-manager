@@ -93,7 +93,7 @@ mod tests {
         let mut ranged_req = req.clone();
         ranged_req.validators = info.validators.clone();
         let (mut range_stream, range_metrics) = client
-            .open_range(&ranged_req, ByteRange::new(1024, 4096).unwrap())
+            .open_range(&ranged_req, ByteRange::new(1024, 4096, trace).unwrap())
             .await
             .unwrap();
         assert!(range_metrics.reused_connection);
@@ -155,7 +155,8 @@ mod tests {
             HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap();
         let trace = TraceId::new();
 
-        // 1. Weak ETag (`W/"..."`): `open_range` MUST NOT send `If-Range: W/"..."` (which Test Lab traps with 200 OK!)
+        // 1. Weak ETag (`W/"..."`): `open_range` MUST NOT send `If-Range: W/"..."` AND fails closed
+        //    with `VTX-RES-003` (`ResResourceChanged`) per RFC 9110 §13.1.2 / `C1-035`.
         let weak_url = format!("{}/weak-etag/8192?seed=9", lab.base_url());
         let req_weak = ResourceRequest::new(DownloadId::new(), weak_url, trace);
         let ProbeOutcome::Transferable { info, .. } =
@@ -166,15 +167,12 @@ mod tests {
         assert!(!info.validators.etag.as_ref().unwrap().is_strong());
         let mut resume_weak = req_weak.clone();
         resume_weak.validators = info.validators;
-        let (mut r_stream, _) = client
-            .open_range(&resume_weak, ByteRange::new(4096, 8192).unwrap())
+        let weak_resume_err = client
+            .open_range(&resume_weak, ByteRange::new(4096, 8192, trace).unwrap())
             .await
-            .unwrap();
-        let mut tail = Vec::new();
-        while let Some(c) = r_stream.next_chunk().await.unwrap() {
-            tail.extend_from_slice(&c);
-        }
-        assert_eq!(tail, deterministic_bytes(9, 4096, 4096));
+            .err()
+            .expect("weak ETag range resume must fail closed per C1-035");
+        assert_eq!(weak_resume_err.code(), ErrorCode::ResResourceChanged);
 
         // 2. SSRF redirects (`127.0.0.1:8080` and `169.254.169.254`) blocked with `VTX-SEC-001`!
         for path in ["/redirect/ssrf", "/redirect/ssrf-metadata"] {
@@ -268,7 +266,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .open_range(&nr_req, ByteRange::new(0, 512).unwrap())
+                .open_range(&nr_req, ByteRange::new(0, 512, trace).unwrap())
                 .await
                 .err()
                 .unwrap()
@@ -283,7 +281,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .open_range(&bcr_req, ByteRange::new(0, 512).unwrap())
+                .open_range(&bcr_req, ByteRange::new(0, 512, trace).unwrap())
                 .await
                 .err()
                 .unwrap()

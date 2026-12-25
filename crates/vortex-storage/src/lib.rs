@@ -79,13 +79,14 @@ mod tests {
             "https://cdn.example.com/archive.iso".to_owned(),
             downloads_dir.clone(),
             "archive.iso".to_owned(),
-            CategoryId::builtin(CategoryId::COMPRESSED),
+            CategoryId::compressed(),
             QueueId::main_queue(),
             Priority::High,
             None,
             1_000,
             trace,
-        );
+        )
+        .unwrap();
         dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
         dl.apply(
             DownloadCommand::CompleteProbe {
@@ -104,7 +105,7 @@ mod tests {
         dl.apply(
             DownloadCommand::RecordProgress {
                 worker_id: WorkerId::new(1),
-                chunk: ByteRange::new(0, 4_096).unwrap(),
+                chunk: ByteRange::new(0, 4_096, trace).unwrap(),
                 speed_fast_bps: 1000.0,
                 speed_slow_bps: 1000.0,
                 eta_secs: Some(4),
@@ -117,7 +118,7 @@ mod tests {
         evt_repo.append(&[ev_added], trace).await.unwrap();
         assert_eq!(
             evt_repo
-                .list_for_download(dl.id, 50, trace)
+                .list_for_download(dl.id(), 50, trace)
                 .await
                 .unwrap()
                 .len(),
@@ -146,7 +147,7 @@ mod tests {
         // list_all() isolates & quarantines the poison pill while returning the healthy download!
         let listed = dl_repo.list_all(trace).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed.first().unwrap().id, dl.id);
+        assert_eq!(listed.first().unwrap().id(), dl.id());
         assert_eq!(dl_repo.quarantined_count(), 1);
 
         // Create backup, write a `.vortex.meta` sidecar, then corrupt `vortex.db` on disk!
@@ -160,7 +161,7 @@ mod tests {
 
         let sidecar_id = DownloadId::new();
         let mut sidecar_ranges = RangeSet::new();
-        sidecar_ranges.insert(ByteRange::new(0, 2048).unwrap());
+        sidecar_ranges.insert(ByteRange::new(0, 2048, trace).unwrap());
         let sidecar = SidecarMetadata {
             version: 1,
             download_id: sidecar_id,
@@ -197,7 +198,7 @@ mod tests {
         assert_eq!(heal_report.sidecars_imported, 1);
 
         let healed_repo = SqliteDownloadRepository::new(healed_db.clone());
-        assert!(healed_repo.find(dl.id, trace).await.unwrap().is_some());
+        assert!(healed_repo.find(dl.id(), trace).await.unwrap().is_some());
         assert!(healed_repo.find(sidecar_id, trace).await.unwrap().is_some());
         drop(healed_repo);
         drop(healed_db);
@@ -441,18 +442,19 @@ mod tests {
             "https://cdn.example.com/night.iso".to_owned(),
             downloads_dir,
             "night.iso".to_owned(),
-            CategoryId::builtin(CategoryId::COMPRESSED),
+            CategoryId::compressed(),
             night_id.clone(),
             Priority::High,
             None,
             1_000,
             trace,
-        );
+        )
+        .unwrap();
         dl_repo.save(&dl, trace).await.unwrap();
         assert!(queue_repo.delete(&night_id, trace).await.unwrap());
         assert!(queue_repo.find(&night_id, trace).await.unwrap().is_none());
 
-        let reassigned = dl_repo.find(dl.id, trace).await.unwrap().unwrap();
-        assert_eq!(reassigned.queue_id, QueueId::main_queue());
+        let reassigned = dl_repo.find(dl.id(), trace).await.unwrap().unwrap();
+        assert_eq!(reassigned.queue_id(), &QueueId::main_queue());
     }
 }

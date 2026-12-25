@@ -320,8 +320,8 @@ mod tests {
             total: Some(4096),
         });
         let cs = extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, partial).unwrap();
-        assert_eq!(cs.algorithm, HashAlgorithm::Blake3);
-        assert_eq!(cs.hex_digest, "44".repeat(32));
+        assert_eq!(cs.algorithm(), HashAlgorithm::Blake3);
+        assert_eq!(cs.hex_digest(), "44".repeat(32));
 
         // Without blake3, sha-256 beats sha-1 and md5 across multiple Repr-Digest header lines
         let mut h2 = HeaderMap::new();
@@ -334,8 +334,8 @@ mod tests {
             HeaderValue::from_str(&format!("sha-256=:{}:", b64(&sha256_bytes))).unwrap(),
         );
         let cs2 = extract_server_checksum(&h2, StatusCode::PARTIAL_CONTENT, partial).unwrap();
-        assert_eq!(cs2.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(cs2.hex_digest, "33".repeat(32));
+        assert_eq!(cs2.algorithm(), HashAlgorithm::Sha256);
+        assert_eq!(cs2.hex_digest(), "33".repeat(32));
     }
 
     #[test]
@@ -361,8 +361,8 @@ mod tests {
         );
 
         let cs = extract_server_checksum(&headers, StatusCode::OK, None).unwrap();
-        assert_eq!(cs.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(cs.hex_digest, "bb".repeat(32));
+        assert_eq!(cs.algorithm(), HashAlgorithm::Sha256);
+        assert_eq!(cs.hex_digest(), "bb".repeat(32));
 
         // Legacy `SHA=` maps to SHA-1 when SHA-256 absent
         let mut h_sha1 = HeaderMap::new();
@@ -371,8 +371,8 @@ mod tests {
             HeaderValue::from_str(&format!("SHA={}", b64(&sha1_bytes))).unwrap(),
         );
         let cs_sha1 = extract_server_checksum(&h_sha1, StatusCode::OK, None).unwrap();
-        assert_eq!(cs_sha1.algorithm, HashAlgorithm::Sha1);
-        assert_eq!(cs_sha1.hex_digest, "aa".repeat(20));
+        assert_eq!(cs_sha1.algorithm(), HashAlgorithm::Sha1);
+        assert_eq!(cs_sha1.hex_digest(), "aa".repeat(20));
     }
 
     #[test]
@@ -386,8 +386,8 @@ mod tests {
 
         // 200 OK -> full entity -> ACCEPTED
         let ok_cs = extract_server_checksum(&headers, StatusCode::OK, None).unwrap();
-        assert_eq!(ok_cs.algorithm, HashAlgorithm::Md5);
-        assert_eq!(ok_cs.hex_digest, "5a".repeat(16));
+        assert_eq!(ok_cs.algorithm(), HashAlgorithm::Md5);
+        assert_eq!(ok_cs.hex_digest(), "5a".repeat(16));
 
         // 206 covering exact 0..total -> full entity -> ACCEPTED
         let full_206 = Some(ParsedContentRange::ByteInterval {
@@ -454,7 +454,7 @@ mod tests {
                 .unwrap(),
         );
         let recovered = extract_server_checksum(&mixed, StatusCode::OK, None).unwrap();
-        assert_eq!(recovered.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(recovered.hex_digest, "99".repeat(32));
+        assert_eq!(recovered.algorithm(), HashAlgorithm::Sha256);
+        assert_eq!(recovered.hex_digest(), "99".repeat(32));
     }
 }

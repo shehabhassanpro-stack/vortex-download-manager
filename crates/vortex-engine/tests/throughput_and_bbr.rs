@@ -175,7 +175,7 @@ async fn wait_download_state(
 ) -> Download {
     for _ in 0..400 {
         if let Ok(Some(dl)) = repo.find(id, TraceId::new()).await
-            && pred(dl.state.as_slug())
+            && pred(dl.state().as_slug())
         {
             return dl;
         }
@@ -184,7 +184,7 @@ async fn wait_download_state(
     let last = repo.find(id, TraceId::new()).await.unwrap();
     panic!(
         "Timed out waiting for download state; last={:?}",
-        last.map(|d| d.state)
+        last.map(|d| d.state().clone())
     );
 }
 
@@ -293,14 +293,15 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
         url,
         dl_dir.clone(),
         "coalesce-64mb.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
-    let id = dl.id;
+    )
+    .unwrap();
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -331,14 +332,15 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
         burst_url,
         dl_dir.clone(),
         "proven-burst-4mb.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         2_000,
         trace,
-    );
-    let id2 = dl2.id;
+    )
+    .unwrap();
+    let id2 = dl2.id();
     repo.save(&dl2, trace).await.unwrap();
     sup.start_download(dl2, None, trace).await.unwrap();
     let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
@@ -357,14 +359,15 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
         seq_url,
         dl_dir.clone(),
         "non-range-3mb.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         3_000,
         trace,
-    );
-    let id3 = dl3.id;
+    )
+    .unwrap();
+    let id3 = dl3.id();
     repo.save(&dl3, trace).await.unwrap();
     sup.start_download(dl3, None, trace).await.unwrap();
     let done3 = wait_download_state(&repo, id3, |s| s == "completed").await;
@@ -407,14 +410,15 @@ async fn transient_net_connection_lost_does_not_poison_host_profile_or_collapse_
         url,
         dl_dir.clone(),
         "transient-reset.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
-    let id = dl.id;
+    )
+    .unwrap();
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -467,14 +471,15 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
         url,
         dl_dir.clone(),
         "bbr-autoscale.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
-    let id = dl.id;
+    )
+    .unwrap();
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -498,14 +503,15 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
         burst_url,
         dl_dir.clone(),
         "bbr-proven-burst.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         2_000,
         trace,
-    );
-    let id2 = dl2.id;
+    )
+    .unwrap();
+    let id2 = dl2.id();
     repo.save(&dl2, trace).await.unwrap();
     sup.start_download(dl2, None, trace).await.unwrap();
     let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
@@ -551,14 +557,15 @@ async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() 
         url,
         dl_dir.clone(),
         "tail-straggler.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
-    let id = dl.id;
+    )
+    .unwrap();
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -635,14 +642,15 @@ async fn high_bdp_http2_transfer_and_header_bomb_rejection_th27() {
         url,
         dl_dir.clone(),
         "http2-16mb.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
-    let id = dl.id;
+    )
+    .unwrap();
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -698,27 +706,29 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
         url1,
         dl_dir.clone(),
         "rate-limit-a.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
+    )
+    .unwrap();
     let (dl2, _) = Download::new_pending(
         DownloadId::new(),
         Resource::new(url2.clone()),
         url2,
         dl_dir.clone(),
         "rate-limit-b.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_001,
         trace,
-    );
-    let (id1, id2) = (dl1.id, dl2.id);
+    )
+    .unwrap();
+    let (id1, id2) = (dl1.id(), dl2.id());
     repo.save(&dl1, trace).await.unwrap();
     repo.save(&dl2, trace).await.unwrap();
 

@@ -126,7 +126,7 @@ async fn wait_for_terminal_state(
     loop {
         if let Some(dl) = repo.find(id, TraceId::new()).await.unwrap()
             && matches!(
-                dl.state,
+                dl.state(),
                 DownloadState::Completed { .. }
                     | DownloadState::Failed { .. }
                     | DownloadState::NeedsAttention { .. }
@@ -261,8 +261,9 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         None,
         1_000,
         trace,
-    );
-    let bad_id = bad_dl.id;
+    )
+    .unwrap();
+    let bad_id = bad_dl.id();
     h.dl_repo.save(&bad_dl, trace).await.unwrap();
 
     let six_mib: u64 = 6 * 1024 * 1024;
@@ -274,14 +275,15 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         format!("{}/files/{six_mib}?seed=99", lab.base_url()),
         dl_dir.clone(),
         "ubuntu-6mb.iso".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::High,
         Some(expected_cs),
         1_001,
         trace,
-    );
-    let good_id = good_dl.id;
+    )
+    .unwrap();
+    let good_id = good_dl.id();
 
     h.supervisor
         .start_download(bad_dl, None, trace)
@@ -296,13 +298,13 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     let good_final = wait_for_terminal_state(&h.dl_repo, good_id, Duration::from_secs(15)).await;
 
     // Download A isolated to `Failed(VTX-BUG-001)`, while Download B completed 100% with verified SHA-256!
-    match bad_final.state {
+    match bad_final.state() {
         DownloadState::Failed { error, .. } => {
             assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }
         other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
     }
-    assert_eq!(good_final.state.as_slug(), "completed");
+    assert_eq!(good_final.state().as_slug(), "completed");
     assert_eq!(
         sha256_file_hex(&dl_dir.join("ubuntu-6mb.iso")),
         expected_hex
@@ -322,14 +324,15 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         None,
         2_000,
         trace,
-    );
-    let cid = chunked_dl.id;
+    )
+    .unwrap();
+    let cid = chunked_dl.id();
     h.supervisor
         .start_download(chunked_dl, None, trace)
         .await
         .unwrap();
     let chunked_done = wait_for_terminal_state(&h.dl_repo, cid, Duration::from_secs(10)).await;
-    assert_eq!(chunked_done.state.as_slug(), "completed");
+    assert_eq!(chunked_done.state().as_slug(), "completed");
     assert_eq!(
         sha256_file_hex(&dl_dir.join("streamed.bin")),
         deterministic_sha256(5, 131_072)
@@ -350,14 +353,15 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         None,
         2_100,
         trace,
-    );
-    let rlid = rl_dl.id;
+    )
+    .unwrap();
+    let rlid = rl_dl.id();
     h.supervisor
         .start_download(rl_dl, None, trace)
         .await
         .unwrap();
     let rl_done = wait_for_terminal_state(&h.dl_repo, rlid, Duration::from_secs(10)).await;
-    assert_eq!(rl_done.state.as_slug(), "completed");
+    assert_eq!(rl_done.state().as_slug(), "completed");
 
     // Throttled download: test `pause_download`, `resume_download`, `pause_all`, `cancel_download`, and `shutdown_gracefully`
     let (throt_dl, _) = Download::new_pending(
@@ -375,8 +379,9 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         None,
         3_000,
         trace,
-    );
-    let tid = throt_dl.id;
+    )
+    .unwrap();
+    let tid = throt_dl.id();
     h.supervisor
         .start_download(throt_dl, None, trace)
         .await
@@ -385,7 +390,7 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     let _snaps = h.supervisor.active_snapshots().await;
     h.supervisor.pause_download(tid, trace).await.unwrap();
     let paused = h.dl_repo.find(tid, trace).await.unwrap().unwrap();
-    assert_eq!(paused.state.as_slug(), "paused");
+    assert_eq!(paused.state().as_slug(), "paused");
 
     h.supervisor.resume_download(tid, trace).await.unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -427,13 +432,14 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
         url,
         dl_dir.clone(),
         "torture-16mb.bin".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::High,
         Some(Checksum::new(HashAlgorithm::Sha256, &expected_sha256).unwrap()),
         1_000,
         trace,
-    );
+    )
+    .unwrap();
 
     let fault_counter = Arc::new(AtomicU32::new(0));
     {
@@ -460,11 +466,11 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
 
         let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, hook).await;
         let mut stored = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
-        if matches!(stored.state, DownloadState::Completed { .. }) {
+        if matches!(stored.state(), DownloadState::Completed { .. }) {
             break;
         }
         // Simulate Startup Self-Healing reconciling dirty crashed state -> resumable `Paused`
-        stored.segments.clear_active_workers();
+        stored.clear_active_workers();
         let _ = stored.apply(DownloadCommand::Pause, 2_000 + i64::from(kill_round), trace);
         h.dl_repo.save(&stored, trace).await.unwrap();
 
@@ -486,8 +492,8 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
     // Final clean resume run to 100% completion and SHA-256 verification!
     let h_final = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
     let mut stored = h_final.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
-    if !matches!(stored.state, DownloadState::Completed { .. }) {
-        stored.segments.clear_active_workers();
+    if !matches!(stored.state(), DownloadState::Completed { .. }) {
+        stored.clear_active_workers();
         let _ = stored.apply(DownloadCommand::Pause, 999_000, trace);
         h_final.dl_repo.save(&stored, trace).await.unwrap();
         h_final
@@ -498,7 +504,7 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
     }
 
     let completed = wait_for_terminal_state(&h_final.dl_repo, dl_id, Duration::from_secs(30)).await;
-    assert_eq!(completed.state.as_slug(), "completed");
+    assert_eq!(completed.state().as_slug(), "completed");
     assert_eq!(
         sha256_file_hex(&dl_dir.join("torture-16mb.bin")),
         expected_sha256
@@ -523,7 +529,7 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
 
         let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
         if let Some(mut existing) = h.dl_repo.find(dl_id, trace).await.unwrap() {
-            existing.segments.clear_active_workers();
+            existing.clear_active_workers();
             let _ = existing.apply(DownloadCommand::Pause, 1_500, trace);
             h.dl_repo.save(&existing, trace).await.unwrap();
             h.supervisor.resume_download(dl_id, trace).await.unwrap();
@@ -540,7 +546,8 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
                 None,
                 1_000,
                 trace,
-            );
+            )
+            .unwrap();
             h.dl_repo.save(&dl, trace).await.unwrap();
             h.supervisor.start_download(dl, None, trace).await.unwrap();
         }
@@ -585,15 +592,15 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
     let trace = TraceId::new();
     let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
     let mut stored = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
-    if !matches!(stored.state, DownloadState::Completed { .. }) {
-        stored.segments.clear_active_workers();
+    if !matches!(stored.state(), DownloadState::Completed { .. }) {
+        stored.clear_active_workers();
         let _ = stored.apply(DownloadCommand::Pause, 5_000, trace);
         h.dl_repo.save(&stored, trace).await.unwrap();
         h.supervisor.resume_download(dl_id, trace).await.unwrap();
     }
 
     let finished = wait_for_terminal_state(&h.dl_repo, dl_id, Duration::from_secs(25)).await;
-    assert_eq!(finished.state.as_slug(), "completed");
+    assert_eq!(finished.state().as_slug(), "completed");
     assert_eq!(
         sha256_file_hex(&dl_dir.join("kill9-real.bin")),
         expected_sha
@@ -826,8 +833,9 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
         None,
         1_000,
         trace,
-    );
-    let panic_id = panic_dl.id;
+    )
+    .unwrap();
+    let panic_id = panic_dl.id();
     h.dl_repo.save(&panic_dl, trace).await.unwrap();
 
     let four_mib: u64 = 4 * 1024 * 1024;
@@ -845,8 +853,9 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
         Some(expected_cs),
         1_001,
         trace,
-    );
-    let healthy_id = healthy_dl.id;
+    )
+    .unwrap();
+    let healthy_id = healthy_dl.id();
     h.dl_repo.save(&healthy_dl, trace).await.unwrap();
 
     h.supervisor
@@ -871,13 +880,13 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
         worker_panicked.load(Ordering::SeqCst),
         "Mock worker stream must have triggered its mid-transfer panic"
     );
-    match panic_final.state {
+    match panic_final.state() {
         DownloadState::Failed { error, .. } => {
             assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }
         other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
     }
-    assert_eq!(healthy_final.state.as_slug(), "completed");
+    assert_eq!(healthy_final.state().as_slug(), "completed");
     assert_eq!(
         sha256_file_hex(&dl_dir.join("healthy-sibling.bin")),
         expected_hex
@@ -914,8 +923,9 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
         None,
         1_000,
         trace,
-    );
-    let dl_id = dl.id;
+    )
+    .unwrap();
+    let dl_id = dl.id();
     h.dl_repo.save(&dl, trace).await.unwrap();
 
     h.supervisor.start_download(dl, None, trace).await.unwrap();
@@ -931,7 +941,7 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
         hedge_panicked.load(Ordering::SeqCst),
         "End-Game hedged race worker must have triggered its panic"
     );
-    match final_dl.state {
+    match final_dl.state() {
         DownloadState::Failed { error, .. } => {
             assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
         }

@@ -218,7 +218,7 @@ mod server_roundtrip {
     #[async_trait]
     impl DownloadRepository for MemRepo {
         async fn save(&self, dl: &Download, _t: TraceId) -> AppResult<()> {
-            self.0.lock().unwrap().insert(dl.id, dl.clone());
+            self.0.lock().unwrap().insert(dl.id(), dl.clone());
             Ok(())
         }
         async fn checkpoint(
@@ -400,7 +400,7 @@ mod server_roundtrip {
             _p: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
             _t: TraceId,
         ) -> AppResult<()> {
-            self.started.lock().unwrap().push(dl.id);
+            self.started.lock().unwrap().push(dl.id());
             Ok(())
         }
         async fn pause_download(&self, _id: DownloadId, _t: TraceId) -> AppResult<()> {
@@ -601,13 +601,14 @@ mod server_roundtrip {
             "https://cdn-old.test/video.bin?sig=[REDACTED]".to_owned(),
             PathBuf::from("C:/Downloads"),
             "video.bin".to_owned(),
-            CategoryId::builtin(CategoryId::VIDEO),
+            CategoryId::video(),
             QueueId::main_queue(),
             Priority::Normal,
             None,
             1_000,
             trace,
-        );
+        )
+        .unwrap();
         dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
         dl.apply(
             DownloadCommand::CompleteProbe {
@@ -630,7 +631,7 @@ mod server_roundtrip {
         dl.apply(
             DownloadCommand::RecordProgress {
                 worker_id: WorkerId::new(1),
-                chunk: ByteRange::new(0, 65_536).unwrap(),
+                chunk: ByteRange::try_new(0, 65_536).unwrap(),
                 speed_fast_bps: 50_000.0,
                 speed_slow_bps: 50_000.0,
                 eta_secs: Some(1),
@@ -687,7 +688,7 @@ mod server_roundtrip {
         assert!(ack.capabilities.contains(&"link-refresh".to_owned()));
 
         // 2. Trigger `begin_link_refresh` -> IPC server pushes `linkRefresh.begin`!
-        let _session = app.begin_link_refresh(dl.id, trace).await.unwrap();
+        let _session = app.begin_link_refresh(dl.id(), trace).await.unwrap();
         let pushed = tokio::time::timeout(Duration::from_secs(2), read_env(&mut client))
             .await
             .expect("Must receive server-pushed linkRefresh.begin");
@@ -700,7 +701,7 @@ mod server_roundtrip {
         let Some(proto::envelope::Body::LinkRefreshBegin(begin_body)) = pushed.body else {
             panic!("Expected LinkRefreshBegin");
         };
-        assert_eq!(begin_body.download_id, dl.id.to_string());
+        assert_eq!(begin_body.download_id, dl.id().to_string());
         assert_eq!(begin_body.referrer_url, "https://portal.test/download/42");
         assert_eq!(begin_body.expected_size_bytes, Some(total_size));
 
@@ -714,7 +715,7 @@ mod server_roundtrip {
             "timestampMs": 2_000,
             "type": "linkRefresh.candidate",
             "payload": {
-                "downloadId": dl.id.to_string(),
+                "downloadId": dl.id().to_string(),
                 "candidate": {
                     "url": "https://cdn-other.test/wrong.bin",
                     "finalUrl": "https://cdn-other.test/wrong.bin",
@@ -756,7 +757,7 @@ mod server_roundtrip {
             "timestampMs": 2_100,
             "type": "linkRefresh.candidate",
             "payload": {
-                "downloadId": dl.id.to_string(),
+                "downloadId": dl.id().to_string(),
                 "candidate": {
                     "url": "https://cdn-new.test/good.bin?sig=fresh",
                     "finalUrl": "https://cdn-new.test/good.bin?sig=fresh",
@@ -784,8 +785,8 @@ mod server_roundtrip {
         };
         assert!(match_ack.accepted);
         assert!(!match_ack.fallback_to_browser);
-        assert_eq!(match_ack.download_id, dl.id.to_string());
-        assert_eq!(engine.started.lock().unwrap().as_slice(), &[dl.id]);
+        assert_eq!(match_ack.download_id, dl.id().to_string());
+        assert_eq!(engine.started.lock().unwrap().as_slice(), &[dl.id()]);
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;

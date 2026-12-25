@@ -86,7 +86,7 @@ impl IntegrityVerifier {
         expected: &Checksum,
         trace_id: TraceId,
     ) -> AppResult<String> {
-        let actual_hex = Self::compute_file_digest_sync(path, expected.algorithm, trace_id)?;
+        let actual_hex = Self::compute_file_digest_sync(path, expected.algorithm(), trace_id)?;
         if expected.matches_hex(&actual_hex) {
             return Ok(actual_hex);
         }
@@ -96,7 +96,7 @@ impl IntegrityVerifier {
             format!(
                 "Cryptographic digest mismatch for {}: expected {expected}, computed {}:{}",
                 path.display(),
-                expected.algorithm.as_str(),
+                expected.algorithm().as_str(),
                 actual_hex
             ),
         ))

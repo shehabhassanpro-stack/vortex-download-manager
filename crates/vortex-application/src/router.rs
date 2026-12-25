@@ -187,7 +187,7 @@ mod tests {
         let http = Arc::new(CountingByteSource::new("http-backend"));
         let ftp = Arc::new(CountingByteSource::new("ftp-backend"));
         let router = ProtocolRouterByteSource::new(http.clone(), ftp.clone());
-        let range = ByteRange::new(0, 8).unwrap();
+        let range = ByteRange::new(0, 8, TraceId::new()).unwrap();
 
         for url in ["http://example.com/a.bin", "HTTPS://example.com/b.bin"] {
             let req = ResourceRequest::new(DownloadId::new(), url, TraceId::new());

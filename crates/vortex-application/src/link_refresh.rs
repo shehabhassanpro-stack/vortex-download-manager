@@ -39,7 +39,7 @@ impl ApplicationService {
             .load_refreshable_download(download_id, trace_id)
             .await?;
         let safe_referrer = download
-            .resource
+            .resource()
             .referrer
             .as_deref()
             .map(str::trim)
@@ -48,15 +48,15 @@ impl ApplicationService {
 
         let now_ms = self.clock.now_unix_ms();
         let expires_at_ms = now_ms.saturating_add(LINK_REFRESH_SESSION_TTL_MS);
-        let expected_mime = download.resource.mime_type.clone().unwrap_or_default();
+        let expected_mime = download.resource().mime_type.clone().unwrap_or_default();
 
         self.link_refresh
             .register(
                 LinkRefreshSession {
                     download_id,
-                    expected_size: download.total_size,
+                    expected_size: download.total_size(),
                     expected_mime: expected_mime.clone(),
-                    file_name: download.file_name.clone(),
+                    file_name: download.file_name().to_owned(),
                     referrer_url: safe_referrer.clone(),
                     created_at_ms: now_ms,
                     expires_at_ms,
@@ -69,9 +69,9 @@ impl ApplicationService {
             .publish(AppEvent::LinkRefreshRequested(LinkRefreshBeginPayload {
                 download_id,
                 referrer_url: safe_referrer.clone().unwrap_or_default(),
-                expected_name: download.file_name.clone(),
+                expected_name: download.file_name().to_owned(),
                 expected_mime,
-                expected_size_bytes: download.total_size,
+                expected_size_bytes: download.total_size(),
                 trace_id,
             }));
 
@@ -208,8 +208,9 @@ impl ApplicationService {
         let mut download = self
             .load_refreshable_download(cmd.download_id, trace_id)
             .await?;
-        let old_origin = SecretCredentials::origin_key_from_url(download.resource.effective_url())
-            .or_else(|| SecretCredentials::origin_key_from_url(&download.resource.url));
+        let old_origin =
+            SecretCredentials::origin_key_from_url(download.resource().effective_url())
+                .or_else(|| SecretCredentials::origin_key_from_url(&download.resource().url));
 
         let expected_window_bytes = self.load_expected_prefix_bytes(&download, trace_id).await?;
         let probe_req = self
@@ -254,7 +255,7 @@ impl ApplicationService {
 
         let has_secret_credentials = self
             .rotate_origin_pinned_secrets(
-                download.id,
+                download.id(),
                 old_origin.as_deref(),
                 probe_origin,
                 final_origin,
@@ -276,7 +277,7 @@ impl ApplicationService {
             has_secret_credentials,
             validators: info.validators.clone(),
             supports_range: info.supports_range,
-            total_size: info.total_size.or(download.total_size),
+            total_size: info.total_size.or_else(|| download.total_size()),
         };
         let events = download.apply_link_refresh(update, now_ms, trace_id)?;
 
@@ -285,7 +286,7 @@ impl ApplicationService {
         for ev in events {
             self.event_bus.publish(AppEvent::Domain(ev));
         }
-        let _ = self.link_refresh.cancel(download.id).await;
+        let _ = self.link_refresh.cancel(download.id()).await;
 
         let summary = DownloadSummaryDto::from_domain(&download);
         self.engine
@@ -312,7 +313,7 @@ impl ApplicationService {
                 trace_id,
                 format!(
                     "Download {download_id} in `{}` state cannot perform Link Refresh",
-                    download.state.as_slug()
+                    download.state().as_slug()
                 ),
             ));
         }
@@ -375,8 +376,8 @@ impl ApplicationService {
     ) -> AppResult<ResourceRequest> {
         let (probe_cookies, probe_auth) = if cmd.cookies.is_some() || cmd.authorization.is_some() {
             (cmd.cookies.clone(), cmd.authorization.clone())
-        } else if download.resource.has_secret_credentials
-            && let Some(stored) = self.secret_store.load(download.id, trace_id).await?
+        } else if download.resource().has_secret_credentials
+            && let Some(stored) = self.secret_store.load(download.id(), trace_id).await?
             && stored.origin_matches(probe_target)
         {
             (stored.cookies, stored.authorization)
@@ -384,21 +385,21 @@ impl ApplicationService {
             (None, None)
         };
 
-        let mut req = ResourceRequest::new(download.id, probe_target.to_owned(), trace_id);
+        let mut req = ResourceRequest::new(download.id(), probe_target.to_owned(), trace_id);
         req.referrer = cmd
             .referrer
             .clone()
-            .or_else(|| download.resource.referrer.clone());
+            .or_else(|| download.resource().referrer.clone());
         req.top_level_site = cmd
             .top_level_site
             .clone()
-            .or_else(|| download.resource.top_level_site.clone());
+            .or_else(|| download.resource().top_level_site.clone());
         req.user_agent = cmd
             .user_agent
             .clone()
-            .or_else(|| download.resource.user_agent.clone());
+            .or_else(|| download.resource().user_agent.clone());
         req.headers = if cmd.headers.is_empty() {
-            download.resource.headers.clone()
+            download.resource().headers.clone()
         } else {
             cmd.headers.clone()
         };
@@ -428,7 +429,7 @@ impl ApplicationService {
                 "Link Refresh candidate server does not support HTTP Range (206 Partial Content)",
             ));
         }
-        if let Some(expected_total) = download.total_size
+        if let Some(expected_total) = download.total_size()
             && info.total_size != Some(expected_total)
         {
             return Err(VortexError::coded(

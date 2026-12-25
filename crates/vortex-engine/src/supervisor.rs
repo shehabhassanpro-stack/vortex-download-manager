@@ -168,7 +168,7 @@ impl EngineSupervisor {
                     }
 
                     Some((dl, pre, ctrl_rx, snap_tx, tid)) = spawn_rx.recv() => {
-                        let dl_id = dl.id;
+                        let dl_id = dl.id();
                         let actor_ctx = reaper_sup.ctx.clone();
                         let child_cancel = reaper_cancel.child_token();
                         let inner_handle = tokio::spawn(run_download_actor(
@@ -308,7 +308,7 @@ impl EngineSupervisor {
         preopened_probe: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        let id = download.id;
+        let id = download.id();
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
         let (snap_tx, snap_rx) = watch::channel(None);
 
@@ -347,7 +347,7 @@ impl EngineSupervisor {
             .await
             .ok()
             .flatten()
-            .is_some_and(|dl| matches!(dl.state, DownloadState::Completed { .. }));
+            .is_some_and(|dl| matches!(dl.state(), DownloadState::Completed { .. }));
         let now_unix_ms = self.ctx.clock.now_unix_ms();
         let now_mono_ms = self.ctx.clock.monotonic_ms();
         let (metered_hold, _) = self.current_metered_flags();
@@ -414,9 +414,9 @@ impl EngineControlPort for EngineSupervisor {
             let cfg_max = usize::from(self.ctx.config_rx.borrow().max_concurrent_downloads);
             guard.scheduler.set_global_max_parallel(cfg_max);
             guard.scheduler.submit(
-                download.id,
-                &download.queue_id,
-                download.priority,
+                download.id(),
+                download.queue_id(),
+                download.priority(),
                 now_ms,
                 metered_hold,
             )
@@ -429,15 +429,13 @@ impl EngineControlPort for EngineSupervisor {
             self.spawn_actor_now(download, preopened_probe, trace_id)
                 .await
         } else {
-            download.state = DownloadState::Queued {
-                queued_at_ms: now_ms,
-            };
+            download.mark_queued(now_ms);
             self.ctx
                 .persistence
                 .save_and_wait(download.clone(), vec![], trace_id)
                 .await?;
             self.inner.lock().await.waiting.insert(
-                download.id,
+                download.id(),
                 WaitingDownload {
                     download,
                     preopened_probe,
@@ -481,7 +479,7 @@ impl EngineControlPort for EngineSupervisor {
             ));
         };
         let now_ms = self.ctx.clock.now_unix_ms();
-        let evs = match stored.state {
+        let evs = match stored.state() {
             vortex_domain::DownloadState::Paused { .. } => {
                 stored.apply(DownloadCommand::Resume, now_ms, trace_id)?
             }

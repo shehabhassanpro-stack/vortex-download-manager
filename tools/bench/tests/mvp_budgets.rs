@@ -138,9 +138,9 @@ async fn sparse_20gb_tail_write_under_50ms_and_10gb_positional_download_exit_gat
     sink_10g.write_at(0, head_bytes.clone(), tid).await.unwrap();
 
     let mut completed = RangeSet::new();
-    completed.insert(ByteRange::new(0, ONE_MIB as u64).unwrap());
-    completed.insert(ByteRange::new(mid_offset, mid_offset + ONE_MIB as u64).unwrap());
-    completed.insert(ByteRange::new(tail_offset, TEN_GIB_PLUS).unwrap());
+    completed.insert(ByteRange::new(0, ONE_MIB as u64, tid).unwrap());
+    completed.insert(ByteRange::new(mid_offset, mid_offset + ONE_MIB as u64, tid).unwrap());
+    completed.insert(ByteRange::new(tail_offset, TEN_GIB_PLUS, tid).unwrap());
 
     let sidecar = SidecarMetadata {
         version: 1,
@@ -357,10 +357,10 @@ async fn zero_ms_add_download_stream_start_and_95_percent_test_lab_throughput() 
                 category_id: None,
                 queue_id: None,
                 priority: Priority::Normal,
-                expected_hash: Some(Checksum {
-                    algorithm: HashAlgorithm::Sha256,
-                    hex_digest: deterministic_sha256(314, warm_size),
-                }),
+                expected_hash: Some(
+                    Checksum::new(HashAlgorithm::Sha256, &deterministic_sha256(314, warm_size))
+                        .unwrap(),
+                ),
                 auto_start: true,
                 overwrite_existing: true,
             },

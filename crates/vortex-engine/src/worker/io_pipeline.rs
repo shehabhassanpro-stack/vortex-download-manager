@@ -94,11 +94,8 @@ pub(super) async fn commit_completed_write(
     if pending.update_shared_map {
         let mut map = env.shared_map.lock().await;
         let _ = map.record_written(worker_id, pending.range);
-        if pending.speed_bps.is_finite()
-            && pending.speed_bps > 0.0
-            && let Some(seg) = map.active.iter_mut().find(|s| s.worker_id == worker_id)
-        {
-            seg.speed_bps = pending.speed_bps;
+        if pending.speed_bps.is_finite() && pending.speed_bps > 0.0 {
+            map.update_worker_speed(worker_id, pending.speed_bps);
         }
     }
     let _ = env
@@ -171,7 +168,7 @@ pub(super) async fn enqueue_coalesced_slab(
 
     let len = buf.len();
     let end = slab_offset.saturating_add(len as u64);
-    let Ok(range) = ByteRange::new(slab_offset, end) else {
+    let Some(range) = ByteRange::try_new(slab_offset, end) else {
         buf.clear();
         return Ok(());
     };

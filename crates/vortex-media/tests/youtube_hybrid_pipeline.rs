@@ -648,13 +648,14 @@ fn new_capped_download(
         url,
         dl_dir.to_path_buf(),
         filename.to_owned(),
-        CategoryId::builtin(category),
+        CategoryId::new(category).unwrap(),
         QueueId::main_queue(),
         Priority::High,
         None,
         1_765_000_000_000,
         trace,
-    );
+    )
+    .unwrap();
     dl
 }
 
@@ -709,7 +710,7 @@ async fn test_1_nine_mib_lease_cap_proof_on_testlab_via_engine_supervisor() {
         cap,
         trace,
     );
-    let (video_id, audio_id) = (video_dl.id, audio_dl.id);
+    let (video_id, audio_id) = (video_dl.id(), audio_dl.id());
 
     tokio::try_join!(
         sup.start_download(video_dl, None, trace),
@@ -749,7 +750,7 @@ async fn wait_download_completed(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(dl) = repo.find(id, TraceId::new()).await.unwrap() {
-            match dl.state {
+            match dl.state() {
                 DownloadState::Completed { .. } => return,
                 DownloadState::Failed { error, .. } => {
                     panic!("download {id} failed unexpectedly: {error:?}");

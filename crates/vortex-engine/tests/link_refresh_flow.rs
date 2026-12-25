@@ -336,7 +336,7 @@ async fn wait_until_state(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(dl) = repo.find(id, TraceId::new()).await.unwrap()
-            && dl.state.as_slug() == target_slug
+            && dl.state().as_slug() == target_slug
         {
             return dl;
         }
@@ -393,7 +393,7 @@ async fn expiring_signed_token_refreshes_with_64kib_prefix_check_and_completes_w
                 authorization: None,
                 file_name: Some("signed-release.bin".to_owned()),
                 save_dir: Some(h.save_dir.clone()),
-                category_id: Some(CategoryId::builtin(CategoryId::OTHER)),
+                category_id: Some(CategoryId::other()),
                 queue_id: Some(QueueId::main_queue()),
                 priority: Priority::Normal,
                 expected_hash: None,
@@ -416,14 +416,14 @@ async fn expiring_signed_token_refreshes_with_64kib_prefix_check_and_completes_w
     .await;
     assert!(
         matches!(
-            paused_expired.state,
+            paused_expired.state(),
             DownloadState::NeedsAttention {
                 reason_code: ErrorCode::ResLinkExpired,
                 ..
             }
         ),
         "Expected NeedsAttention(VTX-RES-002), got {:?}",
-        paused_expired.state
+        paused_expired.state()
     );
     let bytes_before_refresh = paused_expired.downloaded_bytes();
     assert!(
@@ -518,13 +518,14 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
         orig_url.clone(),
         h.save_dir.clone(),
         "mismatch-guard.bin".to_owned(),
-        CategoryId::builtin(CategoryId::OTHER),
+        CategoryId::other(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
+    )
+    .unwrap();
     let orig_validators = ResumeValidators {
         etag: EtagValidator::parse(r#""orig-etag-v1""#),
         last_modified: None,
@@ -548,7 +549,7 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
     dl.apply(
         DownloadCommand::RecordProgress {
             worker_id: vortex_domain::WorkerId::new(1),
-            chunk: ByteRange::new(0, partial_len).unwrap(),
+            chunk: ByteRange::try_new(0, partial_len).unwrap(),
             speed_fast_bps: 100_000.0,
             speed_slow_bps: 100_000.0,
             eta_secs: Some(5),
@@ -577,25 +578,25 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
     let wrong_file_url = format!("{}/files/{size}?seed=999", lab.base_url());
     let err = h
         .app
-        .apply_manual_link_refresh(dl.id, wrong_file_url, trace)
+        .apply_manual_link_refresh(dl.id(), wrong_file_url, trace)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::ResResourceChanged);
 
     // Verify `.vortex` bytes & SQLite state/URL/validators/segments are 100% untouched!
     assert_eq!(sha256_file(&dl.temp_path()), disk_sha_before);
-    let stored = h.dl_repo.find(dl.id, trace).await.unwrap().unwrap();
-    assert_eq!(stored.state.as_slug(), "needs_attention");
-    assert_eq!(stored.resource.url, orig_url);
-    assert_eq!(stored.resource.validators, orig_validators);
-    assert_eq!(stored.segments.completed, dl.segments.completed);
+    let stored = h.dl_repo.find(dl.id(), trace).await.unwrap().unwrap();
+    assert_eq!(stored.state().as_slug(), "needs_attention");
+    assert_eq!(stored.resource().url, orig_url);
+    assert_eq!(stored.resource().validators, orig_validators);
+    assert_eq!(stored.segments().completed(), dl.segments().completed());
 
     // Also verify `UX-M03` deleted `.vortex` -> `VTX-DISK-006` without recreating an empty `.vortex`!
     std::fs::remove_file(dl.temp_path()).unwrap();
     let good_url = format!("{}/files/{size}?seed={orig_seed}", lab.base_url());
     let missing_err = h
         .app
-        .apply_manual_link_refresh(dl.id, good_url, trace)
+        .apply_manual_link_refresh(dl.id(), good_url, trace)
         .await
         .unwrap_err();
     assert_eq!(missing_err.code(), ErrorCode::DiskPartialFileMissing);
@@ -638,13 +639,14 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
         orig_url,
         h.save_dir.clone(),
         "nonzero-offset.bin".to_owned(),
-        CategoryId::builtin(CategoryId::OTHER),
+        CategoryId::other(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
+    )
+    .unwrap();
     dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
     dl.apply(
         DownloadCommand::CompleteProbe {
@@ -668,7 +670,7 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
     dl.apply(
         DownloadCommand::RecordProgress {
             worker_id: vortex_domain::WorkerId::new(2),
-            chunk: ByteRange::new(131_072, 262_144).unwrap(),
+            chunk: ByteRange::try_new(131_072, 262_144).unwrap(),
             speed_fast_bps: 100_000.0,
             speed_slow_bps: 100_000.0,
             eta_secs: Some(2),
@@ -700,7 +702,7 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
     let wrong_url = format!("{}/files/{size}?seed=88", lab.base_url());
     let mismatch_err = h
         .app
-        .apply_manual_link_refresh(dl.id, wrong_url, trace)
+        .apply_manual_link_refresh(dl.id(), wrong_url, trace)
         .await
         .unwrap_err();
     assert_eq!(mismatch_err.code(), ErrorCode::ResResourceChanged);
@@ -708,10 +710,11 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
     // Matching seed at offset 131_072 passes bounded range check & reuses warm offset-0 stream!
     let fresh_url = format!("{}/files/{size}?seed={seed}", lab.base_url());
     h.app
-        .apply_manual_link_refresh(dl.id, fresh_url, trace)
+        .apply_manual_link_refresh(dl.id(), fresh_url, trace)
         .await
         .unwrap();
-    let completed = wait_until_state(&h.dl_repo, dl.id, "completed", Duration::from_secs(15)).await;
+    let completed =
+        wait_until_state(&h.dl_repo, dl.id(), "completed", Duration::from_secs(15)).await;
     assert_eq!(sha256_file(&completed.final_path()), expected_sha256);
 }
 
@@ -849,19 +852,20 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
         old_url.to_owned(),
         h.save_dir.clone(),
         "cross-cdn.bin".to_owned(),
-        CategoryId::builtin(CategoryId::OTHER),
+        CategoryId::other(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_000,
         trace,
-    );
+    )
+    .unwrap();
     dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
     dl.apply(
         DownloadCommand::CompleteProbe {
             total_size: Some(size),
             supports_range: true,
-            validators: dl.resource.validators.clone(),
+            validators: dl.resource().validators.clone(),
             final_url: Some(old_url.to_owned()),
             resolved_file_name: None,
             queue_full: false,
@@ -874,7 +878,7 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     dl.apply(
         DownloadCommand::RecordProgress {
             worker_id: vortex_domain::WorkerId::new(1),
-            chunk: ByteRange::new(0, 128 * 1024).unwrap(),
+            chunk: ByteRange::try_new(0, 128 * 1024).unwrap(),
             speed_fast_bps: 100_000.0,
             speed_slow_bps: 100_000.0,
             eta_secs: Some(1),
@@ -898,7 +902,7 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     h.dl_repo.save(&dl, trace).await.unwrap();
     h.secrets
         .store(
-            dl.id,
+            dl.id(),
             &SecretCredentials {
                 cookies: Some(SecretString::from("tok_a=secret1")),
                 authorization: None,
@@ -914,7 +918,7 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     h.app
         .verify_and_apply_candidate(
             LinkRefreshCandidateCommand {
-                download_id: dl.id,
+                download_id: dl.id(),
                 url: new_url.to_owned(),
                 final_url: Some(new_url.to_owned()),
                 referrer: Some("https://source.test/page".to_owned()),
@@ -931,7 +935,8 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
         .unwrap();
 
     // Wait for completion and verify 100% SHA-256
-    let completed = wait_until_state(&h.dl_repo, dl.id, "completed", Duration::from_secs(10)).await;
+    let completed =
+        wait_until_state(&h.dl_repo, dl.id(), "completed", Duration::from_secs(10)).await;
     assert_eq!(sha256_file(&completed.final_path()), expected_sha256);
 
     // Assert old `cdn-a.test` secret was deleted (`TH-28`), and NO request to `cdn-b.test` ever saw `tok_a=secret1`!

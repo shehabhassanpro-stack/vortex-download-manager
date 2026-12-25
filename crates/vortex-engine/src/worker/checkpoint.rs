@@ -74,8 +74,8 @@ impl CheckpointCoordinator {
             return;
         }
         let dirty_bytes = download
-            .segments
-            .completed
+            .segments()
+            .completed()
             .total_bytes()
             .saturating_sub(self.durable_ranges.total_bytes());
         let elapsed_secs = ctx
@@ -94,7 +94,7 @@ impl CheckpointCoordinator {
                     && elapsed_secs >= min_dirty_secs));
 
         if should_flush {
-            let candidate = download.segments.completed.clone();
+            let candidate = download.segments().completed().clone();
             self.in_flight = Some(spawn_background_checkpoint(
                 download, candidate, sink, ctx, trace_id,
             ));
@@ -154,7 +154,7 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
         {
             tracing::error!(
                 error_code = %ErrorCode::BugInternalIsolated,
-                download_id = %download.id,
+                download_id = %download.id(),
                 %trace_id,
                 "Worker/hedge task panicked during post-loop drain; isolating session as VTX-BUG-001"
             );
@@ -168,11 +168,8 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
 
     // Drain any remaining `ChunkWritten` notifications already written cleanly to `FileSink`
     while let Ok(rep) = report_rx.try_recv() {
-        if let WorkerReport::ChunkWritten {
-            worker_id, range, ..
-        } = rep
-        {
-            let _ = download.segments.record_written(worker_id, range);
+        if let WorkerReport::ChunkWritten { range, .. } = rep {
+            let _ = download.record_completed_range(range, trace_id);
         }
     }
 
@@ -201,7 +198,7 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
         let p_trace = state.pause_ack_opt.as_ref().map_or(trace_id, |(t, _)| *t);
         let now_ms = ctx.clock.now_unix_ms();
         let evs = download.apply(DownloadCommand::Pause, now_ms, p_trace)?;
-        let candidate = download.segments.completed.clone();
+        let candidate = download.segments().completed().clone();
         let res = execute_durable_checkpoint(download, &candidate, &sink, ctx, evs, p_trace).await;
         drop(sink);
         if let Some((_, ack)) = state.pause_ack_opt.take() {
@@ -212,7 +209,7 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
 
     // Handle worker error: flush whatever bytes already landed safely so zero progress is wasted!
     if let Some(err) = state.fatal_worker_err.take() {
-        let candidate = download.segments.completed.clone();
+        let candidate = download.segments().completed().clone();
         if candidate.total_bytes() > cp_coord.durable_total_bytes() {
             let _ = execute_durable_checkpoint(download, &candidate, &sink, ctx, vec![], trace_id)
                 .await;
@@ -222,15 +219,14 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
     }
 
     // Unknown-size stream finished cleanly: lock in its actual total byte length!
-    if download.total_size.is_none() {
+    if download.total_size().is_none() {
         let actual_total = download.downloaded_bytes();
-        download.total_size = Some(actual_total);
-        download.segments.total_size = Some(actual_total);
+        let _ = download.lock_unknown_total_size(actual_total, trace_id);
     }
 
     // Verify 100% range completeness before finalizing
-    if let Some(total) = download.total_size
-        && !download.segments.completed.is_complete(total)
+    if let Some(total) = download.total_size()
+        && !download.segments().completed().is_complete(total)
     {
         drop(sink);
         return Err(VortexError::coded(
@@ -255,7 +251,7 @@ async fn complete_and_finalize_file(
 ) -> AppResult<SessionExit> {
     // Record proven multi-stream concurrency in `SmartHostProfileCache` (`P1.7-T06`)!
     if !state.scaling.origin_host.is_empty()
-        && download.supports_range
+        && download.supports_range()
         && state.scaling.hard_cap_active.is_none()
         && state.peak_healthy_workers >= 2
     {
@@ -267,7 +263,7 @@ async fn complete_and_finalize_file(
     }
 
     // MANDATORY 100% Completion Durable Checkpoint (`FlushFileBuffers` -> `SQLite COMMIT`) BEFORE rename!
-    let full_completed = download.segments.completed.clone();
+    let full_completed = download.segments().completed().clone();
     let post_evs = download.apply(
         DownloadCommand::BeginPostProcessing {
             stage: PostProcessStage::FinalizeFile,
@@ -280,13 +276,13 @@ async fn complete_and_finalize_file(
     // CRITICAL ATOMIC SAFETY (`P2-T04`): Verify cryptographic digest STRICTLY BEFORE calling
     // `sink.finalize(&final_path)` so a corrupted `.vortex` temp file is NEVER renamed over `final_path`!
     let final_path = download.final_path();
-    let computed_hash_opt = if let Some(expected) = download.expected_hash.clone() {
-        let actual_hex = sink.verify_hash(expected.algorithm, trace_id).await?;
+    let computed_hash_opt = if let Some(expected) = download.expected_hash().cloned() {
+        let actual_hex = sink.verify_hash(expected.algorithm(), trace_id).await?;
         if !expected.matches_hex(&actual_hex) {
             tracing::error!(
                 error_code = %ErrorCode::IntgHashMismatch,
-                download_id = %download.id,
-                algorithm = expected.algorithm.as_str(),
+                download_id = %download.id(),
+                algorithm = expected.algorithm().as_str(),
                 %trace_id,
                 "Pre-finalize cryptographic integrity verification failed; aborting rename to final path"
             );
@@ -326,8 +322,8 @@ async fn complete_and_finalize_file(
     ctx.platform
         .apply_motw_and_av_scan(
             &final_path,
-            download.resource.effective_url(),
-            download.resource.referrer.as_deref(),
+            download.resource().effective_url(),
+            download.resource().referrer.as_deref(),
             trace_id,
         )
         .await?;
@@ -351,8 +347,8 @@ async fn complete_and_finalize_file(
     }
 
     // Delete stored secret cookies once download has completed (`TH-08` least-retention!)
-    if matches!(download.state, DownloadState::Completed { .. }) {
-        let _ = ctx.secret_store.delete(download.id, trace_id).await;
+    if matches!(download.state(), DownloadState::Completed { .. }) {
+        let _ = ctx.secret_store.delete(download.id(), trace_id).await;
     }
 
     ctx.persistence
@@ -389,9 +385,9 @@ pub(super) async fn execute_durable_checkpoint(
     // STEP 2: `SQLite COMMIT` ONLY AFTER `FlushFileBuffers` succeeded!
     ctx.persistence
         .commit_checkpoint(
-            download.id,
+            download.id(),
             durable_completed.clone(),
-            download.state.clone(),
+            download.state().clone(),
             now_ms,
             events,
             trace_id,
@@ -415,8 +411,8 @@ pub(super) fn spawn_background_checkpoint(
 ) -> tokio::task::JoinHandle<AppResult<RangeSet>> {
     let now_ms = ctx.clock.now_unix_ms();
     let sidecar = build_sidecar_snapshot(download, candidate.clone(), now_ms);
-    let download_id = download.id;
-    let state_snapshot = download.state.clone();
+    let download_id = download.id();
+    let state_snapshot = download.state().clone();
     let sink_bg = Arc::clone(sink);
     let persistence_bg = ctx.persistence.clone();
     let hook_bg = ctx.mid_checkpoint_hook.clone();

@@ -147,15 +147,15 @@ async fn wait_completed(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(dl)) = repo.find(id, TraceId::new()).await {
-            if matches!(dl.state, vortex_domain::DownloadState::Completed { .. }) {
+            if matches!(dl.state(), vortex_domain::DownloadState::Completed { .. }) {
                 return dl;
             }
             if matches!(
-                dl.state,
+                dl.state(),
                 vortex_domain::DownloadState::Failed { .. }
                     | vortex_domain::DownloadState::NeedsAttention { .. }
             ) {
-                panic!("Download ended unexpectedly in {:?}", dl.state);
+                panic!("Download ended unexpectedly in {:?}", dl.state());
             }
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -163,7 +163,7 @@ async fn wait_completed(
     let last = repo.find(id, TraceId::new()).await.ok().flatten();
     panic!(
         "Timed out waiting for download {id} to complete; last={:?}",
-        last.map(|d| d.state)
+        last.map(|d| d.state().clone())
     );
 }
 
@@ -174,13 +174,14 @@ fn new_test_download(url: String, dl_dir: &Path, filename: &str, trace: TraceId)
         url,
         dl_dir.to_path_buf(),
         filename.to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
+        CategoryId::compressed(),
         QueueId::main_queue(),
         Priority::Normal,
         None,
         1_764_250_000_000,
         trace,
-    );
+    )
+    .unwrap();
     dl
 }
 
@@ -216,7 +217,7 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
     let mut ev_rx = bus.subscribe();
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "steady_line.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     let id_str = id.to_string();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
@@ -242,7 +243,7 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
             }
         }
         if let Ok(Some(cur)) = repo.find(id, TraceId::new()).await
-            && matches!(cur.state, vortex_domain::DownloadState::Completed { .. })
+            && matches!(cur.state(), vortex_domain::DownloadState::Completed { .. })
         {
             break;
         }
@@ -412,7 +413,7 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
     let mut ev_rx = bus.subscribe();
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "zero_stall_cp.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     let id_str = id.to_string();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
@@ -444,7 +445,7 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
             }
         }
         if let Ok(Some(cur)) = repo.find(id, TraceId::new()).await
-            && matches!(cur.state, vortex_domain::DownloadState::Completed { .. })
+            && matches!(cur.state(), vortex_domain::DownloadState::Completed { .. })
         {
             break;
         }
@@ -581,7 +582,7 @@ async fn v3_double_buffered_async_write_pipeline_overlaps_two_slabs_per_worker()
 
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "double_buffered.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -637,7 +638,7 @@ async fn v4_http2_85_percent_lookahead_prefetch_opens_next_stream_before_eof() {
 
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "h2_prefetch.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -799,7 +800,7 @@ async fn v5_slow_edge_ip_quarantined_after_4s_below_25_percent_median() {
 
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "slow_edge.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -916,7 +917,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
 
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "pause_mid_cp.bin", trace);
-    let id = dl.id;
+    let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
@@ -933,7 +934,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
 
     // Resume from paused durable checkpoint and verify exact 100% SHA-256 completion!
     let mut paused = repo.find(id, TraceId::new()).await.unwrap().unwrap();
-    assert_eq!(paused.state.as_slug(), "paused");
+    assert_eq!(paused.state().as_slug(), "paused");
     assert!(paused.downloaded_bytes() > 0);
     let resume_trace = TraceId::new();
     let _ = paused
@@ -978,7 +979,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
     let (sup_b, repo_b, _, dl_dir_b) =
         setup_harness(dir_b.path(), cfg_b, byte_source_b, fail_factory).await;
     let dl_b = new_test_download(fail_url, &dl_dir_b, "fail_cp.bin", TraceId::new());
-    let id_b = dl_b.id;
+    let id_b = dl_b.id();
     repo_b.save(&dl_b, TraceId::new()).await.unwrap();
     sup_b
         .start_download(dl_b, None, TraceId::new())
@@ -989,7 +990,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
     let mut saw_needs_attention = false;
     while Instant::now() < err_deadline {
         if let Ok(Some(cur)) = repo_b.find(id_b, TraceId::new()).await
-            && cur.state.as_slug() == "needs_attention"
+            && cur.state().as_slug() == "needs_attention"
         {
             saw_needs_attention = true;
             break;

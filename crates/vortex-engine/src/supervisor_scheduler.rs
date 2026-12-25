@@ -97,9 +97,9 @@ impl EngineSupervisor {
         // Previously active download durably paused by scheduler (window closed / metered network):
         // reload from SQLite and resume cleanly (`Paused -> Probing`, zero retry consumption!).
         match self.download_repo.find(pid, trace_id).await {
-            Ok(Some(mut stored)) if !matches!(stored.state, DownloadState::Completed { .. }) => {
+            Ok(Some(mut stored)) if !matches!(stored.state(), DownloadState::Completed { .. }) => {
                 let now_ms = self.ctx.clock.now_unix_ms();
-                let evs = match stored.state {
+                let evs = match stored.state() {
                     DownloadState::Paused { .. } => {
                         stored.apply(DownloadCommand::Resume, now_ms, trace_id)
                     }
@@ -168,9 +168,9 @@ impl EngineSupervisor {
             .await?
             .into_iter()
             .filter(|dl| {
-                dl.queue_id == queue_id
+                dl.queue_id() == &queue_id
                     && matches!(
-                        dl.state,
+                        dl.state(),
                         DownloadState::Pending
                             | DownloadState::Paused { .. }
                             | DownloadState::Queued { .. }
@@ -179,20 +179,20 @@ impl EngineSupervisor {
             })
             .collect();
         candidates.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.times.created_at_ms.cmp(&b.times.created_at_ms))
+            b.priority()
+                .cmp(&a.priority())
+                .then_with(|| a.times().created_at_ms().cmp(&b.times().created_at_ms()))
         });
 
         for mut dl in candidates {
             let already_tracked = {
                 let guard = self.inner.lock().await;
-                guard.active.contains_key(&dl.id)
-                    || guard.waiting.contains_key(&dl.id)
-                    || guard.scheduler.is_tracked(dl.id)
+                guard.active.contains_key(&dl.id())
+                    || guard.waiting.contains_key(&dl.id())
+                    || guard.scheduler.is_tracked(dl.id())
             };
             if !already_tracked {
-                let evs = match dl.state {
+                let evs = match dl.state() {
                     DownloadState::Paused { .. } => {
                         dl.apply(DownloadCommand::Resume, now_ms, trace_id)?
                     }
@@ -456,7 +456,7 @@ impl EngineSupervisor {
         let promoted = {
             let mut guard = self.inner.lock().await;
             if let Some(w) = guard.waiting.get_mut(&id) {
-                w.download.queue_id = new_queue_id.clone();
+                w.download.set_queue_id(new_queue_id.clone(), now_ms);
             }
             guard
                 .scheduler
@@ -467,9 +467,10 @@ impl EngineSupervisor {
     }
 
     pub(crate) async fn run_set_download_priority(&self, id: DownloadId, priority: Priority) {
+        let now_ms = self.ctx.clock.now_unix_ms();
         let mut guard = self.inner.lock().await;
         if let Some(w) = guard.waiting.get_mut(&id) {
-            w.download.priority = priority;
+            w.download.set_priority(priority, now_ms);
         }
         guard.scheduler.set_download_priority(id, priority);
     }

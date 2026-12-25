@@ -172,8 +172,7 @@ impl ApplicationService {
                 format!("Download {id} not found"),
             ));
         };
-        dl.queue_id = queue_id.clone();
-        dl.times.updated_at_ms = self.clock.now_unix_ms();
+        dl.set_queue_id(queue_id.clone(), self.clock.now_unix_ms());
         self.download_repo.save(&dl, trace_id).await?;
         self.engine
             .move_download_to_queue(id, queue_id, trace_id)
@@ -198,8 +197,7 @@ impl ApplicationService {
                 format!("Download {id} not found"),
             ));
         };
-        dl.priority = priority;
-        dl.times.updated_at_ms = self.clock.now_unix_ms();
+        dl.set_priority(priority, self.clock.now_unix_ms());
         self.download_repo.save(&dl, trace_id).await?;
         self.engine
             .set_download_priority(id, priority, trace_id)

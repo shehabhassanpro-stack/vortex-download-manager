@@ -411,13 +411,14 @@ impl TestHarness {
             format!("https://cdn.example.com/{name}"),
             self.downloads_dir.clone(),
             name.to_owned(),
-            CategoryId::builtin(CategoryId::OTHER),
+            CategoryId::other(),
             queue_id,
             priority,
             None,
             self.clock.now_unix_ms(),
             TraceId::new(),
-        );
+        )
+        .unwrap();
         dl
     }
 
@@ -425,7 +426,7 @@ impl TestHarness {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(Some(dl)) = self.dl_repo.find(id, TraceId::new()).await
-                && dl.state.as_slug() == expected_slug
+                && dl.state().as_slug() == expected_slug
             {
                 return dl;
             }
@@ -535,7 +536,7 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(h.byte_source.started_ids(), vec![d_blocker.id]);
+    assert_eq!(h.byte_source.started_ids(), vec![d_blocker.id()]);
     let (active, queued, _) = h.supervisor.queue_runtime_stats(&custom_qid).await;
     assert_eq!(active, 1);
     assert_eq!(queued, 4);
@@ -543,12 +544,18 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
     // Release gate so downloads finish sequentially, proving `(Priority DESC, FIFO)` promotion order!
     let _ = h.gate_tx.send(true);
     for dl in [&d_blocker, &d_low, &d_high1, &d_crit, &d_high2] {
-        let _ = h.wait_for_state(dl.id, "completed").await;
+        let _ = h.wait_for_state(dl.id(), "completed").await;
     }
 
     assert_eq!(
         h.byte_source.started_ids(),
-        vec![d_blocker.id, d_crit.id, d_high1.id, d_high2.id, d_low.id],
+        vec![
+            d_blocker.id(),
+            d_crit.id(),
+            d_high1.id(),
+            d_high2.id(),
+            d_low.id()
+        ],
         "queued items must promote strictly by (Priority DESC, created_seq ASC)"
     );
 
@@ -586,8 +593,8 @@ async fn overnight_window_auto_starts_auto_pauses_without_retries_and_auto_resum
         .unwrap();
 
     // Window is closed at 21:55 -> held in Queued state with zero probe calls!
-    let stored = h.dl_repo.find(dl.id, trace).await.unwrap().unwrap();
-    assert_eq!(stored.state.as_slug(), "queued");
+    let stored = h.dl_repo.find(dl.id(), trace).await.unwrap().unwrap();
+    assert_eq!(stored.state().as_slug(), "queued");
     assert_eq!(h.byte_source.started_ids().len(), 0);
 
     // Advance FakeClock to Monday 22:00 UTC -> window opens -> auto-starts!
@@ -599,18 +606,18 @@ async fn overnight_window_auto_starts_auto_pauses_without_retries_and_auto_resum
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(h.byte_source.started_ids(), vec![dl.id]);
+    assert_eq!(h.byte_source.started_ids(), vec![dl.id()]);
 
     // Advance FakeClock across midnight to Tuesday 06:00 UTC -> window closes -> auto-pauses cleanly!
     h.clock.set_unix_ms(utc_ms_for(Weekday::Tue, 6, 0));
     h.supervisor.tick_scheduler(trace).await.unwrap();
-    let paused = h.wait_for_state(dl.id, "paused").await;
+    let paused = h.wait_for_state(dl.id(), "paused").await;
     assert_eq!(paused.downloaded_bytes(), HALF_PAYLOAD as u64);
 
     // Verify ZERO retries were consumed (`RetryScheduled == 0`)!
     let audit_events = h
         .ev_repo
-        .list_for_download(dl.id, 100, trace)
+        .list_for_download(dl.id(), 100, trace)
         .await
         .unwrap();
     let retry_events = audit_events
@@ -624,7 +631,7 @@ async fn overnight_window_auto_starts_auto_pauses_without_retries_and_auto_resum
     h.clock.set_unix_ms(utc_ms_for(Weekday::Tue, 22, 5));
     h.supervisor.tick_scheduler(trace).await.unwrap();
 
-    let completed = h.wait_for_state(dl.id, "completed").await;
+    let completed = h.wait_for_state(dl.id(), "completed").await;
     assert_eq!(completed.downloaded_bytes(), TEST_PAYLOAD_SIZE);
     assert!(completed.final_path().exists());
 
@@ -659,12 +666,12 @@ async fn metered_network_guard_pauses_without_retries_and_resumes_when_unmetered
     // Switch network to metered -> scheduler auto-pauses cleanly with 0 retry events!
     h.platform.set_metered(true);
     h.supervisor.tick_scheduler(trace).await.unwrap();
-    let paused = h.wait_for_state(dl.id, "paused").await;
+    let paused = h.wait_for_state(dl.id(), "paused").await;
     assert_eq!(paused.downloaded_bytes(), HALF_PAYLOAD as u64);
 
     let retry_events = h
         .ev_repo
-        .list_for_download(dl.id, 100, trace)
+        .list_for_download(dl.id(), 100, trace)
         .await
         .unwrap()
         .into_iter()
@@ -680,7 +687,7 @@ async fn metered_network_guard_pauses_without_retries_and_resumes_when_unmetered
     h.platform.set_metered(false);
     h.supervisor.tick_scheduler(trace).await.unwrap();
 
-    let completed = h.wait_for_state(dl.id, "completed").await;
+    let completed = h.wait_for_state(dl.id(), "completed").await;
     assert_eq!(completed.downloaded_bytes(), TEST_PAYLOAD_SIZE);
 
     h.supervisor.shutdown_gracefully(trace).await.unwrap();
@@ -716,7 +723,7 @@ async fn post_action_30s_countdown_cancels_at_12s_and_fires_once_on_uncancelled_
         .start_download(d1.clone(), None, trace)
         .await
         .unwrap();
-    let _ = h.wait_for_state(d1.id, "completed").await;
+    let _ = h.wait_for_state(d1.id(), "completed").await;
 
     // Wait for countdown to arm at 30s once `on_actor_exited` completes
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -756,7 +763,7 @@ async fn post_action_30s_countdown_cancels_at_12s_and_fires_once_on_uncancelled_
         .start_download(d2.clone(), None, trace)
         .await
         .unwrap();
-    let _ = h.wait_for_state(d2.id, "completed").await;
+    let _ = h.wait_for_state(d2.id(), "completed").await;
 
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -920,8 +927,8 @@ async fn application_service_queue_crud_assign_priority_start_stop_and_startup_s
     );
     assert!(h.app.delete_queue(&q_work, trace).await.unwrap());
     let reloaded = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
-    assert_eq!(reloaded.queue_id, QueueId::main_queue());
-    assert!(matches!(reloaded.state, DownloadState::Completed { .. }));
+    assert_eq!(reloaded.queue_id(), &QueueId::main_queue());
+    assert!(matches!(reloaded.state(), DownloadState::Completed { .. }));
 
     // Ensure queue_repo matches
     assert_eq!(h.queue_repo.list_all(trace).await.unwrap().len(), 1);

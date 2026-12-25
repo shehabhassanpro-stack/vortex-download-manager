@@ -236,7 +236,7 @@ async fn fetch_ranged_segment(
             "Segment byte range overflow",
         )
     })?;
-    let range = ByteRange::new(sub.offset, end)?;
+    let range = ByteRange::new(sub.offset, end, trace_id)?;
     let (stream, _) = tokio::select! {
         biased;
         () = cancel.cancelled() => {

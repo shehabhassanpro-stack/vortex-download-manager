@@ -113,13 +113,14 @@ mod tests {
             "https://cdn.example.com/file.iso?token=[REDACTED]&v=1".to_owned(),
             PathBuf::from("D:/Downloads"),
             "file.iso".to_owned(),
-            CategoryId::builtin(CategoryId::COMPRESSED),
+            CategoryId::compressed(),
             QueueId::main_queue(),
             Priority::Normal,
             None,
             1_000,
             TraceId::new(),
-        );
+        )
+        .unwrap();
 
         let details = DownloadDetailsDto::from_domain(&dl);
         assert!(!details.summary.display_url.contains("secret99"));

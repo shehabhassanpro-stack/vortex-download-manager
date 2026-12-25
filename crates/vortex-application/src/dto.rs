@@ -57,13 +57,13 @@ impl DownloadSummaryDto {
     /// Projects a domain [`Download`] into a UI-ready [`DownloadSummaryDto`] (redacting URLs).
     #[must_use]
     pub fn from_domain(d: &Download) -> Self {
-        let (speed_bps, eta_secs, active_workers, error) = match &d.state {
+        let (speed_bps, eta_secs, active_workers, error) = match d.state() {
             DownloadState::Downloading {
                 active_workers,
                 speed_fast_bps,
                 eta_secs,
                 ..
-            } => (*speed_fast_bps, *eta_secs, *active_workers, None),
+            } => (speed_fast_bps.get(), *eta_secs, *active_workers, None),
             DownloadState::Failed { error, .. } => (0.0, None, 0, Some(error.clone())),
             DownloadState::NeedsAttention {
                 reason_code,
@@ -77,22 +77,22 @@ impl DownloadSummaryDto {
         };
 
         Self {
-            id: d.id.to_string(),
-            file_name: d.file_name.clone(),
-            save_dir: d.save_dir.display().to_string(),
-            display_url: RedactedUrl::parse(d.resource.effective_url()).to_string(),
-            total_size: d.total_size,
+            id: d.id().to_string(),
+            file_name: d.file_name().to_owned(),
+            save_dir: d.save_dir().display().to_string(),
+            display_url: RedactedUrl::parse(d.resource().effective_url()).to_string(),
+            total_size: d.total_size(),
             downloaded_bytes: d.downloaded_bytes(),
-            state_slug: d.state.as_slug().to_owned(),
+            state_slug: d.state().as_slug().to_owned(),
             speed_bps,
             eta_secs,
             active_workers,
-            supports_range: d.supports_range,
-            category_id: d.category_id.clone(),
-            queue_id: d.queue_id.clone(),
-            priority: d.priority,
-            created_at_ms: d.times.created_at_ms,
-            completed_at_ms: d.times.completed_at_ms,
+            supports_range: d.supports_range(),
+            category_id: d.category_id().clone(),
+            queue_id: d.queue_id().clone(),
+            priority: d.priority(),
+            created_at_ms: d.times().created_at_ms(),
+            completed_at_ms: d.times().completed_at_ms(),
             error,
         }
     }
@@ -154,24 +154,24 @@ impl DownloadDetailsDto {
     /// Projects a domain [`Download`] into [`DownloadDetailsDto`].
     #[must_use]
     pub fn from_domain(d: &Download) -> Self {
-        let (checksum, checksum_verified) = match &d.state {
+        let (checksum, checksum_verified) = match d.state() {
             DownloadState::Completed {
                 verified_checksum: Some(cs),
                 ..
             } => (Some(cs.clone()), true),
-            _ => (d.expected_hash.clone(), false),
+            _ => (d.expected_hash().cloned(), false),
         };
         Self {
             summary: DownloadSummaryDto::from_domain(d),
             referrer: d
-                .resource
+                .resource()
                 .referrer
                 .as_deref()
                 .map(|r| RedactedUrl::parse(r).to_string()),
-            mime_type: d.resource.mime_type.clone(),
+            mime_type: d.resource().mime_type.clone(),
             checksum,
             checksum_verified,
-            bins: d.segments.render_512_bins().to_vec(),
+            bins: d.segments().render_512_bins().to_vec(),
         }
     }
 }

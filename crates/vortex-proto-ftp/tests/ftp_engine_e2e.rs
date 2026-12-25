@@ -467,13 +467,14 @@ async fn engine_supervisor_multi_worker_ranged_ftp_download_exact_sha256() {
         url,
         save_dir.clone(),
         "release-8m.bin".to_owned(),
-        CategoryId::builtin(CategoryId::OTHER),
+        CategoryId::other(),
         QueueId::main_queue(),
         Priority::Normal,
         Some(expected_checksum),
         1_700_000_000_000,
         trace,
-    );
+    )
+    .unwrap();
     dl_repo.save(&download, trace).await.unwrap();
 
     let mut rx = event_bus.subscribe();
@@ -506,7 +507,7 @@ async fn engine_supervisor_multi_worker_ranged_ftp_download_exact_sha256() {
     assert_eq!(sha256_hex(&disk_bytes), expected_sha256);
 
     let persisted = dl_repo.find(dl_id, trace).await.unwrap().unwrap();
-    assert!(matches!(persisted.state, DownloadState::Completed { .. }));
+    assert!(matches!(persisted.state(), DownloadState::Completed { .. }));
     assert!(
         server.state.rest_nonzero_calls.load(Ordering::Relaxed) >= 1,
         "expected multi-worker FTP ranged REST > 0 calls"
@@ -583,7 +584,7 @@ async fn pasv_fallback_anti_bounce_block_and_th26_control_ssrf_guard() {
     let mut ranged_req = req.clone();
     ranged_req.validators = info.validators.clone();
     let (mut range_stream, _) = local_ftp
-        .open_range(&ranged_req, ByteRange::new(16_384, 49_152).unwrap())
+        .open_range(&ranged_req, ByteRange::try_new(16_384, 49_152).unwrap())
         .await
         .unwrap();
     let mut range_bytes = Vec::new();
@@ -681,7 +682,7 @@ async fn maps_530_auth_550_not_found_validator_change_stall_and_redacts_creds() 
     let mut changed_req = ok_req.clone();
     changed_req.validators = info.validators;
     let changed_err = ftp
-        .open_range(&changed_req, ByteRange::new(0, 16_384).unwrap())
+        .open_range(&changed_req, ByteRange::try_new(0, 16_384).unwrap())
         .await
         .err()
         .unwrap();

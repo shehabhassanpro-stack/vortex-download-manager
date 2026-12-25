@@ -28,8 +28,8 @@ use vortex_application::{
     ResourceInfo, ResourceRequest, SidecarMetadata, TransportMetrics,
 };
 use vortex_domain::{
-    ByteRange, CategoryId, Download, DownloadId, DownloadState, FakeClock, Priority, QueueId,
-    RangeSet, Resource, ResumeValidators,
+    ByteRange, CategoryId, Download, DownloadId, FakeClock, Priority, QueueId, RangeSet, Resource,
+    ResumeValidators,
 };
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
 use vortex_error::TraceId;
@@ -276,19 +276,32 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
         None,
         100,
         trace,
-    );
-    dirty_dl.state = DownloadState::Downloading {
-        active_workers: 4,
-        speed_fast_bps: 1000.0,
-        speed_slow_bps: 900.0,
-        eta_secs: Some(10),
-        supports_range: true,
-    };
+    )
+    .unwrap();
+    dirty_dl
+        .apply(vortex_domain::DownloadCommand::StartProbe, 110, trace)
+        .unwrap();
+    dirty_dl
+        .apply(
+            vortex_domain::DownloadCommand::CompleteProbe {
+                total_size: Some(10_000),
+                supports_range: true,
+                validators: ResumeValidators::default(),
+                final_url: None,
+                resolved_file_name: None,
+                queue_full: false,
+                final_url_redacted: None,
+            },
+            120,
+            trace,
+        )
+        .unwrap();
+    dirty_dl.update_live_transfer_snapshot(4, 1000.0, 900.0, Some(10));
     dl_repo.save(&dirty_dl, trace).await.unwrap();
 
     let sidecar_id = DownloadId::new();
     let mut completed = RangeSet::new();
-    completed.insert(ByteRange::new(0, 8192).unwrap());
+    completed.insert(ByteRange::new(0, 8192, trace).unwrap());
     let sidecar = SidecarMetadata {
         version: 1,
         download_id: sidecar_id,
@@ -319,7 +332,7 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     )
     .await
     .unwrap();
-    assert_eq!(heal.reconciled_dirty_ids, vec![dirty_dl.id]);
+    assert_eq!(heal.reconciled_dirty_ids, vec![dirty_dl.id()]);
     assert_eq!(heal.imported_sidecar_ids, vec![sidecar_id]);
     assert_eq!(heal.cleaned_orphan_files, 1);
 

@@ -20,8 +20,8 @@ use vortex_application::{
     SidecarMetadata,
 };
 use vortex_domain::{
-    CategorizationPolicy, Clock, Download, DownloadCommand, DownloadId, Priority, QueueId,
-    Resource, SegmentMap, Timestamps,
+    CategorizationPolicy, Clock, Download, DownloadCommand, DownloadId, PersistedDownload,
+    Priority, QueueId, Resource, SegmentMap, Timestamps,
 };
 use vortex_error::TraceId;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -61,20 +61,14 @@ pub async fn run_startup_self_healing(
 
     // 1. Reconcile any download that crashed while `Probing`, `Downloading`, `Retrying`, `PostProcessing`, or `Verifying`
     for mut dl in existing {
-        known_ids.insert(dl.id);
+        known_ids.insert(dl.id());
         known_temp_paths.insert(dl.temp_path());
 
-        if dl.state.is_active() {
-            dl.segments.clear_active_workers();
-            // Force-reconcile to `Paused` preserving every durably committed `RangeSet` byte!
-            dl.state = vortex_domain::DownloadState::Paused {
-                paused_at_ms: now_ms,
-                downloaded_bytes: dl.downloaded_bytes(),
-            };
-            dl.times.updated_at_ms = now_ms;
+        if dl.state().is_active() {
+            dl.reconcile_crash_to_paused(now_ms);
             let _ = dl.apply(DownloadCommand::Pause, now_ms, trace_id);
             download_repo.save(&dl, trace_id).await?;
-            summary.reconciled_dirty_ids.push(dl.id);
+            summary.reconciled_dirty_ids.push(dl.id());
         }
     }
 
@@ -97,40 +91,50 @@ pub async fn run_startup_self_healing(
                     let temp_vortex = meta.save_dir.join(format!("{}.vortex", meta.file_name));
                     if temp_vortex.exists() {
                         let cat = CategorizationPolicy::classify(&meta.file_name, None).id;
-                        let downloaded = meta.completed_ranges.total_bytes();
-                        let mut segments = SegmentMap::new(meta.total_size);
-                        segments.completed = meta.completed_ranges;
+                        let Ok(segments) = SegmentMap::from_completed(
+                            meta.total_size,
+                            meta.supports_range,
+                            meta.completed_ranges,
+                            trace_id,
+                        ) else {
+                            continue;
+                        };
+                        let downloaded = segments.completed_bytes();
                         let mut resource = Resource::new(meta.url);
                         resource.final_url = meta.final_url;
                         resource.validators = meta.validators;
 
-                        let recovered = Download {
-                            id: meta.download_id,
-                            resource,
-                            save_dir: meta.save_dir,
-                            file_name: meta.file_name,
-                            total_size: meta.total_size,
-                            state: vortex_domain::DownloadState::Paused {
-                                paused_at_ms: now_ms,
-                                downloaded_bytes: downloaded,
+                        let Ok(recovered) = Download::from_persisted(
+                            PersistedDownload {
+                                id: meta.download_id,
+                                resource,
+                                save_dir: meta.save_dir,
+                                file_name: meta.file_name,
+                                state: vortex_domain::DownloadState::Paused {
+                                    paused_at_ms: now_ms,
+                                    downloaded_bytes: downloaded,
+                                },
+                                segments,
+                                priority: Priority::Normal,
+                                category_id: cat,
+                                queue_id: QueueId::main_queue(),
+                                expected_hash: meta.expected_hash,
+                                times: Timestamps::from_parts(
+                                    meta.updated_at_ms,
+                                    Some(meta.updated_at_ms),
+                                    now_ms.max(meta.updated_at_ms),
+                                    None,
+                                )
+                                .unwrap_or_else(|_| Timestamps::new(now_ms)),
                             },
-                            segments,
-                            priority: Priority::Normal,
-                            category_id: cat,
-                            queue_id: QueueId::main_queue(),
-                            supports_range: meta.supports_range,
-                            expected_hash: meta.expected_hash,
-                            times: Timestamps {
-                                created_at_ms: meta.updated_at_ms,
-                                started_at_ms: Some(meta.updated_at_ms),
-                                updated_at_ms: now_ms,
-                                completed_at_ms: None,
-                            },
+                            trace_id,
+                        ) else {
+                            continue;
                         };
                         download_repo.save(&recovered, trace_id).await?;
-                        known_ids.insert(recovered.id);
+                        known_ids.insert(recovered.id());
                         known_temp_paths.insert(recovered.temp_path());
-                        summary.imported_sidecar_ids.push(recovered.id);
+                        summary.imported_sidecar_ids.push(recovered.id());
                     }
                 }
             } else if std::path::Path::new(name_str)

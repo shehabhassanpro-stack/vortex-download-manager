@@ -180,14 +180,14 @@ pub(super) fn compute_initial_concurrency(
     cfg: &AppConfig,
     ctx: &EngineContext,
 ) -> ConcurrencyPlan {
-    let origin_host = extract_url_host(download.resource.effective_url()).unwrap_or_default();
-    let max_by_size: u16 = match (download.supports_range, download.total_size) {
+    let origin_host = extract_url_host(download.resource().effective_url()).unwrap_or_default();
+    let max_by_size: u16 = match (download.supports_range(), download.total_size()) {
         (_, Some(0)) => 0,
         (true, Some(sz)) if sz > 0 => u16::try_from((sz / (1024 * 1024)).clamp(1, 32)).unwrap_or(1),
         _ => 1,
     };
     let user_initial_workers = u16::from(cfg.max_connections_per_download).min(max_by_size);
-    let auto_scale_ceiling: u16 = if cfg.auto_scale_connections && download.supports_range {
+    let auto_scale_ceiling: u16 = if cfg.auto_scale_connections && download.supports_range() {
         max_by_size.min(32)
     } else {
         user_initial_workers
@@ -198,7 +198,7 @@ pub(super) fn compute_initial_concurrency(
     } else {
         ctx.host_capabilities.hard_cap(&origin_host)
     };
-    let proven_workers: Option<u16> = if origin_host.is_empty() || !download.supports_range {
+    let proven_workers: Option<u16> = if origin_host.is_empty() || !download.supports_range() {
         None
     } else {
         ctx.host_capabilities.proven_concurrency(&origin_host)
@@ -206,7 +206,7 @@ pub(super) fn compute_initial_concurrency(
 
     let effective_max_workers: u16 = if max_by_size == 0 {
         0
-    } else if !download.supports_range || max_by_size == 1 {
+    } else if !download.supports_range() || max_by_size == 1 {
         1
     } else if let Some(cap) = hard_cap_active {
         if let Some(probe_cap) = ctx
@@ -287,8 +287,8 @@ pub(super) fn evaluate_bbr_tick(
     cfg: &AppConfig,
     ctx: &EngineContext,
 ) {
-    if !download.supports_range
-        || download.total_size.is_none()
+    if !download.supports_range()
+        || download.total_size().is_none()
         || state.launch_phase != LaunchPhase::FullLaunched
         || state.scaling.step_down_locked
         || state.scaling.effective_max_workers < 1
@@ -306,7 +306,7 @@ pub(super) fn evaluate_bbr_tick(
     let sc = &mut state.scaling;
     let user_throttled = env
         .rate_limiter
-        .is_throttled(&download.queue_id, download.id);
+        .is_throttled(download.queue_id(), download.id());
     let obs = ConcurrencyObservation {
         active_workers: active_cnt,
         throughput_bps: smoothed_throughput,
@@ -475,14 +475,14 @@ fn evaluate_endgame_hedging(
     median_bps: f64,
 ) {
     let sc = &mut state.scaling;
-    if !download.supports_range
+    if !download.supports_range()
         || sc.hard_cap_active == Some(1)
         || sc.effective_max_workers < 2
         || sc.active_hedges >= MAX_CONCURRENT_HEDGES
     {
         return;
     }
-    let Some(total) = download.total_size else {
+    let Some(total) = download.total_size() else {
         return;
     };
 
@@ -516,7 +516,7 @@ fn evaluate_endgame_hedging(
             median_bps,
             rtt_secs,
             sc.hard_cap_active,
-        ) && let Ok(race_range) = ByteRange::new(cur, lease_end)
+        ) && let Some(race_range) = ByteRange::try_new(cur, lease_end)
         {
             sc.hedged_victims.insert(vid);
             sc.active_hedges += 1;

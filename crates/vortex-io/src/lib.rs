@@ -132,7 +132,7 @@ mod tests {
             .unwrap();
 
         let mut completed = RangeSet::new();
-        completed.insert(ByteRange::new(0, payload.len() as u64).unwrap());
+        completed.insert(ByteRange::new(0, payload.len() as u64, trace).unwrap());
         let sidecar = SidecarMetadata {
             version: 1,
             download_id: DownloadId::new(),

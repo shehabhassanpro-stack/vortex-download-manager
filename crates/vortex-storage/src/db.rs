@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use rusqlite::{Connection, backup::Backup};
 use vortex_application::{AppResult, DatabaseHealthPort, SidecarMetadata};
 use vortex_domain::{
-    CategoryId, Clock, Download, DownloadState, Priority, QueueId, Resource, SegmentMap, Timestamps,
+    CategoryId, Clock, Download, DownloadState, PersistedDownload, Priority, QueueId, Resource,
+    SegmentMap, Timestamps,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
@@ -302,32 +303,44 @@ impl SqliteDatabase {
             resource.final_url.clone_from(&meta.final_url);
             resource.validators.clone_from(&meta.validators);
             let category = vortex_domain::CategorizationPolicy::classify(&meta.file_name, None).id;
-            let mut segments = SegmentMap::new(meta.total_size);
-            segments.completed.clone_from(&meta.completed_ranges);
-            let downloaded = segments.completed.total_bytes();
+            let Ok(segments) = SegmentMap::from_completed(
+                meta.total_size,
+                meta.supports_range,
+                meta.completed_ranges.clone(),
+                trace_id,
+            ) else {
+                tracing::warn!(path = %meta_path.display(), "Skipping invalid .vortex.meta segment bounds");
+                continue;
+            };
+            let downloaded = segments.completed_bytes();
 
-            let restored = Download {
-                id: meta.download_id,
-                resource,
-                save_dir: meta.save_dir,
-                file_name: meta.file_name,
-                total_size: meta.total_size,
-                state: DownloadState::Paused {
-                    paused_at_ms: meta.updated_at_ms,
-                    downloaded_bytes: downloaded,
+            let Ok(restored) = Download::from_persisted(
+                PersistedDownload {
+                    id: meta.download_id,
+                    resource,
+                    save_dir: meta.save_dir,
+                    file_name: meta.file_name,
+                    state: DownloadState::Paused {
+                        paused_at_ms: meta.updated_at_ms,
+                        downloaded_bytes: downloaded,
+                    },
+                    segments,
+                    priority: Priority::Normal,
+                    category_id: category,
+                    queue_id: QueueId::main_queue(),
+                    expected_hash: meta.expected_hash,
+                    times: Timestamps::from_parts(
+                        meta.updated_at_ms,
+                        Some(meta.updated_at_ms),
+                        meta.updated_at_ms,
+                        None,
+                    )
+                    .unwrap_or_else(|_| Timestamps::new(meta.updated_at_ms)),
                 },
-                segments,
-                priority: Priority::Normal,
-                category_id: category,
-                queue_id: QueueId::main_queue(),
-                supports_range: meta.supports_range,
-                expected_hash: meta.expected_hash,
-                times: Timestamps {
-                    created_at_ms: meta.updated_at_ms,
-                    started_at_ms: Some(meta.updated_at_ms),
-                    updated_at_ms: meta.updated_at_ms,
-                    completed_at_ms: None,
-                },
+                trace_id,
+            ) else {
+                tracing::warn!(path = %meta_path.display(), "Skipping invalid .vortex.meta sidecar invariants");
+                continue;
             };
 
             crate::repos::upsert_download_in_conn(self, &restored, trace_id)?;

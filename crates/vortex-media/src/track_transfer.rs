@@ -223,7 +223,7 @@ async fn run_range_worker(ctx: RangeWorkerCtx) -> AppResult<()> {
             return Ok(());
         }
         let end = start.saturating_add(ctx.cap).min(ctx.total);
-        let range = ByteRange::new(start, end)?;
+        let range = ByteRange::new(start, end, trace_id)?;
         let (stream, _metrics) = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {

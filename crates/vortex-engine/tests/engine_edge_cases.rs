@@ -27,8 +27,8 @@ use vortex_application::{
     SecretStore, SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
-    ByteRange, CategoryId, Download, DownloadId, DownloadState, EtagValidator, Priority, QueueId,
-    Resource, ResumeValidators, SystemClock,
+    ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
+    Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
 use vortex_engine::{
     BroadcastEventBus, EngineSupervisor, PersistenceHandle, PriorityQueueScheduler,
@@ -427,7 +427,7 @@ async fn wait_state(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Some(d) = repo.find(id, TraceId::new()).await.unwrap()
-            && pred(&d.state)
+            && pred(d.state())
         {
             return d;
         }
@@ -510,11 +510,12 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         None,
         1_000,
         trace,
-    );
-    dl.resource.has_secret_credentials = true;
+    )
+    .unwrap();
+    dl.resource_mut().has_secret_credentials = true;
     secrets
         .store(
-            dl.id,
+            dl.id(),
             &SecretCredentials {
                 cookies: Some(SecretString::from("sid=topsecret123")),
                 authorization: None,
@@ -526,7 +527,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         .unwrap();
     repo.save(&dl, trace).await.unwrap();
 
-    let rec_id = dl.id;
+    let rec_id = dl.id();
     sup.start_download(dl, None, trace).await.unwrap();
     let done = wait_state(&repo, rec_id, |s| s.as_slug() == "completed").await;
     assert_eq!(done.downloaded_bytes(), 262_144);
@@ -550,8 +551,9 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         None,
         1_100,
         trace,
-    );
-    let zid = zero_dl.id;
+    )
+    .unwrap();
+    let zid = zero_dl.id();
     repo.save(&zero_dl, trace).await.unwrap();
     let pre_info = ResourceInfo {
         final_url: "https://cdn.example.com/zero.txt".to_owned(),
@@ -575,7 +577,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     .await
     .unwrap();
     let zero_done = wait_state(&repo, zid, |s| s.as_slug() == "completed").await;
-    assert_eq!(zero_done.total_size, Some(0));
+    assert_eq!(zero_done.total_size(), Some(0));
     assert!(dl_dir.join("zero.txt").exists());
 
     // 3. `resume_download` on missing ID returns `ResNotFound`
@@ -598,8 +600,9 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         None,
         1_200,
         trace,
-    );
-    let idle_id = inactive_dl.id;
+    )
+    .unwrap();
+    let idle_id = inactive_dl.id();
     repo.save(&inactive_dl, trace).await.unwrap();
     sup.pause_download(idle_id, trace).await.unwrap();
     assert_eq!(
@@ -607,7 +610,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
             .await
             .unwrap()
             .unwrap()
-            .state
+            .state()
             .as_slug(),
         "paused"
     );
@@ -642,8 +645,8 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         closed_handle
             .commit_checkpoint(
                 idle_id,
-                dummy_dl.segments.completed,
-                dummy_dl.state,
+                dummy_dl.segments().completed().clone(),
+                dummy_dl.state().clone(),
                 2_000,
                 vec![],
                 trace,
@@ -684,12 +687,13 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             None,
             100,
             trace,
-        );
-        let id = dl.id;
+        )
+        .unwrap();
+        let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "failed").await;
-        if let DownloadState::Failed { error, .. } = res.state {
+        if let DownloadState::Failed { error, .. } = res.state() {
             assert_eq!(error.code(), ErrorCode::ResLinkExpired);
         }
         sup.shutdown_gracefully(trace).await.unwrap();
@@ -718,12 +722,13 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             None,
             100,
             trace,
-        );
-        let id = dl.id;
+        )
+        .unwrap();
+        let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        assert_eq!(res.state.as_slug(), "needs_attention");
+        assert_eq!(res.state().as_slug(), "needs_attention");
         sup.shutdown_gracefully(trace).await.unwrap();
     }
 
@@ -753,23 +758,37 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             None,
             100,
             trace,
-        );
-        dl.total_size = Some(65_536);
-        dl.supports_range = true;
-        dl.resource.validators.etag = Some(EtagValidator::Strong("\"v1-orig\"".to_owned()));
-        dl.segments
-            .completed
-            .insert(ByteRange::new(0, 4_096).unwrap());
-        dl.state = DownloadState::Paused {
-            paused_at_ms: 200,
-            downloaded_bytes: 4_096,
-        };
-        let id = dl.id;
+        )
+        .unwrap();
+        let _ = dl.apply(DownloadCommand::StartProbe, 110, trace).unwrap();
+        let _ = dl
+            .apply(
+                DownloadCommand::CompleteProbe {
+                    total_size: Some(65_536),
+                    supports_range: true,
+                    validators: ResumeValidators {
+                        etag: Some(EtagValidator::Strong("\"v1-orig\"".to_owned())),
+                        last_modified: None,
+                        content_length: Some(65_536),
+                    },
+                    final_url: Some("https://cdn.example.com/mutated.bin".to_owned()),
+                    resolved_file_name: None,
+                    queue_full: false,
+                    final_url_redacted: Some("https://cdn.example.com/mutated.bin".to_owned()),
+                },
+                120,
+                trace,
+            )
+            .unwrap();
+        dl.record_completed_range(ByteRange::try_new(0, 4_096).unwrap(), trace)
+            .unwrap();
+        let _ = dl.apply(DownloadCommand::Pause, 200, trace).unwrap();
+        let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.resume_download(id, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        if let DownloadState::NeedsAttention { reason_code, .. } = res.state {
-            assert_eq!(reason_code, ErrorCode::ResResourceChanged);
+        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
+            assert_eq!(*reason_code, ErrorCode::ResResourceChanged);
         }
         sup.shutdown_gracefully(trace).await.unwrap();
     }
@@ -799,13 +818,14 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             None,
             100,
             trace,
-        );
-        let id = dl.id;
+        )
+        .unwrap();
+        let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        if let DownloadState::NeedsAttention { reason_code, .. } = res.state {
-            assert_eq!(reason_code, ErrorCode::DiskInsufficientSpace);
+        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
+            assert_eq!(*reason_code, ErrorCode::DiskInsufficientSpace);
         }
         sup.shutdown_gracefully(trace).await.unwrap();
     }
@@ -841,14 +861,15 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
                 None,
                 100,
                 trace,
-            );
+            )
+            .unwrap();
             d
         };
 
         let d1 = mk("d1.bin", Priority::Normal);
         let d2 = mk("d2.bin", Priority::Low);
         let d3 = mk("d3.bin", Priority::High);
-        let (id1, id2, id3) = (d1.id, d2.id, d3.id);
+        let (id1, id2, id3) = (d1.id(), d2.id(), d3.id());
         repo.save(&d1, trace).await.unwrap();
         repo.save(&d2, trace).await.unwrap();
         repo.save(&d3, trace).await.unwrap();
@@ -860,7 +881,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         sup.start_download(d3, None, trace).await.unwrap();
 
         let q2 = wait_state(&repo, id2, |s| s.as_slug() == "queued").await;
-        assert_eq!(q2.state.as_slug(), "queued");
+        assert_eq!(q2.state().as_slug(), "queued");
 
         // Pause waiting `d2` and cancel waiting `d3`
         sup.pause_download(id2, trace).await.unwrap();
@@ -869,7 +890,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
                 .await
                 .unwrap()
                 .unwrap()
-                .state
+                .state()
                 .as_slug(),
             "paused"
         );
@@ -905,14 +926,15 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
                 None,
                 100,
                 trace,
-            );
+            )
+            .unwrap();
             d
         };
 
         let r_pause = mk("r_pause.bin");
         let r_cancel = mk("r_cancel.bin");
         let r_shut = mk("r_shut.bin");
-        let (idp, idc, ids) = (r_pause.id, r_cancel.id, r_shut.id);
+        let (idp, idc, ids) = (r_pause.id(), r_cancel.id(), r_shut.id());
         repo.save(&r_pause, trace).await.unwrap();
         repo.save(&r_cancel, trace).await.unwrap();
         repo.save(&r_shut, trace).await.unwrap();
@@ -931,7 +953,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
                 .await
                 .unwrap()
                 .unwrap()
-                .state
+                .state()
                 .as_slug(),
             "paused"
         );
@@ -942,7 +964,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
                 .await
                 .unwrap()
                 .unwrap()
-                .state
+                .state()
                 .as_slug(),
             "paused"
         );
@@ -971,12 +993,13 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
             None,
             100,
             trace,
-        );
-        let id = dl.id;
+        )
+        .unwrap();
+        let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let failed = wait_state(&repo, id, |s| s.as_slug() == "failed").await;
-        assert_eq!(failed.state.as_slug(), "failed");
+        assert_eq!(failed.state().as_slug(), "failed");
         sup.shutdown_gracefully(trace).await.unwrap();
     }
 }
@@ -1143,7 +1166,8 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             100,
             trace,
-        );
+        )
+        .unwrap();
         let (d2, _) = Download::new_pending(
             DownloadId::new(),
             Resource::new("https://cdn.example.com/p2.bin"),
@@ -1156,8 +1180,9 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             101,
             trace,
-        );
-        let (id1, id2) = (d1.id, d2.id);
+        )
+        .unwrap();
+        let (id1, id2) = (d1.id(), d2.id());
         repo.save(&d1, trace).await.unwrap();
         repo.save(&d2, trace).await.unwrap();
         sup.start_download(d1, None, trace).await.unwrap();
@@ -1195,7 +1220,8 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             100,
             trace,
-        );
+        )
+        .unwrap();
         let (ds, _) = Download::new_pending(
             DownloadId::new(),
             Resource::new("https://cdn.example.com/hang_s.bin"),
@@ -1208,8 +1234,9 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             101,
             trace,
-        );
-        let (idc, ids) = (dc.id, ds.id);
+        )
+        .unwrap();
+        let (idc, ids) = (dc.id(), ds.id());
         repo.save(&dc, trace).await.unwrap();
         repo.save(&ds, trace).await.unwrap();
         sup.start_download(dc, None, trace).await.unwrap();
@@ -1223,7 +1250,7 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
                 .await
                 .unwrap()
                 .unwrap()
-                .state
+                .state()
                 .as_slug(),
             "paused"
         );
@@ -1258,12 +1285,13 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             100,
             trace,
-        );
-        let idw = dw.id;
+        )
+        .unwrap();
+        let idw = dw.id();
         repo.save(&dw, trace).await.unwrap();
         sup.start_download(dw, None, trace).await.unwrap();
         let attn = wait_state(&repo, idw, |s| s.as_slug() == "needs_attention").await;
-        assert_eq!(attn.state.as_slug(), "needs_attention");
+        assert_eq!(attn.state().as_slug(), "needs_attention");
         sup.shutdown_gracefully(trace).await.unwrap();
     }
 
@@ -1292,12 +1320,13 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             None,
             100,
             trace,
-        );
-        let ide = de.id;
+        )
+        .unwrap();
+        let ide = de.id();
         repo.save(&de, trace).await.unwrap();
         sup.start_download(de, None, trace).await.unwrap();
         let failed = wait_state(&repo, ide, |s| s.as_slug() == "failed").await;
-        assert_eq!(failed.state.as_slug(), "failed");
+        assert_eq!(failed.state().as_slug(), "failed");
         sup.shutdown_gracefully(trace).await.unwrap();
     }
 }

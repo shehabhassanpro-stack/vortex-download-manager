@@ -14,8 +14,8 @@ use vortex_application::{
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, DomainEvent, DomainEventEnvelope, Download, DownloadId,
-    DownloadState, EventId, Priority, QueueId, RangeSet, Resource, ResumeValidators, SegmentMap,
-    Timestamps,
+    DownloadState, EventId, PersistedDownload, Priority, QueueId, RangeSet, Resource,
+    ResumeValidators, SegmentMap, Timestamps,
 };
 use vortex_error::TraceId;
 
@@ -48,8 +48,8 @@ pub(crate) fn upsert_download_in_conn(
     trace_id: TraceId,
 ) -> AppResult<()> {
     let headers_json =
-        serde_json::to_string(&download.resource.headers).unwrap_or_else(|_| "{}".to_owned());
-    let state_json = serde_json::to_string(&download.state).map_err(|e| {
+        serde_json::to_string(&download.resource().headers).unwrap_or_else(|_| "{}".to_owned());
+    let state_json = serde_json::to_string(download.state()).map_err(|e| {
         vortex_error::VortexError::coded(
             vortex_error::ErrorCode::DbCorruptOrIncompatible,
             trace_id,
@@ -57,9 +57,9 @@ pub(crate) fn upsert_download_in_conn(
         )
     })?;
     let validators_json =
-        serde_json::to_string(&download.resource.validators).unwrap_or_else(|_| "{}".to_owned());
-    let expected_hash_str = download.expected_hash.as_ref().map(ToString::to_string);
-    let total_size_i64 = download.total_size.and_then(|v| i64::try_from(v).ok());
+        serde_json::to_string(&download.resource().validators).unwrap_or_else(|_| "{}".to_owned());
+    let expected_hash_str = download.expected_hash().map(ToString::to_string);
+    let total_size_i64 = download.total_size().and_then(|v| i64::try_from(v).ok());
     let downloaded_i64 = i64::try_from(download.downloaded_bytes()).unwrap_or(i64::MAX);
 
     db.with_conn_sync(trace_id, |conn| {
@@ -104,36 +104,37 @@ pub(crate) fn upsert_download_in_conn(
                 updated_at_ms = excluded.updated_at_ms,
                 completed_at_ms = excluded.completed_at_ms",
             params![
-                download.id.to_string(),
-                download.resource.url,
-                download.resource.final_url,
-                download.resource.referrer,
-                download.resource.top_level_site,
-                download.resource.user_agent,
-                download.resource.mime_type,
+                download.id().to_string(),
+                download.resource().url,
+                download.resource().final_url,
+                download.resource().referrer,
+                download.resource().top_level_site,
+                download.resource().user_agent,
+                download.resource().mime_type,
                 headers_json,
-                i32::from(download.resource.has_secret_credentials),
-                download.file_name,
-                download.save_dir.display().to_string(),
+                i32::from(download.resource().has_secret_credentials),
+                download.file_name(),
+                download.save_dir().display().to_string(),
                 total_size_i64,
                 downloaded_i64,
-                i32::from(download.supports_range),
-                download.state.as_slug(),
+                i32::from(download.supports_range()),
+                download.state().as_slug(),
                 state_json,
                 validators_json,
-                download.priority.as_i32(),
-                download.queue_id.as_str(),
-                download.category_id.as_str(),
+                download.priority().as_i32(),
+                download.queue_id().as_str(),
+                download.category_id().as_str(),
                 expected_hash_str,
-                download.times.created_at_ms,
-                download.times.started_at_ms,
-                download.times.updated_at_ms,
-                download.times.completed_at_ms,
+                download.times().created_at_ms(),
+                download.times().started_at_ms(),
+                download.times().updated_at_ms(),
+                download.times().completed_at_ms(),
             ],
         )
         .map_err(|e| map_sql_err(&e, trace_id))?;
 
-        replace_segments_in_tx(&tx, download.id, &download.segments.completed, trace_id)?;
+        let segs = download.segments().completed();
+        replace_segments_in_tx(&tx, download.id(), segs, trace_id)?;
         tx.commit().map_err(|e| map_sql_err(&e, trace_id))?;
         Ok(())
     })
@@ -202,16 +203,14 @@ fn decode_row_with_segments(conn: &Connection, raw: RawDownloadRow) -> Result<Do
         serde_json::from_str(&raw.headers_json).map_err(|e| format!("bad headers_json: {e}"))?;
     let queue_id = QueueId::new(raw.queue_id).map_err(|e| e.to_string())?;
     let category_id = CategoryId::new(raw.category_id).map_err(|e| e.to_string())?;
-    let expected_hash = match raw.expected_hash {
-        Some(spec) => Some(Checksum::parse_prefixed(&spec).map_err(|e| e.to_string())?),
+    let expected_hash = match raw.expected_hash.as_deref() {
+        Some(spec) => Some(Checksum::parse_prefixed(spec).map_err(|e| e.to_string())?),
         None => None,
     };
     let total_size = match raw.total_size {
-        Some(v) if v >= 0 => Some(u64::try_from(v).map_err(|e| e.to_string())?),
-        Some(neg) => return Err(format!("negative total_size: {neg}")),
+        Some(v) => Some(u64::try_from(v).map_err(|_| format!("negative total_size: {v}"))?),
         None => None,
     };
-
     let mut stmt = conn
         .prepare_cached(
             "SELECT start_byte, end_byte FROM segments WHERE download_id = ?1 ORDER BY start_byte ASC",
@@ -222,20 +221,25 @@ fn decode_row_with_segments(conn: &Connection, raw: RawDownloadRow) -> Result<Do
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })
         .map_err(|e| e.to_string())?;
-
     let mut completed = RangeSet::new();
     for seg_res in seg_rows {
         let (s, e) = seg_res.map_err(|err| err.to_string())?;
         let start = u64::try_from(s).map_err(|err| err.to_string())?;
         let end = u64::try_from(e).map_err(|err| err.to_string())?;
-        let br = ByteRange::new(start, end).map_err(|err| err.to_string())?;
-        completed.insert(br);
+        completed.insert(ByteRange::try_new(start, end).ok_or("invalid segment range")?);
     }
-
-    let mut segments = SegmentMap::new(total_size);
-    segments.completed = completed;
-
-    Ok(Download {
+    let trace = TraceId::from_unix_ms(raw.updated_at_ms);
+    let segments =
+        SegmentMap::from_completed(total_size, raw.supports_range != 0, completed, trace)
+            .map_err(|e| e.to_string())?;
+    let times = Timestamps::from_parts(
+        raw.created_at_ms,
+        raw.started_at_ms,
+        raw.updated_at_ms,
+        raw.completed_at_ms,
+    )
+    .map_err(|e| e.to_string())?;
+    let persisted = PersistedDownload {
         id,
         resource: Resource {
             url: raw.url,
@@ -251,21 +255,15 @@ fn decode_row_with_segments(conn: &Connection, raw: RawDownloadRow) -> Result<Do
         },
         save_dir: PathBuf::from(raw.save_dir),
         file_name: raw.file_name,
-        total_size,
         state,
         segments,
         priority: Priority::from_i32(raw.priority),
         category_id,
         queue_id,
-        supports_range: raw.supports_range != 0,
         expected_hash,
-        times: Timestamps {
-            created_at_ms: raw.created_at_ms,
-            started_at_ms: raw.started_at_ms,
-            updated_at_ms: raw.updated_at_ms,
-            completed_at_ms: raw.completed_at_ms,
-        },
-    })
+        times,
+    };
+    Download::from_persisted(persisted, trace).map_err(|e| e.to_string())
 }
 
 fn read_raw_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawDownloadRow> {
@@ -822,14 +820,14 @@ impl EventLogRepository for SqliteEventLogRepository {
                     .map_err(|e| map_sql_err(&e, trace_id))?;
                 let mut out = Vec::new();
                 for item in rows.flatten() {
-                    if let (Ok(eid_u), Ok(did), Ok(tid), Ok(event)) = (
-                        item.0.parse(),
+                    if let (Ok(eid), Ok(did), Ok(tid), Ok(event)) = (
+                        EventId::parse(&item.0),
                         DownloadId::parse(&item.1),
                         item.2.parse::<TraceId>(),
                         serde_json::from_str::<DomainEvent>(&item.3),
                     ) {
                         out.push(DomainEventEnvelope {
-                            event_id: EventId::from_uuid(eid_u),
+                            event_id: eid,
                             download_id: did,
                             trace_id: tid,
                             timestamp_ms: item.4,

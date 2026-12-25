@@ -326,20 +326,20 @@ pub fn build_sidecar_snapshot(
 ) -> SidecarMetadata {
     SidecarMetadata {
         version: 1,
-        download_id: download.id,
-        url: vortex_observability::RedactedUrl::parse(&download.resource.url).to_string(),
+        download_id: download.id(),
+        url: vortex_observability::RedactedUrl::parse(&download.resource().url).to_string(),
         final_url: download
-            .resource
+            .resource()
             .final_url
             .as_deref()
             .map(|u| vortex_observability::RedactedUrl::parse(u).to_string()),
-        file_name: download.file_name.clone(),
-        save_dir: download.save_dir.clone(),
-        total_size: download.total_size,
-        supports_range: download.supports_range,
-        validators: download.resource.validators.clone(),
+        file_name: download.file_name().to_owned(),
+        save_dir: download.save_dir().to_path_buf(),
+        total_size: download.total_size(),
+        supports_range: download.supports_range(),
+        validators: download.resource().validators.clone(),
         completed_ranges: durable_ranges,
-        expected_hash: download.expected_hash.clone(),
+        expected_hash: download.expected_hash().cloned(),
         updated_at_ms,
     }
 }

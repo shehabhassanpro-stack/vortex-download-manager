@@ -153,14 +153,16 @@ impl DiagnosticBundleBuilder {
             .iter()
             .take(500)
             .map(|d| SanitizedDownloadDiagnosticRow {
-                id: d.id.to_string(),
-                state: d.state.as_slug().to_owned(),
-                total_size: d.total_size,
+                id: d.id().to_string(),
+                state: d.state().as_slug().to_owned(),
+                total_size: d.total_size(),
                 downloaded_bytes: d.downloaded_bytes(),
-                supports_range: d.supports_range,
-                redacted_url: vortex_observability::RedactedUrl::parse(d.resource.effective_url())
-                    .to_string(),
-                category: d.category_id.as_str().to_owned(),
+                supports_range: d.supports_range(),
+                redacted_url: vortex_observability::RedactedUrl::parse(
+                    d.resource().effective_url(),
+                )
+                .to_string(),
+                category: d.category_id().as_str().to_owned(),
             })
             .collect();
         let dl_json = scrub_for_export(

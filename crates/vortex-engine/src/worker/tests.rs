@@ -227,7 +227,11 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
     assert!(inflight.is_empty());
     let snap_map = test_env.shared_map.lock().await;
     assert_eq!(
-        snap_map.active.first().unwrap().active_lease_end,
+        snap_map
+            .active_segments()
+            .first()
+            .unwrap()
+            .active_lease_end(),
         4 * 1024 * 1024
     );
     assert!(rrx.try_recv().is_ok());
@@ -463,7 +467,7 @@ async fn hedged_race_worker_handles_open_failure_cancel_and_short_eof_cleanly() 
         (env, report_rx)
     };
 
-    let range = ByteRange::new(0, 512).unwrap();
+    let range = ByteRange::new(0, 512, trace).unwrap();
 
     // 1. Pre-cancelled token exits immediately with `succeeded: false`
     let cancelled = CancellationToken::new();

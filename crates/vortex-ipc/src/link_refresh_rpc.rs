@@ -62,8 +62,13 @@ pub(crate) async fn handle_link_refresh_candidate(
     // Immediately wrap `cookies` (`normal + CHIPS`) in zeroized `SecretString` (`TH-28`)!
     let secret_cookies = (!handoff.cookies.is_empty()).then(|| SecretString::from(handoff.cookies));
 
+    let download_id = match DownloadId::try_from_uuid(download_uuid) {
+        Ok(id) => id,
+        Err(err) => return make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+    };
+
     let cmd = LinkRefreshCandidateCommand {
-        download_id: DownloadId::from_uuid(download_uuid),
+        download_id,
         url: handoff.url,
         final_url: (!handoff.final_url.is_empty()).then_some(handoff.final_url),
         referrer: (!handoff.referrer.is_empty()).then_some(handoff.referrer),

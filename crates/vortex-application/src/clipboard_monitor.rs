@@ -62,17 +62,17 @@ impl ClipboardDuplicateChecker for ApplicationService {
             return false;
         };
         downloads.iter().any(|dl| {
-            let is_live_or_queued = dl.state.is_active()
+            let is_live_or_queued = dl.state().is_active()
                 || matches!(
-                    dl.state,
+                    dl.state(),
                     DownloadState::Pending | DownloadState::Queued { .. }
                 );
             if !is_live_or_queued {
                 return false;
             }
-            normalize_compare_key(&dl.resource.url).eq_ignore_ascii_case(&target_key)
+            normalize_compare_key(&dl.resource().url).eq_ignore_ascii_case(&target_key)
                 || dl
-                    .resource
+                    .resource()
                     .final_url
                     .as_deref()
                     .is_some_and(|f| normalize_compare_key(f).eq_ignore_ascii_case(&target_key))

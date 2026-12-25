@@ -33,7 +33,7 @@ use vortex_application::{
     ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretStore,
     SpaceReservationId,
 };
-use vortex_domain::{Clock, Download, DownloadCommand, DownloadState, RangeSet};
+use vortex_domain::{Clock, Download, DownloadCommand, DownloadState};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::actors::PersistenceHandle;
@@ -163,7 +163,7 @@ pub async fn run_download_actor(
         let now_ms = ctx.clock.now_unix_ms();
 
         // 1. Transition to `Probing` if not already in `Probing`
-        if !matches!(download.state, DownloadState::Probing { .. }) {
+        if !matches!(download.state(), DownloadState::Probing { .. }) {
             let evs = download.apply(DownloadCommand::StartProbe, now_ms, initial_trace)?;
             ctx.persistence
                 .save_and_wait(download.clone(), evs, initial_trace)
@@ -269,36 +269,36 @@ async fn build_base_request(
 ) -> ResourceRequest {
     let creds = ctx
         .secret_store
-        .load(download.id, initial_trace)
+        .load(download.id(), initial_trace)
         .await
         .unwrap_or(None);
 
     let mut base_req = ResourceRequest::new(
-        download.id,
-        download.resource.effective_url(),
+        download.id(),
+        download.resource().effective_url(),
         initial_trace,
     );
-    base_req.referrer.clone_from(&download.resource.referrer);
+    base_req.referrer.clone_from(&download.resource().referrer);
     base_req
         .top_level_site
-        .clone_from(&download.resource.top_level_site);
+        .clone_from(&download.resource().top_level_site);
     base_req
         .user_agent
-        .clone_from(&download.resource.user_agent);
-    base_req.headers.clone_from(&download.resource.headers);
+        .clone_from(&download.resource().user_agent);
+    base_req.headers.clone_from(&download.resource().headers);
     base_req
         .validators
-        .clone_from(&download.resource.validators);
-    base_req.max_chunk_lease_bytes = download.resource.max_chunk_lease_bytes;
+        .clone_from(&download.resource().validators);
+    base_req.max_chunk_lease_bytes = download.resource().max_chunk_lease_bytes;
     if let Some(c) = creds {
         // Origin-Pinned Secret Vault (`TH-28`): never replay stored cookies/auth to a mismatched origin!
-        if c.origin_matches(download.resource.effective_url()) {
+        if c.origin_matches(download.resource().effective_url()) {
             base_req.cookies = c.cookies;
             base_req.authorization = c.authorization;
         } else {
             tracing::warn!(
                 error_code = %ErrorCode::SecPolicyViolation,
-                download_id = %download.id,
+                download_id = %download.id(),
                 "Stored credentials origin mismatch detected; refusing to attach cookies/auth (TH-28)"
             );
         }
@@ -318,12 +318,12 @@ async fn resolve_probe_stream(
     }
 
     download
-        .resource
+        .resource()
         .effective_url()
         .clone_into(&mut base_req.url);
     base_req
         .validators
-        .clone_from(&download.resource.validators);
+        .clone_from(&download.resource().validators);
     let ctx = retry_ctx.ctx;
     let trace_id = retry_ctx.trace_id;
 
@@ -382,10 +382,10 @@ async fn apply_probe_and_guard_partial(
     )?;
 
     // Auto-capture RFC 9530 `Repr-Digest` / `Digest` / `Content-MD5` ONLY when user provided none (`P2-T04`).
-    if download.expected_hash.is_none()
+    if download.expected_hash().is_none()
         && let Some(server_checksum) = &probe_info.server_checksum
     {
-        download.expected_hash = Some(server_checksum.clone());
+        download.set_expected_hash(Some(server_checksum.clone()), ctx.clock.now_unix_ms());
     }
 
     ctx.persistence
@@ -393,31 +393,30 @@ async fn apply_probe_and_guard_partial(
         .await?;
 
     // If resume validator mismatch moved `download` into `NeedsAttention`, stop cleanly!
-    if matches!(download.state, DownloadState::NeedsAttention { .. }) {
+    if matches!(download.state(), DownloadState::NeedsAttention { .. }) {
         let _ = snapshot_tx.send(None);
         return Ok(false);
     }
 
     download
-        .resource
+        .resource()
         .effective_url()
         .clone_into(&mut base_req.url);
     base_req
         .validators
-        .clone_from(&download.resource.validators);
+        .clone_from(&download.resource().validators);
 
     // 3b. Anti-Hole Corruption Guard on Resume (`UX-M03`): if user deleted `.vortex` while paused
     //     and `completed` ranges were non-empty, reset ranges cleanly instead of writing a hollow sparse file!
-    if !download.segments.completed.is_empty() && !download.temp_path().exists() {
+    if !download.segments().completed().is_empty() && !download.temp_path().exists() {
         let missing_path = download.temp_path();
         tracing::warn!(
             error_code = %ErrorCode::DiskPartialFileMissing,
-            download_id = %download.id,
+            download_id = %download.id(),
             path = %missing_path.display(),
             "Partial .vortex file missing on resume; resetting progress to byte 0 to prevent sparse zero-hole corruption (UX-M03)"
         );
-        download.segments.completed = RangeSet::new();
-        download.segments.clear_active_workers();
+        download.reset_missing_partial_progress();
         let _ = ctx
             .persistence
             .save_and_wait(download.clone(), vec![], trace_id)
@@ -458,8 +457,8 @@ async fn reserve_download_space(
     trace_id: TraceId,
 ) -> AppResult<SpaceReservationId> {
     let ledger = ctx.sink_factory.space_ledger();
-    if let Some(total) = download.total_size
-        && let Err(fs_err) = ledger.check_file_size_supported(&download.save_dir, total, trace_id)
+    if let Some(total) = download.total_size()
+        && let Err(fs_err) = ledger.check_file_size_supported(download.save_dir(), total, trace_id)
     {
         let _ = mark_needs_attention(
             download,
@@ -474,11 +473,11 @@ async fn reserve_download_space(
     }
 
     let remaining_needed = download
-        .segments
+        .segments()
         .remaining_bytes()
         .unwrap_or(16 * 1024 * 1024);
     match ledger.reserve(
-        &download.save_dir,
+        download.save_dir(),
         remaining_needed,
         cfg.min_free_disk_bytes,
         trace_id,
@@ -529,7 +528,7 @@ async fn handle_error_or_schedule_retry(
     // Offline Network Freeze (`UX-M10`): wait for network restoration WITHOUT burning `max_retries`!
     if api.recoverability().is_retryable() && !ctx.platform.is_internet_available() {
         tracing::info!(
-            download_id = %download.id,
+            download_id = %download.id(),
             error_code = %api.code(),
             "Network offline; freezing retry counter until connectivity returns (UX-M10)"
         );

@@ -1,14 +1,18 @@
-//! Pure domain clipboard URL classifier (`P2-T15`, `ADR-019`, `TH-03`, `TH-26`, `UX-M01`).
+//! Pure domain clipboard URL classifier (`P2-T15`, `ADR-019`, `TH-03`, `TH-26`, `UX-M01`, `C1-068`).
 //!
-//! Zero I/O, zero `unsafe`, bounded input (`<= 8 KiB`), deterministic classification of clipboard
-//! text into downloadable direct file links, supported video/manifest media URLs, or `Ignore`.
+//! Zero I/O, zero `unsafe`, bounded input (`<= 8 KiB`), single-parse [`CanonicalUrl`] validation,
+//! stack-buffered `256 B` percent-decoded compound extension extraction, and parsed IP/domain
+//! exclusion matching.
 
 use core::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::sanitization::{FilenameSanitizer, is_forbidden_ssrf_ip};
+use crate::sanitization::{
+    CanonicalUrl, FilenameSanitizer, is_bidi_or_zero_width_spoof, is_forbidden_ssrf_ip,
+    percent_decode_tail_into_stack,
+};
 use crate::url_canonicalizer::UrlCanonicalizer;
 
 /// Maximum raw clipboard UTF-8 payload accepted by the domain classifier (`8 KiB`).
@@ -17,12 +21,18 @@ pub const MAX_CLIPBOARD_INPUT_BYTES: usize = 8 * 1024;
 /// Maximum length of an extracted ASCII file extension (excluding the leading dot).
 const MAX_EXTENSION_LEN: usize = 12;
 
+/// Stack buffer size used for zero-heap percent-decoding of the final URL path segment.
+const STACK_DECODE_BYTES: usize = 256;
+
+/// Known compound archive extensions checked prior to single-label fallback.
+const COMPOUND_EXTENSIONS: &[&str] = &["tar.gz", "tar.xz", "tar.bz2", "tar.zst", "tar.lz4"];
+
 /// Media platform or streaming manifest kind matched by the clipboard classifier (`P2-T15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardMediaKind {
-    /// Standard `YouTube` video page (`youtube.com/watch?v=...` or `youtu.be/<id>`).
+    /// Standard `YouTube` video page (`youtube.com/watch?v=...`, `/embed/<id>`, `/live/<id>`, or `youtu.be/<id>`).
     YoutubeVideo,
     /// `YouTube` Shorts URL (`youtube.com/shorts/<id>`).
     YoutubeShorts,
@@ -64,9 +74,9 @@ pub enum ClipboardUrlMatch {
 /// Policy configuration supplied to [`ClipboardUrlClassifier::classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardClassifierPolicy<'a> {
-    /// Lowercase capture file extensions (e.g., `["zip", "iso", "mp4"]`).
+    /// Lowercase capture file extensions (e.g., `["zip", "iso", "mp4", "tar.gz"]`).
     pub capture_extensions: &'a [String],
-    /// Excluded hosts matched case-insensitively on exact domain or subdomain.
+    /// Excluded hosts matched case-insensitively on exact IP/domain or label-boundary subdomain.
     pub excluded_hosts: &'a [String],
 }
 
@@ -89,33 +99,35 @@ impl ClipboardUrlClassifier {
             return ClipboardUrlMatch::Ignore;
         }
 
-        let Ok(raw_parsed) = FilenameSanitizer::validate_download_url(trimmed) else {
+        let Ok(initial) = CanonicalUrl::parse_download(trimmed, false) else {
             return ClipboardUrlMatch::Ignore;
         };
-        if has_embedded_credentials(&raw_parsed)
-            || is_forbidden_or_excluded_host(&raw_parsed, policy.excluded_hosts)
-        {
+        if is_forbidden_or_excluded_host(&initial, policy.excluded_hosts) {
             return ClipboardUrlMatch::Ignore;
         }
 
-        let canonical = UrlCanonicalizer::canonicalize(trimmed);
-        let Ok(parsed) = FilenameSanitizer::validate_download_url(&canonical.resolved_url) else {
-            return ClipboardUrlMatch::Ignore;
+        let rewritten = UrlCanonicalizer::canonicalize_url(&initial);
+        let active = if rewritten.transformed {
+            let Ok(target) = CanonicalUrl::parse_http(&rewritten.resolved_url) else {
+                return ClipboardUrlMatch::Ignore;
+            };
+            if is_forbidden_or_excluded_host(&target, policy.excluded_hosts) {
+                return ClipboardUrlMatch::Ignore;
+            }
+            target
+        } else {
+            initial
         };
-        if has_embedded_credentials(&parsed)
-            || is_forbidden_or_excluded_host(&parsed, policy.excluded_hosts)
-        {
-            return ClipboardUrlMatch::Ignore;
-        }
 
+        let parsed = active.url();
         let is_http_family = matches!(parsed.scheme(), "http" | "https");
-        let extension = extract_url_file_extension(&parsed);
+        let extension = extract_url_file_extension(parsed);
 
         if is_http_family
-            && let Some(media_kind) = classify_media_url(&parsed, extension.as_deref())
+            && let Some(media_kind) = classify_media_url(&active, extension.as_deref())
         {
             return ClipboardUrlMatch::MediaUrl {
-                url: parsed.to_string(),
+                url: active.as_str().to_owned(),
                 media_kind,
             };
         }
@@ -124,10 +136,10 @@ impl ClipboardUrlClassifier {
             .as_deref()
             .is_some_and(|ext| matches_capture_extension(ext, policy.capture_extensions));
 
-        if ext_matches || canonical.transformed {
-            let suggested_filename = FilenameSanitizer::filename_from_url(&parsed);
+        if ext_matches || rewritten.transformed {
+            let suggested_filename = FilenameSanitizer::filename_from_url(parsed);
             return ClipboardUrlMatch::DirectFile {
-                url: parsed.to_string(),
+                url: active.as_str().to_owned(),
                 suggested_filename,
                 extension,
             };
@@ -137,101 +149,84 @@ impl ClipboardUrlClassifier {
     }
 }
 
-fn has_embedded_credentials(url: &Url) -> bool {
-    !url.username().is_empty() || url.password().is_some()
-}
-
-fn is_forbidden_or_excluded_host(url: &Url, excluded_hosts: &[String]) -> bool {
-    let Some(host) = url.host() else {
-        return true;
-    };
-
-    match host {
-        Host::Ipv4(v4) => {
-            if is_forbidden_ssrf_ip(IpAddr::V4(v4)) {
-                return true;
-            }
-        }
-        Host::Ipv6(v6) => {
-            if is_forbidden_ssrf_ip(IpAddr::V6(v6)) {
-                return true;
-            }
-        }
-        Host::Domain(domain) => {
-            let normalized = normalize_host(domain);
-            if normalized.is_empty()
-                || normalized == "localhost"
-                || normalized
-                    .strip_suffix(".localhost")
-                    .is_some_and(|p| !p.is_empty())
-                || normalized
-                    .strip_suffix(".local")
-                    .is_some_and(|p| !p.is_empty())
-            {
-                return true;
-            }
-            if let Ok(ip) = normalized.trim_matches(['[', ']']).parse::<IpAddr>()
-                && is_forbidden_ssrf_ip(ip)
-            {
-                return true;
-            }
-        }
+fn is_forbidden_or_excluded_host(canonical: &CanonicalUrl, excluded_hosts: &[String]) -> bool {
+    if let Some(ip) = canonical.host_ip() {
+        return is_forbidden_ssrf_ip(ip) || ip_matches_excluded(ip, excluded_hosts);
     }
 
-    let Some(host_str) = url.host_str() else {
+    let Some(normalized) = canonical.normalized_host() else {
         return true;
     };
-    let normalized_host = normalize_host(host_str);
-    if normalized_host.is_empty() {
+    if normalized == "localhost"
+        || normalized
+            .strip_suffix(".localhost")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || normalized
+            .strip_suffix(".local")
+            .is_some_and(|prefix| !prefix.is_empty())
+    {
         return true;
     }
 
-    host_matches_excluded(&normalized_host, excluded_hosts)
+    domain_matches_excluded(&normalized, excluded_hosts)
 }
 
-fn normalize_host(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches('.')
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase()
-}
-
-fn host_matches_excluded(normalized_host: &str, excluded_hosts: &[String]) -> bool {
+fn ip_matches_excluded(target_ip: IpAddr, excluded_hosts: &[String]) -> bool {
     excluded_hosts.iter().any(|entry| {
-        let pattern = entry
-            .trim()
-            .trim_start_matches("*.")
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .trim_matches(['[', ']'])
-            .to_ascii_lowercase();
-        if pattern.is_empty() {
-            return false;
-        }
-        normalized_host == pattern
-            || normalized_host
-                .strip_suffix(pattern.as_str())
-                .is_some_and(|prefix| prefix.ends_with('.'))
+        let trimmed = entry.trim().trim_matches(['[', ']']);
+        trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|excluded_ip| excluded_ip == target_ip)
     })
 }
 
-fn classify_media_url(parsed: &Url, extension: Option<&str>) -> Option<ClipboardMediaKind> {
+fn domain_matches_excluded(normalized_host: &str, excluded_hosts: &[String]) -> bool {
+    excluded_hosts.iter().any(|entry| {
+        let raw_pattern = entry
+            .trim()
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if raw_pattern.is_empty()
+            || raw_pattern
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok()
+        {
+            return false;
+        }
+        let pattern = match Host::parse(raw_pattern) {
+            Ok(Host::Domain(dom)) => dom.trim_end_matches('.').to_ascii_lowercase(),
+            Ok(Host::Ipv4(_) | Host::Ipv6(_)) => return false,
+            Err(_) => raw_pattern.to_ascii_lowercase(),
+        };
+        !pattern.is_empty()
+            && (normalized_host == pattern
+                || normalized_host
+                    .strip_suffix(pattern.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
+fn classify_media_url(
+    canonical: &CanonicalUrl,
+    extension: Option<&str>,
+) -> Option<ClipboardMediaKind> {
     match extension {
         Some("m3u8") => return Some(ClipboardMediaKind::HlsManifest),
         Some("mpd") => return Some(ClipboardMediaKind::DashManifest),
         _ => {}
     }
 
-    let host = normalize_host(parsed.host_str()?);
+    let parsed = canonical.url();
+    let host = canonical.normalized_host()?;
     let path = parsed.path().trim_end_matches('/');
 
     if matches!(host.as_str(), "youtu.be" | "www.youtu.be") {
         let mut segments = parsed.path_segments()?.filter(|s| !s.is_empty());
         let first = segments.next()?;
-        if !first.is_empty() && segments.next().is_none() {
-            return Some(ClipboardMediaKind::YoutubeVideo);
-        }
-        return None;
+        return (!first.is_empty() && segments.next().is_none())
+            .then_some(ClipboardMediaKind::YoutubeVideo);
     }
 
     if host == "music.youtube.com" {
@@ -252,22 +247,34 @@ fn classify_media_url(parsed: &Url, extension: Option<&str>) -> Option<Clipboard
             | "youtube-nocookie.com"
             | "www.youtube-nocookie.com"
     ) {
-        if path.eq_ignore_ascii_case("/watch") && has_non_empty_query_param(parsed, "v") {
-            return Some(ClipboardMediaKind::YoutubeVideo);
-        }
-        if path.eq_ignore_ascii_case("/playlist") && has_non_empty_query_param(parsed, "list") {
-            return Some(ClipboardMediaKind::YoutubePlaylist);
-        }
-        let mut segments = parsed.path_segments()?.filter(|s| !s.is_empty());
-        if let (Some(head), Some(short_id)) = (segments.next(), segments.next())
-            && head.eq_ignore_ascii_case("shorts")
-            && !short_id.is_empty()
-        {
-            return Some(ClipboardMediaKind::YoutubeShorts);
-        }
+        return classify_youtube_standard_path(parsed, path);
     }
 
     None
+}
+
+fn classify_youtube_standard_path(parsed: &Url, path: &str) -> Option<ClipboardMediaKind> {
+    if path.eq_ignore_ascii_case("/watch") && has_non_empty_query_param(parsed, "v") {
+        return Some(ClipboardMediaKind::YoutubeVideo);
+    }
+    if path.eq_ignore_ascii_case("/playlist") && has_non_empty_query_param(parsed, "list") {
+        return Some(ClipboardMediaKind::YoutubePlaylist);
+    }
+
+    let mut segments = parsed.path_segments()?.filter(|s| !s.is_empty());
+    let (Some(head), Some(video_id)) = (segments.next(), segments.next()) else {
+        return None;
+    };
+    if video_id.is_empty() {
+        return None;
+    }
+    if head.eq_ignore_ascii_case("shorts") {
+        Some(ClipboardMediaKind::YoutubeShorts)
+    } else if head.eq_ignore_ascii_case("embed") || head.eq_ignore_ascii_case("live") {
+        Some(ClipboardMediaKind::YoutubeVideo)
+    } else {
+        None
+    }
 }
 
 fn has_non_empty_query_param(parsed: &Url, key: &str) -> bool {
@@ -281,14 +288,24 @@ fn extract_url_file_extension(parsed: &Url) -> Option<String> {
     if path.is_empty() || path.ends_with('/') {
         return None;
     }
-    let last_segment = path.rsplit('/').next()?;
-    if last_segment.is_empty() || last_segment == "." || last_segment == ".." {
+    let raw_last = path.rsplit('/').next()?;
+    let mut stack_buf = [0_u8; STACK_DECODE_BYTES];
+    let decoded_len = percent_decode_tail_into_stack(raw_last.as_bytes(), &mut stack_buf);
+    let decoded_bytes = stack_buf.get(..decoded_len)?;
+    let decoded_cow = String::from_utf8_lossy(decoded_bytes);
+    let after_sep = decoded_cow.rsplit(['/', '\\']).next()?;
+    if after_sep.is_empty() || after_sep == "." || after_sep == ".." {
         return None;
     }
-    let cleaned = last_segment
+
+    let cleaned: String = after_sep
         .chars()
-        .filter(|&c| !FilenameSanitizer::contains_bidi_or_spoofing_chars(&c.to_string()))
-        .collect::<String>();
+        .filter(|&c| !is_bidi_or_zero_width_spoof(c))
+        .collect();
+    if let Some(compound) = extract_compound_extension(&cleaned) {
+        return Some(compound);
+    }
+
     let (stem, ext) = cleaned.rsplit_once('.')?;
     if stem.is_empty()
         || ext.is_empty()
@@ -300,10 +317,40 @@ fn extract_url_file_extension(parsed: &Url) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
+fn extract_compound_extension(cleaned: &str) -> Option<String> {
+    let lower = cleaned.to_ascii_lowercase();
+    for &compound in COMPOUND_EXTENSIONS {
+        if let Some(stem) = lower.strip_suffix(compound)
+            && stem.ends_with('.')
+            && stem.len() > 1
+        {
+            return Some(compound.to_owned());
+        }
+    }
+    // Multi-volume split archive patterns such as `.7z.001` or `.zip.001`.
+    let (before_vol, vol) = lower.rsplit_once('.')?;
+    if vol.len() == 3 && vol.bytes().all(|b| b.is_ascii_digit()) {
+        let (stem, archive) = before_vol.rsplit_once('.')?;
+        if !stem.is_empty() && matches!(archive, "7z" | "zip" | "rar") {
+            return Some(format!("{archive}.{vol}"));
+        }
+    }
+    None
+}
+
 fn matches_capture_extension(ext: &str, capture_extensions: &[String]) -> bool {
+    let final_part = ext.rsplit_once('.').map(|(_, tail)| tail);
+    let prefix_part = ext.split_once('.').map(|(head, _)| head);
     capture_extensions.iter().any(|candidate| {
         let norm = candidate.trim().trim_start_matches('.');
-        !norm.is_empty() && norm.eq_ignore_ascii_case(ext)
+        if norm.is_empty() {
+            return false;
+        }
+        norm.eq_ignore_ascii_case(ext)
+            || final_part.is_some_and(|tail| norm.eq_ignore_ascii_case(tail))
+            || prefix_part.is_some_and(|head| {
+                matches!(head, "7z" | "zip" | "rar") && norm.eq_ignore_ascii_case(head)
+            })
     })
 }
 
@@ -448,12 +495,10 @@ mod tests {
             );
         }
 
-        // Non-matching sibling domain must still pass!
         assert!(matches!(
             ClipboardUrlClassifier::classify("https://notblocked.example.com/file.zip", p),
             ClipboardUrlMatch::DirectFile { .. }
         ));
-        // Public IPv4 is allowed when not excluded.
         assert!(matches!(
             ClipboardUrlClassifier::classify("https://93.184.216.34/release.zip", p),
             ClipboardUrlMatch::DirectFile { .. }
@@ -478,7 +523,6 @@ mod tests {
             }
         );
 
-        // UX-M01 Pixeldrain canonicalization (`pixeldrain.com/u/<id>` -> `/api/file/<id>?download`)
         assert_eq!(
             ClipboardUrlClassifier::classify("https://pixeldrain.com/u/abc123XYZ", p),
             ClipboardUrlMatch::DirectFile {
@@ -488,7 +532,6 @@ mod tests {
             }
         );
 
-        // Plain webpage without captured extension must be ignored (must NOT false-trigger `.bin`).
         assert_eq!(
             ClipboardUrlClassifier::classify("https://example.com/articles/rust-guide", p),
             ClipboardUrlMatch::Ignore
@@ -558,7 +601,6 @@ mod tests {
             }
         );
 
-        // Non-video YouTube pages and FTP manifests are ignored.
         assert_eq!(
             ClipboardUrlClassifier::classify("https://www.youtube.com/", p),
             ClipboardUrlMatch::Ignore
