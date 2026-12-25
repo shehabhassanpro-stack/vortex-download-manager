@@ -1,20 +1,32 @@
-//! SQLite WAL persistence, numbered migrations, self-healing, Poison-Pill repositories,
-//! atomic `ConfigManager`, and Windows DPAPI `SecretStore` (`crates/vortex-storage` — Level 3,
-//! `P1-T07` → `P1-T10`).
+//! SQLite WAL persistence, bounded WAL reader pool, `schema v3` migrations, safe self-healing,
+//! unified depth-2 sidecar recovery, Poison-Pill repositories, serialized atomic `ConfigManager`,
+//! and volatile DPAPI/AEAD `SecretStore` (`crates/vortex-storage` — Level 3, `P1-T07` → `P1-T10`, `R2-T01`).
 
 pub mod config_manager;
 pub mod db;
+mod db_backup;
+mod db_migrations;
+mod db_pool;
+mod download_decode;
 mod download_queries;
 pub mod repos;
 pub mod secrets;
+mod secrets_codec;
+pub mod sidecar_recovery;
 
 pub use config_manager::ConfigManager;
-pub use db::{CURRENT_DB_SCHEMA_VERSION, DbOpenReport, MAX_DB_BACKUPS, SqliteDatabase};
+pub use db::{
+    CURRENT_DB_SCHEMA_VERSION, DbOpenReport, MAX_DB_BACKUPS, READ_POOL_SIZE, SqliteDatabase,
+};
 pub use repos::{
     EVENT_RETENTION_MS, SqliteCategoryRepository, SqliteDownloadRepository,
     SqliteEventLogRepository, SqliteQueueRepository,
 };
-pub use secrets::DpapiSecretStore;
+pub use secrets::{DpapiSecretStore, MAX_SECRET_WIRE_BYTES};
+pub use sidecar_recovery::{
+    MAX_SIDECAR_JSON_BYTES, MAX_SIDECAR_SCAN_DEPTH, SidecarRecoveryReport, recover_orphan_sidecars,
+    recover_orphan_sidecars_sync,
+};
 
 /// Layer identifier used by Composition Root smoke checks.
 #[must_use]
@@ -151,7 +163,7 @@ mod tests {
         assert_eq!(listed.first().unwrap().id(), dl.id());
         assert_eq!(dl_repo.quarantined_count(), 1);
 
-        // Create backup, write a `.vortex.meta` sidecar, then corrupt `vortex.db` on disk!
+        // Create backup, write a `.vortex.meta` sidecar + companion `.vortex`, then corrupt `vortex.db` on disk!
         let _bak = db.create_backup(trace).await.unwrap();
         db.wal_checkpoint_truncate(trace).await.unwrap();
         drop(dl_repo);
@@ -177,6 +189,7 @@ mod tests {
             expected_hash: None,
             updated_at_ms: 2_000,
         };
+        fs::write(downloads_dir.join("sidecar.zip.vortex"), vec![0_u8; 2048]).unwrap();
         fs::write(
             downloads_dir.join("sidecar.zip.vortex.meta"),
             serde_json::to_string_pretty(&sidecar).unwrap(),
@@ -254,9 +267,26 @@ mod tests {
         let (db, _) =
             SqliteDatabase::open_with_self_healing(&db_path, &[], dir.path(), clock.clone(), trace)
                 .unwrap();
+        let dl_repo = SqliteDownloadRepository::new(db.clone());
         let store = DpapiSecretStore::new(db, clock);
 
-        let id = DownloadId::new();
+        let (dl, _) = Download::new_pending(
+            DownloadId::new(),
+            Resource::new("https://cdn.example.com/archive.zip"),
+            "https://cdn.example.com/archive.zip".to_owned(),
+            dir.path().to_path_buf(),
+            "archive.zip".to_owned(),
+            CategoryId::compressed(),
+            QueueId::main_queue(),
+            Priority::Normal,
+            None,
+            1_000,
+            trace,
+        )
+        .unwrap();
+        dl_repo.save(&dl, trace).await.unwrap();
+        let id = dl.id();
+
         let canary_cookie = format!(
             "cf_clearance=SUPER_SECRET_CANARY_9911; pad={}",
             "x".repeat(8192)
@@ -294,7 +324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_v1_to_v2_migration_creates_backup_and_enforces_queue_crud_and_main_guard() {
+    async fn sqlite_v1_to_v3_migration_creates_backup_and_enforces_queue_crud_and_main_guard() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("legacy_v1.db");
         let downloads_dir = dir.path().join("Downloads");
@@ -302,7 +332,7 @@ mod tests {
         let clock = Arc::new(FakeClock::new(1_764_094_000_000));
         let trace = TraceId::new();
 
-        // Seed a genuine schema v1 database without `speed_limit_bps` or `enabled` columns
+        // Seed a genuine schema v1 database without `speed_limit_bps`, `enabled`, or `max_chunk_lease_bytes`
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -380,7 +410,7 @@ mod tests {
         assert_eq!(report.schema_version, CURRENT_DB_SCHEMA_VERSION);
         assert!(!report.recovered_from_corruption);
 
-        // Pre-migration backup was automatically created before upgrading v1 -> v2!
+        // Pre-migration backup was automatically created before upgrading v1 -> v3!
         let backups: Vec<_> = fs::read_dir(dir.path().join("backups"))
             .unwrap()
             .flatten()

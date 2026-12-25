@@ -1,59 +1,49 @@
-//! Encrypted `SecretStore` (`P1-T10` / `TH-08` — zero plaintext cookies/credentials on disk).
-//!
-//! - On Windows: encrypts and decrypts arbitrary-size (`<= 64 KiB`) cookie/auth payloads using
-//!   **Windows DPAPI** (`CryptProtectData` / `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`),
-//!   cryptographically bound to the current Windows user's logon SID (`Owner-SID`), storing only
-//!   base64-encoded DPAPI ciphertext in SQLite's `encrypted_secrets` table and zeroizing temporary
-//!   plaintext buffers immediately upon drop.
-//! - On non-Windows (CI / portable test targets): encrypts with a local `0600` per-user 256-bit key
-//!   + keyed SHA-256 stream + HMAC-SHA256 authentication tag so zero plaintext ever touches SQLite.
+//! Encrypted `SecretStore` (`P1-T10`, `TH-08`, `C2-054` — zero plaintext on disk,
+//! zero-reallocation `Zeroizing` wire encoding, `spawn_blocking` DPAPI with LLVM-DSE-proof
+//! volatile zeroization prior to `LocalFree`, and `ring::aead::CHACHA20_POLY1305` on non-Windows).
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use vortex_application::{AppResult, OriginPinnedCredentials, SecretStore};
-use vortex_domain::{Clock, DownloadId, OriginKey};
+use vortex_domain::{Clock, DownloadId};
 use vortex_error::{ErrorCode, TraceId, VortexError};
-use vortex_observability::{ExposeSecret, SecretString, Zeroize};
+use zeroize::Zeroizing;
 
 use crate::db::{SqliteDatabase, map_sql_err};
+pub use crate::secrets_codec::{
+    MAX_SECRET_WIRE_BYTES, SECRET_BLOB_MAGIC_V2, load_or_create_master_key,
+    seal_with_chacha20_poly1305, unseal_with_chacha20_poly1305,
+};
+use crate::secrets_codec::{
+    decode_legacy_json_envelope, decode_secret_envelope_fixed, encode_secret_envelope_fixed,
+};
 
-#[derive(Serialize, Deserialize)]
-struct WireSecretPayload {
-    cookies: Option<String>,
-    authorization: Option<String>,
-    /// Origin scope (`scheme://host[:port]`) binding credentials strictly to their initial origin (`TH-28`).
-    #[serde(default)]
-    origin_key: Option<String>,
-}
-
-impl Drop for WireSecretPayload {
-    fn drop(&mut self) {
-        if let Some(c) = &mut self.cookies {
-            c.zeroize();
-        }
-        if let Some(a) = &mut self.authorization {
-            a.zeroize();
-        }
-        if let Some(o) = &mut self.origin_key {
-            o.zeroize();
-        }
-    }
-}
-
-/// DPAPI-backed encrypted secret store persisting only opaque ciphertext in SQLite (`P1-T10`).
+/// DPAPI/AEAD-backed encrypted secret store persisting opaque `BLOB` ciphertext in SQLite's
+/// `encrypted_secrets` table (`ON DELETE CASCADE` referencing `downloads(id)` — `C2-054`).
 #[derive(Debug, Clone)]
 pub struct DpapiSecretStore {
     db: SqliteDatabase,
-    clock: std::sync::Arc<dyn Clock>,
+    clock: Arc<dyn Clock>,
+    master_key_path: PathBuf,
 }
 
 impl DpapiSecretStore {
     /// Creates a new [`DpapiSecretStore`].
     #[must_use]
-    pub fn new(db: SqliteDatabase, clock: std::sync::Arc<dyn Clock>) -> Self {
-        Self { db, clock }
+    pub fn new(db: SqliteDatabase, clock: Arc<dyn Clock>) -> Self {
+        let master_key_path = db
+            .db_path()
+            .parent()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+            .join(".vortex.master.key");
+        Self {
+            db,
+            clock,
+            master_key_path,
+        }
     }
 }
 
@@ -69,40 +59,39 @@ impl SecretStore for DpapiSecretStore {
             return self.delete(download_id, trace_id).await;
         }
 
-        let payload = WireSecretPayload {
-            cookies: creds.cookies().map(|s| s.expose_secret().to_owned()),
-            authorization: creds.authorization().map(|s| s.expose_secret().to_owned()),
-            origin_key: Some(creds.pinned_origin().as_str().to_owned()),
-        };
+        let plaintext = encode_secret_envelope_fixed(creds, trace_id)?;
+        let entropy = download_id.as_uuid().into_bytes();
+        let key_path = self.master_key_path.clone();
 
-        let mut plaintext_bytes = serde_json::to_vec(&payload).map_err(|e| {
+        // Offload blocking DPAPI ALPC / AEAD key I/O off Tokio worker threads (`INV-MEM-02`).
+        let ciphertext = tokio::task::spawn_blocking(move || {
+            seal_secret_blob(plaintext, entropy, &key_path, trace_id)
+        })
+        .await
+        .map_err(|join_err| {
             VortexError::coded(
                 ErrorCode::BugInternalIsolated,
                 trace_id,
-                format!("Failed encoding secret payload: {e}"),
+                format!("Secret sealing blocking task panicked: {join_err}"),
             )
-        })?;
-        drop(payload);
+        })??;
 
-        let entropy = download_id.as_uuid().into_bytes();
-        let ciphertext_res = seal_bytes(&plaintext_bytes, &entropy, trace_id);
-        plaintext_bytes.zeroize();
-        let ciphertext = ciphertext_res?;
-        let encoded = BASE64.encode(&ciphertext);
         let now_ms = self.clock.now_unix_ms();
-
         self.db
             .with_conn(trace_id, move |conn| {
-                conn.execute(
-                    "INSERT INTO encrypted_secrets (download_id, ciphertext_b64, updated_at_ms)
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| map_sql_err(&e, trace_id))?;
+                tx.execute(
+                    "INSERT INTO encrypted_secrets (download_id, ciphertext, updated_at_ms)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(download_id) DO UPDATE SET
-                        ciphertext_b64 = excluded.ciphertext_b64,
+                        ciphertext = excluded.ciphertext,
                         updated_at_ms = excluded.updated_at_ms",
-                    params![download_id.to_string(), encoded, now_ms],
+                    params![download_id.to_string(), ciphertext, now_ms],
                 )
                 .map_err(|e| map_sql_err(&e, trace_id))?;
-                Ok(())
+                tx.commit().map_err(|e| map_sql_err(&e, trace_id))
             })
             .await
     }
@@ -112,54 +101,44 @@ impl SecretStore for DpapiSecretStore {
         download_id: DownloadId,
         trace_id: TraceId,
     ) -> AppResult<Option<OriginPinnedCredentials>> {
-        let encoded_opt = self
+        let blob_opt: Option<Vec<u8>> = self
             .db
-            .with_conn(trace_id, move |conn| {
+            .with_reader(trace_id, move |conn| {
                 conn.query_row(
-                    "SELECT ciphertext_b64 FROM encrypted_secrets WHERE download_id = ?1",
+                    "SELECT ciphertext FROM encrypted_secrets WHERE download_id = ?1",
                     params![download_id.to_string()],
-                    |r| r.get::<_, String>(0),
+                    |r| r.get::<_, Vec<u8>>(0),
                 )
                 .optional()
                 .map_err(|e| map_sql_err(&e, trace_id))
             })
             .await?;
 
-        let Some(encoded) = encoded_opt else {
+        let Some(blob) = blob_opt else {
             return Ok(None);
         };
 
-        let ciphertext = BASE64.decode(encoded.as_bytes()).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!("Corrupted secret base64 ciphertext: {e}"),
-            )
-        })?;
+        let is_v2 = blob.starts_with(SECRET_BLOB_MAGIC_V2);
         let entropy = download_id.as_uuid().into_bytes();
-        let mut decrypted = unseal_bytes(&ciphertext, &entropy, trace_id)?;
-        let decoded_res: Result<WireSecretPayload, _> = serde_json::from_slice(&decrypted);
-        decrypted.zeroize();
+        let key_path = self.master_key_path.clone();
 
-        let wire = decoded_res.map_err(|e| {
+        let decrypted = tokio::task::spawn_blocking(move || {
+            unseal_secret_blob(&blob, is_v2, entropy, &key_path, trace_id)
+        })
+        .await
+        .map_err(|join_err| {
             VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
+                ErrorCode::BugInternalIsolated,
                 trace_id,
-                format!("Decrypted secret payload JSON invalid: {e}"),
+                format!("Secret unsealing blocking task panicked: {join_err}"),
             )
-        })?;
+        })??;
 
-        let Some(raw_origin) = wire.origin_key.as_deref() else {
-            return Ok(None);
-        };
-        let Ok(origin_key) = OriginKey::try_from(raw_origin.to_owned()) else {
-            return Ok(None);
-        };
-        Ok(OriginPinnedCredentials::with_verified_origin(
-            origin_key,
-            wire.cookies.clone().map(SecretString::from),
-            wire.authorization.clone().map(SecretString::from),
-        ))
+        if is_v2 {
+            decode_secret_envelope_fixed(&decrypted, trace_id)
+        } else {
+            decode_legacy_json_envelope(&decrypted, trace_id)
+        }
     }
 
     async fn delete(&self, download_id: DownloadId, trace_id: TraceId) -> AppResult<()> {
@@ -177,21 +156,76 @@ impl SecretStore for DpapiSecretStore {
 }
 
 #[cfg(windows)]
+struct DpapiLocalBlobGuard {
+    ptr: *mut u8,
+    len: usize,
+    zeroize_on_drop: bool,
+}
+
+#[cfg(windows)]
+impl DpapiLocalBlobGuard {
+    #[allow(unsafe_code)]
+    fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` was returned by a successful Win32 `CryptProtectData` or
+        // `CryptUnprotectData` call and remains valid for `self.len` bytes until `Drop` calls `LocalFree`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpapiLocalBlobGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if !self.ptr.is_null() {
+            if self.zeroize_on_drop && self.len > 0 {
+                // SAFETY: `self.ptr` points to `self.len` writable bytes allocated by Win32
+                // `LocalAlloc` inside `CryptUnprotectData`; `Zeroize::zeroize` performs volatile
+                // writes immune to LLVM ThinLTO Dead-Store Elimination prior to `LocalFree`.
+                unsafe {
+                    std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                }
+            }
+            // SAFETY: Releases the Win32 `LocalAlloc` buffer returned by DPAPI exactly once
+            // across all normal return, error, and panic-unwind paths.
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(self.ptr.cast());
+            }
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
-fn seal_bytes(plaintext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppResult<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
+fn seal_secret_blob(
+    mut plaintext: Zeroizing<Vec<u8>>,
+    entropy: [u8; 16],
+    _master_key_path: &std::path::Path,
+    trace_id: TraceId,
+) -> AppResult<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     };
 
-    let mut in_buf = plaintext.to_vec();
-    let mut ent_buf = *entropy;
+    let cb_data = u32::try_from(plaintext.len()).map_err(|_| {
+        VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "Secret payload exceeds Win32 DPAPI u32 length limit",
+        )
+    })?;
+    let mut ent_buf = Zeroizing::new(entropy);
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(in_buf.len()).unwrap_or(u32::MAX),
-        pbData: in_buf.as_mut_ptr(),
+        cbData: cb_data,
+        pbData: plaintext.as_mut_ptr(),
     };
     let ent_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ent_buf.len()).unwrap_or(16),
+        cbData: 16,
         pbData: ent_buf.as_mut_ptr(),
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -199,9 +233,9 @@ fn seal_bytes(plaintext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppRes
         pbData: std::ptr::null_mut(),
     };
 
-    // SAFETY: `in_blob` and `ent_blob` point to valid initialized mutable byte buffers whose
-    // lengths fit in `u32` and outlive the synchronous `CryptProtectData` Win32 call; `out_blob`
-    // is zero-initialized and freed via `LocalFree` immediately after copying its bytes.
+    // SAFETY: `in_blob` and `ent_blob` point to valid initialized mutable buffers whose lengths
+    // fit in `u32` and outlive the synchronous `CryptProtectData` Win32 call; `out_blob` is
+    // zero-initialized and wrapped immediately in `DpapiLocalBlobGuard`.
     let ok = unsafe {
         CryptProtectData(
             &raw const in_blob,
@@ -213,8 +247,8 @@ fn seal_bytes(plaintext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppRes
             &raw mut out_blob,
         )
     };
-    in_buf.zeroize();
-    ent_buf.zeroize();
+    drop(plaintext);
+    drop(ent_buf);
 
     if ok == 0 || out_blob.pbData.is_null() {
         return Err(VortexError::coded(
@@ -227,34 +261,66 @@ fn seal_bytes(plaintext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppRes
         ));
     }
 
-    // SAFETY: `CryptProtectData` succeeded (`ok != 0`), so `out_blob.pbData` is a valid Win32
-    // `LocalAlloc` buffer of `out_blob.cbData` bytes; we copy it into a Rust `Vec<u8>` and call
-    // `LocalFree` exactly once.
-    let result = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let copied = slice.to_vec();
-        let _ = LocalFree(out_blob.pbData.cast());
-        copied
+    let guard = DpapiLocalBlobGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize_on_drop: false,
     };
-    Ok(result)
+    let mut out = Vec::with_capacity(SECRET_BLOB_MAGIC_V2.len() + guard.len);
+    out.extend_from_slice(SECRET_BLOB_MAGIC_V2);
+    out.extend_from_slice(guard.as_slice());
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn extract_dpapi_ciphertext(
+    blob: &[u8],
+    is_v2: bool,
+    trace_id: TraceId,
+) -> AppResult<(Vec<u8>, u32)> {
+    let raw_dpapi = if is_v2 {
+        blob.get(SECRET_BLOB_MAGIC_V2.len()..).unwrap_or(&[])
+    } else {
+        blob
+    };
+    if raw_dpapi.is_empty() {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "Encrypted secret blob is empty",
+        ));
+    }
+    let cb_data = u32::try_from(raw_dpapi.len()).map_err(|_| {
+        VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "Encrypted secret blob exceeds Win32 DPAPI u32 length limit",
+        )
+    })?;
+    Ok((raw_dpapi.to_vec(), cb_data))
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn unseal_bytes(ciphertext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppResult<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
+fn unseal_secret_blob(
+    blob: &[u8],
+    is_v2: bool,
+    entropy: [u8; 16],
+    _master_key_path: &std::path::Path,
+    trace_id: TraceId,
+) -> AppResult<Zeroizing<Vec<u8>>> {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
 
-    let mut in_buf = ciphertext.to_vec();
-    let mut ent_buf = *entropy;
+    let (mut in_buf, cb_data) = extract_dpapi_ciphertext(blob, is_v2, trace_id)?;
+    let mut ent_buf = Zeroizing::new(entropy);
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(in_buf.len()).unwrap_or(u32::MAX),
+        cbData: cb_data,
         pbData: in_buf.as_mut_ptr(),
     };
     let ent_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ent_buf.len()).unwrap_or(16),
+        cbData: 16,
         pbData: ent_buf.as_mut_ptr(),
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -263,7 +329,8 @@ fn unseal_bytes(ciphertext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> App
     };
 
     // SAFETY: `in_blob` and `ent_blob` point to valid initialized mutable buffers outliving
-    // `CryptUnprotectData`; `out_blob` is zeroed via `write_bytes` before `LocalFree`.
+    // `CryptUnprotectData`; `out_blob` is wrapped immediately in `DpapiLocalBlobGuard` with
+    // `zeroize_on_drop = true` so the Win32 `LocalAlloc` plaintext is volatile-wiped before `LocalFree`.
     let ok = unsafe {
         CryptUnprotectData(
             &raw const in_blob,
@@ -275,7 +342,7 @@ fn unseal_bytes(ciphertext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> App
             &raw mut out_blob,
         )
     };
-    ent_buf.zeroize();
+    drop(ent_buf);
 
     if ok == 0 || out_blob.pbData.is_null() {
         return Err(VortexError::coded(
@@ -288,93 +355,40 @@ fn unseal_bytes(ciphertext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> App
         ));
     }
 
-    // SAFETY: `CryptUnprotectData` succeeded (`ok != 0`); we copy the plaintext into a `Vec<u8>`,
-    // zeroize the Win32 `LocalAlloc` buffer in place with `write_bytes`, and release it via `LocalFree`.
-    let result = unsafe {
-        let len = out_blob.cbData as usize;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, len);
-        let copied = slice.to_vec();
-        std::ptr::write_bytes(out_blob.pbData, 0, len);
-        let _ = LocalFree(out_blob.pbData.cast());
-        copied
+    let guard = DpapiLocalBlobGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize_on_drop: true,
     };
-    Ok(result)
+    Ok(Zeroizing::new(guard.as_slice().to_vec()))
 }
 
 #[cfg(not(windows))]
-fn seal_bytes(plaintext: &[u8], entropy: &[u8; 16], _trace_id: TraceId) -> AppResult<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-
-    let key = non_windows_local_key(entropy);
-    let mut out = Vec::with_capacity(plaintext.len() + 32);
-    for (idx, &b) in plaintext.iter().enumerate() {
-        let block = idx / 32;
-        let offset = idx % 32;
-        let mut h = Sha256::new();
-        h.update(key);
-        h.update(block.to_le_bytes());
-        let stream = h.finalize();
-        let ks = stream.as_slice().get(offset).copied().unwrap_or(0);
-        out.push(b ^ ks);
-    }
-    let mut mac = Sha256::new();
-    mac.update(b"vortex-mac-v1");
-    mac.update(key);
-    mac.update(&out);
-    out.extend_from_slice(&mac.finalize());
-    Ok(out)
+fn seal_secret_blob(
+    plaintext: Zeroizing<Vec<u8>>,
+    entropy: [u8; 16],
+    master_key_path: &std::path::Path,
+    trace_id: TraceId,
+) -> AppResult<Vec<u8>> {
+    let key = load_or_create_master_key(master_key_path, trace_id)?;
+    seal_with_chacha20_poly1305(&key, &plaintext, &entropy, trace_id)
 }
 
 #[cfg(not(windows))]
-fn unseal_bytes(ciphertext: &[u8], entropy: &[u8; 16], trace_id: TraceId) -> AppResult<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-
-    if ciphertext.len() < 32 {
+fn unseal_secret_blob(
+    blob: &[u8],
+    is_v2: bool,
+    entropy: [u8; 16],
+    master_key_path: &std::path::Path,
+    trace_id: TraceId,
+) -> AppResult<Zeroizing<Vec<u8>>> {
+    if !is_v2 {
         return Err(VortexError::coded(
             ErrorCode::SecPolicyViolation,
             trace_id,
-            "Ciphertext truncated",
+            "Legacy non-AEAD secret blobs are unsupported on non-Windows targets",
         ));
     }
-    let body_len = ciphertext.len() - 32;
-    let body = ciphertext.get(..body_len).unwrap_or(&[]);
-    let tag = ciphertext.get(body_len..).unwrap_or(&[]);
-    let key = non_windows_local_key(entropy);
-
-    let mut mac = Sha256::new();
-    mac.update(b"vortex-mac-v1");
-    mac.update(key);
-    mac.update(body);
-    if mac.finalize().as_slice() != tag {
-        return Err(VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            "Secret authentication tag mismatch",
-        ));
-    }
-
-    let mut plain = Vec::with_capacity(body.len());
-    for (idx, &b) in body.iter().enumerate() {
-        let block = idx / 32;
-        let offset = idx % 32;
-        let mut h = Sha256::new();
-        h.update(key);
-        h.update(block.to_le_bytes());
-        let stream = h.finalize();
-        let ks = stream.as_slice().get(offset).copied().unwrap_or(0);
-        plain.push(b ^ ks);
-    }
-    Ok(plain)
-}
-
-#[cfg(not(windows))]
-fn non_windows_local_key(entropy: &[u8; 16]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"vortex-unix-ci-key-v1:");
-    if let Ok(user) = std::env::var("USER") {
-        h.update(user.as_bytes());
-    }
-    h.update(entropy);
-    h.finalize().into()
+    let key = load_or_create_master_key(master_key_path, trace_id)?;
+    unseal_with_chacha20_poly1305(&key, blob, &entropy, trace_id)
 }

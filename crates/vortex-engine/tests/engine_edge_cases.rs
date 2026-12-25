@@ -609,6 +609,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     )
     .unwrap();
     dl.resource_mut().has_secret_credentials = true;
+    repo.save(&dl, trace).await.unwrap();
     secrets
         .store(
             dl.id(),
@@ -622,7 +623,6 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
         )
         .await
         .unwrap();
-    repo.save(&dl, trace).await.unwrap();
 
     let rec_id = dl.id();
     sup.start_download(dl, None, trace).await.unwrap();

@@ -6009,10 +6009,10 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tempfile",
  "tokio",
  "toml 0.8.2",
@@ -6022,6 +6022,7 @@ dependencies = [
  "vortex-error",
  "vortex-observability",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -643,7 +643,7 @@ flowchart LR
 
 ### Wave 2 — `L3` Storage, Disk I/O & Engine Core (`53` Defects | `7` Shifts)
 
-- [ ] **`R2-T01`** **Level 3 `vortex-storage` SQLite WAL Reader Pool, `schema v3`, Safe Self-Healing, Volatile DPAPI/AEAD Secrets & Serialized `ConfigManager`** *(Tier: `Neon extra high`)*
+- [x] **`R2-T01`** **Level 3 `vortex-storage` SQLite WAL Reader Pool, `schema v3`, Safe Self-Healing, Volatile DPAPI/AEAD Secrets & Serialized `ConfigManager`** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-storage/src/{db,repos,sidecar_recovery,secrets,config_manager}.rs`, `crates/vortex-storage/tests/secrets_crypto_and_cascade.rs`.
   - **Defects (`7`):** `C2-053`, `C2-054`, `C2-055`, `C2-056`, `C2-057`, `C2-058`, `C2-059`
   - **Blueprints & Gates:** `BP01 §2.3` (`BP01 §4.2`); `BP02 §2.4.1..§2.4.5` (`W2-T23`..`W2-T27`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 15 | 0 | 43 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 16 | 0 | 42 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **151** | **3** | **75** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **152** | **3** | **74** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

@@ -1,19 +1,26 @@
-//! Atomic `ConfigManager` (`config.toml` -> `tmp -> fsync -> .bak -> rename`) with automatic
-//! `.bak` recovery, unknown-field `WARN` tolerance, JSON export/import, and live `watch` Hot-Reload (`P1-T09`).
+//! Mutex-serialized atomic `ConfigManager` (`config.toml.<epoch>.tmp -> sync_all -> .bak -> rename`)
+//! preserving healthy `.bak` files during recovery, rejecting `schema_version > CURRENT` with
+//! `ErrorCode::DbCorruptOrIncompatible`, persisting all 21 `AppConfig` keys, and broadcasting live
+//! `watch` Hot-Reload updates (`P1-T09`, `C2-058`).
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use vortex_application::{
-    AppConfig, AppResult, CaptureRulesConfig, ConfigPort, FeatureFlags, ThemePreference,
+    AppConfig, AppResult, CURRENT_CONFIG_SCHEMA_VERSION, CaptureRulesConfig, ConfigPort,
+    FeatureFlags, ThemePreference,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
+
+const CONFIG_HEADER_BANNER: &str =
+    "# Vortex Download Manager configuration (managed atomically by ConfigManager)\n\n";
 
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "schema_version",
@@ -38,6 +45,11 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "capture_rules",
     "feature_flags",
 ];
+
+enum ConfigParseFailure {
+    FutureSchema(VortexError),
+    Corrupt(VortexError),
+}
 
 /// Partial-default TOML wire schema for forward/backward compatibility on disk (`C1-072`),
 /// decoupled from strict IPC [`AppConfig`] deserialization.
@@ -184,20 +196,25 @@ impl From<AppConfigTomlWire> for AppConfig {
     }
 }
 
-/// Atomic configuration manager implementing [`ConfigPort`].
+/// Mutex-serialized atomic configuration manager implementing [`ConfigPort`] (`C2-058`).
 #[derive(Debug, Clone)]
 pub struct ConfigManager {
     config_path: PathBuf,
     backup_path: PathBuf,
     sender: Arc<watch::Sender<Arc<AppConfig>>>,
+    update_lock: Arc<AsyncMutex<()>>,
+    write_epoch: Arc<AtomicU64>,
 }
 
 impl ConfigManager {
-    /// Loads `config.toml` (recovering automatically from `config.toml.bak` or clean defaults if
-    /// missing/corrupted, per `ADR-017` & `§24.2`), persists defaults if absent, and initializes Hot-Reload.
+    /// Loads `config.toml` (recovering automatically from `config.toml.bak` or clean defaults
+    /// without overwriting a healthy `.bak`, while failing closed with `VTX-DB-001` if
+    /// `schema_version > CURRENT_CONFIG_SCHEMA_VERSION`), persists defaults if absent, and
+    /// initializes Hot-Reload (`C2-058`).
     ///
     /// # Errors
-    /// Returns `VTX-DB-001` only if the parent config directory cannot be created.
+    /// Returns `VTX-DB-001` if `schema_version` belongs to a newer Vortex release or if the
+    /// parent config directory / file cannot be written.
     pub fn load_or_init(config_path: &Path, trace_id: TraceId) -> AppResult<(Self, bool)> {
         if let Some(parent) = config_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -209,31 +226,8 @@ impl ConfigManager {
             })?;
         }
         let backup_path = config_path.with_extension("toml.bak");
-        let mut recovered_from_backup = false;
-
-        let initial_cfg = if config_path.exists() {
-            match Self::parse_and_validate_file(config_path, trace_id) {
-                Ok(cfg) => cfg,
-                Err(primary_err) => {
-                    tracing::warn!(
-                        error_code = %ErrorCode::DbCorruptOrIncompatible,
-                        %trace_id,
-                        detail = %primary_err,
-                        "Primary config.toml is corrupt; attempting recovery from config.toml.bak"
-                    );
-                    recovered_from_backup = true;
-                    if backup_path.exists()
-                        && let Ok(bak_cfg) = Self::parse_and_validate_file(&backup_path, trace_id)
-                    {
-                        bak_cfg
-                    } else {
-                        AppConfig::default()
-                    }
-                }
-            }
-        } else {
-            AppConfig::default()
-        };
+        let (initial_cfg, recovered_from_backup) =
+            load_or_recover_config(config_path, &backup_path, trace_id)?;
 
         let shared = Arc::new(initial_cfg);
         let (tx, _) = watch::channel(Arc::clone(&shared));
@@ -241,10 +235,13 @@ impl ConfigManager {
             config_path: config_path.to_path_buf(),
             backup_path,
             sender: Arc::new(tx),
+            update_lock: Arc::new(AsyncMutex::new(())),
+            write_epoch: Arc::new(AtomicU64::new(0)),
         };
 
         if !config_path.exists() || recovered_from_backup {
-            mgr.write_atomic_sync(&shared, trace_id)?;
+            // Never overwrite a healthy `.bak` during initial creation or corruption recovery (`INV-CFG-1`).
+            mgr.write_atomic_sync(&shared, false, trace_id)?;
         }
 
         Ok((mgr, recovered_from_backup))
@@ -284,100 +281,47 @@ impl ConfigManager {
         self.update(parsed, trace_id).await
     }
 
-    fn parse_and_validate_file(path: &Path, trace_id: TraceId) -> AppResult<AppConfig> {
-        let raw = fs::read_to_string(path).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!("Failed reading {}: {e}", path.display()),
-            )
-        })?;
-
-        // Warn on unknown keys without failing startup (`§30.4`)
-        let value: toml::Value = raw.parse().map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!("Malformed TOML in {}: {e}", path.display()),
-            )
-        })?;
-        if let Some(table) = value.as_table() {
-            let known: BTreeSet<&str> = KNOWN_TOP_LEVEL_CONFIG_KEYS.iter().copied().collect();
-            for key in table.keys() {
-                if !known.contains(key.as_str()) {
-                    tracing::warn!(
-                        %trace_id,
-                        unknown_key = %key,
-                        "Ignoring unknown key in config.toml for forward/backward compatibility"
-                    );
-                }
-            }
-        }
-
-        let wire: AppConfigTomlWire = toml::from_str(&raw).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!("Schema mismatch in {}: {e}", path.display()),
-            )
-        })?;
-        let cfg = AppConfig::from(wire);
-        cfg.validate(trace_id)?;
-        Ok(cfg)
-    }
-
-    fn write_atomic_sync(&self, cfg: &AppConfig, trace_id: TraceId) -> AppResult<()> {
-        let serialized = toml::to_string_pretty(cfg).map_err(|e| {
+    fn write_atomic_sync(
+        &self,
+        cfg: &AppConfig,
+        rotate_backup: bool,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        let body = toml::to_string_pretty(cfg).map_err(|e| {
             VortexError::coded(
                 ErrorCode::DbCorruptOrIncompatible,
                 trace_id,
                 format!("Failed serializing AppConfig to TOML: {e}"),
             )
         })?;
+        let mut serialized = String::with_capacity(CONFIG_HEADER_BANNER.len() + body.len());
+        serialized.push_str(CONFIG_HEADER_BANNER);
+        serialized.push_str(&body);
 
-        let tmp_path = self.config_path.with_extension("toml.tmp");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|e| {
-                    VortexError::coded(
-                        ErrorCode::DiskPermissionDenied,
-                        trace_id,
-                        format!("Failed opening config.toml.tmp: {e}"),
-                    )
-                })?;
-            file.write_all(serialized.as_bytes()).map_err(|e| {
-                VortexError::coded(
-                    ErrorCode::DiskInsufficientSpace,
-                    trace_id,
-                    format!("Failed writing config.toml.tmp: {e}"),
-                )
-            })?;
-            file.sync_all().map_err(|e| {
-                VortexError::coded(
-                    ErrorCode::DbCorruptOrIncompatible,
-                    trace_id,
-                    format!("Failed fsync on config.toml.tmp: {e}"),
-                )
-            })?;
-        }
+        let epoch = self.write_epoch.fetch_add(1, Ordering::AcqRel);
+        let tmp_path = self.config_path.with_extension(format!("toml.{epoch}.tmp"));
+        write_and_sync_file(&tmp_path, serialized.as_bytes(), trace_id)?;
 
-        if self.config_path.exists() {
-            let _ = fs::copy(&self.config_path, &self.backup_path);
+        if rotate_backup && self.config_path.exists() {
+            let bak_tmp = self
+                .config_path
+                .with_extension(format!("toml.bak.{epoch}.tmp"));
+            if let Ok(existing_bytes) = fs::read(&self.config_path)
+                && write_and_sync_file(&bak_tmp, &existing_bytes, trace_id).is_ok()
+                && fs::rename(&bak_tmp, &self.backup_path).is_err()
+            {
+                let _ = fs::remove_file(&bak_tmp);
+            }
         }
 
         fs::rename(&tmp_path, &self.config_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
             VortexError::coded(
                 ErrorCode::DbCorruptOrIncompatible,
                 trace_id,
-                format!("Failed atomic rename config.toml.tmp -> config.toml: {e}"),
+                format!("Failed atomic rename into config.toml: {e}"),
             )
-        })?;
-
-        Ok(())
+        })
     }
 }
 
@@ -394,9 +338,12 @@ impl ConfigPort for ConfigManager {
     async fn update(&self, new_config: AppConfig, trace_id: TraceId) -> AppResult<Arc<AppConfig>> {
         new_config.validate(trace_id)?;
         let shared = Arc::new(new_config);
+
+        // Serialize concurrent updates end-to-end so disk state & watch channel never diverge (`C2-058`).
+        let _guard = self.update_lock.lock().await;
         let mgr = self.clone();
         let to_write = Arc::clone(&shared);
-        tokio::task::spawn_blocking(move || mgr.write_atomic_sync(&to_write, trace_id))
+        tokio::task::spawn_blocking(move || mgr.write_atomic_sync(&to_write, true, trace_id))
             .await
             .map_err(|e| {
                 VortexError::coded(
@@ -409,6 +356,133 @@ impl ConfigPort for ConfigManager {
         tracing::info!(%trace_id, "AppConfig updated atomically and hot-reloaded");
         Ok(shared)
     }
+}
+
+fn load_or_recover_config(
+    config_path: &Path,
+    backup_path: &Path,
+    trace_id: TraceId,
+) -> AppResult<(AppConfig, bool)> {
+    if !config_path.exists() {
+        return Ok((AppConfig::default(), false));
+    }
+    match parse_and_validate_file(config_path, trace_id) {
+        Ok(cfg) => Ok((cfg, false)),
+        Err(ConfigParseFailure::FutureSchema(err)) => Err(err),
+        Err(ConfigParseFailure::Corrupt(primary_err)) => {
+            tracing::warn!(
+                error_code = %ErrorCode::DbCorruptOrIncompatible,
+                %trace_id,
+                detail = %primary_err,
+                "Primary config.toml is corrupt; attempting recovery from config.toml.bak"
+            );
+            if backup_path.exists()
+                && let Ok(bak_cfg) = parse_and_validate_file(backup_path, trace_id)
+            {
+                return Ok((bak_cfg, true));
+            }
+            let corrupt_dest = config_path.with_extension(format!("toml.corrupt.{trace_id}"));
+            let _ = fs::rename(config_path, &corrupt_dest);
+            Ok((AppConfig::default(), true))
+        }
+    }
+}
+
+fn parse_and_validate_file(
+    path: &Path,
+    trace_id: TraceId,
+) -> Result<AppConfig, ConfigParseFailure> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        ConfigParseFailure::Corrupt(VortexError::coded(
+            ErrorCode::DbCorruptOrIncompatible,
+            trace_id,
+            format!("Failed reading config file: {e}"),
+        ))
+    })?;
+
+    let value: toml::Value = raw.parse().map_err(|e| {
+        ConfigParseFailure::Corrupt(VortexError::coded(
+            ErrorCode::DbCorruptOrIncompatible,
+            trace_id,
+            format!("Malformed TOML in config file: {e}"),
+        ))
+    })?;
+
+    if let Some(table) = value.as_table() {
+        if let Some(ver) = table
+            .get("schema_version")
+            .and_then(toml::Value::as_integer)
+            && ver > i64::from(CURRENT_CONFIG_SCHEMA_VERSION)
+        {
+            return Err(ConfigParseFailure::FutureSchema(VortexError::coded(
+                ErrorCode::DbCorruptOrIncompatible,
+                trace_id,
+                format!(
+                    "config.toml schema_version ({ver}) is newer than supported version ({CURRENT_CONFIG_SCHEMA_VERSION}); please update Vortex"
+                ),
+            )));
+        }
+        warn_unknown_top_level_keys(table, trace_id);
+    }
+
+    let wire: AppConfigTomlWire = toml::from_str(&raw).map_err(|e| {
+        ConfigParseFailure::Corrupt(VortexError::coded(
+            ErrorCode::DbCorruptOrIncompatible,
+            trace_id,
+            format!("Schema mismatch in config file: {e}"),
+        ))
+    })?;
+    let cfg = AppConfig::from(wire);
+    cfg.validate(trace_id)
+        .map_err(ConfigParseFailure::Corrupt)?;
+    Ok(cfg)
+}
+
+fn warn_unknown_top_level_keys(table: &toml::map::Map<String, toml::Value>, trace_id: TraceId) {
+    let known: BTreeSet<&str> = KNOWN_TOP_LEVEL_CONFIG_KEYS.iter().copied().collect();
+    for key in table.keys() {
+        if !known.contains(key.as_str()) {
+            tracing::warn!(
+                %trace_id,
+                unknown_key = %key,
+                "Ignoring unknown key in config.toml for forward/backward compatibility"
+            );
+        }
+    }
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8], trace_id: TraceId) -> AppResult<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| {
+            VortexError::coded(
+                ErrorCode::DiskPermissionDenied,
+                trace_id,
+                format!("Failed opening temporary config file: {e}"),
+            )
+        })?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(VortexError::coded(
+            ErrorCode::DiskInsufficientSpace,
+            trace_id,
+            format!("Failed writing temporary config file: {e}"),
+        ));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(VortexError::coded(
+            ErrorCode::DbCorruptOrIncompatible,
+            trace_id,
+            format!("Failed fsync on temporary config file: {e}"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

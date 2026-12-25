@@ -556,8 +556,24 @@ async fn origin_pinned_secrets_enforce_th28() {
         trace,
     )
     .unwrap();
+    let repo = SqliteDownloadRepository::new(db.clone());
     let secrets = DpapiSecretStore::new(db, clock);
     let dl_id = DownloadId::new();
+    let (dl, _) = Download::new_pending(
+        dl_id,
+        Resource::new("https://downloads.trusted.example/f.zip"),
+        "https://downloads.trusted.example/f.zip".to_owned(),
+        dir.path().to_path_buf(),
+        "f.zip".to_owned(),
+        CategoryId::compressed(),
+        QueueId::main_queue(),
+        Priority::Normal,
+        None,
+        1_764_094_000_000,
+        trace,
+    )
+    .unwrap();
+    repo.save(&dl, trace).await.unwrap();
     let creds = OriginPinnedCredentials::new(
         "https://downloads.trusted.example/f.zip",
         Some(SecretString::from("session=pinned_secret_token")),
@@ -651,12 +667,12 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
         Some(SecretString::from("Bearer never_leak_me")),
     )
     .unwrap();
-    secrets
-        .store(dl_sec.id(), &mismatched_creds, trace)
-        .await
-        .unwrap();
     let sec_id = dl_sec.id();
     repo.save(&dl_sec, trace).await.unwrap();
+    secrets
+        .store(sec_id, &mismatched_creds, trace)
+        .await
+        .unwrap();
     sup.start_download(dl_sec, None, trace).await.unwrap();
     let done_sec = wait_download_state(&repo, sec_id, |s| s == "completed").await;
     assert_eq!(done_sec.downloaded_bytes(), size);
