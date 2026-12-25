@@ -649,7 +649,7 @@ flowchart LR
   - **Blueprints & Gates:** `BP01 §2.3` (`BP01 §4.2`); `BP02 §2.4.1..§2.4.5` (`W2-T23`..`W2-T27`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-storage --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-storage --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** Decompose `881`-LOC `repos.rs` (`C2-059`) into `<= 500` Prod LOC modules here per `BP02 §2.4`; Wave 5 (`C2-060`) only prunes dead exports & aligns manifests.
-- [ ] **`R2-T02`** **Level 3 `vortex-io` Win32 IOCP Overlapped FFI, Fail-Closed `TH-29` Handle Guard, `AlignedSlabPool`, Delete Duplicate `motw.rs` & Gated `failpoints`** *(Tier: `Neon extra high`)*
+- [x] **`R2-T02`** **Level 3 `vortex-io` Win32 IOCP Overlapped FFI, Fail-Closed `TH-29` Handle Guard, `AlignedSlabPool`, Delete Duplicate `motw.rs` & Gated `failpoints`** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-io/src/{sink,iocp,fs_guard,sidecar_io,space,integrity,failpoints,slab,lib}.rs`, delete `crates/vortex-io/src/motw.rs`, `crates/vortex-io/Cargo.toml`, `crates/vortex-io/tests/{ntfs_reparse_and_toctou,no_duplicate_motw_guard}.rs`.
   - **Defects (`8`):** `C2-044`, `C2-045`, `C2-046`, `C2-047`, `C2-048`, `C2-049`, `C2-050`, `C2-051`
   - **Blueprints & Gates:** `BP01 §2.4` (`BP01 §4.2`); `BP02 §2.3.1..§2.3.5` (`W2-T18`..`W2-T22`); `BP03 §2.2.6, §2.2.7` (`BP03 §5.2`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 16 | 0 | 42 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 17 | 0 | 41 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **152** | **3** | **74** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **153** | **3** | **73** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

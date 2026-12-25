@@ -38,7 +38,7 @@ use vortex_engine::{
     actors::child_token, layer_name,
 };
 use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
-use vortex_io::{SparseFileSinkFactory, apply_mark_of_the_web_and_av_scan};
+use vortex_io::SparseFileSinkFactory;
 use vortex_observability::{ExposeSecret, SecretString};
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteDatabase, SqliteDownloadRepository,
@@ -65,12 +65,12 @@ impl PlatformIntegration for StubPlatform {
 
     async fn apply_motw_and_av_scan(
         &self,
-        file_path: &Path,
-        source_url: &str,
-        referrer_url: Option<&str>,
-        trace_id: TraceId,
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
+        _trace_id: TraceId,
     ) -> AppResult<()> {
-        apply_mark_of_the_web_and_av_scan(file_path, source_url, referrer_url, trace_id).await
+        Ok(())
     }
 
     fn register_native_hosts(
