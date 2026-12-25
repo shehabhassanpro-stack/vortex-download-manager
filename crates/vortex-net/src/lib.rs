@@ -8,6 +8,7 @@ pub mod digest;
 pub mod headers;
 pub mod metrics;
 pub mod resilience;
+mod streams;
 
 pub use client::{HttpByteSource, HttpClientConfig, MAX_REDIRECT_HOPS, MAX_RESPONSE_HEADERS};
 pub use connector::{

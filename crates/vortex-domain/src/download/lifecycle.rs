@@ -187,6 +187,7 @@ impl Download {
                 self.state = DownloadState::NeedsAttention {
                     reason_code,
                     detail: detail.clone(),
+                    trace_id,
                 };
                 self.times.touch_updated(now_ms);
                 Ok(vec![DomainEventEnvelope::new(

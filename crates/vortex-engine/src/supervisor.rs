@@ -104,7 +104,9 @@ impl EngineSupervisor {
 
         let host_capabilities = Arc::new(HostCapabilityCache::new(Arc::clone(&clock)));
         let rate_limiter = Arc::new(HierarchicalRateLimiter::new(
-            initial_cfg.global_speed_limit_bps,
+            initial_cfg
+                .global_speed_limit_bps
+                .map(vortex_error::SafeJsUint::get),
             Arc::clone(&clock),
         ));
         let bbr_saturation_rollbacks = Arc::new(AtomicU64::new(0));
@@ -274,7 +276,11 @@ impl EngineSupervisor {
                         }
                         let (new_limit, new_max) = {
                             let cfg = limit_cfg_rx.borrow_and_update();
-                            (cfg.global_speed_limit_bps, usize::from(cfg.max_concurrent_downloads))
+                            (
+                                cfg.global_speed_limit_bps
+                                    .map(vortex_error::SafeJsUint::get),
+                                usize::from(cfg.max_concurrent_downloads),
+                            )
                         };
                         rate_limiter.set_global_limit(new_limit);
                         sched_sup.inner.lock().await.scheduler.set_global_max_parallel(new_max);
@@ -549,10 +555,9 @@ impl EngineControlPort for EngineSupervisor {
         &self,
         id: DownloadId,
         priority: Priority,
-        _trace_id: TraceId,
+        trace_id: TraceId,
     ) -> AppResult<()> {
-        self.run_set_download_priority(id, priority).await;
-        Ok(())
+        self.run_set_download_priority(id, priority, trace_id).await
     }
 
     async fn cancel_post_action(&self, queue_id: QueueId, _trace_id: TraceId) -> AppResult<bool> {

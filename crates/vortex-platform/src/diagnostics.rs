@@ -22,7 +22,7 @@ use vortex_application::{
     VolumeSpaceLedger,
 };
 use vortex_domain::Clock;
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_observability::{
     DEFAULT_DEBUG_MODE_DURATION, FlightRecorder, ObservabilityHandle, redact_sensitive_text,
     sanitize_path_for_export,
@@ -128,8 +128,8 @@ impl DiagnosticBundleBuilder {
             cpu_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
             db_quick_check_ok: health.db_ok,
             pipe_listener_ok: health.pipe_ok,
-            free_disk_bytes: health.free_disk_bytes,
-            quarantined_records: health.quarantined_records,
+            free_disk_bytes: health.free_disk_bytes.get(),
+            quarantined_records: health.quarantined_records.get(),
             generated_at_unix_ms: self.clock.now_unix_ms(),
             browsers: health.browsers,
         };
@@ -379,8 +379,8 @@ impl DiagnosticsPort for DiagnosticBundleBuilder {
             core_ok: true,
             db_ok,
             pipe_ok: self.pipe_active_flag.load(Ordering::Relaxed),
-            free_disk_bytes,
-            quarantined_records: self.download_repo.quarantined_count(),
+            free_disk_bytes: SafeJsUint::saturating_new(free_disk_bytes),
+            quarantined_records: SafeJsUint::saturating_new(self.download_repo.quarantined_count()),
             debug_mode_active: self.is_debug_mode_active(),
             browsers: self.platform.check_native_hosts(),
         })
@@ -394,7 +394,7 @@ impl DiagnosticsPort for DiagnosticBundleBuilder {
             .into_iter()
             .map(|e| DiagnosticFilePreviewDto {
                 name: e.name,
-                size_bytes: e.uncompressed.len() as u64,
+                size_bytes: SafeJsUint::saturating_new(e.uncompressed.len() as u64),
                 preview_excerpt: e.preview_excerpt,
             })
             .collect();
@@ -402,7 +402,7 @@ impl DiagnosticsPort for DiagnosticBundleBuilder {
         Ok(DiagnosticBundleReportDto {
             bundle_path: format!("vortex-diagnostics-{}.zip", self.clock.now_unix_ms()),
             files,
-            total_zip_bytes: zip_bytes.len() as u64,
+            total_zip_bytes: SafeJsUint::saturating_new(zip_bytes.len() as u64),
         })
     }
 
@@ -443,7 +443,7 @@ impl DiagnosticsPort for DiagnosticBundleBuilder {
             .into_iter()
             .map(|e| DiagnosticFilePreviewDto {
                 name: e.name,
-                size_bytes: e.uncompressed.len() as u64,
+                size_bytes: SafeJsUint::saturating_new(e.uncompressed.len() as u64),
                 preview_excerpt: e.preview_excerpt,
             })
             .collect();
@@ -451,7 +451,7 @@ impl DiagnosticsPort for DiagnosticBundleBuilder {
         Ok(DiagnosticBundleReportDto {
             bundle_path: sanitize_path_for_export(&dest_zip_path.display().to_string(), None),
             files,
-            total_zip_bytes: zip_bytes.len() as u64,
+            total_zip_bytes: SafeJsUint::saturating_new(zip_bytes.len() as u64),
         })
     }
 

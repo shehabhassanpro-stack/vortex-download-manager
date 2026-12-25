@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use vortex_application::{AppResult, SecretCredentials, SecretStore};
-use vortex_domain::{Clock, DownloadId};
+use vortex_application::{AppResult, OriginPinnedCredentials, SecretStore};
+use vortex_domain::{Clock, DownloadId, OriginKey};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::{ExposeSecret, SecretString, Zeroize};
 
@@ -62,20 +62,17 @@ impl SecretStore for DpapiSecretStore {
     async fn store(
         &self,
         download_id: DownloadId,
-        creds: &SecretCredentials,
+        creds: &OriginPinnedCredentials,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        if creds.cookies.is_none() && creds.authorization.is_none() {
+        if !creds.has_secrets() {
             return self.delete(download_id, trace_id).await;
         }
 
         let payload = WireSecretPayload {
-            cookies: creds.cookies.as_ref().map(|s| s.expose_secret().to_owned()),
-            authorization: creds
-                .authorization
-                .as_ref()
-                .map(|s| s.expose_secret().to_owned()),
-            origin_key: creds.origin_key.clone(),
+            cookies: creds.cookies().map(|s| s.expose_secret().to_owned()),
+            authorization: creds.authorization().map(|s| s.expose_secret().to_owned()),
+            origin_key: Some(creds.pinned_origin().as_str().to_owned()),
         };
 
         let mut plaintext_bytes = serde_json::to_vec(&payload).map_err(|e| {
@@ -114,7 +111,7 @@ impl SecretStore for DpapiSecretStore {
         &self,
         download_id: DownloadId,
         trace_id: TraceId,
-    ) -> AppResult<Option<SecretCredentials>> {
+    ) -> AppResult<Option<OriginPinnedCredentials>> {
         let encoded_opt = self
             .db
             .with_conn(trace_id, move |conn| {
@@ -152,11 +149,17 @@ impl SecretStore for DpapiSecretStore {
             )
         })?;
 
-        Ok(Some(SecretCredentials {
-            cookies: wire.cookies.clone().map(SecretString::from),
-            authorization: wire.authorization.clone().map(SecretString::from),
-            origin_key: wire.origin_key.clone(),
-        }))
+        let Some(raw_origin) = wire.origin_key.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(origin_key) = OriginKey::try_from(raw_origin.to_owned()) else {
+            return Ok(None);
+        };
+        Ok(OriginPinnedCredentials::with_verified_origin(
+            origin_key,
+            wire.cookies.clone().map(SecretString::from),
+            wire.authorization.clone().map(SecretString::from),
+        ))
     }
 
     async fn delete(&self, download_id: DownloadId, trace_id: TraceId) -> AppResult<()> {

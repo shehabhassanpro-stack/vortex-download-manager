@@ -1,21 +1,25 @@
-//! Hexagonal Media Engine Port (`MediaEnginePort` — Level 2, `P2-T09`).
+//! Hexagonal Media Engine Port (`MediaEnginePort` — Level 2, `P2-T09`, `C1-073`, `C1-074`).
 //!
 //! Isolates `vortex-application` and `vortex-ipc` from Level 3 `vortex-media` (`ADR-020`),
-//! supporting page/manifest inspection (`yt-dlp` hybrid + native `HLS`/`DASH`) and quality
-//! profile download dispatch with zeroized `SecretString` browser credentials (`TH-28`).
+//! supporting page/manifest inspection (`yt-dlp` hybrid + native `HLS`/`DASH`), playlist batch
+//! dispatch DTOs (`BP03`), strict `OriginKey` credential pinning (`TH-28`), and redacted `Debug`.
 
 use std::fmt;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use vortex_error::TraceId;
-use vortex_observability::SecretString;
+use vortex_domain::OriginKey;
+use vortex_error::{SafeJsUint, TraceId};
+use vortex_observability::{
+    RedactedUrl, SecretString, redact_sensitive_text, sanitize_path_for_export,
+};
 
 use crate::AppResult;
 
 /// Classification of a detected or resolved media stream/page source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "lowercase")]
 pub enum MediaSourceKind {
     /// Native `HLS` playlist (`.m3u8`).
@@ -57,13 +61,64 @@ impl MediaSourceKind {
     }
 }
 
+/// Canonical media format selection for single-video and playlist batch dispatch (`BP03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MediaFormatChoice {
+    /// Best available video+audio profile.
+    BestVideo,
+    /// Best video+audio profile capped at `max_height` vertical pixels (e.g., `2160`, `1080`, `720`).
+    MaxHeight {
+        /// Maximum vertical pixel height.
+        max_height: u32,
+    },
+    /// Specific resolved profile identifier from [`MediaInspectResultDto::options`].
+    FormatId {
+        /// Exact [`MediaStreamOptionDto::format_id`].
+        format_id: String,
+    },
+    /// Audio-only Opus profile (routes to `CategoryId::audio()`).
+    AudioOnlyOpus,
+    /// Audio-only M4A/AAC profile (routes to `CategoryId::audio()`).
+    AudioOnlyM4a,
+    /// High-quality MP3 audio profile (routes to `CategoryId::audio()`).
+    Mp3Best,
+}
+
+impl MediaFormatChoice {
+    /// Returns `true` for audio-only format selections routed to `Music/` (`C1-090`).
+    #[must_use]
+    pub const fn is_audio_only(&self) -> bool {
+        matches!(
+            self,
+            Self::AudioOnlyOpus | Self::AudioOnlyM4a | Self::Mp3Best
+        )
+    }
+
+    /// Converts this structured choice into a canonical `format_id` token (`C1-090`).
+    #[must_use]
+    pub fn to_format_id(&self) -> String {
+        match self {
+            Self::BestVideo => "best".to_owned(),
+            Self::MaxHeight { max_height } => format!("best-{max_height}p"),
+            Self::FormatId { format_id } => format_id.clone(),
+            Self::AudioOnlyOpus => "audio-opus".to_owned(),
+            Self::AudioOnlyM4a => "audio-m4a".to_owned(),
+            Self::Mp3Best => "mp3-best".to_owned(),
+        }
+    }
+}
+
 /// Request command for inspecting a detected page or manifest URL (`media.inspect`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MediaInspectCommand {
     /// Originating browser tab URL, if available.
     pub page_url: Option<String>,
     /// Target media page, manifest (`.m3u8`/`.mpd`), or direct stream URL (`http`/`https`).
     pub media_url: String,
+    /// Mandatory validated origin pin binding `cookies` strictly to the source origin (`TH-28` / `C1-074`).
+    pub origin_key: OriginKey,
     /// Optional sanitized `Referer` header URL.
     pub referrer: Option<String>,
     /// Optional browser `User-Agent` string.
@@ -81,6 +136,7 @@ pub struct MediaInspectCommand {
 impl fmt::Debug for MediaInspectCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MediaInspectCommand")
+            .field("origin_key", &self.origin_key)
             .field("has_page_url", &self.page_url.is_some())
             .field("has_referrer", &self.referrer.is_some())
             .field("has_user_agent", &self.user_agent.is_some())
@@ -93,6 +149,7 @@ impl fmt::Debug for MediaInspectCommand {
 
 /// Selectable quality profile returned by [`MediaEnginePort::inspect_media`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MediaStreamOptionDto {
     /// Stable profile identifier passed back in `media.download` (`format_id`).
     pub format_id: String,
@@ -101,7 +158,7 @@ pub struct MediaStreamOptionDto {
     /// Target output container extension (e.g., `"mp4"`, `"mkv"`, `"mp3"`, `"m4a"`).
     pub container: String,
     /// Exact or estimated output byte size, if known.
-    pub approx_size_bytes: Option<u64>,
+    pub approx_size_bytes: Option<SafeJsUint>,
     /// `true` for audio-only profiles (`MP3` / `M4A` / `Opus`).
     pub audio_only: bool,
     /// Vertical video resolution in pixels, if applicable.
@@ -112,8 +169,9 @@ pub struct MediaStreamOptionDto {
 
 /// Selectable subtitle track returned by [`MediaEnginePort::inspect_media`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MediaSubtitleOptionDto {
-    /// Normalized `BCP-47`/`ISO` language tag (e.g., `"en"`, `"ar"`).
+    /// Normalized `BCP-47`/`ISO` language tag (e.g., `"en"`, `"ar"`, `"und"`).
     pub language: String,
     /// Display name for the subtitle track.
     pub label: String,
@@ -121,8 +179,80 @@ pub struct MediaSubtitleOptionDto {
     pub is_auto_generated: bool,
 }
 
+/// Single playlist item surfaced during playlist inspection (`BP03 §3.2.1` / `C1-073`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct MediaPlaylistEntryDto {
+    /// 1-based position in the playlist.
+    pub index: u32,
+    /// Stable upstream video/entry identifier.
+    pub entry_id: String,
+    /// Sanitized display title.
+    pub title: String,
+    /// Entry duration in seconds, if known.
+    pub duration_secs: Option<u32>,
+    /// Redacted URL safe for UI display (`RedactedUrl`).
+    pub display_url: String,
+    /// Optional validated `http`/`https` thumbnail URL.
+    pub thumbnail_url: Option<String>,
+}
+
+impl fmt::Debug for MediaPlaylistEntryDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaPlaylistEntryDto")
+            .field("index", &self.index)
+            .field("entry_id", &self.entry_id)
+            .field("title", &redact_sensitive_text(&self.title))
+            .field("duration_secs", &self.duration_secs)
+            .field("display_url", &RedactedUrl::parse(&self.display_url))
+            .field(
+                "thumbnail_url",
+                &self.thumbnail_url.as_deref().map(RedactedUrl::parse),
+            )
+            .finish()
+    }
+}
+
+/// Batch playlist dispatch payload (`<= 500` items — `BP03 §3.2.1` / `C1-073`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct MediaBatchDispatchRequestDto {
+    /// Target playlist URL (`http`/`https`).
+    pub source_url: String,
+    /// Selected 1-based playlist entry indices (capped at `<= 500` items).
+    pub selected_indices: Vec<u32>,
+    /// Chosen video/audio format policy applied to selected entries.
+    pub format_choice: MediaFormatChoice,
+    /// Requested subtitle language tags (`"und"` and `BCP-47` tags preserved).
+    pub subtitle_languages: Vec<String>,
+    /// Optional user-chosen save directory path.
+    pub save_dir: Option<String>,
+    /// Optional target queue identifier.
+    pub queue_id: Option<String>,
+}
+
+impl fmt::Debug for MediaBatchDispatchRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaBatchDispatchRequestDto")
+            .field("source_url", &RedactedUrl::parse(&self.source_url))
+            .field("selected_indices_len", &self.selected_indices.len())
+            .field("format_choice", &self.format_choice)
+            .field("subtitle_languages", &self.subtitle_languages)
+            .field(
+                "save_dir",
+                &self
+                    .save_dir
+                    .as_deref()
+                    .map(|p| sanitize_path_for_export(p, None)),
+            )
+            .field("queue_id", &self.queue_id)
+            .finish()
+    }
+}
+
 /// Full inspection catalog returned to the Extension / UI (`media.inspectResp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MediaInspectResultDto {
     /// Originating page URL.
     pub page_url: String,
@@ -131,7 +261,7 @@ pub struct MediaInspectResultDto {
     /// Sanitized display title.
     pub title: String,
     /// Total duration in seconds, if known.
-    pub duration_secs: Option<u64>,
+    pub duration_secs: Option<SafeJsUint>,
     /// Channel or uploader name, if known.
     pub uploader: Option<String>,
     /// Validated `http`/`https` thumbnail URL, if available.
@@ -140,6 +270,10 @@ pub struct MediaInspectResultDto {
     pub is_playlist: bool,
     /// Number of playlist items when `is_playlist == true` (`0` otherwise).
     pub playlist_count: u32,
+    /// Optional playlist title when `is_playlist == true`.
+    pub playlist_title: Option<String>,
+    /// Resolved playlist entries when `is_playlist == true` (empty for single videos).
+    pub playlist_entries: Vec<MediaPlaylistEntryDto>,
     /// Ranked selectable video and audio quality profiles.
     pub options: Vec<MediaStreamOptionDto>,
     /// Available text subtitle tracks (`en` and `ar` prioritized).
@@ -148,13 +282,44 @@ pub struct MediaInspectResultDto {
     pub resolved_kind: MediaSourceKind,
 }
 
+impl fmt::Debug for MediaInspectResultDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaInspectResultDto")
+            .field("page_url", &RedactedUrl::parse(&self.page_url))
+            .field("media_url", &RedactedUrl::parse(&self.media_url))
+            .field("title", &redact_sensitive_text(&self.title))
+            .field("duration_secs", &self.duration_secs)
+            .field(
+                "uploader",
+                &self.uploader.as_deref().map(redact_sensitive_text),
+            )
+            .field(
+                "thumbnail_url",
+                &self.thumbnail_url.as_deref().map(RedactedUrl::parse),
+            )
+            .field("is_playlist", &self.is_playlist)
+            .field("playlist_count", &self.playlist_count)
+            .field(
+                "playlist_title",
+                &self.playlist_title.as_deref().map(redact_sensitive_text),
+            )
+            .field("playlist_entries_len", &self.playlist_entries.len())
+            .field("options_len", &self.options.len())
+            .field("subtitles_len", &self.subtitles.len())
+            .field("resolved_kind", &self.resolved_kind)
+            .finish()
+    }
+}
+
 /// Command to dispatch a user-selected quality profile download (`media.download`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MediaDownloadDispatchCommand {
     /// Originating browser tab URL, if available.
     pub page_url: Option<String>,
     /// Target media page, manifest, or direct stream URL (`http`/`https`).
     pub media_url: String,
+    /// Mandatory validated origin pin binding `cookies` strictly to the source origin (`TH-28` / `C1-074`).
+    pub origin_key: OriginKey,
     /// Selected [`MediaStreamOptionDto::format_id`] (or `"best"`).
     pub format_id: String,
     /// Requested subtitle language tags (e.g., `["en", "ar"]`).
@@ -180,18 +345,23 @@ pub struct MediaDownloadDispatchCommand {
 impl fmt::Debug for MediaDownloadDispatchCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MediaDownloadDispatchCommand")
+            .field("origin_key", &self.origin_key)
             .field("format_id", &self.format_id)
             .field("subtitle_langs", &self.subtitle_langs)
             .field("has_cookies", &self.cookies.is_some())
             .field("is_playlist", &self.is_playlist)
             .field("media_kind", &self.media_kind)
-            .field("save_dir", &self.save_dir)
+            .field(
+                "save_dir",
+                &sanitize_path_for_export(&self.save_dir.to_string_lossy(), None),
+            )
             .finish_non_exhaustive()
     }
 }
 
 /// Immediate acknowledgement returned when a media download job is dispatched (`media.downloadAck`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MediaDownloadDispatchAckDto {
     /// `UUIDv7` tracking identifier for the dispatched media download job.
     pub job_id: String,
@@ -205,8 +375,27 @@ pub struct MediaDownloadDispatchAckDto {
     pub target_path: Option<String>,
 }
 
+impl fmt::Debug for MediaDownloadDispatchAckDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaDownloadDispatchAckDto")
+            .field("job_id", &self.job_id)
+            .field("accepted", &self.accepted)
+            .field("format_id", &redact_sensitive_text(&self.format_id))
+            .field("title", &redact_sensitive_text(&self.title))
+            .field(
+                "target_path",
+                &self
+                    .target_path
+                    .as_deref()
+                    .map(|p| redact_sensitive_text(&sanitize_path_for_export(p, None))),
+            )
+            .finish()
+    }
+}
+
 /// Passive media-detected notice forwarded from the browser extension (`media.detected`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MediaDetectedNoticeDto {
     /// Browser tab page URL.
     pub page_url: String,
@@ -219,9 +408,23 @@ pub struct MediaDetectedNoticeDto {
     /// Detected media classification, if available.
     pub media_kind: Option<MediaSourceKind>,
     /// Observed direct stream byte length, if known.
-    pub size_bytes: Option<u64>,
+    pub size_bytes: Option<SafeJsUint>,
     /// Originating browser tab identifier, if provided.
     pub tab_id: Option<i32>,
+}
+
+impl fmt::Debug for MediaDetectedNoticeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaDetectedNoticeDto")
+            .field("page_url", &RedactedUrl::parse(&self.page_url))
+            .field("media_url", &RedactedUrl::parse(&self.media_url))
+            .field("title", &redact_sensitive_text(&self.title))
+            .field("mime_type", &self.mime_type)
+            .field("media_kind", &self.media_kind)
+            .field("size_bytes", &self.size_bytes)
+            .field("tab_id", &self.tab_id)
+            .finish()
+    }
 }
 
 /// Level 2 Hexagonal Port implemented by `vortex-media` (`VortexMediaEngineAdapter`) for

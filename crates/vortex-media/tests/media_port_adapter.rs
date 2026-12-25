@@ -128,9 +128,11 @@ async fn adapter_inspects_hls_rejects_drm_downloads_direct_and_redacts_secrets()
     let adapter = VortexMediaEngineAdapter::new(tc_mgr, orchestrator, cancel.clone(), true);
 
     // 1. Inspect native HLS `.m3u8` without needing `yt-dlp` / `ffmpeg` installed!
+    let inspect_url = format!("{base_url}/master.m3u8");
     let inspect_cmd = MediaInspectCommand {
         page_url: Some(format!("{base_url}/watch")),
-        media_url: format!("{base_url}/master.m3u8"),
+        origin_key: vortex_domain::OriginKey::from_url(&inspect_url).unwrap(),
+        media_url: inspect_url,
         referrer: Some(format!("{base_url}/watch")),
         user_agent: Some("VortexTest/1.0".to_owned()),
         cookies: Some(SecretString::from("super_secret_cookie=DO_NOT_LOG")),
@@ -153,12 +155,19 @@ async fn adapter_inspects_hls_rejects_drm_downloads_direct_and_redacts_secrets()
     assert_eq!(inspected.subtitles.len(), 2);
 
     // 2. DRM `SAMPLE-AES` manifest fails immediately with `VTX-SEC-002`!
+    let drm_url = format!("{base_url}/drm.m3u8");
     let drm_err = adapter
         .inspect_media(
             MediaInspectCommand {
-                media_url: format!("{base_url}/drm.m3u8"),
+                page_url: None,
+                origin_key: vortex_domain::OriginKey::from_url(&drm_url).unwrap(),
+                media_url: drm_url,
+                referrer: None,
+                user_agent: None,
+                cookies: None,
+                top_level_site: None,
+                is_playlist: false,
                 media_kind: Some(MediaSourceKind::Hls),
-                ..MediaInspectCommand::default()
             },
             TraceId::new(),
         )
@@ -167,12 +176,19 @@ async fn adapter_inspects_hls_rejects_drm_downloads_direct_and_redacts_secrets()
     assert_eq!(drm_err.code(), ErrorCode::SecDrmUnsupported);
 
     // 3. Direct stream inspect & background download works without sidecar toolchains!
+    let clip_url = format!("{base_url}/clip.mp4");
     let direct_info = adapter
         .inspect_media(
             MediaInspectCommand {
-                media_url: format!("{base_url}/clip.mp4"),
+                page_url: None,
+                origin_key: vortex_domain::OriginKey::from_url(&clip_url).unwrap(),
+                media_url: clip_url.clone(),
+                referrer: None,
+                user_agent: None,
+                cookies: None,
+                top_level_site: None,
+                is_playlist: false,
                 media_kind: Some(MediaSourceKind::Direct),
-                ..MediaInspectCommand::default()
             },
             TraceId::new(),
         )
@@ -189,7 +205,8 @@ async fn adapter_inspects_hls_rejects_drm_downloads_direct_and_redacts_secrets()
     std::fs::create_dir_all(&out_dir).unwrap();
     let dl_cmd = MediaDownloadDispatchCommand {
         page_url: Some(format!("{base_url}/watch")),
-        media_url: format!("{base_url}/clip.mp4"),
+        origin_key: vortex_domain::OriginKey::from_url(&clip_url).unwrap(),
+        media_url: clip_url,
         format_id: "direct".to_owned(),
         subtitle_langs: vec![],
         referrer: Some(format!("{base_url}/watch")),

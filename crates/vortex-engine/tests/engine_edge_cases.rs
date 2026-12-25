@@ -12,8 +12,11 @@
 )]
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
     DownloadRepository, EngineControlPort, FallbackReason, FileSink, FileSinkFactory,
-    PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest, SecretCredentials,
+    OriginPinnedCredentials, PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest,
     SecretStore, SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
@@ -86,6 +89,58 @@ impl PlatformIntegration for StubPlatform {
     fn is_internet_available(&self) -> bool {
         true
     }
+
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
+        None
+    }
 }
 
 struct MemoryStream {
@@ -113,19 +168,23 @@ impl MemoryStream {
     }
 }
 
-#[async_trait]
 impl ByteStream for MemoryStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        match self.chunks.pop_front() {
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
+        Poll::Ready(match self.chunks.pop_front() {
             Some(Ok(b)) => Ok(Some(b)),
             Some(Err(e)) => Err(e),
             None => Ok(None),
-        }
+        })
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         self.metrics
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 enum ScriptedBehavior {
@@ -311,6 +370,10 @@ impl ByteSource for ScriptedByteSource {
             "range aborted",
         ))
     }
+
+    fn report_slow_peer(&self, _ip: IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: IpAddr, _ttl: Duration) {}
 }
 
 /// Sink factory wrapper whose `VolumeSpaceLedger` rejects reservations to test `VTX-DISK-001` handling.
@@ -337,6 +400,15 @@ impl VolumeSpaceLedger for FullDiskLedger {
     fn available_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
     }
+
+    fn check_file_size_supported(
+        &self,
+        _target_dir: &Path,
+        _total_size: u64,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
 }
 
 struct FullDiskSinkFactory {
@@ -356,6 +428,30 @@ impl FileSinkFactory for FullDiskSinkFactory {
 
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         Arc::new(FullDiskLedger)
+    }
+
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: vortex_domain::HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 
@@ -516,11 +612,12 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     secrets
         .store(
             dl.id(),
-            &SecretCredentials {
-                cookies: Some(SecretString::from("sid=topsecret123")),
-                authorization: None,
-                origin_key: None,
-            },
+            &OriginPinnedCredentials::new(
+                "https://cdn.example.com/recover.bin",
+                Some(SecretString::from("sid=topsecret123")),
+                None,
+            )
+            .unwrap(),
             trace,
         )
         .await
@@ -1028,6 +1125,14 @@ impl FileSink for WriteErrorSink {
         Ok(())
     }
 
+    async fn flush_durable_concurrent(
+        &self,
+        _sidecar: &vortex_application::SidecarMetadata,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
     async fn read_at(&self, _offset: u64, _len: usize, _trace_id: TraceId) -> AppResult<Bytes> {
         Ok(Bytes::new())
     }
@@ -1042,6 +1147,14 @@ impl FileSink for WriteErrorSink {
 
     async fn finalize(&self, _final_path: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
+    }
+
+    fn write_syscall_count(&self) -> u64 {
+        0
+    }
+
+    fn total_bytes_written(&self) -> u64 {
+        0
     }
 }
 
@@ -1063,20 +1176,47 @@ impl FileSinkFactory for WriteErrorSinkFactory {
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         self.inner.space_ledger()
     }
+
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: vortex_domain::HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
+    }
 }
 
 struct HangingStream;
 
-#[async_trait]
 impl ByteStream for HangingStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        Ok(None)
+    fn poll_next_chunk(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
+        Poll::Pending
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics::default()
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct StreamErrSource {
@@ -1133,6 +1273,10 @@ impl ByteSource for StreamErrSource {
             "open_range rejected",
         ))
     }
+
+    fn report_slow_peer(&self, _ip: IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: IpAddr, _ttl: Duration) {}
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use vortex_application::{
     MediaInspectResultDto, MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto,
 };
 use vortex_domain::FilenameSanitizer;
+use vortex_error::SafeJsUint;
 
 use crate::models::{
     QualityProfile, QualityProfileKind, ResolvedPlaylist, ResolvedVideo, SubtitleTrack,
@@ -103,6 +104,8 @@ pub(crate) fn inspect_direct_stream(media_url: &str, page_url: &str) -> MediaIns
         thumbnail_url: None,
         is_playlist: false,
         playlist_count: 0,
+        playlist_title: None,
+        playlist_entries: Vec::new(),
         options: vec![MediaStreamOptionDto {
             format_id: "direct".to_owned(),
             label: if audio_only {
@@ -136,7 +139,7 @@ pub(crate) fn stream_manifest_to_dto(
             format_id: p.id.clone(),
             label: p.label.clone(),
             container: p.container_ext.clone(),
-            approx_size_bytes: p.estimated_size_bytes,
+            approx_size_bytes: p.estimated_size_bytes.map(SafeJsUint::saturating_new),
             audio_only: p.video.is_none() && p.audio.is_some(),
             height: p.height,
             fps: p.frame_rate.and_then(safe_round_u32),
@@ -156,11 +159,16 @@ pub(crate) fn stream_manifest_to_dto(
         page_url: page_url.to_owned(),
         media_url: manifest.source_url.clone(),
         title: manifest.sanitized_title.clone(),
-        duration_secs: manifest.duration_secs.and_then(safe_round_u64),
+        duration_secs: manifest
+            .duration_secs
+            .and_then(safe_round_u64)
+            .map(SafeJsUint::saturating_new),
         uploader: None,
         thumbnail_url: None,
         is_playlist: false,
         playlist_count: 0,
+        playlist_title: None,
+        playlist_entries: Vec::new(),
         options,
         subtitles,
         resolved_kind,
@@ -178,7 +186,7 @@ pub(crate) fn resolved_video_to_dto(
             format_id: p.id.clone(),
             label: p.label.clone(),
             container: p.container_ext.clone(),
-            approx_size_bytes: p.total_size_bytes,
+            approx_size_bytes: p.total_size_bytes.map(SafeJsUint::saturating_new),
             audio_only: matches!(p.kind, QualityProfileKind::AudioOnly),
             height: p.height,
             fps: p.fps.and_then(safe_round_u32),
@@ -198,11 +206,16 @@ pub(crate) fn resolved_video_to_dto(
         page_url: page_url.to_owned(),
         media_url: video.source_url.clone(),
         title: video.title.clone(),
-        duration_secs: video.duration_secs.and_then(safe_round_u64),
+        duration_secs: video
+            .duration_secs
+            .and_then(safe_round_u64)
+            .map(SafeJsUint::saturating_new),
         uploader: video.uploader.clone(),
         thumbnail_url: video.thumbnail_url.clone(),
         is_playlist: false,
         playlist_count: 0,
+        playlist_title: None,
+        playlist_entries: Vec::new(),
         options,
         subtitles,
         resolved_kind: MediaSourceKind::Youtube,
@@ -223,6 +236,8 @@ pub(crate) fn resolved_playlist_to_dto(
         thumbnail_url: None,
         is_playlist: true,
         playlist_count: count,
+        playlist_title: Some(playlist.title.clone()),
+        playlist_entries: Vec::new(),
         options: Vec::new(),
         subtitles: Vec::new(),
         resolved_kind: MediaSourceKind::Playlist,

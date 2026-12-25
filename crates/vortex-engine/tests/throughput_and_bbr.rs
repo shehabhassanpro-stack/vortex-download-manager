@@ -78,6 +78,49 @@ impl PlatformIntegration for MockPlatform {
     fn is_internet_available(&self) -> bool {
         true
     }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
+    }
 }
 
 /// Thin spy wrapper around `SparseFileSinkFactory` recording exact `write_at` syscall & byte totals.
@@ -129,6 +172,13 @@ impl FileSink for CountingSink {
     async fn flush_durable(&self, sidecar: &SidecarMetadata, trace_id: TraceId) -> AppResult<()> {
         self.inner.flush_durable(sidecar, trace_id).await
     }
+    async fn flush_durable_concurrent(
+        &self,
+        sidecar: &SidecarMetadata,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        self.inner.flush_durable_concurrent(sidecar, trace_id).await
+    }
     async fn verify_hash(&self, algorithm: HashAlgorithm, trace_id: TraceId) -> AppResult<String> {
         self.inner.verify_hash(algorithm, trace_id).await
     }
@@ -160,6 +210,28 @@ impl FileSinkFactory for CountingSinkFactory {
     }
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         self.inner.space_ledger()
+    }
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 
@@ -681,7 +753,7 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
     // 1. Live hot-reload initial slow global cap (256 KiB/s) before starting both downloads
     let slow_cap: u64 = 256 * 1024;
     let mut cfg = (*cfg_mgr.current()).clone();
-    cfg.global_speed_limit_bps = Some(slow_cap);
+    cfg.global_speed_limit_bps = Some(vortex_error::SafeJsUint::saturating_new(slow_cap));
     cfg_mgr.update(cfg.clone(), trace).await.unwrap();
     for _ in 0..20 {
         if sup.rate_limiter().global_limit_bps() == Some(slow_cap) {
@@ -748,7 +820,7 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
 
     // 3. Hot-reload global limit live mid-flight to `2 MiB/s` (`2_097_152 B/s`)
     let target_bps: u64 = 2 * 1024 * 1024;
-    cfg.global_speed_limit_bps = Some(target_bps);
+    cfg.global_speed_limit_bps = Some(vortex_error::SafeJsUint::saturating_new(target_bps));
     cfg_mgr.update(cfg, trace).await.unwrap();
     let t_reload = Instant::now();
 

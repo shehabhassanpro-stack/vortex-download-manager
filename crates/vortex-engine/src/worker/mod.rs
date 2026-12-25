@@ -293,8 +293,8 @@ async fn build_base_request(
     if let Some(c) = creds {
         // Origin-Pinned Secret Vault (`TH-28`): never replay stored cookies/auth to a mismatched origin!
         if c.origin_matches(download.resource().effective_url()) {
-            base_req.cookies = c.cookies;
-            base_req.authorization = c.authorization;
+            base_req.cookies = c.cookies().cloned();
+            base_req.authorization = c.authorization().cloned();
         } else {
             tracing::warn!(
                 error_code = %ErrorCode::SecPolicyViolation,
@@ -479,7 +479,7 @@ async fn reserve_download_space(
     match ledger.reserve(
         download.save_dir(),
         remaining_needed,
-        cfg.min_free_disk_bytes,
+        cfg.min_free_disk_bytes.get(),
         trace_id,
     ) {
         Ok(res_id) => Ok(res_id),

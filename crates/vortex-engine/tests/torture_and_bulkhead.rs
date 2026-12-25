@@ -83,6 +83,49 @@ impl PlatformIntegration for TestPlatform {
     fn is_internet_available(&self) -> bool {
         true
     }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
+    }
 }
 
 /// Wrapper `ByteSource` that intentionally triggers a real Rust `panic!` on URLs containing `"/panic-me"`
@@ -107,6 +150,14 @@ impl ByteSource for PanickingByteSource {
         range: ByteRange,
     ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
         self.inner.open_range(req, range).await
+    }
+
+    fn report_slow_peer(&self, ip: std::net::IpAddr) {
+        self.inner.report_slow_peer(ip);
+    }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: std::net::IpAddr, ttl: Duration) {
+        self.inner.quarantine_slow_peer(scheme, ip, ttl);
     }
 }
 
@@ -170,7 +221,9 @@ async fn build_harness(
             AppConfig {
                 max_connections_per_download: max_conns,
                 max_concurrent_downloads: max_parallel,
-                checkpoint_interval_secs: checkpoint_secs.max(5),
+                checkpoint_interval_secs: vortex_error::SafeJsUint::saturating_new(
+                    checkpoint_secs.max(5),
+                ),
                 default_download_dir: downloads_dir.to_path_buf(),
                 ..AppConfig::default()
             },
@@ -614,12 +667,14 @@ struct MidTransferPanicStream {
     panicked_flag: Arc<AtomicBool>,
 }
 
-#[async_trait]
 impl ByteStream for MidTransferPanicStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
         if !self.yielded_first {
             self.yielded_first = true;
-            return Ok(Some(Bytes::from(vec![0xAB_u8; 64 * 1024])));
+            return std::task::Poll::Ready(Ok(Some(Bytes::from(vec![0xAB_u8; 64 * 1024]))));
         }
         self.panicked_flag.store(true, Ordering::SeqCst);
         panic!("Simulated mid-transfer panic inside range worker task!");
@@ -632,6 +687,8 @@ impl ByteStream for MidTransferPanicStream {
             ..TransportMetrics::default()
         }
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 /// Mock `ByteSource` that probes cleanly for `"/worker-panic"` and then panics inside the spawned
@@ -686,6 +743,14 @@ impl ByteSource for WorkerPanicByteSource {
         }
         self.inner.open_range(req, range).await
     }
+
+    fn report_slow_peer(&self, ip: std::net::IpAddr) {
+        self.inner.report_slow_peer(ip);
+    }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: std::net::IpAddr, ttl: Duration) {
+        self.inner.quarantine_slow_peer(scheme, ip, ttl);
+    }
 }
 
 /// Stream that yields one `64 KiB` chunk (letting Wave 1 launch peers) and then stalls indefinitely
@@ -694,15 +759,16 @@ struct StragglerStallStream {
     yielded_first: bool,
 }
 
-#[async_trait]
 impl ByteStream for StragglerStallStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
         if !self.yielded_first {
             self.yielded_first = true;
-            return Ok(Some(Bytes::from(vec![0xCD_u8; 64 * 1024])));
+            return std::task::Poll::Ready(Ok(Some(Bytes::from(vec![0xCD_u8; 64 * 1024]))));
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        Ok(None)
+        std::task::Poll::Pending
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -712,6 +778,8 @@ impl ByteStream for StragglerStallStream {
             ..TransportMetrics::default()
         }
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 /// Fast in-memory range stream so peer workers finish the tail quickly and trigger `End-Game Mode`.
@@ -719,16 +787,18 @@ struct FastInMemoryRangeStream {
     remaining: u64,
 }
 
-#[async_trait]
 impl ByteStream for FastInMemoryRangeStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
         if self.remaining == 0 {
-            return Ok(None);
+            return std::task::Poll::Ready(Ok(None));
         }
         let take = self.remaining.min(256 * 1024);
         self.remaining -= take;
         #[allow(clippy::cast_possible_truncation)]
-        Ok(Some(Bytes::from(vec![0xEF_u8; take as usize])))
+        std::task::Poll::Ready(Ok(Some(Bytes::from(vec![0xEF_u8; take as usize]))))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -738,6 +808,8 @@ impl ByteStream for FastInMemoryRangeStream {
             ..TransportMetrics::default()
         }
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 /// Mock `ByteSource` whose Worker #1 stalls at byte `65_536` while peer workers complete the tail
@@ -795,6 +867,10 @@ impl ByteSource for HedgePanicByteSource {
             },
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 /// Shift #3 Bulkhead Test 1: A panic inside a spawned child range worker (`state.worker_joins`)

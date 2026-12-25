@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, PlatformIntegration, ProbeOutcome, ResourceRequest,
-    SecretCredentials, SecretStore, SleepInhibitorGuard,
+    EngineControlPort, EventBus, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
+    ResourceRequest, SecretStore, SleepInhibitorGuard,
 };
 use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
@@ -82,6 +82,50 @@ impl PlatformIntegration for MockPlatform {
     }
     fn is_internet_available(&self) -> bool {
         self.online.load(Ordering::SeqCst)
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn free_disk_bytes(&self, _target_dir: &std::path::Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&std::path::Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _path: &std::path::Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _path: &std::path::Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn enforce_owner_only_dir_acl(
+        &self,
+        _dir: &std::path::Path,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
+        None
     }
 }
 
@@ -395,7 +439,7 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
             .await
             .into_iter()
             .find(|s| s.download_id == id.to_string())
-            && snap.downloaded_bytes >= 128 * 1024
+            && snap.downloaded_bytes.get() >= 128 * 1024
         {
             break;
         }
@@ -514,13 +558,12 @@ async fn origin_pinned_secrets_enforce_th28() {
     .unwrap();
     let secrets = DpapiSecretStore::new(db, clock);
     let dl_id = DownloadId::new();
-    let creds = SecretCredentials {
-        cookies: Some(SecretString::from("session=pinned_secret_token")),
-        authorization: Some(SecretString::from("Bearer pinned_jwt")),
-        origin_key: SecretCredentials::origin_key_from_url(
-            "https://downloads.trusted.example/f.zip",
-        ),
-    };
+    let creds = OriginPinnedCredentials::new(
+        "https://downloads.trusted.example/f.zip",
+        Some(SecretString::from("session=pinned_secret_token")),
+        Some(SecretString::from("Bearer pinned_jwt")),
+    )
+    .unwrap();
     secrets.store(dl_id, &creds, trace).await.unwrap();
     let loaded = secrets.load(dl_id, trace).await.unwrap().unwrap();
     assert!(loaded.origin_matches("https://downloads.trusted.example/other.zip"));
@@ -602,11 +645,12 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
         trace,
     )
     .unwrap();
-    let mismatched_creds = SecretCredentials {
-        cookies: Some(SecretString::from("session=never_leak_me")),
-        authorization: Some(SecretString::from("Bearer never_leak_me")),
-        origin_key: SecretCredentials::origin_key_from_url("https://other.trusted.example/a.bin"),
-    };
+    let mismatched_creds = OriginPinnedCredentials::new(
+        "https://other.trusted.example/a.bin",
+        Some(SecretString::from("session=never_leak_me")),
+        Some(SecretString::from("Bearer never_leak_me")),
+    )
+    .unwrap();
     secrets
         .store(dl_sec.id(), &mismatched_creds, trace)
         .await

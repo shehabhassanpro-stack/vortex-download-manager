@@ -1,21 +1,23 @@
-//! Scheme-dispatching [`ProtocolRouterByteSource`] (`P2-T06`).
+//! Scheme-dispatching zero-extra-box [`ProtocolRouterByteSource`] (`P2-T06`, `C1-077`).
 //!
 //! Lives in Level 2 (`vortex-application`) and operates strictly over `Arc<dyn ByteSource>`,
 //! preserving complete decoupling between sibling Level 3 adapters (`vortex-net` and
-//! `vortex-proto-ftp`).
+//! `vortex-proto-ftp`) with zero extra `Box::pin` double-boxing on dispatch.
 
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use async_trait::async_trait;
-use vortex_domain::ByteRange;
+use vortex_domain::{ByteRange, CanonicalUrl};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::AppResult;
 use crate::ports::{ByteSource, ByteStream, ProbeOutcome, ResourceRequest, TransportMetrics};
 
-/// Dispatches [`ByteSource`] requests by URL scheme (`http`/`https` -> HTTP adapter,
-/// `ftp`/`ftps` -> FTP adapter, all other schemes/UNC paths -> `VTX-SEC-001`).
+/// Dispatches [`ByteSource`] requests by canonical URL scheme (`http`/`https` -> HTTP adapter,
+/// `ftp`/`ftps` -> FTP adapter, all other schemes/UNC/malformed URLs -> redacted `VTX-SEC-001`).
 #[derive(Clone)]
 pub struct ProtocolRouterByteSource {
     http: Arc<dyn ByteSource>,
@@ -39,69 +41,75 @@ impl ProtocolRouterByteSource {
     }
 
     fn select_adapter(&self, raw_url: &str, trace_id: TraceId) -> AppResult<&dyn ByteSource> {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with(r"\\")
-            || trimmed.starts_with("//")
-            || trimmed.contains('\0')
-        {
-            return Err(VortexError::coded(
+        let canonical = CanonicalUrl::parse_download(raw_url, true).map_err(|_| {
+            VortexError::coded(
                 ErrorCode::SecPolicyViolation,
                 trace_id,
-                "UNC paths and null bytes are strictly prohibited by protocol router (TH-03)",
-            ));
-        }
+                "Invalid or unsupported URL rejected by protocol router; only canonical http/https/ftp/ftps URLs are allowed (TH-03)",
+            )
+        })?;
 
-        let Some((scheme_raw, rest)) = trimmed.split_once(':') else {
-            return Err(VortexError::coded(
-                ErrorCode::SecPolicyViolation,
-                trace_id,
-                "Malformed download URL missing scheme",
-            ));
-        };
-
-        let scheme = scheme_raw.to_ascii_lowercase();
-        if !rest.starts_with("//") {
-            return Err(VortexError::coded(
-                ErrorCode::SecPolicyViolation,
-                trace_id,
-                format!("URL scheme `{scheme}:` without authority is prohibited (TH-03)"),
-            ));
-        }
-
-        match scheme.as_str() {
+        match canonical.url().scheme() {
             "http" | "https" => Ok(self.http.as_ref()),
             "ftp" | "ftps" => Ok(self.ftp.as_ref()),
-            other => Err(VortexError::coded(
+            _ => Err(VortexError::coded(
                 ErrorCode::SecPolicyViolation,
                 trace_id,
-                format!(
-                    "Unsupported URL scheme `{other}:` rejected by protocol router; only http/https/ftp/ftps allowed (TH-03)"
-                ),
+                "Unsupported URL scheme rejected by protocol router; only http/https/ftp/ftps are allowed (TH-03)",
             )),
         }
     }
 }
 
-#[async_trait]
 impl ByteSource for ProtocolRouterByteSource {
-    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
-        let adapter = self.select_adapter(&req.url, req.trace_id)?;
-        adapter.probe_and_stream(req).await
+    fn probe_and_stream<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 ResourceRequest,
+    ) -> Pin<Box<dyn Future<Output = AppResult<ProbeOutcome>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        match self.select_adapter(&req.url, req.trace_id) {
+            Ok(adapter) => adapter.probe_and_stream(req),
+            Err(err) => Box::pin(std::future::ready(Err(err))),
+        }
     }
 
-    async fn open_range(
-        &self,
-        req: &ResourceRequest,
+    fn open_range<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 ResourceRequest,
         range: ByteRange,
-    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
-        let adapter = self.select_adapter(&req.url, req.trace_id)?;
-        adapter.open_range(req, range).await
+    ) -> Pin<
+        Box<
+            dyn Future<Output = AppResult<(Box<dyn ByteStream>, TransportMetrics)>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        match self.select_adapter(&req.url, req.trace_id) {
+            Ok(adapter) => adapter.open_range(req, range),
+            Err(err) => Box::pin(std::future::ready(Err(err))),
+        }
     }
 
     fn report_slow_peer(&self, ip: IpAddr) {
         self.http.report_slow_peer(ip);
         self.ftp.report_slow_peer(ip);
+    }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, ttl: Duration) {
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "http" | "https" => self.http.quarantine_slow_peer(scheme, ip, ttl),
+            "ftp" | "ftps" => self.ftp.quarantine_slow_peer(scheme, ip, ttl),
+            _ => {}
+        }
     }
 }
 
@@ -110,7 +118,9 @@ impl ByteSource for ProtocolRouterByteSource {
 mod tests {
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
 
+    use async_trait::async_trait;
     use bytes::Bytes;
     use vortex_domain::{DownloadId, ResumeValidators};
 
@@ -119,15 +129,19 @@ mod tests {
 
     struct EmptyStream;
 
-    #[async_trait]
     impl ByteStream for EmptyStream {
-        async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-            Ok(None)
+        fn poll_next_chunk(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<AppResult<Option<Bytes>>> {
+            Poll::Ready(Ok(None))
         }
 
         fn transport_metrics(&self) -> TransportMetrics {
             TransportMetrics::default()
         }
+
+        fn set_stop_offset(&self, _stop_offset: u64) {}
     }
 
     struct CountingByteSource {
@@ -135,6 +149,7 @@ mod tests {
         probes: AtomicUsize,
         ranges: AtomicUsize,
         slow_peers: AtomicUsize,
+        quarantines: AtomicUsize,
     }
 
     impl CountingByteSource {
@@ -144,6 +159,7 @@ mod tests {
                 probes: AtomicUsize::new(0),
                 ranges: AtomicUsize::new(0),
                 slow_peers: AtomicUsize::new(0),
+                quarantines: AtomicUsize::new(0),
             }
         }
     }
@@ -179,6 +195,10 @@ mod tests {
 
         fn report_slow_peer(&self, _ip: IpAddr) {
             self.slow_peers.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn quarantine_slow_peer(&self, _scheme: &str, _ip: IpAddr, _ttl: Duration) {
+            self.quarantines.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -227,6 +247,8 @@ mod tests {
             "data:text/plain;base64,QQ==",
             "sftp://host.example/a.bin",
             "http:missing-slashes",
+            "http://good.test\\@evil.test/a.bin",
+            "https://example.com:0/a.bin",
             "",
         ] {
             let req = ResourceRequest::new(DownloadId::new(), forbidden, TraceId::new());
@@ -240,7 +262,20 @@ mod tests {
             assert_eq!(range_err.code(), ErrorCode::SecPolicyViolation);
         }
 
-        router.report_slow_peer(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        router.quarantine_slow_peer("https", ip, Duration::from_secs(60));
+        assert_eq!(http.quarantines.load(Ordering::Relaxed), 1);
+        assert_eq!(ftp.quarantines.load(Ordering::Relaxed), 0);
+
+        router.quarantine_slow_peer("ftps", ip, Duration::from_secs(60));
+        assert_eq!(http.quarantines.load(Ordering::Relaxed), 1);
+        assert_eq!(ftp.quarantines.load(Ordering::Relaxed), 1);
+
+        router.quarantine_slow_peer("gopher", ip, Duration::from_secs(60));
+        assert_eq!(http.quarantines.load(Ordering::Relaxed), 1);
+        assert_eq!(ftp.quarantines.load(Ordering::Relaxed), 1);
+
+        router.report_slow_peer(ip);
         assert_eq!(http.slow_peers.load(Ordering::Relaxed), 1);
         assert_eq!(ftp.slow_peers.load(Ordering::Relaxed), 1);
     }

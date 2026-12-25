@@ -8,13 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use tokio::sync::watch;
-use vortex_application::{AppConfig, AppResult, ConfigPort};
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_application::{
+    AppConfig, AppResult, CaptureRulesConfig, ConfigPort, FeatureFlags, ThemePreference,
+};
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "schema_version",
     "max_connections_per_download",
+    "auto_scale_connections",
+    "enable_http2",
     "max_concurrent_downloads",
     "checkpoint_interval_secs",
     "idle_timeout_secs",
@@ -28,9 +33,156 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "theme",
     "language",
     "global_speed_limit_bps",
+    "allow_private_network",
+    "pause_on_metered_network",
     "capture_rules",
     "feature_flags",
 ];
+
+/// Partial-default TOML wire schema for forward/backward compatibility on disk (`C1-072`),
+/// decoupled from strict IPC [`AppConfig`] deserialization.
+#[derive(Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+struct FeatureFlagsTomlWire {
+    enable_http3: bool,
+    enable_ledbat: bool,
+    enable_wasm_plugins: bool,
+    enable_youtube_hybrid: bool,
+}
+
+impl Default for FeatureFlagsTomlWire {
+    fn default() -> Self {
+        let d = FeatureFlags::default();
+        Self {
+            enable_http3: d.enable_http3,
+            enable_ledbat: d.enable_ledbat,
+            enable_wasm_plugins: d.enable_wasm_plugins,
+            enable_youtube_hybrid: d.enable_youtube_hybrid,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct CaptureRulesTomlWire {
+    enabled: bool,
+    min_file_size_bytes: SafeJsUint,
+    extensions: Vec<String>,
+    mime_types: Vec<String>,
+    excluded_hosts: Vec<String>,
+    capture_in_incognito: bool,
+}
+
+impl Default for CaptureRulesTomlWire {
+    fn default() -> Self {
+        let d = CaptureRulesConfig::default();
+        Self {
+            enabled: d.enabled,
+            min_file_size_bytes: d.min_file_size_bytes,
+            extensions: d.extensions,
+            mime_types: d.mime_types,
+            excluded_hosts: d.excluded_hosts,
+            capture_in_incognito: d.capture_in_incognito,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+struct AppConfigTomlWire {
+    schema_version: u32,
+    max_connections_per_download: u8,
+    auto_scale_connections: bool,
+    enable_http2: bool,
+    max_concurrent_downloads: u8,
+    checkpoint_interval_secs: SafeJsUint,
+    idle_timeout_secs: SafeJsUint,
+    max_retries: u32,
+    min_free_disk_bytes: SafeJsUint,
+    default_download_dir: PathBuf,
+    auto_start_handoff: bool,
+    warm_instant_webview: bool,
+    prevent_sleep_while_active: bool,
+    clipboard_monitor_enabled: bool,
+    theme: ThemePreference,
+    language: String,
+    global_speed_limit_bps: Option<SafeJsUint>,
+    allow_private_network: bool,
+    pause_on_metered_network: bool,
+    capture_rules: CaptureRulesTomlWire,
+    feature_flags: FeatureFlagsTomlWire,
+}
+
+impl Default for AppConfigTomlWire {
+    fn default() -> Self {
+        let d = AppConfig::default();
+        Self {
+            schema_version: d.schema_version,
+            max_connections_per_download: d.max_connections_per_download,
+            auto_scale_connections: d.auto_scale_connections,
+            enable_http2: d.enable_http2,
+            max_concurrent_downloads: d.max_concurrent_downloads,
+            checkpoint_interval_secs: d.checkpoint_interval_secs,
+            idle_timeout_secs: d.idle_timeout_secs,
+            max_retries: d.max_retries,
+            min_free_disk_bytes: d.min_free_disk_bytes,
+            default_download_dir: d.default_download_dir,
+            auto_start_handoff: d.auto_start_handoff,
+            warm_instant_webview: d.warm_instant_webview,
+            prevent_sleep_while_active: d.prevent_sleep_while_active,
+            clipboard_monitor_enabled: d.clipboard_monitor_enabled,
+            theme: d.theme,
+            language: d.language,
+            global_speed_limit_bps: d.global_speed_limit_bps,
+            allow_private_network: d.allow_private_network,
+            pause_on_metered_network: d.pause_on_metered_network,
+            capture_rules: CaptureRulesTomlWire::default(),
+            feature_flags: FeatureFlagsTomlWire::default(),
+        }
+    }
+}
+
+impl From<AppConfigTomlWire> for AppConfig {
+    fn from(w: AppConfigTomlWire) -> Self {
+        Self {
+            schema_version: w.schema_version,
+            max_connections_per_download: w.max_connections_per_download,
+            auto_scale_connections: w.auto_scale_connections,
+            enable_http2: w.enable_http2,
+            max_concurrent_downloads: w.max_concurrent_downloads,
+            checkpoint_interval_secs: w.checkpoint_interval_secs,
+            idle_timeout_secs: w.idle_timeout_secs,
+            max_retries: w.max_retries,
+            min_free_disk_bytes: w.min_free_disk_bytes,
+            default_download_dir: w.default_download_dir,
+            auto_start_handoff: w.auto_start_handoff,
+            warm_instant_webview: w.warm_instant_webview,
+            prevent_sleep_while_active: w.prevent_sleep_while_active,
+            clipboard_monitor_enabled: w.clipboard_monitor_enabled,
+            theme: w.theme,
+            language: w.language,
+            global_speed_limit_bps: w.global_speed_limit_bps,
+            allow_private_network: w.allow_private_network,
+            pause_on_metered_network: w.pause_on_metered_network,
+            capture_rules: CaptureRulesConfig {
+                enabled: w.capture_rules.enabled,
+                min_file_size_bytes: w.capture_rules.min_file_size_bytes,
+                extensions: w.capture_rules.extensions,
+                mime_types: w.capture_rules.mime_types,
+                excluded_hosts: w.capture_rules.excluded_hosts,
+                capture_in_incognito: w.capture_rules.capture_in_incognito,
+            },
+            feature_flags: FeatureFlags {
+                enable_http3: w.feature_flags.enable_http3,
+                enable_ledbat: w.feature_flags.enable_ledbat,
+                enable_wasm_plugins: w.feature_flags.enable_wasm_plugins,
+                enable_youtube_hybrid: w.feature_flags.enable_youtube_hybrid,
+            },
+        }
+    }
+}
 
 /// Atomic configuration manager implementing [`ConfigPort`].
 #[derive(Debug, Clone)]
@@ -162,14 +314,15 @@ impl ConfigManager {
             }
         }
 
-        let cfg: AppConfig = toml::from_str(&raw).map_err(|e| {
+        let wire: AppConfigTomlWire = toml::from_str(&raw).map_err(|e| {
             VortexError::coded(
                 ErrorCode::DbCorruptOrIncompatible,
                 trace_id,
                 format!("Schema mismatch in {}: {e}", path.display()),
             )
         })?;
-        cfg.validate()?;
+        let cfg = AppConfig::from(wire);
+        cfg.validate(trace_id)?;
         Ok(cfg)
     }
 
@@ -239,7 +392,7 @@ impl ConfigPort for ConfigManager {
     }
 
     async fn update(&self, new_config: AppConfig, trace_id: TraceId) -> AppResult<Arc<AppConfig>> {
-        new_config.validate()?;
+        new_config.validate(trace_id)?;
         let shared = Arc::new(new_config);
         let mgr = self.clone();
         let to_write = Arc::clone(&shared);
@@ -255,5 +408,59 @@ impl ConfigPort for ConfigManager {
         let _ = self.sender.send_replace(Arc::clone(&shared));
         tracing::info!(%trace_id, "AppConfig updated atomically and hot-reloaded");
         Ok(shared)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_top_level_config_keys_match_serialized_app_config_with_zero_drift() {
+        let cfg = AppConfig {
+            global_speed_limit_bps: Some(SafeJsUint::saturating_new(1024)),
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string(&cfg).unwrap();
+        let value: toml::Value = serialized.parse().unwrap();
+        let table = value.as_table().unwrap();
+        let known: BTreeSet<&str> = KNOWN_TOP_LEVEL_CONFIG_KEYS.iter().copied().collect();
+        let actual: BTreeSet<&str> = table.keys().map(String::as_str).collect();
+
+        assert_eq!(
+            actual, known,
+            "KNOWN_TOP_LEVEL_CONFIG_KEYS drifted from serialized AppConfig keys (W1-R4-04)"
+        );
+        for key in [
+            "auto_scale_connections",
+            "enable_http2",
+            "allow_private_network",
+            "pause_on_metered_network",
+        ] {
+            assert!(
+                known.contains(key),
+                "missing key `{key}` in KNOWN_TOP_LEVEL_CONFIG_KEYS"
+            );
+        }
+    }
+
+    #[test]
+    fn config_manager_loads_partial_toml_with_synced_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "auto_scale_connections = false\nenable_http2 = false\nallow_private_network = true\npause_on_metered_network = false\n",
+        )
+        .unwrap();
+
+        let (mgr, recovered) = ConfigManager::load_or_init(&path, TraceId::new()).unwrap();
+        assert!(!recovered);
+        let cfg = mgr.current();
+        assert!(!cfg.auto_scale_connections);
+        assert!(!cfg.enable_http2);
+        assert!(cfg.allow_private_network);
+        assert!(!cfg.pause_on_metered_network);
     }
 }

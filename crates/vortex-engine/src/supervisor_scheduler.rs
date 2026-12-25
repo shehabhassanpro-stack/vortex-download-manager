@@ -452,6 +452,11 @@ impl EngineSupervisor {
         trace_id: TraceId,
     ) -> AppResult<()> {
         let now_ms = self.ctx.clock.now_unix_ms();
+        let _ = self
+            .ctx
+            .persistence
+            .update_queue_and_priority(id, Some(new_queue_id.clone()), None, now_ms, trace_id)
+            .await?;
         let (metered_hold, _) = self.current_metered_flags();
         let promoted = {
             let mut guard = self.inner.lock().await;
@@ -466,13 +471,24 @@ impl EngineSupervisor {
         Ok(())
     }
 
-    pub(crate) async fn run_set_download_priority(&self, id: DownloadId, priority: Priority) {
+    pub(crate) async fn run_set_download_priority(
+        &self,
+        id: DownloadId,
+        priority: Priority,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
         let now_ms = self.ctx.clock.now_unix_ms();
+        let _ = self
+            .ctx
+            .persistence
+            .update_queue_and_priority(id, None, Some(priority), now_ms, trace_id)
+            .await?;
         let mut guard = self.inner.lock().await;
         if let Some(w) = guard.waiting.get_mut(&id) {
             w.download.set_priority(priority, now_ms);
         }
         guard.scheduler.set_download_priority(id, priority);
+        Ok(())
     }
 
     pub(crate) async fn run_cancel_post_action(&self, queue_id: QueueId) -> bool {

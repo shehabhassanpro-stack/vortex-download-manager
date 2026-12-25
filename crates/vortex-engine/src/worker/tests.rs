@@ -1,15 +1,18 @@
 //! Unit tests for the modular `worker` subsystem (`P1.7-T07`, `P1.8-T06`..`T08`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ByteSource, ByteStream, FileSink, ProbeOutcome, ResourceRequest, TransportMetrics,
+    AppResult, ByteSource, ByteStream, ByteStreamExt, FileSink, ProbeOutcome, ResourceRequest,
+    TransportMetrics,
 };
 use vortex_domain::{ByteRange, RangeSet, RttEwma, SegmentMap, SegmentationPolicy, WorkerId};
 use vortex_error::{ErrorCode, TraceId, VortexError};
@@ -28,10 +31,12 @@ struct DummyStopStream {
     tail: Option<Bytes>,
 }
 
-#[async_trait::async_trait]
 impl ByteStream for DummyStopStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        Ok(self.tail.take())
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
+        Poll::Ready(Ok(self.tail.take()))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -385,6 +390,10 @@ impl ByteSource for FailingOrShortSource {
             TransportMetrics::default(),
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 struct NoopSink {
@@ -416,6 +425,13 @@ impl FileSink for NoopSink {
     ) -> AppResult<()> {
         Ok(())
     }
+    async fn flush_durable_concurrent(
+        &self,
+        _sidecar: &vortex_application::SidecarMetadata,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
     async fn verify_hash(
         &self,
         _algorithm: vortex_domain::HashAlgorithm,
@@ -425,6 +441,12 @@ impl FileSink for NoopSink {
     }
     async fn finalize(&self, _final_path: &std::path::Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
+    }
+    fn write_syscall_count(&self) -> u64 {
+        0
+    }
+    fn total_bytes_written(&self) -> u64 {
+        0
     }
 }
 

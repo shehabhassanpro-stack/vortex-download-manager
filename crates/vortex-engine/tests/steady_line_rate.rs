@@ -84,6 +84,49 @@ impl PlatformIntegration for MockPlatform {
     fn is_internet_available(&self) -> bool {
         true
     }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
+    }
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -204,7 +247,7 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
     let cfg = AppConfig {
         max_connections_per_download: 8,
         auto_scale_connections: true,
-        checkpoint_interval_secs: 5, // Valid minimum (5..=120); fires mid-transfer!
+        checkpoint_interval_secs: vortex_error::SafeJsUint::from(5_u32), // Valid minimum (5..=120); fires mid-transfer!
         ..AppConfig::default()
     };
 
@@ -232,9 +275,9 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
             for snap in batch {
                 if snap.download_id == id_str && snap.state_slug == "downloading" {
                     let elapsed_s = start_t.elapsed().as_secs_f64();
-                    let pct = snap
-                        .total_size
-                        .map_or(0.0, |t| (snap.downloaded_bytes as f64) / (t.max(1) as f64));
+                    let pct = snap.total_size.map_or(0.0, |t| {
+                        (snap.downloaded_bytes.get() as f64) / (t.get().max(1) as f64)
+                    });
                     // Collect steady-state samples after 2.2s warmup & before final 10% tail ramp-down
                     if elapsed_s >= 2.2 && pct < 0.90 && snap.speed_fast_bps > 0.0 {
                         steady_samples.push(snap.speed_fast_bps);
@@ -352,6 +395,12 @@ impl FileSink for SlowFlushSpySink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
     }
+    fn write_syscall_count(&self) -> u64 {
+        self.inner.write_syscall_count()
+    }
+    fn total_bytes_written(&self) -> u64 {
+        self.inner.total_bytes_written()
+    }
 }
 
 #[async_trait]
@@ -373,6 +422,28 @@ impl FileSinkFactory for SlowFlushSpyFactory {
     }
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         self.inner.space_ledger()
+    }
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 
@@ -401,7 +472,7 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
     let cfg = AppConfig {
         max_connections_per_download: 4,
         auto_scale_connections: false,
-        checkpoint_interval_secs: 5, // Valid minimum (5..=120); fires at t=5s while workers stream!
+        checkpoint_interval_secs: vortex_error::SafeJsUint::from(5_u32), // Valid minimum (5..=120); fires at t=5s while workers stream!
         ..AppConfig::default()
     };
 
@@ -431,7 +502,7 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
             for snap in batch {
                 if snap.download_id == id_str
                     && snap.state_slug == "downloading"
-                    && snap.downloaded_bytes > 0
+                    && snap.downloaded_bytes.get() > 0
                 {
                     if saw_first {
                         let gap = last_tick.elapsed().as_millis();
@@ -527,6 +598,12 @@ impl FileSink for DelayedWriteSpySink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
     }
+    fn write_syscall_count(&self) -> u64 {
+        self.inner.write_syscall_count()
+    }
+    fn total_bytes_written(&self) -> u64 {
+        self.inner.total_bytes_written()
+    }
 }
 
 #[async_trait]
@@ -548,6 +625,28 @@ impl FileSinkFactory for DelayedWriteSpyFactory {
     }
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         self.inner.space_ledger()
+    }
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 
@@ -662,19 +761,43 @@ struct ThrottledIpByteStream {
     inner: Box<dyn ByteStream>,
     synthetic_ip: IpAddr,
     max_bps: Option<u64>,
+    pending_chunk: Option<Bytes>,
+    pending_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
-#[async_trait]
 impl ByteStream for ThrottledIpByteStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        let chunk = self.inner.next_chunk().await?;
-        if let (Some(bps), Some(bytes)) = (self.max_bps, chunk.as_ref()) {
-            let sleep_ms = ((bytes.len() as u64).saturating_mul(1_000)) / bps.max(1);
-            if sleep_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(sleep_ms.min(1_500))).await;
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        if let Some(sleep) = this.pending_sleep.as_mut() {
+            if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+                return std::task::Poll::Pending;
             }
+            this.pending_sleep = None;
+            return std::task::Poll::Ready(Ok(this.pending_chunk.take()));
         }
-        Ok(chunk)
+        match std::pin::Pin::new(&mut *this.inner).poll_next_chunk(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(Some(bytes))) => {
+                if let Some(bps) = this.max_bps {
+                    let sleep_ms = ((bytes.len() as u64).saturating_mul(1_000)) / bps.max(1);
+                    if sleep_ms > 0 {
+                        let mut sleep = Box::pin(tokio::time::sleep(Duration::from_millis(
+                            sleep_ms.min(1_500),
+                        )));
+                        if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+                            this.pending_chunk = Some(bytes);
+                            this.pending_sleep = Some(sleep);
+                            return std::task::Poll::Pending;
+                        }
+                    }
+                }
+                std::task::Poll::Ready(Ok(Some(bytes)))
+            }
+            std::task::Poll::Ready(other) => std::task::Poll::Ready(other),
+        }
     }
     fn transport_metrics(&self) -> TransportMetrics {
         let mut m = self.inner.transport_metrics();
@@ -690,10 +813,12 @@ struct DummyEmptyStream {
     ip: IpAddr,
 }
 
-#[async_trait]
 impl ByteStream for DummyEmptyStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        Ok(None)
+    fn poll_next_chunk(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        std::task::Poll::Ready(Ok(None))
     }
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics {
@@ -701,6 +826,7 @@ impl ByteStream for DummyEmptyStream {
             ..TransportMetrics::default()
         }
     }
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct SlowEdgeSpyByteSource {
@@ -729,6 +855,8 @@ impl ByteSource for SlowEdgeSpyByteSource {
                 inner: taken,
                 synthetic_ip: self.fast_ip,
                 max_bps: None,
+                pending_chunk: None,
+                pending_sleep: None,
             });
         }
         Ok(outcome)
@@ -750,6 +878,8 @@ impl ByteSource for SlowEdgeSpyByteSource {
             synthetic_ip: ip,
             // Byte-accurate 128 KiB/s (< 5% of 2.5 MiB/s peers, immune to loopback coalescing!)
             max_bps: is_slow.then_some(128 * 1024),
+            pending_chunk: None,
+            pending_sleep: None,
         };
         Ok((Box::new(wrapped), metrics))
     }
@@ -759,6 +889,13 @@ impl ByteSource for SlowEdgeSpyByteSource {
             q.push(ip);
         }
         self.inner.report_slow_peer(ip);
+    }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, ttl: Duration) {
+        if let Ok(mut q) = self.quarantined.lock() {
+            q.push(ip);
+        }
+        self.inner.quarantine_slow_peer(scheme, ip, ttl);
     }
 }
 
@@ -864,6 +1001,12 @@ impl FileSink for FailingConcurrentFlushSink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
     }
+    fn write_syscall_count(&self) -> u64 {
+        self.inner.write_syscall_count()
+    }
+    fn total_bytes_written(&self) -> u64 {
+        self.inner.total_bytes_written()
+    }
 }
 
 #[async_trait]
@@ -879,6 +1022,28 @@ impl FileSinkFactory for FailingConcurrentFlushFactory {
     }
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         self.inner.space_ledger()
+    }
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 
@@ -907,7 +1072,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
     let cfg = AppConfig {
         max_connections_per_download: 4,
         auto_scale_connections: false,
-        checkpoint_interval_secs: 5,
+        checkpoint_interval_secs: vortex_error::SafeJsUint::from(5_u32),
         ..AppConfig::default()
     };
     let clock = Arc::new(SystemClock::new());
@@ -966,7 +1131,7 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
     let cfg_b = AppConfig {
         max_connections_per_download: 4,
         auto_scale_connections: false,
-        checkpoint_interval_secs: 5,
+        checkpoint_interval_secs: vortex_error::SafeJsUint::from(5_u32),
         ..AppConfig::default()
     };
     let byte_source_b: Arc<dyn ByteSource> = Arc::new(

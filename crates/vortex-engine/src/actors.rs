@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppEvent, AppResult, DownloadRepository, EventBus, EventLogRepository, SidecarMetadata,
 };
-use vortex_domain::{DomainEventEnvelope, Download, DownloadId, DownloadState, Priority, RangeSet};
+use vortex_domain::{
+    DomainEventEnvelope, Download, DownloadId, DownloadState, Priority, QueueId, RangeSet,
+};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Non-blocking publish/subscribe [`EventBus`] backed by `tokio::sync::broadcast`.
@@ -75,6 +77,21 @@ pub enum PersistenceMsg {
         /// Mandatory ack awaited on `Pause`, `Shutdown`, and `Complete`.
         ack: oneshot::Sender<AppResult<()>>,
     },
+    /// Narrow atomic `queue_id` / `priority` column update preserving live `SegmentMap` checkpoints (`C1-089`).
+    UpdateQueueAndPriority {
+        /// Download ID.
+        id: DownloadId,
+        /// Optional replacement queue ID.
+        queue_id: Option<QueueId>,
+        /// Optional replacement priority.
+        priority: Option<Priority>,
+        /// Update timestamp (ms).
+        updated_at_ms: i64,
+        /// Correlation trace ID.
+        trace_id: TraceId,
+        /// Completion acknowledgement.
+        ack: oneshot::Sender<AppResult<bool>>,
+    },
 }
 
 /// Handle to the single-writer [`PersistenceActor`].
@@ -130,6 +147,25 @@ impl PersistenceHandle {
                                 event_bus.publish(AppEvent::Domain(env));
                             }
                         }
+                        let _ = ack.send(res);
+                    }
+                    PersistenceMsg::UpdateQueueAndPriority {
+                        id,
+                        queue_id,
+                        priority,
+                        updated_at_ms,
+                        trace_id,
+                        ack,
+                    } => {
+                        let res = download_repo
+                            .update_queue_and_priority(
+                                id,
+                                queue_id.as_ref(),
+                                priority,
+                                updated_at_ms,
+                                trace_id,
+                            )
+                            .await;
                         let _ = ack.send(res);
                     }
                 }
@@ -210,6 +246,46 @@ impl PersistenceHandle {
                 ErrorCode::DbCorruptOrIncompatible,
                 trace_id,
                 "PersistenceActor dropped checkpoint ack",
+            )
+        })?
+    }
+
+    /// Atomically updates ONLY `queue_id` and/or `priority` through the single SQLite writer
+    /// without touching `segments` or `state_json` (`C1-089`).
+    ///
+    /// # Errors
+    /// Returns an error if the persistence channel closed or SQLite failed.
+    pub async fn update_queue_and_priority(
+        &self,
+        id: DownloadId,
+        queue_id: Option<QueueId>,
+        priority: Option<Priority>,
+        updated_at_ms: i64,
+        trace_id: TraceId,
+    ) -> AppResult<bool> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(PersistenceMsg::UpdateQueueAndPriority {
+                id,
+                queue_id,
+                priority,
+                updated_at_ms,
+                trace_id,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| {
+                VortexError::coded(
+                    ErrorCode::DbCorruptOrIncompatible,
+                    trace_id,
+                    "PersistenceActor channel closed",
+                )
+            })?;
+        ack_rx.await.map_err(|_| {
+            VortexError::coded(
+                ErrorCode::DbCorruptOrIncompatible,
+                trace_id,
+                "PersistenceActor dropped queue/priority ack",
             )
         })?
     }

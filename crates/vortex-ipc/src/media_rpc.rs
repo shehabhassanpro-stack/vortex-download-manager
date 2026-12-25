@@ -5,9 +5,9 @@
 
 use vortex_application::{
     ApplicationService, MediaDetectedNoticeDto, MediaDownloadDispatchCommand, MediaInspectCommand,
-    MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto,
+    MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, OriginPinnedCredentials,
 };
-use vortex_error::TraceId;
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_observability::SecretString;
 
 use crate::proto;
@@ -33,7 +33,7 @@ pub(crate) fn handle_media_detected(
             .media_kind
             .as_deref()
             .and_then(MediaSourceKind::from_wire),
-        size_bytes: detected.size_bytes,
+        size_bytes: detected.size_bytes.map(SafeJsUint::saturating_new),
         tab_id: detected.tab_id,
     };
 
@@ -59,11 +59,20 @@ pub(crate) async fn handle_media_inspect(
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     }
 
+    let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
+        let err = VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media.inspect media_url lacks a valid canonical origin (TH-28)",
+        );
+        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+    };
     // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
     let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
     let cmd = MediaInspectCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),
         media_url: req.media_url,
+        origin_key,
         referrer: (!req.referrer.is_empty()).then_some(req.referrer),
         user_agent: (!req.user_agent.is_empty()).then_some(req.user_agent),
         cookies: secret_cookies,
@@ -81,7 +90,7 @@ pub(crate) async fn handle_media_inspect(
                 page_url: res.page_url,
                 media_url: res.media_url,
                 title: res.title,
-                duration_secs: res.duration_secs,
+                duration_secs: res.duration_secs.map(SafeJsUint::get),
                 uploader: res.uploader,
                 thumbnail_url: res.thumbnail_url,
                 is_playlist: res.is_playlist,
@@ -118,11 +127,20 @@ pub(crate) async fn handle_media_download(
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     }
 
+    let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
+        let err = VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "media.download media_url lacks a valid canonical origin (TH-28)",
+        );
+        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+    };
     // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
     let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
     let cmd = MediaDownloadDispatchCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),
         media_url: req.media_url,
+        origin_key,
         format_id: req.format_id,
         subtitle_langs: req.subtitle_langs,
         referrer: req.referrer.filter(|s| !s.is_empty()),
@@ -162,7 +180,7 @@ fn stream_option_to_proto(opt: MediaStreamOptionDto) -> proto::MediaStreamOption
         format_id: opt.format_id,
         label: opt.label,
         container: opt.container,
-        approx_size_bytes: opt.approx_size_bytes,
+        approx_size_bytes: opt.approx_size_bytes.map(SafeJsUint::get),
         audio_only: opt.audio_only,
         height: opt.height,
         fps: opt.fps,

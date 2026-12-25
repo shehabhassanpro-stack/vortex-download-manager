@@ -61,7 +61,7 @@ pub trait PipeServerInstanceFactory: Send + Sync {
 pub fn proto_capture_rules_from_config(cfg: &CaptureRulesConfig) -> proto::CaptureRules {
     proto::CaptureRules {
         enabled: cfg.enabled,
-        min_file_size_bytes: cfg.min_file_size_bytes,
+        min_file_size_bytes: cfg.min_file_size_bytes.get(),
         extensions: cfg.extensions.clone(),
         mime_types: cfg.mime_types.clone(),
         excluded_hosts: cfg.excluded_hosts.clone(),
@@ -431,7 +431,7 @@ async fn handle_client_envelope(
                     core_ok: health.core_ok,
                     db_ok: health.db_ok,
                     pipe_ok: health.pipe_ok,
-                    free_disk_bytes: health.free_disk_bytes,
+                    free_disk_bytes: health.free_disk_bytes.get(),
                 }),
             ))
         }

@@ -14,8 +14,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,15 +29,15 @@ use vortex_application::{
     AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService,
     BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort, DiagnosticBundleReportDto,
     DiagnosticsPort, DownloadRepository, EventBus, HealthStatusDto, LinkRefreshCandidateCommand,
-    LinkRefreshLaunchMode, LogEntryDto, PlatformIntegration, ProbeOutcome, ResourceInfo,
-    ResourceRequest, SecretCredentials, SecretStore, SleepInhibitorGuard, TransportMetrics,
+    LinkRefreshLaunchMode, LogEntryDto, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
+    ResourceInfo, ResourceRequest, SecretStore, SleepInhibitorGuard, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
     Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::{ExposeSecret, SecretString};
@@ -130,17 +133,65 @@ impl PlatformIntegration for RecordingPlatform {
         true
     }
 
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     fn open_url_in_browser(&self, url: &str, _trace_id: TraceId) -> AppResult<()> {
         if let Ok(mut guard) = self.opened_urls.lock() {
             guard.push(url.to_owned());
         }
         Ok(())
     }
+
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
+        None
+    }
 }
 
 #[derive(Default)]
 struct InMemorySecretStore {
-    entries: Mutex<BTreeMap<DownloadId, SecretCredentials>>,
+    entries: Mutex<BTreeMap<DownloadId, OriginPinnedCredentials>>,
     delete_count: Mutex<u64>,
 }
 
@@ -149,7 +200,7 @@ impl InMemorySecretStore {
         self.delete_count.lock().map_or(0, |c| *c)
     }
 
-    fn peek(&self, id: DownloadId) -> Option<SecretCredentials> {
+    fn peek(&self, id: DownloadId) -> Option<OriginPinnedCredentials> {
         self.entries.lock().ok().and_then(|m| m.get(&id).cloned())
     }
 }
@@ -159,7 +210,7 @@ impl SecretStore for InMemorySecretStore {
     async fn store(
         &self,
         download_id: DownloadId,
-        creds: &SecretCredentials,
+        creds: &OriginPinnedCredentials,
         _trace_id: TraceId,
     ) -> AppResult<()> {
         if let Ok(mut guard) = self.entries.lock() {
@@ -172,7 +223,7 @@ impl SecretStore for InMemorySecretStore {
         &self,
         download_id: DownloadId,
         _trace_id: TraceId,
-    ) -> AppResult<Option<SecretCredentials>> {
+    ) -> AppResult<Option<OriginPinnedCredentials>> {
         Ok(self.peek(download_id))
     }
 
@@ -196,8 +247,8 @@ impl DiagnosticsPort for StubDiagnostics {
             core_ok: true,
             db_ok: true,
             pipe_ok: true,
-            free_disk_bytes: 100 * 1024 * 1024 * 1024,
-            quarantined_records: 0,
+            free_disk_bytes: SafeJsUint::saturating_new(100 * 1024 * 1024 * 1024),
+            quarantined_records: SafeJsUint::default(),
             debug_mode_active: false,
             browsers: vec![],
         })
@@ -207,7 +258,7 @@ impl DiagnosticsPort for StubDiagnostics {
         Ok(DiagnosticBundleReportDto {
             bundle_path: String::new(),
             files: vec![],
-            total_zip_bytes: 0,
+            total_zip_bytes: SafeJsUint::default(),
         })
     }
 
@@ -219,7 +270,7 @@ impl DiagnosticsPort for StubDiagnostics {
         Ok(DiagnosticBundleReportDto {
             bundle_path: String::new(),
             files: vec![],
-            total_zip_bytes: 0,
+            total_zip_bytes: SafeJsUint::default(),
         })
     }
 
@@ -275,7 +326,7 @@ fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness
         max_connections_per_download: max_conns,
         auto_scale_connections: false,
         allow_private_network: true,
-        min_free_disk_bytes: 16 * 1024 * 1024,
+        min_free_disk_bytes: SafeJsUint::saturating_new(16 * 1024 * 1024),
         ..AppConfig::default()
     };
     let cfg_port: Arc<dyn ConfigPort> = Arc::new(StaticConfigPort::new(cfg));
@@ -727,21 +778,25 @@ struct SliceByteStream {
     pos: usize,
 }
 
-#[async_trait]
 impl ByteStream for SliceByteStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
         if self.pos >= self.data.len() {
-            return Ok(None);
+            return Poll::Ready(Ok(None));
         }
         let end = (self.pos + 32 * 1024).min(self.data.len());
         let chunk = self.data.slice(self.pos..end);
         self.pos = end;
-        Ok(Some(chunk))
+        Poll::Ready(Ok(Some(chunk)))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics::default()
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct MultiCdnRecordingByteSource {
@@ -825,6 +880,10 @@ impl ByteSource for MultiCdnRecordingByteSource {
             TransportMetrics::default(),
         ))
     }
+
+    fn report_slow_peer(&self, _ip: IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: IpAddr, _ttl: Duration) {}
 }
 
 #[tokio::test]
@@ -903,11 +962,8 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     h.secrets
         .store(
             dl.id(),
-            &SecretCredentials {
-                cookies: Some(SecretString::from("tok_a=secret1")),
-                authorization: None,
-                origin_key: SecretCredentials::origin_key_from_url(old_url),
-            },
+            &OriginPinnedCredentials::new(old_url, Some(SecretString::from("tok_a=secret1")), None)
+                .unwrap(),
             trace,
         )
         .await

@@ -189,9 +189,9 @@ mod server_roundtrip {
         ByteSource, ByteStream, CategoryRecord, CategoryRepository, ConfigPort,
         DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
         EventBus, EventLogRepository, FileSink, FileSinkFactory, HealthStatusDto, LogEntryDto,
-        PlatformIntegration, ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest,
-        SecretCredentials, SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId,
-        TransportMetrics, VolumeSpaceLedger,
+        OriginPinnedCredentials, PlatformIntegration, ProbeOutcome, ProgressSnapshotDto,
+        ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata, SleepInhibitorGuard,
+        SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
     };
     use vortex_domain::{
         ByteRange, CategoryId, DomainEventEnvelope, Download, DownloadCommand, DownloadId,
@@ -231,8 +231,45 @@ mod server_roundtrip {
         ) -> AppResult<()> {
             Ok(())
         }
+        async fn update_verified_checksum(
+            &self,
+            _id: DownloadId,
+            _v: Option<&vortex_domain::Checksum>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn update_queue_and_priority(
+            &self,
+            _id: DownloadId,
+            _q: Option<&vortex_domain::QueueId>,
+            _p: Option<vortex_domain::Priority>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(false)
+        }
         async fn find(&self, id: DownloadId, _t: TraceId) -> AppResult<Option<Download>> {
             Ok(self.0.lock().unwrap().get(&id).cloned())
+        }
+        async fn exists_non_terminal_with_url(&self, _url: &str, _t: TraceId) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn find_active_or_completed_by_normalized_url(
+            &self,
+            _url: &str,
+            _name: Option<&str>,
+            _t: TraceId,
+        ) -> AppResult<Option<Download>> {
+            Ok(None)
+        }
+        async fn list_filtered_page(
+            &self,
+            _f: &vortex_application::DownloadListFilter,
+            _t: TraceId,
+        ) -> AppResult<Vec<Download>> {
+            Ok(self.0.lock().unwrap().values().cloned().collect())
         }
         async fn list_all(&self, _t: TraceId) -> AppResult<Vec<Download>> {
             Ok(self.0.lock().unwrap().values().cloned().collect())
@@ -278,14 +315,23 @@ mod server_roundtrip {
         }
     }
 
-    struct MemSecrets(Mutex<BTreeMap<DownloadId, SecretCredentials>>);
+    struct MemSecrets(Mutex<BTreeMap<DownloadId, OriginPinnedCredentials>>);
     #[async_trait]
     impl SecretStore for MemSecrets {
-        async fn store(&self, id: DownloadId, c: &SecretCredentials, _t: TraceId) -> AppResult<()> {
+        async fn store(
+            &self,
+            id: DownloadId,
+            c: &OriginPinnedCredentials,
+            _t: TraceId,
+        ) -> AppResult<()> {
             self.0.lock().unwrap().insert(id, c.clone());
             Ok(())
         }
-        async fn load(&self, id: DownloadId, _t: TraceId) -> AppResult<Option<SecretCredentials>> {
+        async fn load(
+            &self,
+            id: DownloadId,
+            _t: TraceId,
+        ) -> AppResult<Option<OriginPinnedCredentials>> {
             Ok(self.0.lock().unwrap().get(&id).cloned())
         }
         async fn delete(&self, id: DownloadId, _t: TraceId) -> AppResult<()> {
@@ -344,6 +390,45 @@ mod server_roundtrip {
         fn is_internet_available(&self) -> bool {
             true
         }
+        fn is_metered_connection(&self) -> bool {
+            false
+        }
+        fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn request_system_shutdown(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
+            None
+        }
+        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn clipboard_sequence_number(&self) -> u32 {
+            0
+        }
+        fn read_clipboard_unprotected_text(
+            &self,
+            _m: usize,
+        ) -> Option<vortex_observability::SecretString> {
+            None
+        }
     }
 
     struct NoopDiag;
@@ -354,8 +439,8 @@ mod server_roundtrip {
                 core_ok: true,
                 db_ok: true,
                 pipe_ok: true,
-                free_disk_bytes: 1_000_000,
-                quarantined_records: 0,
+                free_disk_bytes: vortex_error::SafeJsUint::from(1_000_000_u32),
+                quarantined_records: vortex_error::SafeJsUint::from(0_u32),
                 debug_mode_active: false,
                 browsers: vec![],
             })
@@ -364,7 +449,7 @@ mod server_roundtrip {
             Ok(DiagnosticBundleReportDto {
                 bundle_path: String::new(),
                 files: vec![],
-                total_zip_bytes: 0,
+                total_zip_bytes: vortex_error::SafeJsUint::from(0_u32),
             })
         }
         async fn export_bundle(
@@ -375,7 +460,7 @@ mod server_roundtrip {
             Ok(DiagnosticBundleReportDto {
                 bundle_path: String::new(),
                 files: vec![],
-                total_zip_bytes: 0,
+                total_zip_bytes: vortex_error::SafeJsUint::from(0_u32),
             })
         }
         fn recent_logs(&self, _l: usize) -> Vec<LogEntryDto> {
@@ -418,6 +503,76 @@ mod server_roundtrip {
         async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
             vec![]
         }
+        fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
+        fn set_queue_speed_limit(&self, _q: QueueId, _l: Option<u64>) {}
+        async fn sync_queue(&self, _q: vortex_domain::Queue, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn remove_queue(&self, _q: QueueId, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn start_queue(&self, _q: QueueId, _t: TraceId) -> AppResult<usize> {
+            Ok(0)
+        }
+        async fn stop_queue(&self, _q: QueueId, _t: TraceId) -> AppResult<usize> {
+            Ok(0)
+        }
+        async fn move_download_to_queue(
+            &self,
+            _id: DownloadId,
+            _q: QueueId,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        async fn set_download_priority(
+            &self,
+            _id: DownloadId,
+            _p: Priority,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        async fn cancel_post_action(&self, _q: QueueId, _t: TraceId) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn tick_scheduler(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn queue_runtime_stats(&self, _q: &QueueId) -> (u32, u32, Option<u32>) {
+            (0, 0, None)
+        }
+        async fn active_post_action_countdowns(
+            &self,
+        ) -> Vec<vortex_application::PostActionCountdownDto> {
+            vec![]
+        }
+        async fn compute_file_hash(
+            &self,
+            _p: &Path,
+            _a: HashAlgorithm,
+            t: TraceId,
+        ) -> AppResult<String> {
+            Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                t,
+                "unused",
+            ))
+        }
+        async fn read_partial_file_slice(
+            &self,
+            _tp: &Path,
+            _mp: &Path,
+            _o: u64,
+            _l: usize,
+            t: TraceId,
+        ) -> AppResult<Bytes> {
+            Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                t,
+                "unused",
+            ))
+        }
         async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
@@ -439,6 +594,9 @@ mod server_roundtrip {
         fn available_bytes(&self, _d: &Path, _t: TraceId) -> AppResult<u64> {
             Ok(u64::MAX)
         }
+        fn check_file_size_supported(&self, _d: &Path, _s: u64, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
     }
 
     struct MemSink(Bytes);
@@ -453,6 +611,13 @@ mod server_roundtrip {
         async fn flush_durable(&self, _s: &SidecarMetadata, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
+        async fn flush_durable_concurrent(
+            &self,
+            _s: &SidecarMetadata,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            Ok(())
+        }
         async fn read_at(&self, offset: u64, len: usize, _t: TraceId) -> AppResult<Bytes> {
             let start = usize::try_from(offset).unwrap_or(0);
             let end = start.saturating_add(len).min(self.0.len());
@@ -463,6 +628,12 @@ mod server_roundtrip {
         }
         async fn finalize(&self, _p: &Path, _t: TraceId) -> AppResult<u64> {
             Ok(self.0.len() as u64)
+        }
+        fn write_syscall_count(&self) -> u64 {
+            0
+        }
+        fn total_bytes_written(&self) -> u64 {
+            0
         }
     }
 
@@ -475,17 +646,44 @@ mod server_roundtrip {
         fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
             Arc::new(InMemLedger)
         }
+        async fn compute_file_hash(
+            &self,
+            _p: &Path,
+            _a: HashAlgorithm,
+            t: TraceId,
+        ) -> AppResult<String> {
+            Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                t,
+                "unused",
+            ))
+        }
+        async fn read_existing_slice(
+            &self,
+            _tp: &Path,
+            _mp: &Path,
+            offset: u64,
+            len: usize,
+            _t: TraceId,
+        ) -> AppResult<Bytes> {
+            let start = usize::try_from(offset).unwrap_or(0);
+            let end = start.saturating_add(len).min(self.0.len());
+            Ok(self.0.slice(start..end))
+        }
     }
 
     struct VecStream(Option<Bytes>);
-    #[async_trait]
     impl ByteStream for VecStream {
-        async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-            Ok(self.0.take())
+        fn poll_next_chunk(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+            std::task::Poll::Ready(Ok(self.0.take()))
         }
         fn transport_metrics(&self) -> TransportMetrics {
             TransportMetrics::default()
         }
+        fn set_stop_offset(&self, _stop_offset: u64) {}
     }
 
     struct MockByteSource {
@@ -536,6 +734,14 @@ mod server_roundtrip {
                 Box::new(VecStream(Some(self.good_bytes.clone()))),
                 TransportMetrics::default(),
             ))
+        }
+        fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+        fn quarantine_slow_peer(
+            &self,
+            _scheme: &str,
+            _ip: std::net::IpAddr,
+            _ttl: std::time::Duration,
+        ) {
         }
     }
 

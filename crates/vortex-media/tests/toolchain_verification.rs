@@ -37,25 +37,37 @@ struct MockByteStream {
     chunks: Vec<Bytes>,
     index: usize,
     chunk_delay: Option<Duration>,
+    delay_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
-#[async_trait]
 impl ByteStream for MockByteStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        if let Some(delay) = self.chunk_delay {
-            tokio::time::sleep(delay).await;
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        if let Some(delay) = this.chunk_delay {
+            let sleep = this
+                .delay_sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+            if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.delay_sleep = None;
         }
-        if let Some(chunk) = self.chunks.get(self.index).cloned() {
-            self.index += 1;
-            Ok(Some(chunk))
+        if let Some(chunk) = this.chunks.get(this.index).cloned() {
+            this.index += 1;
+            std::task::Poll::Ready(Ok(Some(chunk)))
         } else {
-            Ok(None)
+            std::task::Poll::Ready(Ok(None))
         }
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics::default()
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct MockEntry {
@@ -112,6 +124,7 @@ impl ByteSource for MockByteSource {
                 chunks: entry.chunks.clone(),
                 index: 0,
                 chunk_delay: entry.chunk_delay,
+                delay_sleep: None,
             }),
         })
     }
@@ -127,6 +140,10 @@ impl ByteSource for MockByteSource {
             "open_range is unused in toolchain verification tests",
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 struct MockPlatformAcl {
@@ -189,9 +206,60 @@ impl PlatformIntegration for MockPlatformAcl {
         true
     }
 
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
         self.acl_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
     }
 }
 

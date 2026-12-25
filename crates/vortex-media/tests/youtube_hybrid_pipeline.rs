@@ -310,15 +310,19 @@ struct MemStream {
     chunks: VecDeque<Bytes>,
 }
 
-#[async_trait]
 impl ByteStream for MemStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        Ok(self.chunks.pop_front())
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        std::task::Poll::Ready(Ok(self.chunks.pop_front()))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics::default()
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct InMemoryToolchainByteSource {
@@ -368,6 +372,10 @@ impl ByteSource for InMemoryToolchainByteSource {
             "open_range unused for toolchain mock",
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 struct DummySleepGuard;
@@ -417,9 +425,60 @@ impl PlatformIntegration for TestPlatform {
         true
     }
 
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
         self.acl_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
     }
 }
 
@@ -556,6 +615,15 @@ impl VolumeSpaceLedger for FixedFreeSpaceLedger {
     fn available_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(self.free_bytes)
     }
+
+    fn check_file_size_supported(
+        &self,
+        _target_dir: &Path,
+        _total_size: u64,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
 }
 
 struct CustomLedgerSinkFactory {
@@ -576,6 +644,30 @@ impl FileSinkFactory for CustomLedgerSinkFactory {
 
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         Arc::clone(&self.ledger)
+    }
+
+    async fn compute_file_hash(
+        &self,
+        path: &Path,
+        algorithm: vortex_domain::HashAlgorithm,
+        trace_id: TraceId,
+    ) -> AppResult<String> {
+        self.inner
+            .compute_file_hash(path, algorithm, trace_id)
+            .await
+    }
+
+    async fn read_existing_slice(
+        &self,
+        temp_path: &Path,
+        meta_path: &Path,
+        offset: u64,
+        len: usize,
+        trace_id: TraceId,
+    ) -> AppResult<Bytes> {
+        self.inner
+            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
+            .await
     }
 }
 

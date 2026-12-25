@@ -2,7 +2,7 @@
 //! (`DownloadCommand`) for the `Download` aggregate root (`P1-T03`, `C1-046`..`C1-048`).
 
 use serde::{Deserialize, Serialize};
-use vortex_error::{ApiError, ErrorCode};
+use vortex_error::{ApiError, ErrorCode, TraceId};
 
 use crate::download::link_refresh::LinkRefreshUpdate;
 use crate::events::{NonNanF64, PostProcessStage};
@@ -59,6 +59,9 @@ pub enum DownloadState {
         reason_code: ErrorCode,
         /// Sanitized human/diagnostic context.
         detail: String,
+        /// Persisted correlation `TraceId` captured when entering `NeedsAttention` (`C1-074`).
+        #[serde(default = "TraceId::new")]
+        trace_id: TraceId,
     },
     /// All bytes received; running post-processing (sparse clear + atomic rename + MotW/AV or mux).
     PostProcessing {

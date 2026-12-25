@@ -50,10 +50,12 @@ struct OneShotStream {
     payload: Option<Bytes>,
 }
 
-#[async_trait]
 impl ByteStream for OneShotStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        Ok(self.payload.take())
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        std::task::Poll::Ready(Ok(self.payload.take()))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -66,6 +68,8 @@ impl ByteStream for OneShotStream {
             remote_ip: None,
         }
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct MockSource {
@@ -120,6 +124,10 @@ impl ByteSource for MockSource {
             TransportMetrics::default(),
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 #[tokio::test]
@@ -529,13 +537,14 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     // 6. `remove_download` + `undo_remove_download` within 6s + permanent purge after 6s!
     let added_id = DownloadId::parse(&added.id).unwrap();
     app.remove_download(added_id, false, trace).await.unwrap();
-    assert!(dl_repo.find(added_id, trace).await.unwrap().is_none());
+    assert!(app.get_download_details(added_id, trace).await.is_err());
     let restored = app.undo_remove_download(added_id, trace).await.unwrap();
     assert_eq!(restored.file_name, "محاضرة-الشبكات-2026.pdf");
 
     app.remove_download(sidecar_id, true, trace).await.unwrap();
     clock.advance_ms(7_000);
     assert_eq!(app.purge_expired_deletions(trace).await, 1);
+    assert!(dl_repo.find(sidecar_id, trace).await.unwrap().is_none());
 
     // 7. Connectivity monitor + Self-Health + Zero-Leakage `.zip` Diagnostic Bundle verified by PowerShell `Expand-Archive`!
     let mut sub = bus.subscribe();
@@ -554,6 +563,7 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
 
     let _ = app
         .repair_browser_integration(&fake_bridge, &["ext123".to_owned()], trace)
+        .await
         .unwrap();
     app.set_debug_mode(true, trace).unwrap();
     let health = app.get_health_status(trace).await.unwrap();
@@ -561,7 +571,7 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     assert_eq!(app.recent_logs(10).len(), 1);
 
     let preview_bundle = app.get_diagnostic_summary(trace).await.unwrap();
-    assert!(preview_bundle.total_zip_bytes > 100);
+    assert!(preview_bundle.total_zip_bytes.get() > 100);
 
     let zip_path = dir.path().join("vortex-diag.zip");
     let exported = app
@@ -673,6 +683,10 @@ impl ByteSource for MultiHeaderMockSource {
             TransportMetrics::default(),
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 #[tokio::test]
@@ -796,7 +810,12 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         .unwrap();
     assert!(zip_ack.accepted);
     assert_eq!(dl_repo.list_all(trace).await.unwrap().len(), 0);
-    assert!(app.free_disk_bytes_for_dir(&dl_dir, trace).unwrap_or(0) > 0);
+    assert!(
+        app.free_disk_bytes_for_dir(&dl_dir, trace)
+            .await
+            .unwrap_or(0)
+            > 0
+    );
     assert!(
         platform
             .reveal_in_file_manager(&dl_dir.join("missing.bin"), trace)
@@ -823,7 +842,7 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         .add_download(
             AddDownloadCommand {
                 staged_id: Some(zip_staged_id),
-                url: staged[0].url.clone(),
+                url: staged[0].display_url.clone(),
                 referrer: None,
                 user_agent: None,
                 headers: BTreeMap::new(),

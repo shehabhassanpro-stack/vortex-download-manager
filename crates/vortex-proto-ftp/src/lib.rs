@@ -20,6 +20,7 @@
 pub mod client;
 pub mod protocol;
 pub mod ssrf;
+mod transport;
 
 pub use client::{FtpByteSource, FtpClientConfig};
 pub use protocol::{

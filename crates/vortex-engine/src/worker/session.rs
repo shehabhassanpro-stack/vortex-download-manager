@@ -18,7 +18,7 @@ use vortex_domain::{
     ByteRange, Clock, Download, DownloadId, DualHorizonEwma, QueueId, SegmentMap,
     SegmentationPolicy, SlidingWindowSpeed, WorkerId, compute_chunk_lease_bytes_for_protocol,
 };
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 
 use crate::rate_limiter::HierarchicalRateLimiter;
 
@@ -637,11 +637,11 @@ async fn publish_rate_snapshot(
     let _ = snapshot_tx.send(Some(ProgressSnapshotDto {
         download_id: download.id().to_string(),
         state_slug: "downloading".to_owned(),
-        downloaded_bytes: download.downloaded_bytes(),
-        total_size: download.total_size(),
+        downloaded_bytes: SafeJsUint::saturating_new(download.downloaded_bytes()),
+        total_size: download.total_size().map(SafeJsUint::saturating_new),
         speed_fast_bps: display_speed,
         speed_slow_bps: state.ewma.speed_slow_bps(),
-        eta_secs: eta,
+        eta_secs: eta.map(SafeJsUint::saturating_new),
         active_workers: active_w,
         bins: download.segments().render_512_bins().to_vec(),
         protocol: Some(protocol_str.to_owned()),

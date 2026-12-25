@@ -270,7 +270,7 @@ async fn boot_vortex_core_with_sid(
     let _disk_mon = spawn_disk_space_monitor(
         sink_factory.space_ledger(),
         initial_cfg.default_download_dir.clone(),
-        initial_cfg.min_free_disk_bytes,
+        initial_cfg.min_free_disk_bytes.get(),
         bus_dyn.clone(),
         disk_stop_rx,
     );

@@ -85,6 +85,7 @@ impl CheckpointCoordinator {
             / 1_000_000_000;
         let max_secs = cfg
             .checkpoint_interval_secs
+            .get()
             .clamp(1, CHECKPOINT_PACING_MAX_SECS);
         let min_dirty_secs = CHECKPOINT_PACING_MIN_SECS.min(max_secs);
 

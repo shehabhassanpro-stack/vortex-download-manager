@@ -116,8 +116,8 @@ mod server_media_e2e {
         DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
         EventBus, EventLogRepository, HealthStatusDto, LogEntryDto, MediaDownloadDispatchAckDto,
         MediaDownloadDispatchCommand, MediaEnginePort, MediaInspectCommand, MediaInspectResultDto,
-        MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, PlatformIntegration,
-        ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretCredentials,
+        MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, OriginPinnedCredentials,
+        PlatformIntegration, ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest,
         SecretStore, SleepInhibitorGuard, TransportMetrics,
     };
     use vortex_domain::{
@@ -162,17 +162,19 @@ mod server_media_e2e {
                 page_url: cmd.page_url.unwrap_or_else(|| cmd.media_url.clone()),
                 media_url: cmd.media_url,
                 title: "Vortex 4K Demo".to_owned(),
-                duration_secs: Some(312),
+                duration_secs: Some(vortex_error::SafeJsUint::from(312_u32)),
                 uploader: Some("Vortex Channel".to_owned()),
                 thumbnail_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_owned()),
                 is_playlist: false,
                 playlist_count: 0,
+                playlist_title: None,
+                playlist_entries: Vec::new(),
                 options: vec![
                     MediaStreamOptionDto {
                         format_id: "split-315+140".to_owned(),
                         label: "2160p60 4K".to_owned(),
                         container: "mp4".to_owned(),
-                        approx_size_bytes: Some(420_000_000),
+                        approx_size_bytes: Some(vortex_error::SafeJsUint::from(420_000_000_u32)),
                         audio_only: false,
                         height: Some(2160),
                         fps: Some(60),
@@ -181,7 +183,7 @@ mod server_media_e2e {
                         format_id: "split-299+140".to_owned(),
                         label: "1080p60".to_owned(),
                         container: "mp4".to_owned(),
-                        approx_size_bytes: Some(120_000_000),
+                        approx_size_bytes: Some(vortex_error::SafeJsUint::from(120_000_000_u32)),
                         audio_only: false,
                         height: Some(1080),
                         fps: Some(60),
@@ -190,7 +192,7 @@ mod server_media_e2e {
                         format_id: "audio-mp3-251".to_owned(),
                         label: "Audio MP3".to_owned(),
                         container: "mp3".to_owned(),
-                        approx_size_bytes: Some(8_000_000),
+                        approx_size_bytes: Some(vortex_error::SafeJsUint::from(8_000_000_u32)),
                         audio_only: true,
                         height: None,
                         fps: None,
@@ -263,6 +265,14 @@ mod server_media_e2e {
                 "unused",
             ))
         }
+        fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+        fn quarantine_slow_peer(
+            &self,
+            _scheme: &str,
+            _ip: std::net::IpAddr,
+            _ttl: std::time::Duration,
+        ) {
+        }
     }
 
     struct NoopEngine;
@@ -291,6 +301,83 @@ mod server_media_e2e {
         async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
             Vec::new()
         }
+        fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
+        fn set_queue_speed_limit(&self, _q: vortex_domain::QueueId, _l: Option<u64>) {}
+        async fn sync_queue(&self, _q: vortex_domain::Queue, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn remove_queue(&self, _q: vortex_domain::QueueId, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn start_queue(&self, _q: vortex_domain::QueueId, _t: TraceId) -> AppResult<usize> {
+            Ok(0)
+        }
+        async fn stop_queue(&self, _q: vortex_domain::QueueId, _t: TraceId) -> AppResult<usize> {
+            Ok(0)
+        }
+        async fn move_download_to_queue(
+            &self,
+            _id: DownloadId,
+            _q: vortex_domain::QueueId,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        async fn set_download_priority(
+            &self,
+            _id: DownloadId,
+            _p: vortex_domain::Priority,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        async fn cancel_post_action(
+            &self,
+            _q: vortex_domain::QueueId,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn tick_scheduler(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        async fn queue_runtime_stats(
+            &self,
+            _q: &vortex_domain::QueueId,
+        ) -> (u32, u32, Option<u32>) {
+            (0, 0, None)
+        }
+        async fn active_post_action_countdowns(
+            &self,
+        ) -> Vec<vortex_application::PostActionCountdownDto> {
+            Vec::new()
+        }
+        async fn compute_file_hash(
+            &self,
+            _p: &Path,
+            _a: vortex_domain::HashAlgorithm,
+            t: TraceId,
+        ) -> AppResult<String> {
+            Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                t,
+                "unused",
+            ))
+        }
+        async fn read_partial_file_slice(
+            &self,
+            _tp: &Path,
+            _mp: &Path,
+            _o: u64,
+            _l: usize,
+            t: TraceId,
+        ) -> AppResult<vortex_application::Bytes> {
+            Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                t,
+                "unused",
+            ))
+        }
         async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
@@ -312,8 +399,45 @@ mod server_media_e2e {
         ) -> AppResult<()> {
             Ok(())
         }
+        async fn update_verified_checksum(
+            &self,
+            _id: DownloadId,
+            _v: Option<&vortex_domain::Checksum>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn update_queue_and_priority(
+            &self,
+            _id: DownloadId,
+            _q: Option<&vortex_domain::QueueId>,
+            _p: Option<vortex_domain::Priority>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(false)
+        }
         async fn find(&self, _id: DownloadId, _t: TraceId) -> AppResult<Option<Download>> {
             Ok(None)
+        }
+        async fn exists_non_terminal_with_url(&self, _url: &str, _t: TraceId) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn find_active_or_completed_by_normalized_url(
+            &self,
+            _url: &str,
+            _name: Option<&str>,
+            _t: TraceId,
+        ) -> AppResult<Option<Download>> {
+            Ok(None)
+        }
+        async fn list_filtered_page(
+            &self,
+            _f: &vortex_application::DownloadListFilter,
+            _t: TraceId,
+        ) -> AppResult<Vec<Download>> {
+            Ok(Vec::new())
         }
         async fn list_all(&self, _t: TraceId) -> AppResult<Vec<Download>> {
             Ok(Vec::new())
@@ -365,12 +489,16 @@ mod server_media_e2e {
         async fn store(
             &self,
             _id: DownloadId,
-            _c: &SecretCredentials,
+            _c: &OriginPinnedCredentials,
             _t: TraceId,
         ) -> AppResult<()> {
             Ok(())
         }
-        async fn load(&self, _id: DownloadId, _t: TraceId) -> AppResult<Option<SecretCredentials>> {
+        async fn load(
+            &self,
+            _id: DownloadId,
+            _t: TraceId,
+        ) -> AppResult<Option<OriginPinnedCredentials>> {
             Ok(None)
         }
         async fn delete(&self, _id: DownloadId, _t: TraceId) -> AppResult<()> {
@@ -441,6 +569,45 @@ mod server_media_e2e {
         fn is_internet_available(&self) -> bool {
             true
         }
+        fn is_metered_connection(&self) -> bool {
+            false
+        }
+        fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn request_system_shutdown(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
+            None
+        }
+        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn clipboard_sequence_number(&self) -> u32 {
+            0
+        }
+        fn read_clipboard_unprotected_text(
+            &self,
+            _m: usize,
+        ) -> Option<vortex_observability::SecretString> {
+            None
+        }
     }
 
     struct NoopDiagnostics;
@@ -452,8 +619,8 @@ mod server_media_e2e {
                 db_ok: true,
                 pipe_ok: true,
                 browsers: Vec::new(),
-                free_disk_bytes: 1_000_000_000,
-                quarantined_records: 0,
+                free_disk_bytes: vortex_error::SafeJsUint::from(1_000_000_000_u32),
+                quarantined_records: vortex_error::SafeJsUint::from(0_u32),
                 debug_mode_active: false,
             })
         }

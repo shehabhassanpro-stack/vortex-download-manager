@@ -4,6 +4,7 @@
 
 pub mod config_manager;
 pub mod db;
+mod download_queries;
 pub mod repos;
 pub mod secrets;
 
@@ -33,7 +34,7 @@ mod tests {
     use tempfile::tempdir;
     use vortex_application::{
         AppConfig, CategoryRepository, ConfigPort, DatabaseHealthPort, DownloadRepository,
-        EventLogRepository, QueueRepository, SecretCredentials, SecretStore, SidecarMetadata,
+        EventLogRepository, OriginPinnedCredentials, QueueRepository, SecretStore, SidecarMetadata,
     };
     use vortex_domain::{
         ByteRange, CategoryId, Download, DownloadCommand, DownloadId, FakeClock, Priority, QueueId,
@@ -260,13 +261,12 @@ mod tests {
             "cf_clearance=SUPER_SECRET_CANARY_9911; pad={}",
             "x".repeat(8192)
         );
-        let creds = SecretCredentials {
-            cookies: Some(SecretString::from(canary_cookie.clone())),
-            authorization: Some(SecretString::from("Bearer TOP_SECRET_JWT_777".to_owned())),
-            origin_key: SecretCredentials::origin_key_from_url(
-                "https://cdn.example.com/archive.zip",
-            ),
-        };
+        let creds = OriginPinnedCredentials::new(
+            "https://cdn.example.com/archive.zip",
+            Some(SecretString::from(canary_cookie.clone())),
+            Some(SecretString::from("Bearer TOP_SECRET_JWT_777".to_owned())),
+        )
+        .unwrap();
         store.store(id, &creds, trace).await.unwrap();
 
         // Inspect raw SQLite file + WAL on disk: ZERO plaintext occurrences of canary!
@@ -280,12 +280,9 @@ mod tests {
 
         // Decrypt back and verify exact match + TH-28 origin pinning!
         let loaded = store.load(id, trace).await.unwrap().unwrap();
+        assert_eq!(loaded.cookies().unwrap().expose_secret(), canary_cookie);
         assert_eq!(
-            loaded.cookies.as_ref().unwrap().expose_secret(),
-            canary_cookie
-        );
-        assert_eq!(
-            loaded.authorization.as_ref().unwrap().expose_secret(),
+            loaded.authorization().unwrap().expose_secret(),
             "Bearer TOP_SECRET_JWT_777"
         );
         assert!(loaded.origin_matches("https://cdn.example.com/other/file.bin"));
@@ -422,7 +419,7 @@ mod tests {
         };
         queue_repo
             .upsert(
-                &vortex_application::QueueRecord::from_domain(&night_queue),
+                &vortex_application::QueueRecord::from_domain(&night_queue, trace).unwrap(),
                 trace,
             )
             .await
@@ -432,7 +429,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .to_domain();
+            .to_domain(trace)
+            .unwrap();
         assert_eq!(loaded, night_queue);
 
         // Attach a download to `night`, then delete `night`: download safely reassigns to `main`!

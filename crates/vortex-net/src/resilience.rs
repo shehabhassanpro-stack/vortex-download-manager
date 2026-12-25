@@ -1,10 +1,12 @@
 //! Network resilience engine: AWS Full-Jitter Backoff, Per-Host Circuit Breaker, and
 //! 30-second Stall Watchdog (`P1-T17` / `Vortex-Architecture-Design.md` §8.6.2).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
@@ -192,39 +194,60 @@ impl HostCircuitBreaker {
     }
 }
 
-/// Wraps an active [`ByteStream`] with a 30-second Stall Watchdog (`P1-T17` / `§8.6.2`).
+/// Wraps an active [`ByteStream`] with a 30-second Stall Watchdog (`P1-T17` / `§8.6.2`, zero-box `C1-076`).
 pub struct WatchdogByteStream<S> {
     inner: S,
     idle_timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    timer_armed: bool,
     trace_id: TraceId,
 }
 
 impl<S> WatchdogByteStream<S> {
-    /// Wraps `inner` so any `next_chunk` call exceeding `idle_timeout` fails cleanly with `VTX-NET-002`.
+    /// Wraps `inner` so any chunk stall exceeding `idle_timeout` fails cleanly with `VTX-NET-002`.
     #[must_use]
-    pub const fn new(inner: S, idle_timeout: Duration, trace_id: TraceId) -> Self {
+    pub fn new(inner: S, idle_timeout: Duration, trace_id: TraceId) -> Self {
         Self {
             inner,
             idle_timeout,
+            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            timer_armed: false,
             trace_id,
         }
     }
 }
 
-#[async_trait]
 impl<S: ByteStream> ByteStream for WatchdogByteStream<S> {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        if let Ok(res) = tokio::time::timeout(self.idle_timeout, self.inner.next_chunk()).await {
-            res
-        } else {
-            Err(VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                self.trace_id,
-                format!(
-                    "Stall watchdog timed out after {}ms without receiving bytes",
-                    self.idle_timeout.as_millis()
-                ),
-            ))
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.inner).poll_next_chunk(cx) {
+            Poll::Ready(res) => {
+                this.timer_armed = false;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if !this.timer_armed {
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
+                    this.timer_armed = true;
+                }
+                if this.sleep.as_mut().poll(cx).is_ready() {
+                    this.timer_armed = false;
+                    return Poll::Ready(Err(VortexError::coded(
+                        ErrorCode::NetConnectionLost,
+                        this.trace_id,
+                        format!(
+                            "Stall watchdog timed out after {}ms without receiving bytes",
+                            this.idle_timeout.as_millis()
+                        ),
+                    )));
+                }
+                Poll::Pending
+            }
         }
     }
 

@@ -3,8 +3,10 @@
 //! [`SinglePrefixStream`] zero-copy prefix wrapper.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -416,13 +418,15 @@ pub(super) struct SinglePrefixStream {
     pub(super) inner: Box<dyn ByteStream>,
 }
 
-#[async_trait::async_trait]
 impl ByteStream for SinglePrefixStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
         if let Some(chunk) = self.prefix.take() {
-            return Ok(Some(chunk));
+            return Poll::Ready(Ok(Some(chunk)));
         }
-        self.inner.next_chunk().await
+        Pin::new(&mut *self.inner).poll_next_chunk(cx)
     }
 
     fn transport_metrics(&self) -> TransportMetrics {

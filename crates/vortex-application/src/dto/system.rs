@@ -1,0 +1,140 @@
+//! System health, diagnostics, logs, and multi-queue DTOs (`P1-T23`, `P2-T13`, `C1-073`).
+
+use serde::{Deserialize, Serialize};
+use vortex_domain::{PostCompleteAction, QueueId, QueueSchedule};
+use vortex_error::SafeJsUint;
+
+/// Native Messaging host registration status for a specific browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BrowserIntegrationStatusDto {
+    /// Browser name (`"Brave"`, `"Chrome"`, `"Edge"`, `"Firefox"`).
+    pub browser: String,
+    /// Whether `HKCU` registry key and manifest JSON exist and point to `vortex-bridge.exe`.
+    pub registered: bool,
+    /// Sanitized manifest file path.
+    pub manifest_path: String,
+}
+
+/// System-wide Self-Health Check report (`Design-System.md` §4.4 & `P1-T23`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HealthStatusDto {
+    /// Core actor supervisor healthy.
+    pub core_ok: bool,
+    /// SQLite `PRAGMA quick_check` passed.
+    pub db_ok: bool,
+    /// Named Pipe listener active.
+    pub pipe_ok: bool,
+    /// Free bytes on default download volume.
+    pub free_disk_bytes: SafeJsUint,
+    /// Quarantined poison-pill records count.
+    pub quarantined_records: SafeJsUint,
+    /// Whether runtime `DEBUG` mode is currently active.
+    pub debug_mode_active: bool,
+    /// Per-browser Native Messaging registration status.
+    pub browsers: Vec<BrowserIntegrationStatusDto>,
+}
+
+/// Single file entry shown in the Diagnostic Bundle Preview Modal (`§22.4` & `P1-T23`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct DiagnosticFilePreviewDto {
+    /// Archive entry name (e.g., `"logs/core.jsonl"`, `"system_info.json"`).
+    pub name: String,
+    /// Uncompressed redacted byte length.
+    pub size_bytes: SafeJsUint,
+    /// First sanitized preview lines so user sees exactly what is inside before saving.
+    pub preview_excerpt: String,
+}
+
+/// Preview manifest returned before or upon generating a sanitized `.zip` diagnostic bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct DiagnosticBundleReportDto {
+    /// Output `.zip` path (if written) or suggested filename.
+    pub bundle_path: String,
+    /// Included redacted files.
+    pub files: Vec<DiagnosticFilePreviewDto>,
+    /// Total `.zip` size in bytes.
+    pub total_zip_bytes: SafeJsUint,
+}
+
+/// Redacted live log line surfaced in the Diagnostics Drawer (`P1-T34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LogEntryDto {
+    /// RFC-3339 timestamp.
+    pub timestamp: String,
+    /// Severity (`"INFO"`, `"WARN"`, `"ERROR"`, `"DEBUG"`).
+    pub level: String,
+    /// Module target.
+    pub target: String,
+    /// Redacted message text.
+    pub message: String,
+    /// Optional correlation `trace_id`.
+    pub trace_id: Option<String>,
+}
+
+/// Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QueueDto {
+    /// Unique queue identifier (`"main"`, `"night"`, ...).
+    pub id: QueueId,
+    /// Human-readable display name.
+    pub name: String,
+    /// Maximum simultaneous active downloads in this queue (`1..=32`).
+    pub max_parallel: u8,
+    /// Optional per-queue bandwidth limit in bytes/sec (`None` = unlimited).
+    pub speed_limit_bps: Option<SafeJsUint>,
+    /// Whether this queue is enabled for scheduling.
+    pub enabled: bool,
+    /// Optional daily/weekly time window (supports overnight midnight-spanning windows).
+    pub schedule: Option<QueueSchedule>,
+    /// Safe post-completion action triggered after a cancellable `30s` countdown.
+    pub post_action: PostCompleteAction,
+    /// `true` for the protected built-in Main Queue (`"main"`).
+    pub is_main: bool,
+    /// `true` if the queue's time window is currently open.
+    pub window_open: bool,
+    /// Number of active downloads currently running in this queue.
+    pub active_count: u32,
+    /// Number of downloads currently queued/waiting in this queue.
+    pub queued_count: u32,
+    /// Active post-action countdown seconds remaining (`1..=30`), if any.
+    pub pending_post_action_secs: Option<u32>,
+}
+
+/// Typed command payload for creating or updating a scheduling queue (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct UpsertQueueCommand {
+    /// Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`).
+    pub id: QueueId,
+    /// Display name (`1..=64` chars).
+    pub name: String,
+    /// Max parallel active downloads (`1..=32`).
+    pub max_parallel: u8,
+    /// Optional per-queue speed cap in bytes/sec (`None` or `Some(0)` = unlimited).
+    pub speed_limit_bps: Option<SafeJsUint>,
+    /// Whether scheduling is enabled for this queue.
+    pub enabled: bool,
+    /// Optional time-window schedule.
+    pub schedule: Option<QueueSchedule>,
+    /// Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`).
+    pub post_action: PostCompleteAction,
+}
+
+/// Live state of an active 30-second cancellable post-completion countdown (`P2-T13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct PostActionCountdownDto {
+    /// Queue whose completed run triggered this countdown.
+    pub queue_id: QueueId,
+    /// Safe post-completion action pending execution.
+    pub action: PostCompleteAction,
+    /// Seconds remaining before execution (`0..=30`).
+    pub seconds_remaining: u32,
+}

@@ -210,6 +210,14 @@ impl ByteSource for SpyByteSource {
         self.range_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.open_range(req, range).await
     }
+
+    fn report_slow_peer(&self, ip: std::net::IpAddr) {
+        self.inner.report_slow_peer(ip);
+    }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: std::net::IpAddr, ttl: Duration) {
+        self.inner.quarantine_slow_peer(scheme, ip, ttl);
+    }
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -241,7 +249,7 @@ async fn zero_ms_add_download_stream_start_and_95_percent_test_lab_throughput() 
     let mut updated_cfg = (*cfg_mgr.current()).clone();
     updated_cfg.default_download_dir.clone_from(&dl_dir);
     updated_cfg.max_connections_per_download = 8;
-    updated_cfg.min_free_disk_bytes = 64 * 1024 * 1024;
+    updated_cfg.min_free_disk_bytes = vortex_error::SafeJsUint::from(64_u32 * 1024 * 1024);
     let _ = cfg_mgr.update(updated_cfg, tid).await.unwrap();
 
     let (db, _) = SqliteDatabase::open_with_self_healing(

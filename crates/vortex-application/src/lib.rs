@@ -12,6 +12,7 @@ pub mod link_refresh;
 mod link_refresh_session;
 pub mod media_port;
 mod media_use_cases;
+pub mod origin_credentials;
 pub mod ports;
 mod queue_use_cases;
 pub mod router;
@@ -27,44 +28,52 @@ pub const fn layer_name() -> &'static str {
     "vortex-application"
 }
 
+pub use bytes::Bytes;
 pub use clipboard_monitor::{
-    CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, CLIPBOARD_POLL_INTERVAL,
-    ClipboardDuplicateChecker, ClipboardMonitor, MAX_CLIPBOARD_UTF16_UNITS,
+    CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, CLIPBOARD_DEDUPE_TTL_NS,
+    CLIPBOARD_POLL_INTERVAL, ClipboardDuplicateChecker, ClipboardMonitor,
+    MAX_CLIPBOARD_LOCK_RETRIES, MAX_CLIPBOARD_UTF16_UNITS, normalize_url_for_dedupe,
     spawn_clipboard_monitor, spawn_clipboard_monitor_with_interval,
 };
 pub use config::{
     AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, CaptureRulesConfig, DEFAULT_MIN_CAPTURE_BYTES,
-    DEFAULT_MIN_FREE_DISK_BYTES, FeatureFlags, ThemePreference,
+    DEFAULT_MIN_FREE_DISK_BYTES, FeatureFlags, MAX_CAPTURE_EXCLUDED_HOSTS, MAX_CAPTURE_EXTENSIONS,
+    MAX_CAPTURE_MIME_TYPES, MAX_CAPTURE_MIN_FILE_SIZE_BYTES, ThemePreference,
 };
 pub use dto::{
-    AddDownloadPreviewDto, BrowserHandoffResultDto, BrowserIntegrationStatusDto,
+    AddDownloadPreviewDto, AlwaysFalse, BrowserHandoffResultDto, BrowserIntegrationStatusDto,
     ChecksumVerificationDto, ClipboardDetectedKind, ClipboardUrlDetectedDto,
     DiagnosticBundleReportDto, DiagnosticFilePreviewDto, DownloadDetailsDto, DownloadSummaryDto,
     DuplicateMatchDto, HealthStatusDto, LinkRefreshLaunchMode, LinkRefreshSessionDto, LogEntryDto,
     PostActionCountdownDto, ProgressSnapshotDto, QueueDto, StagedDownloadDto, UpsertQueueCommand,
+    sanitize_speed_bps,
 };
 pub use link_refresh::{
-    LINK_REFRESH_CANDIDATE_BUDGET, LINK_REFRESH_SESSION_TTL_MS, LinkRefreshCandidateCommand,
+    LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_CANDIDATE_BUDGET, LINK_REFRESH_MANUAL_TIMEOUT,
+    LINK_REFRESH_SESSION_TTL_MS, LINK_REFRESH_SESSION_TTL_NS, LinkRefreshCandidateCommand,
     LinkRefreshCoordinator, LinkRefreshSession, MAX_ACTIVE_LINK_REFRESH_SESSIONS,
 };
 pub use media_port::{
-    MediaDetectedNoticeDto, MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand,
-    MediaEnginePort, MediaInspectCommand, MediaInspectResultDto, MediaSourceKind,
-    MediaStreamOptionDto, MediaSubtitleOptionDto,
+    MediaBatchDispatchRequestDto, MediaDetectedNoticeDto, MediaDownloadDispatchAckDto,
+    MediaDownloadDispatchCommand, MediaEnginePort, MediaFormatChoice, MediaInspectCommand,
+    MediaInspectResultDto, MediaPlaylistEntryDto, MediaSourceKind, MediaStreamOptionDto,
+    MediaSubtitleOptionDto,
 };
+pub use origin_credentials::OriginPinnedCredentials;
 pub use ports::{
-    AppEvent, ByteSource, ByteStream, CategoryRecord, CategoryRepository, ConfigPort,
-    DatabaseHealthPort, DiagnosticsPort, DownloadRepository, EngineControlPort, EventBus,
-    EventLogRepository, FallbackReason, FileSink, FileSinkFactory, LinkRefreshBeginPayload,
-    PlatformIntegration, ProbeOutcome, QueueRecord, QueueRepository, ResourceInfo, ResourceRequest,
-    SecretCredentials, SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId,
-    TransportMetrics, VolumeSpaceLedger,
+    AppEvent, ByteSource, ByteStream, ByteStreamExt, CategoryRecord, CategoryRepository,
+    ClipboardPollOutcome, ConfigPort, DatabaseHealthPort, DiagnosticsPort, DownloadListFilter,
+    DownloadRepository, EngineControlPort, EventBus, EventLogRepository, FallbackReason, FileSink,
+    FileSinkFactory, LinkRefreshBeginPayload, NextChunkFuture, PlatformIntegration, ProbeOutcome,
+    QueueRecord, QueueRepository, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
+    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+    next_stream_chunk,
 };
 pub use router::ProtocolRouterByteSource;
 pub use use_cases::{
     AddDownloadCommand, ApplicationService, BROWSER_PROBE_BUDGET, BURST_WINDOW_MS,
-    BrowserHandoffCommand, DownloadFilterDto, MAX_STAGED_PROBES, PrepareAddInput,
-    UNDO_DELETE_WINDOW_MS,
+    BrowserHandoffCommand, DownloadFilterDto, HANDOFF_TOTAL_BUDGET, MAX_STAGED_PROBES,
+    PrepareAddInput, UNDO_DELETE_WINDOW_MS,
 };
 pub use vortex_domain::DownloadId;
 
@@ -74,35 +83,39 @@ mod tests {
     use std::path::PathBuf;
 
     use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource};
-    use vortex_error::TraceId;
+    use vortex_error::{SafeJsUint, TraceId};
 
     use super::*;
 
     #[test]
     fn default_app_config_validates_and_rejects_out_of_range_mutations() {
+        let tid = TraceId::new();
         let cfg = AppConfig::default();
-        cfg.validate().unwrap();
+        cfg.validate(tid).unwrap();
         assert!(cfg.clipboard_monitor_enabled);
-        let deserialized: AppConfig = serde_json::from_str("{}").unwrap();
-        assert!(deserialized.clipboard_monitor_enabled);
+
+        let round_trip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(round_trip.clipboard_monitor_enabled);
+        assert!(serde_json::from_str::<AppConfig>("{}").is_err());
 
         let bad_conn = AppConfig {
             max_connections_per_download: 64,
             ..cfg.clone()
         };
-        assert!(bad_conn.validate().is_err());
+        assert!(bad_conn.validate(tid).is_err());
 
         let bad_disk = AppConfig {
-            min_free_disk_bytes: 1024,
+            min_free_disk_bytes: SafeJsUint::from(1024_u32),
             ..cfg.clone()
         };
-        assert!(bad_disk.validate().is_err());
+        assert!(bad_disk.validate(tid).is_err());
 
         let bad_lang = AppConfig {
             language: "fr".to_owned(),
             ..cfg
         };
-        assert!(bad_lang.validate().is_err());
+        assert!(bad_lang.validate(tid).is_err());
     }
 
     #[test]

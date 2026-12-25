@@ -4,6 +4,7 @@
 //! (`ring` crypto provider, zero `openssl` / `native-tls`, zero `danger_accept_invalid_certs`,
 //! `#![forbid(unsafe_code)]`) with strict `TH-26` control & `PASV` Anti-FTP-Bounce guards.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use rustls::ClientConfig;
 use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -36,6 +37,7 @@ use crate::ssrf::{
     FtpResolver, connect_configured_socket, parse_epsv_port, parse_pasv_addr,
     verify_passive_data_target,
 };
+use crate::transport::{ControlStream, DataStream};
 
 /// Chunk size read per `next_chunk()` call (`64 KiB`, aligned with `vortex-io` coalescing).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -617,6 +619,12 @@ impl ByteSource for FtpByteSource {
     fn report_slow_peer(&self, ip: IpAddr) {
         self.resolver.quarantine_ip(ip);
     }
+
+    fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, _ttl: Duration) {
+        if scheme.eq_ignore_ascii_case("ftp") || scheme.eq_ignore_ascii_case("ftps") {
+            self.resolver.quarantine_ip(ip);
+        }
+    }
 }
 
 /// Active FTP/FTPS control channel wrapper.
@@ -694,16 +702,19 @@ impl ControlSession {
 }
 
 /// Bounded FTP/FTPS data stream with `TH-27` exact over-delivery cap, `set_stop_offset` early
-/// abort, and idle stall timeout (`VTX-NET-002`).
+/// abort, and zero-box idle stall timeout (`VTX-NET-002`, `C1-076`).
 struct FtpByteStream {
     data: Option<DataStream>,
     control: Option<ControlSession>,
+    finish_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     read_buf: BytesMut,
     bytes_delivered: u64,
     max_bytes: Option<u64>,
     is_bounded_range: bool,
     stop_offset: Arc<AtomicU64>,
     stall_timeout: Duration,
+    stall_sleep: Pin<Box<tokio::time::Sleep>>,
+    stall_armed: bool,
     metrics: TransportMetrics,
     trace_id: TraceId,
 }
@@ -721,12 +732,15 @@ impl FtpByteStream {
         Self {
             data: Some(data),
             control: Some(control),
+            finish_fut: None,
             read_buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
             bytes_delivered: 0,
             max_bytes,
             is_bounded_range,
             stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
             stall_timeout,
+            stall_sleep: Box::pin(tokio::time::sleep(stall_timeout)),
+            stall_armed: false,
             metrics,
             trace_id,
         }
@@ -735,93 +749,110 @@ impl FtpByteStream {
     fn close_early(&mut self) {
         self.data = None;
         self.control = None;
+        self.stall_armed = false;
     }
 }
 
-#[async_trait]
 impl ByteStream for FtpByteStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        let stop = self.stop_offset.load(Ordering::Acquire);
-        let effective_cap = match self.max_bytes {
-            Some(max) => max.min(stop),
-            None => stop,
-        };
-
-        if self.bytes_delivered >= effective_cap {
-            self.close_early();
-            return Ok(None);
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        if let Some(fut) = this.finish_fut.as_mut() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.finish_fut = None;
+                    Poll::Ready(Ok(None))
+                }
+                Poll::Pending => Poll::Pending,
+            };
         }
-
-        let Some(data) = self.data.as_mut() else {
-            return Ok(None);
+        let stop = this.stop_offset.load(Ordering::Acquire);
+        let effective_cap = this.max_bytes.map_or(stop, |max| max.min(stop));
+        if this.bytes_delivered >= effective_cap {
+            this.close_early();
+            return Poll::Ready(Ok(None));
+        }
+        let Some(data) = this.data.as_mut() else {
+            return Poll::Ready(Ok(None));
         };
-
-        let remaining = effective_cap.saturating_sub(self.bytes_delivered);
+        let rem = effective_cap.saturating_sub(this.bytes_delivered);
         let read_limit =
-            usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
-
-        if self.read_buf.capacity() < read_limit {
-            self.read_buf.reserve(read_limit);
+            usize::try_from(rem.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
+        if this.read_buf.capacity() < read_limit {
+            this.read_buf.reserve(read_limit);
         }
-        self.read_buf.clear();
-        self.read_buf.resize(read_limit, 0);
-
-        let n = tokio::time::timeout(self.stall_timeout, data.read(&mut self.read_buf))
-            .await
-            .map_err(|_| {
-                self.close_early();
-                VortexError::coded(
+        this.read_buf.clear();
+        this.read_buf.resize(read_limit, 0);
+        let mut rb = ReadBuf::new(&mut this.read_buf);
+        match Pin::new(data).poll_read(cx, &mut rb) {
+            Poll::Pending => {
+                if !this.stall_armed {
+                    this.stall_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.stall_timeout);
+                    this.stall_armed = true;
+                }
+                if this.stall_sleep.as_mut().poll(cx).is_ready() {
+                    this.close_early();
+                    return Poll::Ready(Err(VortexError::coded(
+                        ErrorCode::NetConnectionLost,
+                        this.trace_id,
+                        format!(
+                            "FTP data stream stalled for {}ms",
+                            this.stall_timeout.as_millis()
+                        ),
+                    )));
+                }
+                Poll::Pending
+            }
+            Poll::Ready(Err(err)) => {
+                this.close_early();
+                Poll::Ready(Err(VortexError::coded(
                     ErrorCode::NetConnectionLost,
-                    self.trace_id,
-                    format!(
-                        "FTP data stream stalled for {}ms",
-                        self.stall_timeout.as_millis()
-                    ),
-                )
-            })?
-            .map_err(|err| {
-                self.close_early();
-                VortexError::coded(
-                    ErrorCode::NetConnectionLost,
-                    self.trace_id,
+                    this.trace_id,
                     format!("FTP data stream read error: {err}"),
-                )
-            })?;
-
-        if n == 0 {
-            self.data = None;
-            if let Some(expected) = self.max_bytes
-                && self.bytes_delivered < expected
-                && self.bytes_delivered < stop
-            {
-                self.control = None;
-                return Err(VortexError::coded(
-                    ErrorCode::NetConnectionLost,
-                    self.trace_id,
-                    format!(
-                        "FTP data stream ended prematurely after {} of {expected} expected bytes",
-                        self.bytes_delivered
-                    ),
-                ));
+                )))
             }
-            if !self.is_bounded_range
-                && let Some(control) = self.control.take()
-            {
-                control.finish_full_transfer().await;
+            Poll::Ready(Ok(())) => {
+                this.stall_armed = false;
+                let n = rb.filled().len();
+                if n == 0 {
+                    this.data = None;
+                    if let Some(expected) = this.max_bytes
+                        && this.bytes_delivered < expected
+                        && this.bytes_delivered < stop
+                    {
+                        this.control = None;
+                        return Poll::Ready(Err(VortexError::coded(
+                            ErrorCode::NetConnectionLost,
+                            this.trace_id,
+                            format!(
+                                "FTP data stream ended prematurely after {} of {expected} expected bytes",
+                                this.bytes_delivered
+                            ),
+                        )));
+                    }
+                    if !this.is_bounded_range
+                        && let Some(control) = this.control.take()
+                    {
+                        let mut fut = Box::pin(control.finish_full_transfer());
+                        if fut.as_mut().poll(cx).is_pending() {
+                            this.finish_fut = Some(fut);
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Ok(None));
+                }
+                let chunk = this.read_buf.split_to(n).freeze();
+                this.bytes_delivered = this.bytes_delivered.saturating_add(n as u64);
+                if this.bytes_delivered >= effective_cap && this.is_bounded_range {
+                    this.close_early();
+                }
+                Poll::Ready(Ok(Some(chunk)))
             }
-            return Ok(None);
         }
-
-        let chunk = self.read_buf.split_to(n).freeze();
-        self.bytes_delivered = self.bytes_delivered.saturating_add(n as u64);
-
-        if self.bytes_delivered >= effective_cap && self.is_bounded_range {
-            // Bounded `REST` range satisfied cleanly — close data & control sockets immediately so
-            // FTP server stops streaming the file tail!
-            self.close_early();
-        }
-
-        Ok(Some(chunk))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -830,70 +861,5 @@ impl ByteStream for FtpByteStream {
 
     fn set_stop_offset(&self, stop_offset: u64) {
         let _ = self.stop_offset.fetch_min(stop_offset, Ordering::Release);
-    }
-}
-
-/// Control-channel transport (plain TCP or Explicit/Implicit TLS via `tokio-rustls`).
-enum ControlStream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for ControlStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for ControlStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
-/// Data-channel transport (plain TCP or `PROT P` TLS via `tokio-rustls`).
-enum DataStream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for DataStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
     }
 }

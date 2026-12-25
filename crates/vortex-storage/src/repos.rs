@@ -1,25 +1,28 @@
 //! SQLite repositories (`SqliteDownloadRepository`, `SqliteCategoryRepository`,
 //! `SqliteQueueRepository`, `SqliteEventLogRepository`) with Poison-Pill row isolation (`P1-T08`).
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use vortex_application::{
-    AppResult, CategoryRecord, CategoryRepository, DownloadRepository, EventLogRepository,
-    QueueRecord, QueueRepository,
+    AppResult, CategoryRecord, CategoryRepository, DownloadListFilter, DownloadRepository,
+    EventLogRepository, QueueRecord, QueueRepository,
 };
 use vortex_domain::{
-    ByteRange, CategoryId, Checksum, DomainEvent, DomainEventEnvelope, Download, DownloadId,
-    DownloadState, EventId, PersistedDownload, Priority, QueueId, RangeSet, Resource,
-    ResumeValidators, SegmentMap, Timestamps,
+    CategoryId, Checksum, DomainEvent, DomainEventEnvelope, Download, DownloadId, DownloadState,
+    EventId, QueueId, RangeSet,
 };
-use vortex_error::TraceId;
+use vortex_error::{SafeJsUint, TraceId};
 
 use crate::db::{SqliteDatabase, map_sql_err};
+use crate::download_queries::{
+    RawDownloadRow, SELECT_DOWNLOAD_COLS, decode_row_with_segments,
+    exists_non_terminal_with_url_in_db, find_by_normalized_url_in_db, list_filtered_page_in_db,
+    read_raw_row, update_queue_and_priority_in_db, update_verified_checksum_in_db,
+};
 
 /// Default retention window for `download_events` audit rows (`90 days` — `P1-T08`).
 pub const EVENT_RETENTION_MS: i64 = 90_i64 * 24 * 60 * 60 * 1_000;
@@ -166,142 +169,6 @@ fn replace_segments_in_tx(
     Ok(())
 }
 
-#[derive(Debug)]
-struct RawDownloadRow {
-    id: String,
-    url: String,
-    final_url: Option<String>,
-    referrer: Option<String>,
-    top_level_site: Option<String>,
-    user_agent: Option<String>,
-    mime_type: Option<String>,
-    headers_json: String,
-    has_secrets: i32,
-    file_name: String,
-    save_dir: String,
-    total_size: Option<i64>,
-    supports_range: i32,
-    state_json: String,
-    validators_json: String,
-    priority: i32,
-    queue_id: String,
-    category_id: String,
-    expected_hash: Option<String>,
-    created_at_ms: i64,
-    started_at_ms: Option<i64>,
-    updated_at_ms: i64,
-    completed_at_ms: Option<i64>,
-}
-
-fn decode_row_with_segments(conn: &Connection, raw: RawDownloadRow) -> Result<Download, String> {
-    let id = DownloadId::parse(&raw.id).map_err(|e| e.to_string())?;
-    let state: DownloadState =
-        serde_json::from_str(&raw.state_json).map_err(|e| format!("bad state_json: {e}"))?;
-    let validators: ResumeValidators = serde_json::from_str(&raw.validators_json)
-        .map_err(|e| format!("bad validators_json: {e}"))?;
-    let headers: BTreeMap<String, String> =
-        serde_json::from_str(&raw.headers_json).map_err(|e| format!("bad headers_json: {e}"))?;
-    let queue_id = QueueId::new(raw.queue_id).map_err(|e| e.to_string())?;
-    let category_id = CategoryId::new(raw.category_id).map_err(|e| e.to_string())?;
-    let expected_hash = match raw.expected_hash.as_deref() {
-        Some(spec) => Some(Checksum::parse_prefixed(spec).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    let total_size = match raw.total_size {
-        Some(v) => Some(u64::try_from(v).map_err(|_| format!("negative total_size: {v}"))?),
-        None => None,
-    };
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT start_byte, end_byte FROM segments WHERE download_id = ?1 ORDER BY start_byte ASC",
-        )
-        .map_err(|e| e.to_string())?;
-    let seg_rows = stmt
-        .query_map(params![raw.id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        })
-        .map_err(|e| e.to_string())?;
-    let mut completed = RangeSet::new();
-    for seg_res in seg_rows {
-        let (s, e) = seg_res.map_err(|err| err.to_string())?;
-        let start = u64::try_from(s).map_err(|err| err.to_string())?;
-        let end = u64::try_from(e).map_err(|err| err.to_string())?;
-        completed.insert(ByteRange::try_new(start, end).ok_or("invalid segment range")?);
-    }
-    let trace = TraceId::from_unix_ms(raw.updated_at_ms);
-    let segments =
-        SegmentMap::from_completed(total_size, raw.supports_range != 0, completed, trace)
-            .map_err(|e| e.to_string())?;
-    let times = Timestamps::from_parts(
-        raw.created_at_ms,
-        raw.started_at_ms,
-        raw.updated_at_ms,
-        raw.completed_at_ms,
-    )
-    .map_err(|e| e.to_string())?;
-    let persisted = PersistedDownload {
-        id,
-        resource: Resource {
-            url: raw.url,
-            final_url: raw.final_url,
-            referrer: raw.referrer,
-            top_level_site: raw.top_level_site,
-            user_agent: raw.user_agent,
-            mime_type: raw.mime_type,
-            headers,
-            has_secret_credentials: raw.has_secrets != 0,
-            validators,
-            max_chunk_lease_bytes: None,
-        },
-        save_dir: PathBuf::from(raw.save_dir),
-        file_name: raw.file_name,
-        state,
-        segments,
-        priority: Priority::from_i32(raw.priority),
-        category_id,
-        queue_id,
-        expected_hash,
-        times,
-    };
-    Download::from_persisted(persisted, trace).map_err(|e| e.to_string())
-}
-
-fn read_raw_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawDownloadRow> {
-    Ok(RawDownloadRow {
-        id: row.get(0)?,
-        url: row.get(1)?,
-        final_url: row.get(2)?,
-        referrer: row.get(3)?,
-        top_level_site: row.get(4)?,
-        user_agent: row.get(5)?,
-        mime_type: row.get(6)?,
-        headers_json: row.get(7)?,
-        has_secrets: row.get(8)?,
-        file_name: row.get(9)?,
-        save_dir: row.get(10)?,
-        total_size: row.get(11)?,
-        supports_range: row.get(12)?,
-        state_json: row.get(13)?,
-        validators_json: row.get(14)?,
-        priority: row.get(15)?,
-        queue_id: row.get(16)?,
-        category_id: row.get(17)?,
-        expected_hash: row.get(18)?,
-        created_at_ms: row.get(19)?,
-        started_at_ms: row.get(20)?,
-        updated_at_ms: row.get(21)?,
-        completed_at_ms: row.get(22)?,
-    })
-}
-
-const SELECT_DOWNLOAD_COLS: &str = "
-    SELECT id, url, final_url, referrer, top_level_site, user_agent, mime_type,
-           headers_json, has_secrets, file_name, save_dir, total_size, supports_range,
-           state_json, validators_json, priority, queue_id, category_id, expected_hash,
-           created_at_ms, started_at_ms, updated_at_ms, completed_at_ms
-    FROM downloads
-";
-
 #[async_trait]
 impl DownloadRepository for SqliteDownloadRepository {
     async fn save(&self, download: &Download, trace_id: TraceId) -> AppResult<()> {
@@ -360,6 +227,36 @@ impl DownloadRepository for SqliteDownloadRepository {
             .await
     }
 
+    async fn update_verified_checksum(
+        &self,
+        id: DownloadId,
+        verified: Option<&Checksum>,
+        updated_at_ms: i64,
+        trace_id: TraceId,
+    ) -> AppResult<bool> {
+        update_verified_checksum_in_db(&self.db, id, verified.cloned(), updated_at_ms, trace_id)
+            .await
+    }
+
+    async fn update_queue_and_priority(
+        &self,
+        id: DownloadId,
+        queue_id: Option<&QueueId>,
+        priority: Option<vortex_domain::Priority>,
+        updated_at_ms: i64,
+        trace_id: TraceId,
+    ) -> AppResult<bool> {
+        update_queue_and_priority_in_db(
+            &self.db,
+            id,
+            queue_id.cloned(),
+            priority,
+            updated_at_ms,
+            trace_id,
+        )
+        .await
+    }
+
     async fn find(&self, id: DownloadId, trace_id: TraceId) -> AppResult<Option<Download>> {
         let q_counter = Arc::clone(&self.quarantined_counter);
         self.db
@@ -393,6 +290,44 @@ impl DownloadRepository for SqliteDownloadRepository {
                 }
             })
             .await
+    }
+
+    async fn exists_non_terminal_with_url(
+        &self,
+        normalized_url: &str,
+        trace_id: TraceId,
+    ) -> AppResult<bool> {
+        exists_non_terminal_with_url_in_db(&self.db, normalized_url.to_owned(), trace_id).await
+    }
+
+    async fn find_active_or_completed_by_normalized_url(
+        &self,
+        normalized_url: &str,
+        file_name: Option<&str>,
+        trace_id: TraceId,
+    ) -> AppResult<Option<Download>> {
+        find_by_normalized_url_in_db(
+            &self.db,
+            Arc::clone(&self.quarantined_counter),
+            normalized_url.to_owned(),
+            file_name.map(str::to_owned),
+            trace_id,
+        )
+        .await
+    }
+
+    async fn list_filtered_page(
+        &self,
+        filter: &DownloadListFilter,
+        trace_id: TraceId,
+    ) -> AppResult<Vec<Download>> {
+        list_filtered_page_in_db(
+            &self.db,
+            Arc::clone(&self.quarantined_counter),
+            filter.clone(),
+            trace_id,
+        )
+        .await
     }
 
     async fn list_all(&self, trace_id: TraceId) -> AppResult<Vec<Download>> {
@@ -617,8 +552,7 @@ impl QueueRepository for SqliteQueueRepository {
                             max_parallel: u8::try_from(item.2.clamp(1, 32)).unwrap_or(3),
                             speed_limit_bps: item
                                 .3
-                                .and_then(|v| u64::try_from(v).ok())
-                                .filter(|&v| v > 0),
+                                .and_then(|v| u64::try_from(v).ok().filter(|&n| n > 0).and_then(SafeJsUint::try_new)),
                             enabled: item.4 != 0,
                             schedule_json: item.5,
                             post_action: item.6,
@@ -636,8 +570,7 @@ impl QueueRepository for SqliteQueueRepository {
             .with_conn(trace_id, move |conn| {
                 let speed_i64 = rec
                     .speed_limit_bps
-                    .filter(|&v| v > 0)
-                    .and_then(|v| i64::try_from(v).ok());
+                    .and_then(|v| (v.get() > 0).then(|| i64::try_from(v.get()).ok()).flatten());
                 conn.execute(
                     "INSERT INTO queues (id, name, max_parallel, speed_limit_bps, enabled, schedule_json, post_action)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -693,8 +626,7 @@ impl QueueRepository for SqliteQueueRepository {
                         name,
                         max_parallel: u8::try_from(max_p.clamp(1, 32)).unwrap_or(3),
                         speed_limit_bps: speed
-                            .and_then(|v| u64::try_from(v).ok())
-                            .filter(|&v| v > 0),
+                            .and_then(|v| u64::try_from(v).ok().filter(|&n| n > 0).and_then(SafeJsUint::try_new)),
                         enabled: enabled != 0,
                         schedule_json: sched,
                         post_action: post,

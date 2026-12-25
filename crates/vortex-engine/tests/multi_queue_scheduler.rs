@@ -132,6 +132,45 @@ impl PlatformIntegration for MockSchedulerPlatform {
         self.exit_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read_clipboard_unprotected_text(
+        &self,
+        _max_utf16_units: usize,
+    ) -> Option<vortex_observability::SecretString> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -144,8 +183,8 @@ impl DiagnosticsPort for StubDiagnostics {
             core_ok: true,
             db_ok: true,
             pipe_ok: true,
-            free_disk_bytes: 1_000_000_000,
-            quarantined_records: 0,
+            free_disk_bytes: vortex_error::SafeJsUint::from(1_000_000_000_u32),
+            quarantined_records: vortex_error::SafeJsUint::from(0_u32),
             debug_mode_active: false,
             browsers: Vec::new(),
         })
@@ -155,7 +194,7 @@ impl DiagnosticsPort for StubDiagnostics {
         Ok(DiagnosticBundleReportDto {
             bundle_path: String::new(),
             files: Vec::new(),
-            total_zip_bytes: 0,
+            total_zip_bytes: vortex_error::SafeJsUint::from(0_u32),
         })
     }
 
@@ -186,32 +225,47 @@ struct GatedStream {
     chunks: Vec<Bytes>,
     idx: usize,
     gate_rx: watch::Receiver<bool>,
+    gate_wait: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     gated_after_first: bool,
     first_chunk_emitted: Arc<AtomicU32>,
 }
 
-#[async_trait]
 impl ByteStream for GatedStream {
-    async fn next_chunk(&mut self) -> AppResult<Option<Bytes>> {
-        if self.idx >= self.chunks.len() {
-            return Ok(None);
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        if this.idx >= this.chunks.len() {
+            return std::task::Poll::Ready(Ok(None));
         }
-        if self.idx > 0 && self.gated_after_first {
-            let _ = self.gate_rx.wait_for(|&open| open).await;
+        if this.idx > 0 && this.gated_after_first && !*this.gate_rx.borrow() {
+            let fut = this.gate_wait.get_or_insert_with(|| {
+                let mut rx = this.gate_rx.clone();
+                Box::pin(async move {
+                    let _ = rx.wait_for(|&open| open).await;
+                })
+            });
+            if fut.as_mut().poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.gate_wait = None;
         }
-        let Some(chunk) = self.chunks.get(self.idx).cloned() else {
-            return Ok(None);
+        let Some(chunk) = this.chunks.get(this.idx).cloned() else {
+            return std::task::Poll::Ready(Ok(None));
         };
-        self.idx += 1;
-        if self.idx == 1 {
-            self.first_chunk_emitted.fetch_add(1, Ordering::SeqCst);
+        this.idx += 1;
+        if this.idx == 1 {
+            this.first_chunk_emitted.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(Some(chunk))
+        std::task::Poll::Ready(Ok(Some(chunk)))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
         TransportMetrics::default()
     }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
 struct GatedByteSource {
@@ -271,6 +325,7 @@ impl ByteSource for GatedByteSource {
                 chunks,
                 idx: 0,
                 gate_rx: self.gate_rx.clone(),
+                gate_wait: None,
                 gated_after_first: self.gate_mid_transfer,
                 first_chunk_emitted: Arc::clone(&self.first_chunk_emitted),
             }),
@@ -290,12 +345,17 @@ impl ByteSource for GatedByteSource {
                 chunks: vec![slice],
                 idx: 0,
                 gate_rx: self.gate_rx.clone(),
+                gate_wait: None,
                 gated_after_first: false,
                 first_chunk_emitted: Arc::clone(&self.first_chunk_emitted),
             }),
             TransportMetrics::default(),
         ))
     }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(&self, _scheme: &str, _ip: std::net::IpAddr, _ttl: Duration) {}
 }
 
 struct TestHarness {
@@ -486,7 +546,7 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
                 id: custom_qid.clone(),
                 name: "Priority Queue".to_owned(),
                 max_parallel: 1,
-                speed_limit_bps: Some(10_485_760),
+                speed_limit_bps: Some(vortex_error::SafeJsUint::from(10_485_760_u32)),
                 enabled: true,
                 schedule: None,
                 post_action: PostCompleteAction::None,
@@ -496,7 +556,10 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
         .await
         .unwrap();
     assert_eq!(q_dto.max_parallel, 1);
-    assert_eq!(q_dto.speed_limit_bps, Some(10_485_760));
+    assert_eq!(
+        q_dto.speed_limit_bps,
+        Some(vortex_error::SafeJsUint::from(10_485_760_u32))
+    );
 
     // Verify per-queue speed limit is wired directly into `HierarchicalRateLimiter`!
     let dummy_dl = DownloadId::new();
@@ -839,7 +902,7 @@ async fn application_service_queue_crud_assign_priority_start_stop_and_startup_s
                 id: q_work.clone(),
                 name: "Work Queue".to_owned(),
                 max_parallel: 2,
-                speed_limit_bps: Some(1_048_576),
+                speed_limit_bps: Some(vortex_error::SafeJsUint::from(1_048_576_u32)),
                 enabled: true,
                 schedule: None,
                 post_action: PostCompleteAction::SleepSystem,

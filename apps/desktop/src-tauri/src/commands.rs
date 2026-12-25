@@ -379,6 +379,7 @@ pub async fn cmd_repair_browser_bridge(
     state
         .0
         .repair_browser_integration(&bridge_exe, &ext_ids, tid)
+        .await
         .map_err(|e| e.into_api_error())
 }
 
@@ -461,6 +462,7 @@ pub async fn cmd_free_disk_bytes(
     Ok(state
         .0
         .free_disk_bytes_for_dir(&PathBuf::from(dir), TraceId::new())
+        .await
         .map(|b| b as f64))
 }
 
@@ -470,17 +472,14 @@ pub async fn cmd_pick_folder(
     state: State<'_, CoreState>,
     initial_dir: Option<String>,
 ) -> Result<Option<String>, ApiError> {
-    let svc = Arc::clone(&state.0);
     let init = initial_dir
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
     let tid = TraceId::new();
-    let picked = tokio::task::spawn_blocking(move || svc.pick_folder(init.as_deref(), tid))
+    let picked = state
+        .0
+        .pick_folder(init.as_deref(), tid)
         .await
-        .map_err(|e| {
-            ApiError::new(ErrorCode::BugInternalIsolated, tid)
-                .with_technical_detail(format!("Folder picker task failed: {e}"))
-        })?
         .map_err(|e| e.into_api_error())?;
     Ok(picked.map(|p| p.display().to_string()))
 }
@@ -544,6 +543,7 @@ pub async fn cmd_open_external_url(
     state
         .0
         .open_external_url(&url, tid)
+        .await
         .map_err(|e| e.into_api_error())
 }
 

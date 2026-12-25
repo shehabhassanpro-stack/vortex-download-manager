@@ -84,6 +84,50 @@ impl PlatformIntegration for MockPlatform {
         true
     }
 
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+
+    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     fn clipboard_sequence_number(&self) -> u32 {
         self.seq.load(Ordering::SeqCst)
     }
@@ -229,12 +273,15 @@ async fn seeds_baseline_dedupes_with_clock_ttl_lru_and_skips_active_duplicates()
     // 3. Fresh YouTube URL emits `ClipboardUrlDetected` with `auto_start == false`.
     platform.set_clipboard(Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
     let detected = monitor.poll_once().await.unwrap();
-    assert!(!detected.auto_start);
-    assert_eq!(detected.kind, ClipboardDetectedKind::MediaUrl);
-    assert_eq!(detected.media_kind, Some(ClipboardMediaKind::YoutubeVideo));
+    assert!(!detected.auto_start());
+    assert_eq!(detected.kind(), ClipboardDetectedKind::MediaUrl);
+    assert_eq!(
+        detected.media_kind(),
+        Some(ClipboardMediaKind::YoutubeVideo)
+    );
     assert!(matches!(
         rx.try_recv(),
-        Ok(AppEvent::ClipboardUrlDetected(ev)) if !ev.auto_start
+        Ok(AppEvent::ClipboardUrlDetected(ev)) if !ev.auto_start()
     ));
 
     // 4. Re-copying same URL within 120s TTL is suppressed; after 120s TTL via Clock it fires again!
@@ -303,7 +350,8 @@ async fn hot_reload_false_to_true_seeds_baseline_without_stale_popup() {
     assert!(matches!(
         ev,
         AppEvent::ClipboardUrlDetected(dto)
-            if dto.url == "https://cdn.example.com/fresh-after-enable.iso" && !dto.auto_start
+            if dto.display_url() == "https://cdn.example.com/fresh-after-enable.iso"
+                && !dto.auto_start()
     ));
 
     cancel.cancel();
@@ -341,7 +389,7 @@ async fn zero_leakage_tracing_assertion_never_logs_clipboard_secrets_or_urls() {
 
     platform.set_clipboard(Some(signed_url));
     let dto = monitor.poll_once().await.unwrap();
-    assert!(!dto.display_url.contains("TOP_SECRET_TOKEN_42"));
+    assert!(!dto.display_url().contains("TOP_SECRET_TOKEN_42"));
     drop(guard);
 
     let captured = String::from_utf8(log_buf.0.lock().unwrap().clone()).unwrap();

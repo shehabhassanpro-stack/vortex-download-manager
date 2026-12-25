@@ -211,6 +211,7 @@ impl Download {
             self.state = DownloadState::NeedsAttention {
                 reason_code: code,
                 detail: "Origin server no longer supports HTTP Range on resume".to_owned(),
+                trace_id,
             };
             self.times.touch_updated(now_ms);
             return Some(vec![DomainEventEnvelope::new(
@@ -233,6 +234,7 @@ impl Download {
             self.state = DownloadState::NeedsAttention {
                 reason_code: ErrorCode::ResResourceChanged,
                 detail: detail.clone(),
+                trace_id,
             };
             self.times.touch_updated(now_ms);
             return Some(vec![DomainEventEnvelope::new(
