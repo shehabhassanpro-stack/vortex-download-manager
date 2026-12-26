@@ -13,21 +13,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, FileSink, FileSinkFactory, PlatformIntegration, ProbeOutcome,
-    ResourceRequest, SidecarMetadata, SleepInhibitorGuard, VolumeSpaceLedger,
+    AppConfig, ByteSource, ConfigPort, DownloadRepository, EngineControlPort, EventBus,
+    FileSinkFactory, ProbeOutcome, ResourceRequest,
 };
-use vortex_domain::{
-    CategoryId, Download, DownloadId, HashAlgorithm, Priority, QueueId, Resource, SystemClock,
-};
+use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
 use vortex_error::{ErrorCode, TraceId};
 use vortex_io::SparseFileSinkFactory;
@@ -38,210 +31,8 @@ use vortex_storage::{
 };
 use vortex_test_lab::{TestLabServer, deterministic_sha256};
 
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
-
-#[derive(Default)]
-struct MockPlatform;
-
-#[async_trait]
-impl PlatformIntegration for MockPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-    fn read_clipboard_unprotected_text(
-        &self,
-        _max_utf16_units: usize,
-    ) -> Option<vortex_observability::SecretString> {
-        None
-    }
-}
-
-/// Thin spy wrapper around `SparseFileSinkFactory` recording exact `write_at` syscall & byte totals.
-struct CountingSinkFactory {
-    inner: SparseFileSinkFactory,
-    total_write_syscalls: Arc<AtomicU64>,
-    total_written_bytes: Arc<AtomicU64>,
-}
-
-impl CountingSinkFactory {
-    fn new() -> Self {
-        Self {
-            inner: SparseFileSinkFactory::default(),
-            total_write_syscalls: Arc::new(AtomicU64::new(0)),
-            total_written_bytes: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    fn write_syscalls(&self) -> u64 {
-        self.total_write_syscalls.load(Ordering::Relaxed)
-    }
-
-    fn written_bytes(&self) -> u64 {
-        self.total_written_bytes.load(Ordering::Relaxed)
-    }
-}
-
-struct CountingSink {
-    inner: Arc<dyn FileSink>,
-    syscalls: Arc<AtomicU64>,
-    bytes: Arc<AtomicU64>,
-}
-
-#[async_trait]
-impl FileSink for CountingSink {
-    async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
-        self.inner.prepare(total_size, trace_id).await
-    }
-    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
-        self.inner.truncate_to_zero(trace_id).await
-    }
-    async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
-        let len = data.len() as u64;
-        self.inner.write_at(offset, data, trace_id).await?;
-        self.syscalls.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(len, Ordering::Relaxed);
-        Ok(())
-    }
-    async fn read_at(&self, offset: u64, len: usize, trace_id: TraceId) -> AppResult<Bytes> {
-        self.inner.read_at(offset, len, trace_id).await
-    }
-    async fn flush_durable(&self, sidecar: &SidecarMetadata, trace_id: TraceId) -> AppResult<()> {
-        self.inner.flush_durable(sidecar, trace_id).await
-    }
-    async fn flush_durable_concurrent(
-        &self,
-        sidecar: &SidecarMetadata,
-        trace_id: TraceId,
-    ) -> AppResult<()> {
-        self.inner.flush_durable_concurrent(sidecar, trace_id).await
-    }
-    async fn verify_hash(&self, algorithm: HashAlgorithm, trace_id: TraceId) -> AppResult<String> {
-        self.inner.verify_hash(algorithm, trace_id).await
-    }
-    async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
-        self.inner.finalize(final_path, trace_id).await
-    }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
-    }
-}
-
-#[async_trait]
-impl FileSinkFactory for CountingSinkFactory {
-    async fn open(
-        &self,
-        temp_path: &Path,
-        meta_path: &Path,
-        trace_id: TraceId,
-    ) -> AppResult<Arc<dyn FileSink>> {
-        let inner = self.inner.open(temp_path, meta_path, trace_id).await?;
-        Ok(Arc::new(CountingSink {
-            inner,
-            syscalls: Arc::clone(&self.total_write_syscalls),
-            bytes: Arc::clone(&self.total_written_bytes),
-        }))
-    }
-    fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
-        self.inner.space_ledger()
-    }
-    async fn compute_file_hash(
-        &self,
-        path: &Path,
-        algorithm: HashAlgorithm,
-        trace_id: TraceId,
-    ) -> AppResult<String> {
-        self.inner
-            .compute_file_hash(path, algorithm, trace_id)
-            .await
-    }
-    async fn read_existing_slice(
-        &self,
-        temp_path: &Path,
-        meta_path: &Path,
-        offset: u64,
-        len: usize,
-        trace_id: TraceId,
-    ) -> AppResult<Bytes> {
-        self.inner
-            .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
-            .await
-    }
-}
-
-fn sha256_file(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap();
-    hex::encode(Sha256::digest(&bytes))
-}
+mod support;
+use support::{AuditedSinkFactory, StubPlatform, sha256_file_hex};
 
 async fn wait_download_state(
     repo: &SqliteDownloadRepository,
@@ -316,7 +107,7 @@ async fn build_test_harness_with_config(
         repo.clone(),
         ev_repo,
         secrets,
-        Arc::new(MockPlatform),
+        Arc::new(StubPlatform::default()),
         cfg_mgr.clone(),
         bus,
         clock,
@@ -345,13 +136,13 @@ async fn build_test_harness(
 async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_and_exact_sha256() {
     let lab = TestLabServer::spawn().await.unwrap();
     let dir = tempdir().unwrap();
-    let counting = Arc::new(CountingSinkFactory::new());
+    let audited = AuditedSinkFactory::wrap_default();
     let (sup, repo, _, dl_dir) = build_test_harness(
         dir.path(),
         8,
         false,
         HttpClientConfig::for_local_testing(),
-        counting.clone(),
+        audited.clone(),
     )
     .await;
 
@@ -382,20 +173,36 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     let done = wait_download_state(&repo, id, |s| s == "completed").await;
     assert_eq!(done.downloaded_bytes(), size);
     let final_path = dl_dir.join("coalesce-64mb.bin");
-    assert_eq!(sha256_file(&final_path), expected_sha);
+    assert_eq!(sha256_file_hex(&final_path), expected_sha);
 
-    let syscalls = counting.write_syscalls();
-    let written = counting.written_bytes();
+    let syscalls = audited.os_write_syscalls();
+    let written = audited.os_bytes_written();
     assert_eq!(written, size);
+    assert_eq!(audited.overlapping_bytes(), 0);
     assert!(
-        syscalls <= 64,
-        "Expected <= 64 coalesced WriteFile syscalls for 64 MiB (2 MiB slabs), got {syscalls}"
+        (1..=64).contains(&syscalls),
+        "Expected 1..=64 coalesced OS WriteFile syscalls for 64 MiB (2 MiB slabs), got {syscalls}"
     );
     let avg_write = written / syscalls.max(1);
     assert!(
         avg_write >= 1_572_864,
         "Expected average write size >= 1.5 MiB, got {avg_write} bytes ({syscalls} syscalls)"
     );
+    for (start, end) in audited.written_ranges() {
+        assert_eq!(
+            start % 4_096,
+            0,
+            "C2-042: coalesced write offset {start} is not 4 KiB-aligned"
+        );
+        if end < size {
+            assert_eq!(
+                (end - start) % 4_096,
+                0,
+                "C2-042: interior coalesced write len {} is not 4 KiB-aligned",
+                end - start
+            );
+        }
+    }
 
     // Follow-up download on the SAME proven fast host exercises `proven_workers` 0ms parallel burst!
     let burst_size: u64 = 4 * 1024 * 1024;
@@ -420,7 +227,7 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
     assert_eq!(done2.downloaded_bytes(), burst_size);
     assert_eq!(
-        sha256_file(&dl_dir.join("proven-burst-4mb.bin")),
+        sha256_file_hex(&dl_dir.join("proven-burst-4mb.bin")),
         deterministic_sha256(1799, burst_size)
     );
 
@@ -447,11 +254,13 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     let done3 = wait_download_state(&repo, id3, |s| s == "completed").await;
     assert_eq!(done3.downloaded_bytes(), seq_size);
     assert_eq!(
-        sha256_file(&dl_dir.join("non-range-3mb.bin")),
+        sha256_file_hex(&dl_dir.join("non-range-3mb.bin")),
         deterministic_sha256(1798, seq_size)
     );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    assert_eq!(audited.tracked_ledger().active_reserved_bytes(), 0);
     lab.shutdown();
 }
 
@@ -499,7 +308,7 @@ async fn transient_net_connection_lost_does_not_poison_host_profile_or_collapse_
     let done = wait_download_state(&repo, id, |s| s == "completed").await;
     assert_eq!(done.downloaded_bytes(), size);
     assert_eq!(
-        sha256_file(&dl_dir.join("transient-reset.bin")),
+        sha256_file_hex(&dl_dir.join("transient-reset.bin")),
         expected_sha
     );
 
@@ -513,7 +322,8 @@ async fn transient_net_connection_lost_does_not_poison_host_profile_or_collapse_
         "expected respawned secondary worker to recover tail without collapsing host to 1 stream"
     );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
     lab.shutdown();
 }
 
@@ -559,7 +369,10 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
 
     let done = wait_download_state(&repo, id, |s| s == "completed").await;
     assert_eq!(done.downloaded_bytes(), size);
-    assert_eq!(sha256_file(&dl_dir.join("bbr-autoscale.bin")), expected_sha);
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("bbr-autoscale.bin")),
+        expected_sha
+    );
 
     let stats = lab.telemetry();
     assert!(
@@ -591,11 +404,12 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
     let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
     assert_eq!(done2.downloaded_bytes(), burst_size);
     assert_eq!(
-        sha256_file(&dl_dir.join("bbr-proven-burst.bin")),
+        sha256_file_hex(&dl_dir.join("bbr-proven-burst.bin")),
         deterministic_sha256(1797, burst_size)
     );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
     lab.shutdown();
 }
 
@@ -603,29 +417,32 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
 async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() {
     let lab = TestLabServer::spawn().await.unwrap();
     let dir = tempdir().unwrap();
-    let sink_factory = Arc::new(SparseFileSinkFactory::default());
+    let audited = AuditedSinkFactory::wrap_default();
     let (sup, repo, _, dl_dir) = build_test_harness(
         dir.path(),
         8,
         false,
         HttpClientConfig::for_local_testing(),
-        sink_factory,
+        audited.clone(),
     )
     .await;
 
-    // 16 MiB across 8 workers (`6 MiB/s` fast workers): final `<= 2 MiB` tail is throttled to
-    // `16 KiB/s` (~128s alone!). End-Game Mode detects the slow straggler and rescues it via Hedged Request!
-    let size: u64 = 16 * 1024 * 1024;
+    // 64 MiB across 8 workers with 1 MiB lease cap (`1.56% <= 2%` canonical End-Game window,
+    // `C1-058` / `R2-T07`): `[0, 63 MiB)` streams rapidly on loopback while the final `[63, 64 MiB)`
+    // tail hits `serve_tail_straggler`'s `16 KiB/s` trap (~64s alone!). End-Game Mode detects the
+    // straggler inside the `2%` tail window, rescues it via victim-cancelling Hedged Request with
+    // zero overlapping writes (`C2-016`), and finishes in well under 10s with exact SHA-256!
+    let size: u64 = 64 * 1024 * 1024;
     let seed: u64 = 1704;
     let expected_sha = deterministic_sha256(seed, size);
     let url = format!(
-        "{}/tail-straggler/{size}?id=hedge-1&bps=6291456&seed={seed}",
+        "{}/tail-straggler/{size}?id=hedge-1&seed={seed}",
         lab.base_url()
     );
     let trace = TraceId::new();
 
     let t0 = Instant::now();
-    let (dl, _) = Download::new_pending(
+    let (mut dl, _) = Download::new_pending(
         DownloadId::new(),
         Resource::new(url.clone()),
         url,
@@ -639,6 +456,7 @@ async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() 
         trace,
     )
     .unwrap();
+    dl.resource_mut().max_chunk_lease_bytes = Some(1024 * 1024);
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
@@ -647,8 +465,13 @@ async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() 
     let elapsed = t0.elapsed();
     assert_eq!(done.downloaded_bytes(), size);
     assert_eq!(
-        sha256_file(&dl_dir.join("tail-straggler.bin")),
+        sha256_file_hex(&dl_dir.join("tail-straggler.bin")),
         expected_sha
+    );
+    assert_eq!(
+        audited.overlapping_bytes(),
+        0,
+        "C2-016: End-Game hedge takeover must guarantee zero overlapping FileSink writes"
     );
 
     let stats = lab.telemetry();
@@ -662,10 +485,12 @@ async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() 
     );
     assert!(
         elapsed < Duration::from_secs(10),
-        "expected End-Game hedge to finish well under 10s (instead of 128s straggler), took {elapsed:?}"
+        "expected End-Game hedge to finish well under 10s (instead of 64s straggler), took {elapsed:?}"
     );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    assert_eq!(audited.tracked_ledger().active_reserved_bytes(), 0);
     lab.shutdown();
 }
 
@@ -730,9 +555,13 @@ async fn high_bdp_http2_transfer_and_header_bomb_rejection_th27() {
 
     let done = wait_download_state(&repo, id, |s| s == "completed").await;
     assert_eq!(done.downloaded_bytes(), size);
-    assert_eq!(sha256_file(&dl_dir.join("http2-16mb.bin")), expected_sha);
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("http2-16mb.bin")),
+        expected_sha
+    );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
     h2_lab.shutdown();
 }
 
@@ -824,6 +653,20 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
     let target_bps: u64 = 2 * 1024 * 1024;
     cfg.global_speed_limit_bps = Some(vortex_error::SafeJsUint::saturating_new(target_bps));
     cfg_mgr.update(cfg, trace).await.unwrap();
+    for _ in 0..40 {
+        if sup.rate_limiter().global_limit_bps() == Some(target_bps) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(sup.rate_limiter().global_limit_bps(), Some(target_bps));
+    // Snapshot pre-reload downloaded bytes so post-reload throughput numerator is unbiased (`C2-042`)!
+    let bytes_at_reload: u64 = sup
+        .active_snapshots()
+        .await
+        .iter()
+        .map(|s| s.downloaded_bytes.get())
+        .sum();
     let t_reload = Instant::now();
 
     let done1 = wait_download_state(&repo, id1, |s| s == "completed").await;
@@ -832,18 +675,24 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
 
     assert_eq!(done1.downloaded_bytes(), file_size);
     assert_eq!(done2.downloaded_bytes(), file_size);
-    assert_eq!(sha256_file(&dl_dir.join("rate-limit-a.bin")), expected_sha1);
-    assert_eq!(sha256_file(&dl_dir.join("rate-limit-b.bin")), expected_sha2);
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("rate-limit-a.bin")),
+        expected_sha1
+    );
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("rate-limit-b.bin")),
+        expected_sha2
+    );
 
-    // Aggregate throughput across both concurrent downloads must stay within ±10% of `2 MiB/s`
-    let total_bytes = (file_size * 2) as f64;
-    let measured_bps = total_bytes / elapsed_after_reload.as_secs_f64();
+    // Aggregate post-reload throughput across both concurrent downloads must stay within ±10% of `2 MiB/s`
+    let remaining_after_reload = (file_size * 2).saturating_sub(bytes_at_reload) as f64;
+    let measured_bps = remaining_after_reload / elapsed_after_reload.as_secs_f64();
     let target_f = target_bps as f64;
     let min_allowed = target_f * 0.90;
     let max_allowed = target_f * 1.10;
     assert!(
         measured_bps >= min_allowed && measured_bps <= max_allowed,
-        "expected aggregate throttled rate within ±10% of {target_bps} B/s ({min_allowed:.0}..={max_allowed:.0}), got {measured_bps:.0} B/s over {elapsed_after_reload:?}"
+        "expected aggregate throttled rate within ±10% of {target_bps} B/s ({min_allowed:.0}..={max_allowed:.0}), got {measured_bps:.0} B/s over {elapsed_after_reload:?} (bytes_at_reload={bytes_at_reload})"
     );
     assert_eq!(
         sup.bbr_saturation_rollbacks(),
@@ -851,6 +700,7 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
         "user-throttled downloads must trigger 0 BBRv3 ProbeSaturationRollbacks"
     );
 
-    let _ = sup.shutdown_gracefully(trace).await;
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
     lab.shutdown();
 }

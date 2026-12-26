@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -24,10 +24,10 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-    DownloadRepository, EngineControlPort, FallbackReason, FileSink, FileSinkFactory,
-    OriginPinnedCredentials, PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest,
-    SecretStore, SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
+    EngineControlPort, FallbackReason, FileSink, FileSinkFactory, OriginPinnedCredentials,
+    ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SpaceReservationId, TransportMetrics,
+    VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
@@ -45,103 +45,8 @@ use vortex_storage::{
     SqliteEventLogRepository,
 };
 
-struct DummySleep;
-impl SleepInhibitorGuard for DummySleep {}
-
-struct StubPlatform;
-
-#[async_trait]
-impl PlatformIntegration for StubPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-EDGE".to_owned())
-    }
-
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleep))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-
-    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
-        None
-    }
-}
+mod support;
+use support::StubPlatform;
 
 struct MemoryStream {
     chunks: VecDeque<AppResult<Bytes>>,
@@ -506,7 +411,7 @@ async fn setup_env(
         dl_repo.clone(),
         ev_repo,
         secrets.clone(),
-        Arc::new(StubPlatform),
+        Arc::new(StubPlatform::default()),
         cfg,
         bus,
         clock,
@@ -754,6 +659,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     );
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
 }
 
 #[tokio::test]
@@ -789,15 +695,17 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
-            assert_eq!(*reason_code, ErrorCode::ResQuotaOrCaptcha);
-        } else {
-            panic!("expected NeedsAttention, got {:?}", res.state());
+        match res.state() {
+            DownloadState::NeedsAttention { reason_code, .. } => {
+                assert_eq!(*reason_code, ErrorCode::ResQuotaOrCaptcha);
+            }
+            other => panic!("expected NeedsAttention(ResQuotaOrCaptcha), got {other:?}"),
         }
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
-    // Case B: `UserActionRequired` (`401`) -> `NeedsAttention`
+    // Case B: `UserActionRequired` (`401`) -> `NeedsAttention(AuthRequired)`
     {
         let dir = tempdir().unwrap();
         let (sup, repo, _) = setup_env(
@@ -826,8 +734,14 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        assert_eq!(res.state().as_slug(), "needs_attention");
+        match res.state() {
+            DownloadState::NeedsAttention { reason_code, .. } => {
+                assert_eq!(*reason_code, ErrorCode::AuthRequired);
+            }
+            other => panic!("expected NeedsAttention(AuthRequired), got {other:?}"),
+        }
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
     // Case C: Mutated `ETag` on resume -> `NeedsAttention(ResResourceChanged)`
@@ -889,10 +803,14 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         repo.save(&dl, trace).await.unwrap();
         sup.resume_download(id, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
-            assert_eq!(*reason_code, ErrorCode::ResResourceChanged);
+        match res.state() {
+            DownloadState::NeedsAttention { reason_code, .. } => {
+                assert_eq!(*reason_code, ErrorCode::ResResourceChanged);
+            }
+            other => panic!("expected NeedsAttention(ResResourceChanged), got {other:?}"),
         }
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
     // Case D: `VolumeSpaceLedger::reserve` fails (`ENOSPC`) -> `NeedsAttention(DiskInsufficientSpace)`
@@ -926,10 +844,14 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
         let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
-        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
-            assert_eq!(*reason_code, ErrorCode::DiskInsufficientSpace);
+        match res.state() {
+            DownloadState::NeedsAttention { reason_code, .. } => {
+                assert_eq!(*reason_code, ErrorCode::DiskInsufficientSpace);
+            }
+            other => panic!("expected NeedsAttention(DiskInsufficientSpace), got {other:?}"),
         }
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 }
 
@@ -998,6 +920,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         );
         sup.cancel_download(id3, true, trace).await.unwrap();
         sup.abort_abruptly().await;
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
     // 2. Transient retry backoff: test `Pause`, `Cancel`, `Graceful Shutdown`, and retry exhaustion (`max_retries = 1`)!
@@ -1061,6 +984,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         );
         sup.cancel_download(idc, true, trace).await.unwrap();
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
         assert_eq!(
             repo.find(ids, trace)
                 .await
@@ -1103,6 +1027,7 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         let failed = wait_state(&repo, id, |s| s.as_slug() == "failed").await;
         assert_eq!(failed.state().as_slug(), "failed");
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 }
 
@@ -1344,6 +1269,7 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
         wait_state(&repo, id1, |s| s.as_slug() == "completed").await;
         wait_state(&repo, id2, |s| s.as_slug() == "completed").await;
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
     // 2. Active in-flight `Cancel` AND active in-flight `shutdown_gracefully`!
@@ -1379,7 +1305,7 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             DownloadId::new(),
             Resource::new("https://cdn.example.com/hang_s.bin"),
             "https://cdn.example.com/hang_s.bin".to_owned(),
-            dl_dir,
+            dl_dir.clone(),
             "hang_s.bin".to_owned(),
             CategoryId::default(),
             QueueId::main_queue(),
@@ -1390,14 +1316,50 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
         )
         .unwrap();
         let (idc, ids) = (dc.id(), ds.id());
+        let cancel_temp = dc.temp_path();
+        let cancel_meta = dc.meta_sidecar_path();
         repo.save(&dc, trace).await.unwrap();
         repo.save(&ds, trace).await.unwrap();
         sup.start_download(dc, None, trace).await.unwrap();
         sup.start_download(ds, None, trace).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Deterministically wait until both transfers enter live downloading snapshots (no blind sleep!)
+        let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = sup.active_snapshots().await;
+            let has_c = snaps
+                .iter()
+                .any(|s| s.download_id == idc.to_string() && s.state_slug == "downloading");
+            let has_s = snaps
+                .iter()
+                .any(|s| s.download_id == ids.to_string() && s.state_slug == "downloading");
+            if has_c && has_s {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < active_deadline,
+                "Timed out waiting for both hanging downloads to enter active downloading snapshots"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
 
         sup.cancel_download(idc, true, trace).await.unwrap();
+        assert!(
+            !cancel_temp.exists() && !cancel_meta.exists(),
+            "cancel_download(delete_partial=true) must purge both .vortex and .vortex.meta"
+        );
+        assert!(
+            !sup.active_snapshots()
+                .await
+                .iter()
+                .any(|s| s.download_id == idc.to_string()),
+            "cancelled download must no longer appear in active_snapshots"
+        );
+        let cancelled_row = repo.find(idc, trace).await.unwrap().unwrap();
+        assert_eq!(cancelled_row.state().as_slug(), "paused");
+        assert_eq!(cancelled_row.downloaded_bytes(), 0);
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
         assert_eq!(
             repo.find(ids, trace)
                 .await
@@ -1446,6 +1408,7 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
         let attn = wait_state(&repo, idw, |s| s.as_slug() == "needs_attention").await;
         assert_eq!(attn.state().as_slug(), "needs_attention");
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 
     for ranged in [false, true] {
@@ -1481,5 +1444,6 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
         let failed = wait_state(&repo, ide, |s| s.as_slug() == "failed").await;
         assert_eq!(failed.state().as_slug(), "failed");
         sup.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(sup.live_engine_tasks(), 0);
     }
 }

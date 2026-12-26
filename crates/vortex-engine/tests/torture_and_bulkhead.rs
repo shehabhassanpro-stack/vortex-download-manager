@@ -16,12 +16,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-    DownloadRepository, EngineControlPort, EventBus, PlatformIntegration, ProbeOutcome,
-    ResourceInfo, ResourceRequest, SleepInhibitorGuard, TransportMetrics,
+    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
+    EngineControlPort, EventBus, ProbeOutcome, ResourceInfo, ResourceRequest, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,
@@ -29,102 +27,15 @@ use vortex_domain::{
 };
 use vortex_engine::{BroadcastEventBus, EngineSupervisor, PriorityQueueScheduler};
 use vortex_error::{ErrorCode, TraceId};
-use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteDatabase, SqliteDownloadRepository,
     SqliteEventLogRepository,
 };
-use vortex_test_lab::{TestLabServer, deterministic_sha256};
+use vortex_test_lab::{TestLabServer, deterministic_bytes, deterministic_sha256};
 
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
-
-struct TestPlatform;
-
-#[async_trait]
-impl PlatformIntegration for TestPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-    fn read_clipboard_unprotected_text(
-        &self,
-        _max_utf16_units: usize,
-    ) -> Option<vortex_observability::SecretString> {
-        None
-    }
-}
+mod support;
+use support::{AuditedSinkFactory, StubPlatform, sha256_file_hex};
 
 /// Wrapper `ByteSource` that intentionally triggers a real Rust `panic!` on URLs containing `"/panic-me"`
 /// to prove `EngineSupervisor` catches `JoinError::is_panic()` without affecting sibling downloads!
@@ -159,13 +70,6 @@ impl ByteSource for PanickingByteSource {
     }
 }
 
-fn sha256_file_hex(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap();
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    hex::encode(h.finalize())
-}
-
 async fn wait_for_terminal_state(
     repo: &SqliteDownloadRepository,
     id: DownloadId,
@@ -196,6 +100,32 @@ struct Harness {
     dl_repo: Arc<SqliteDownloadRepository>,
     cfg_mgr: Arc<ConfigManager>,
     event_bus: Arc<BroadcastEventBus>,
+    audited_sink: Arc<AuditedSinkFactory>,
+}
+
+impl Harness {
+    async fn shutdown(self, trace: TraceId) {
+        self.supervisor.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(
+            self.supervisor.live_engine_tasks(),
+            0,
+            "EngineSupervisor leaked live tasks after shutdown_gracefully"
+        );
+        assert_eq!(
+            self.audited_sink.tracked_ledger().active_reserved_bytes(),
+            0,
+            "EngineSupervisor leaked VolumeSpaceLedger reservation bytes after shutdown_gracefully"
+        );
+    }
+
+    async fn abort_abruptly(self) {
+        self.supervisor.abort_abruptly().await;
+        assert_eq!(
+            self.supervisor.live_engine_tasks(),
+            0,
+            "EngineSupervisor leaked live tasks after abort_abruptly"
+        );
+    }
 }
 
 async fn build_harness(
@@ -241,7 +171,7 @@ async fn build_harness(
     let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
     let evt_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
     let secret_store = Arc::new(DpapiSecretStore::new(db, clock.clone()));
-    let sink_factory = Arc::new(SparseFileSinkFactory::default());
+    let audited_sink = AuditedSinkFactory::wrap_default();
     let byte_source: Arc<dyn ByteSource> = custom_source.unwrap_or_else(|| {
         Arc::new(HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap())
     });
@@ -249,11 +179,11 @@ async fn build_harness(
 
     let supervisor = EngineSupervisor::start(
         byte_source,
-        sink_factory,
+        audited_sink.clone(),
         dl_repo.clone(),
         evt_repo,
         secret_store,
-        Arc::new(TestPlatform),
+        Arc::new(StubPlatform::default()),
         cfg_mgr.clone(),
         event_bus.clone(),
         clock,
@@ -264,6 +194,7 @@ async fn build_harness(
         dl_repo,
         cfg_mgr,
         event_bus,
+        audited_sink,
     }
 }
 
@@ -435,21 +366,46 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         .start_download(throt_dl, None, trace)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    let _snaps = h.supervisor.active_snapshots().await;
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = h.supervisor.active_snapshots().await;
+        if snaps
+            .iter()
+            .any(|s| s.download_id == tid.to_string() && s.state_slug == "downloading")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < active_deadline,
+            "Timed out waiting for throttled download {tid} to enter downloading snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     h.supervisor.pause_download(tid, trace).await.unwrap();
     let paused = h.dl_repo.find(tid, trace).await.unwrap().unwrap();
     assert_eq!(paused.state().as_slug(), "paused");
 
     h.supervisor.resume_download(tid, trace).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = h.supervisor.active_snapshots().await;
+        if snaps.iter().any(|s| s.download_id == tid.to_string()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < resume_deadline,
+            "Timed out waiting for resumed download {tid} snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     h.supervisor.pause_all(trace).await.unwrap();
     h.supervisor
         .cancel_download(tid, true, trace)
         .await
         .unwrap();
     let _ = h.cfg_mgr.current();
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
+    lab.shutdown();
 }
 
 /// **P1-T20 TORTURE SUITE (Part 1 — 100× Abrupt Kills + Mid-Checkpoint `Flush <-> COMMIT` Faults):**
@@ -494,6 +450,7 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
     {
         let h0 = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
         h0.dl_repo.save(&initial_dl, trace).await.unwrap();
+        h0.shutdown(trace).await;
     }
 
     // Execute 100 abrupt crash / failpoint cycles!
@@ -514,6 +471,7 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
         let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
         let mut stored = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
         if matches!(stored.state(), DownloadState::Completed { .. }) {
+            h.shutdown(trace).await;
             break;
         }
         // Simulate Startup Self-Healing reconciling dirty crashed state -> resumable `Paused`
@@ -532,8 +490,7 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
             }
         }
         // Abruptly abort all actor tasks WITHOUT graceful checkpoint flush (simulates sudden `kill -9` / power cut!)
-        h.supervisor.abort_abruptly().await;
-        drop(h);
+        h.abort_abruptly().await;
     }
 
     #[cfg(feature = "failpoints")]
@@ -561,7 +518,8 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
         sha256_file_hex(&dl_dir.join("torture-16mb.bin")),
         expected_sha256
     );
-    h_final.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h_final.shutdown(trace).await;
+    lab.shutdown();
 }
 
 /// **P1-T20 TORTURE SUITE (Part 2 — Real OS `Child::kill()` = Windows `TerminateProcess` / `kill -9`):**
@@ -621,8 +579,12 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
     let dl_id = DownloadId::new();
     let current_test_bin = std::env::current_exe().unwrap();
 
-    // Kill real child OS process with `Child::kill()` (`TerminateProcess` / `SIGKILL`) 3 times!
-    for _ in 0..3 {
+    let vortex_path = dl_dir.join("kill9-real.bin.vortex");
+    let final_path = dl_dir.join("kill9-real.bin");
+
+    // Kill real child OS process with `Child::kill()` (`TerminateProcess` / `SIGKILL`) 3 times,
+    // waiting deterministically until the child actually opens and streams into `.vortex` first (`C2-041`)!
+    for round in 0..3_u32 {
         let mut child = tokio::process::Command::new(&current_test_bin)
             .arg("--exact")
             .arg("real_os_process_kill9_mid_download_resumes_and_matches_sha256")
@@ -635,10 +597,25 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
             .spawn()
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(280)).await;
+        let boot_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !vortex_path.exists() && !final_path.exists() {
+            assert!(
+                tokio::time::Instant::now() < boot_deadline,
+                "Child kill-9 round {round} never created .vortex staging file"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !final_path.exists() {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+
+    assert!(
+        vortex_path.exists() || final_path.exists(),
+        "C2-041: child process must have materialized partial or final file before parent resume"
+    );
 
     // Resume in parent process from on-disk SQLite + `.vortex` sparse file and verify SHA-256!
     let trace = TraceId::new();
@@ -653,11 +630,9 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
 
     let finished = wait_for_terminal_state(&h.dl_repo, dl_id, Duration::from_secs(25)).await;
     assert_eq!(finished.state().as_slug(), "completed");
-    assert_eq!(
-        sha256_file_hex(&dl_dir.join("kill9-real.bin")),
-        expected_sha
-    );
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sha256_file_hex(&final_path), expected_sha);
+    h.shutdown(trace).await;
+    lab.shutdown();
 }
 
 /// Stream that yields one clean `64 KiB` chunk and then panics inside the spawned range worker task.
@@ -752,52 +727,30 @@ impl ByteSource for WorkerPanicByteSource {
     }
 }
 
-/// Stream that yields one `64 KiB` chunk (letting Wave 1 launch peers) and then stalls indefinitely
-/// so `End-Game Mode` launches a hedged race worker to rescue it.
-struct StragglerStallStream {
-    yielded_first: bool,
+/// Deterministic fast seeded range stream so peer workers finish `[0, 63 MiB)` rapidly and
+/// place the tail lease cleanly inside the `2%` `End-Game Mode` window (`C1-058`, `C2-016`).
+struct FastSeededRangeStream {
+    seed: u64,
+    offset: u64,
+    end: u64,
 }
 
-impl ByteStream for StragglerStallStream {
+impl ByteStream for FastSeededRangeStream {
     fn poll_next_chunk(
         mut self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<AppResult<Option<Bytes>>> {
-        if !self.yielded_first {
-            self.yielded_first = true;
-            return std::task::Poll::Ready(Ok(Some(Bytes::from(vec![0xCD_u8; 64 * 1024]))));
-        }
-        std::task::Poll::Pending
-    }
-
-    fn transport_metrics(&self) -> TransportMetrics {
-        TransportMetrics {
-            rtt_us: Some(10_000),
-            min_rtt_us: Some(10_000),
-            ..TransportMetrics::default()
-        }
-    }
-
-    fn set_stop_offset(&self, _stop_offset: u64) {}
-}
-
-/// Fast in-memory range stream so peer workers finish the tail quickly and trigger `End-Game Mode`.
-struct FastInMemoryRangeStream {
-    remaining: u64,
-}
-
-impl ByteStream for FastInMemoryRangeStream {
-    fn poll_next_chunk(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
-        if self.remaining == 0 {
+        if self.offset >= self.end {
             return std::task::Poll::Ready(Ok(None));
         }
-        let take = self.remaining.min(256 * 1024);
-        self.remaining -= take;
-        #[allow(clippy::cast_possible_truncation)]
-        std::task::Poll::Ready(Ok(Some(Bytes::from(vec![0xEF_u8; take as usize]))))
+        let take = (self.end - self.offset).min(256 * 1024);
+        let chunk = deterministic_bytes(
+            self.seed,
+            self.offset,
+            usize::try_from(take).unwrap_or(256 * 1024),
+        );
+        self.offset = self.offset.saturating_add(take);
+        std::task::Poll::Ready(Ok(Some(Bytes::from(chunk))))
     }
 
     fn transport_metrics(&self) -> TransportMetrics {
@@ -811,11 +764,82 @@ impl ByteStream for FastInMemoryRangeStream {
     fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
-/// Mock `ByteSource` whose Worker #1 stalls at byte `65_536` while peer workers complete the tail
-/// rapidly; when `End-Game Mode` spawns a hedged race worker at `start == 65_536`, it panics!
+/// Tail straggler stream yielding one `64 KiB` deterministic seeded chunk and then waiting on an
+/// event-driven watch channel until the speculative `End-Game` hedge panics and is isolated by
+/// `handle_hedge_join_outcome` (`C2-016`), after which the victim finishes cleanly!
+struct RecoverableTailStragglerStream {
+    seed: u64,
+    offset: u64,
+    end: u64,
+    yielded_first: bool,
+    unblock_rx: tokio::sync::watch::Receiver<bool>,
+    wait_fut: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+}
+
+impl ByteStream for RecoverableTailStragglerStream {
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        if this.offset >= this.end {
+            return std::task::Poll::Ready(Ok(None));
+        }
+        if !this.yielded_first {
+            this.yielded_first = true;
+            let take = (this.end - this.offset).min(64 * 1024);
+            let chunk = deterministic_bytes(
+                this.seed,
+                this.offset,
+                usize::try_from(take).unwrap_or(64 * 1024),
+            );
+            this.offset = this.offset.saturating_add(take);
+            return std::task::Poll::Ready(Ok(Some(Bytes::from(chunk))));
+        }
+        if !*this.unblock_rx.borrow() {
+            let fut = this.wait_fut.get_or_insert_with(|| {
+                let mut rx = this.unblock_rx.clone();
+                Box::pin(async move {
+                    let _ = rx.wait_for(|&open| open).await;
+                })
+            });
+            if std::future::Future::poll(fut.as_mut(), cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.wait_fut = None;
+        }
+        let take = (this.end - this.offset).min(256 * 1024);
+        let chunk = deterministic_bytes(
+            this.seed,
+            this.offset,
+            usize::try_from(take).unwrap_or(256 * 1024),
+        );
+        this.offset = this.offset.saturating_add(take);
+        std::task::Poll::Ready(Ok(Some(Bytes::from(chunk))))
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            rtt_us: Some(5_000),
+            min_rtt_us: Some(5_000),
+            ..TransportMetrics::default()
+        }
+    }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
+}
+
+/// Mock `ByteSource` trapping the final `<= 1 MiB` tail inside the `2%` `End-Game` window on a
+/// `64 MiB` seeded download, panicking inside the spawned speculative hedge worker, and verifying
+/// `C2-016` isolates the hedge panic (`VTX-BUG-001` logged, `active_hedges` decremented) while the
+/// victim finishes the download cleanly with 100% exact `SHA-256` and zero overlapping writes!
 struct HedgePanicByteSource {
     total_size: u64,
+    seed: u64,
+    tail_trapped: AtomicBool,
     hedge_panicked: Arc<AtomicBool>,
+    unblock_tx: tokio::sync::watch::Sender<bool>,
+    unblock_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait]
@@ -831,15 +855,17 @@ impl ByteSource for HedgePanicByteSource {
             server_checksum: None,
             validators: ResumeValidators::default(),
             transport_metrics: TransportMetrics {
-                rtt_us: Some(5_000),
-                min_rtt_us: Some(5_000),
+                rtt_us: Some(2_000),
+                min_rtt_us: Some(2_000),
                 ..TransportMetrics::default()
             },
         };
         Ok(ProbeOutcome::Transferable {
             info: Box::new(info),
-            initial_stream: Box::new(StragglerStallStream {
-                yielded_first: false,
+            initial_stream: Box::new(FastSeededRangeStream {
+                seed: self.seed,
+                offset: 0,
+                end: self.total_size,
             }),
         })
     }
@@ -849,15 +875,37 @@ impl ByteSource for HedgePanicByteSource {
         _req: &ResourceRequest,
         range: ByteRange,
     ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
-        // Worker #1 owns `[0, lease_end)` and stalls after `64 KiB`; ONLY the End-Game hedged race
-        // worker requests `range.start() == 65_536`!
-        if range.start() == 64 * 1024 {
-            self.hedge_panicked.store(true, Ordering::SeqCst);
+        let is_tail = range.end() == self.total_size && range.len() <= 1024 * 1024;
+        if is_tail && !self.tail_trapped.swap(true, Ordering::SeqCst) {
+            return Ok((
+                Box::new(RecoverableTailStragglerStream {
+                    seed: self.seed,
+                    offset: range.start(),
+                    end: range.end(),
+                    yielded_first: false,
+                    unblock_rx: self.unblock_rx.clone(),
+                    wait_fut: None,
+                }),
+                TransportMetrics {
+                    rtt_us: Some(5_000),
+                    min_rtt_us: Some(5_000),
+                    ..TransportMetrics::default()
+                },
+            ));
+        }
+        if is_tail && !self.hedge_panicked.swap(true, Ordering::SeqCst) {
+            let tx = self.unblock_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = tx.send(true);
+            });
             panic!("Simulated panic inside End-Game hedged race worker!");
         }
         Ok((
-            Box::new(FastInMemoryRangeStream {
-                remaining: range.len(),
+            Box::new(FastSeededRangeStream {
+                seed: self.seed,
+                offset: range.start(),
+                end: range.end(),
             }),
             TransportMetrics {
                 rtt_us: Some(2_000),
@@ -966,11 +1014,15 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
         sha256_file_hex(&dl_dir.join("healthy-sibling.bin")),
         expected_hex
     );
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
+    lab.shutdown();
 }
 
-/// Shift #3 Bulkhead Test 2: A panic inside an `End-Game Mode` hedged race worker must immediately
-/// isolate the download to `Failed(VTX-BUG-001)` without hanging on `active_hedges > 0`.
+/// Shift #3 Bulkhead Test 2 (`C2-016` / `C1-058` / `R2-T07`): A panic inside a speculative
+/// `End-Game Mode` hedged race worker (triggered inside the canonical `<= 2%` tail window) must be
+/// isolated cleanly in `state.hedge_joins` (`VTX-BUG-001` logged, `active_hedges` decremented)
+/// WITHOUT hanging and WITHOUT killing the healthy victim download, finishing with exact `SHA-256`
+/// and zero overlapping writes!
 #[tokio::test]
 async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
     let dir = tempdir().unwrap();
@@ -979,14 +1031,24 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
     std::fs::create_dir_all(&dl_dir).unwrap();
     let trace = TraceId::new();
 
+    // 64 MiB file -> canonical 2% End-Game tail window = 1.28 MiB; 1 MiB lease cap guarantees the
+    // final `[63 MiB, 64 MiB)` tail lease enters `worth_hedging(...)` deterministically!
+    let total_size: u64 = 64 * 1024 * 1024;
+    let seed: u64 = 4242;
+    let expected_sha = deterministic_sha256(seed, total_size);
+    let (unblock_tx, unblock_rx) = tokio::sync::watch::channel(false);
     let hedge_panicked = Arc::new(AtomicBool::new(false));
     let source = Arc::new(HedgePanicByteSource {
-        total_size: 4 * 1024 * 1024,
+        total_size,
+        seed,
+        tail_trapped: AtomicBool::new(false),
         hedge_panicked: Arc::clone(&hedge_panicked),
+        unblock_tx,
+        unblock_rx,
     });
     let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source)).await;
 
-    let (dl, _) = Download::new_pending(
+    let (mut dl, _) = Download::new_pending(
         DownloadId::new(),
         Resource::new("https://edge.vortex.test/hedge-panic.bin".to_owned()),
         "https://edge.vortex.test/hedge-panic.bin".to_owned(),
@@ -1000,27 +1062,37 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
         trace,
     )
     .unwrap();
+    dl.resource_mut().max_chunk_lease_bytes = Some(1024 * 1024);
     let dl_id = dl.id();
     h.dl_repo.save(&dl, trace).await.unwrap();
 
     h.supervisor.start_download(dl, None, trace).await.unwrap();
 
     let final_dl = tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_for_terminal_state(&h.dl_repo, dl_id, Duration::from_secs(5)),
+        Duration::from_secs(10),
+        wait_for_terminal_state(&h.dl_repo, dl_id, Duration::from_secs(10)),
     )
     .await
-    .expect("End-Game hedged worker panic must terminate promptly within 5s");
+    .expect("End-Game hedged worker panic must be isolated without hanging");
 
     assert!(
         hedge_panicked.load(Ordering::SeqCst),
-        "End-Game hedged race worker must have triggered its panic"
+        "End-Game hedged race worker must have fired inside the 2% tail window and panicked"
     );
-    match final_dl.state() {
-        DownloadState::Failed { error, .. } => {
-            assert_eq!(error.code(), ErrorCode::BugInternalIsolated);
-        }
-        other => panic!("Expected Failed(VTX-BUG-001), got {other:?}"),
-    }
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(
+        final_dl.state().as_slug(),
+        "completed",
+        "C2-016: speculative hedge panic must be isolated without failing the healthy download"
+    );
+    assert_eq!(final_dl.downloaded_bytes(), total_size);
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("hedge-panic.bin")),
+        expected_sha
+    );
+    assert_eq!(
+        h.audited_sink.overlapping_bytes(),
+        0,
+        "C2-016: End-Game hedge isolation must guarantee zero overlapping disk writes"
+    );
+    h.shutdown(trace).await;
 }

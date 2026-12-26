@@ -14,7 +14,7 @@ use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 use crate::rate_limiter::HierarchicalRateLimiter;
 use crate::scheduler::ActorExitDisposition;
 
-use super::SupervisorCore;
+use super::{SupervisorCore, TaskCountGuard};
 
 pub(crate) struct ReaperActorReg {
     pub(crate) download_id: DownloadId,
@@ -28,8 +28,10 @@ pub(crate) fn spawn_reaper_loop(
     root_cancel: CancellationToken,
     hard_kill_cancel: CancellationToken,
     reaper_done_tx: oneshot::Sender<()>,
+    task_guard: TaskCountGuard,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let mut actor_joins: JoinSet<(DownloadId, TraceId, AppResult<()>)> = JoinSet::new();
         let mut exit_tasks: JoinSet<()> = JoinSet::new();
 
@@ -221,8 +223,10 @@ pub(crate) fn spawn_projection_loop(
     weak_core: Weak<SupervisorCore>,
     event_bus: Arc<dyn EventBus>,
     root_cancel: CancellationToken,
+    task_guard: TaskCountGuard,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -243,6 +247,31 @@ pub(crate) fn spawn_projection_loop(
     })
 }
 
+async fn apply_live_config_reload(
+    weak_core: &Weak<SupervisorCore>,
+    rate_limiter: &HierarchicalRateLimiter,
+    limit_cfg_rx: &mut watch::Receiver<Arc<AppConfig>>,
+) -> bool {
+    let Some(core) = weak_core.upgrade() else {
+        return false;
+    };
+    let (new_limit, new_max, pause_metered) = {
+        let cfg = limit_cfg_rx.borrow_and_update();
+        (
+            cfg.global_speed_limit_bps
+                .map(vortex_error::SafeJsUint::get),
+            usize::from(cfg.max_concurrent_downloads),
+            cfg.pause_on_metered_network,
+        )
+    };
+    rate_limiter.set_global_limit(new_limit);
+    core.metered_watcher.set_enabled(pause_metered);
+    core.lock_inner().scheduler.set_global_max_parallel(new_max);
+    let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_config_scheduler_loop(
     weak_core: Weak<SupervisorCore>,
     rate_limiter: Arc<HierarchicalRateLimiter>,
@@ -250,13 +279,13 @@ pub(crate) fn spawn_config_scheduler_loop(
     mut metered_rx: watch::Receiver<bool>,
     mut event_rx: broadcast::Receiver<AppEvent>,
     root_cancel: CancellationToken,
+    task_guard: TaskCountGuard,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let mut sched_ticker = tokio::time::interval(Duration::from_secs(1));
         sched_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut cfg_closed = false;
-        let mut metered_closed = false;
-        let mut events_closed = false;
+        let (mut cfg_closed, mut metered_closed, mut events_closed) = (false, false, false);
 
         loop {
             tokio::select! {
@@ -267,22 +296,9 @@ pub(crate) fn spawn_config_scheduler_loop(
                         cfg_closed = true;
                         continue;
                     }
-                    let Some(core) = weak_core.upgrade() else {
+                    if !apply_live_config_reload(&weak_core, &rate_limiter, &mut limit_cfg_rx).await {
                         break;
-                    };
-                    let (new_limit, new_max, pause_metered) = {
-                        let cfg = limit_cfg_rx.borrow_and_update();
-                        (
-                            cfg.global_speed_limit_bps
-                                .map(vortex_error::SafeJsUint::get),
-                            usize::from(cfg.max_concurrent_downloads),
-                            cfg.pause_on_metered_network,
-                        )
-                    };
-                    rate_limiter.set_global_limit(new_limit);
-                    core.metered_watcher.set_enabled(pause_metered);
-                    core.lock_inner().scheduler.set_global_max_parallel(new_max);
-                    let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
+                    }
                 }
                 res = metered_rx.changed(), if !metered_closed => {
                     if res.is_err() {
@@ -290,17 +306,13 @@ pub(crate) fn spawn_config_scheduler_loop(
                         continue;
                     }
                     let _ = metered_rx.borrow_and_update();
-                    let Some(core) = weak_core.upgrade() else {
-                        break;
-                    };
+                    let Some(core) = weak_core.upgrade() else { break };
                     let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
                 }
                 res = event_rx.recv(), if !events_closed => {
                     match res {
                         Ok(AppEvent::LowDiskSpace { free_bytes, .. }) => {
-                            let Some(core) = weak_core.upgrade() else {
-                                break;
-                            };
+                            let Some(core) = weak_core.upgrade() else { break };
                             tracing::warn!(
                                 free_bytes,
                                 "LowDiskSpace event received; auto-pausing active downloads cleanly"
@@ -312,13 +324,51 @@ pub(crate) fn spawn_config_scheduler_loop(
                     }
                 }
                 _ = sched_ticker.tick() => {
-                    let Some(core) = weak_core.upgrade() else {
-                        break;
-                    };
+                    let Some(core) = weak_core.upgrade() else { break };
                     // Lock-free cached metered read (`0` COM calls on Tokio worker threads — `C2-017`).
                     let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
                 }
             }
         }
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_background_tasks(
+    core: &Arc<SupervisorCore>,
+    reaper_rx: mpsc::UnboundedReceiver<ReaperActorReg>,
+    event_bus: Arc<dyn EventBus>,
+    rate_limiter: Arc<HierarchicalRateLimiter>,
+    config_rx: watch::Receiver<Arc<AppConfig>>,
+    metered_rx: watch::Receiver<bool>,
+    root_cancel: CancellationToken,
+    hard_kill_cancel: CancellationToken,
+    reaper_done_tx: oneshot::Sender<()>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let event_rx = event_bus.subscribe();
+    vec![
+        spawn_reaper_loop(
+            Arc::downgrade(core),
+            reaper_rx,
+            root_cancel.clone(),
+            hard_kill_cancel,
+            reaper_done_tx,
+            core.track_task(),
+        ),
+        spawn_projection_loop(
+            Arc::downgrade(core),
+            event_bus,
+            root_cancel.clone(),
+            core.track_task(),
+        ),
+        spawn_config_scheduler_loop(
+            Arc::downgrade(core),
+            rate_limiter,
+            config_rx,
+            metered_rx,
+            event_rx,
+            root_cancel,
+            core.track_task(),
+        ),
+    ]
 }

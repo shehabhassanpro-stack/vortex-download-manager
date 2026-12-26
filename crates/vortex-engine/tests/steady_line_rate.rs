@@ -22,13 +22,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream,
-    ConfigPort, DownloadRepository, EngineControlPort, EventBus, FileSink, FileSinkFactory,
-    PlatformIntegration, ProbeOutcome, ResourceRequest, SidecarMetadata, SleepInhibitorGuard,
-    TransportMetrics, VolumeSpaceLedger,
+    AppConfig, AppEvent, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
+    EngineControlPort, EventBus, FileSink, FileSinkFactory, ProbeOutcome, ResourceRequest,
+    SidecarMetadata, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, HashAlgorithm, Priority, QueueId, Resource,
@@ -44,95 +42,8 @@ use vortex_storage::{
 };
 use vortex_test_lab::{TestLabServer, deterministic_sha256};
 
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
-
-#[derive(Default)]
-struct MockPlatform;
-
-#[async_trait]
-impl PlatformIntegration for MockPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-    fn read_clipboard_unprotected_text(
-        &self,
-        _max_utf16_units: usize,
-    ) -> Option<vortex_observability::SecretString> {
-        None
-    }
-}
-
-fn sha256_file(path: &Path) -> String {
-    let bytes = std::fs::read(path).expect("read finalized file");
-    hex::encode(Sha256::digest(&bytes))
-}
+mod support;
+use support::{NetworkMetricsSpySource, StubPlatform, sha256_file_hex};
 
 async fn setup_harness(
     dir: &Path,
@@ -173,7 +84,7 @@ async fn setup_harness(
         repo.clone(),
         ev_repo,
         secrets,
-        Arc::new(MockPlatform),
+        Arc::new(StubPlatform::default()),
         cfg_mgr,
         bus.clone() as Arc<dyn EventBus>,
         clock,
@@ -251,54 +162,74 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
     };
 
     let clock = Arc::new(SystemClock::new());
-    let byte_source: Arc<dyn ByteSource> =
+    let http: Arc<dyn ByteSource> =
         Arc::new(HttpByteSource::new(clock, HttpClientConfig::for_local_testing()).unwrap());
+    let spy = NetworkMetricsSpySource::wrap(http);
     let sink_factory: Arc<dyn FileSinkFactory> = Arc::new(SparseFileSinkFactory::default());
-    let (sup, repo, bus, dl_dir) = setup_harness(dir.path(), cfg, byte_source, sink_factory).await;
+    let (sup, repo, bus, dl_dir) = setup_harness(
+        dir.path(),
+        cfg,
+        Arc::clone(&spy) as Arc<dyn ByteSource>,
+        sink_factory,
+    )
+    .await;
 
     let mut ev_rx = bus.subscribe();
     let trace = TraceId::new();
     let dl = new_test_download(url, &dl_dir, "steady_line.bin", trace);
     let id = dl.id();
-    let id_str = id.to_string();
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
+    // Sample UNSMOOTHED 100ms-window instantaneous network bytes (C2-042) with zero SQLite polling
+    // inside the hot loop, detecting completion cleanly via `EventBus`!
     let start_t = Instant::now();
+    let mut prev_t = Instant::now();
+    let mut prev_bytes = spy.live_bytes_received();
     let mut steady_samples: Vec<f64> = Vec::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+
     let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline {
-        if let Ok(Ok(AppEvent::ProgressBatch(batch))) =
-            tokio::time::timeout(Duration::from_millis(150), ev_rx.recv()).await
-        {
-            for snap in batch {
-                if snap.download_id == id_str && snap.state_slug == "downloading" {
-                    let elapsed_s = start_t.elapsed().as_secs_f64();
-                    let pct = snap.total_size.map_or(0.0, |t| {
-                        (snap.downloaded_bytes.get() as f64) / (t.get().max(1) as f64)
-                    });
-                    // Collect steady-state samples after 2.2s warmup & before final 10% tail ramp-down
-                    if elapsed_s >= 2.2 && pct < 0.90 && snap.speed_fast_bps > 0.0 {
-                        steady_samples.push(snap.speed_fast_bps);
-                    }
+    let mut completed_seen = false;
+    while Instant::now() < deadline && !completed_seen {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let now = Instant::now();
+                let cur_bytes = spy.live_bytes_received();
+                let dt = now.duration_since(prev_t).as_secs_f64().max(0.001);
+                let inst_bps = (cur_bytes.saturating_sub(prev_bytes) as f64) / dt;
+                prev_t = now;
+                prev_bytes = cur_bytes;
+                let pct = (cur_bytes as f64) / (file_size as f64);
+                if start_t.elapsed().as_secs_f64() >= 2.2 && pct < 0.90 && inst_bps > 0.0 {
+                    steady_samples.push(inst_bps);
                 }
             }
-        }
-        if let Ok(Some(cur)) = repo.find(id, TraceId::new()).await
-            && matches!(cur.state(), vortex_domain::DownloadState::Completed { .. })
-        {
-            break;
+            ev = ev_rx.recv() => {
+                match ev {
+                    Ok(AppEvent::Domain(env))
+                        if env.download_id == id
+                            && matches!(env.event, vortex_domain::DomainEvent::DownloadCompleted { .. }) =>
+                    {
+                        completed_seen = true;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 
     let done = wait_completed(&repo, id, Duration::from_secs(5)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(181, file_size)
     );
     assert!(
         steady_samples.len() >= 10,
-        "expected >= 10 steady samples, got {}",
+        "expected >= 10 steady unsmoothed 100ms samples, got {}",
         steady_samples.len()
     );
 
@@ -325,18 +256,22 @@ async fn v1_steady_line_rate_cv_under_8_percent_on_aggregate_cap() {
     let p10_over_p50 = p10 / p50.max(1.0);
 
     assert!(
-        mean >= (cap_bps as f64) * 0.78,
-        "steady mean ({mean:.0} B/s) should track shared 10 MiB/s pipe"
+        mean >= (cap_bps as f64) * 0.85,
+        "steady unsmoothed mean ({mean:.0} B/s) should track >= 85% of shared 10 MiB/s pipe"
     );
     assert!(
         cv < 0.08,
-        "steady-state speed CV must be < 8%, got {:.2}% (mean={mean:.0}, p10={p10:.0}, p50={p50:.0})",
+        "steady-state unsmoothed 100ms CV must be < 8%, got {:.2}% (mean={mean:.0}, p10={p10:.0}, p50={p50:.0})",
         cv * 100.0
     );
     assert!(
         p10_over_p50 >= 0.88,
         "p10/p50 stability ratio must be >= 0.88, got {p10_over_p50:.3} (p10={p10:.0}, p50={p50:.0})"
     );
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 // ============================================================================
@@ -491,43 +426,64 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
     repo.save(&dl, trace).await.unwrap();
     sup.start_download(dl, None, trace).await.unwrap();
 
-    // Verify `ProgressBatch` continues receiving fresh advancing `downloaded_bytes` ticks even
-    // while `flush_durable_concurrent` sleeps 400ms!
+    // Verify `ProgressBatch` continues receiving strictly advancing `downloaded_bytes` ticks even
+    // while `flush_durable_concurrent` sleeps 400ms (zero SQLite polling inside loop)!
     let mut last_tick = Instant::now();
     let mut max_gap_ms: u128 = 0;
     let mut saw_first = false;
+    let mut prev_downloaded: u64 = 0;
+    let mut monotonic_advances: u64 = 0;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if let Ok(Ok(AppEvent::ProgressBatch(batch))) =
-            tokio::time::timeout(Duration::from_millis(250), ev_rx.recv()).await
-        {
-            for snap in batch {
-                if snap.download_id == id_str
-                    && snap.state_slug == "downloading"
-                    && snap.downloaded_bytes.get() > 0
-                {
-                    if saw_first {
-                        let gap = last_tick.elapsed().as_millis();
-                        if gap > max_gap_ms {
-                            max_gap_ms = gap;
+        match tokio::time::timeout(Duration::from_millis(250), ev_rx.recv()).await {
+            Ok(Ok(AppEvent::ProgressBatch(batch))) => {
+                for snap in batch {
+                    if snap.download_id == id_str
+                        && snap.state_slug == "downloading"
+                        && snap.downloaded_bytes.get() > 0
+                    {
+                        let cur_bytes = snap.downloaded_bytes.get();
+                        assert!(
+                            cur_bytes >= prev_downloaded,
+                            "downloaded_bytes regressed from {prev_downloaded} to {cur_bytes}"
+                        );
+                        if cur_bytes > prev_downloaded {
+                            monotonic_advances += 1;
+                            prev_downloaded = cur_bytes;
                         }
+                        if saw_first {
+                            let gap = last_tick.elapsed().as_millis();
+                            if gap > max_gap_ms {
+                                max_gap_ms = gap;
+                            }
+                        }
+                        saw_first = true;
+                        last_tick = Instant::now();
                     }
-                    saw_first = true;
-                    last_tick = Instant::now();
                 }
             }
-        }
-        if let Ok(Some(cur)) = repo.find(id, TraceId::new()).await
-            && matches!(cur.state(), vortex_domain::DownloadState::Completed { .. })
-        {
-            break;
+            Ok(Ok(AppEvent::Domain(env)))
+                if env.download_id == id
+                    && matches!(
+                        env.event,
+                        vortex_domain::DomainEvent::DownloadCompleted { .. }
+                    ) =>
+            {
+                break;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
         }
     }
 
     let done = wait_completed(&repo, id, Duration::from_secs(10)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(182, file_size)
+    );
+    assert!(
+        monotonic_advances >= 10,
+        "expected >= 10 strictly advancing downloaded_bytes progress snapshots, got {monotonic_advances}"
     );
     assert!(
         flush_calls.load(Ordering::Relaxed) >= 1,
@@ -542,6 +498,10 @@ async fn v2_non_blocking_checkpoint_zero_stall_during_400ms_slow_flush() {
         max_gap_ms < 350,
         "DownloadActor progress ticks stalled for {max_gap_ms}ms during 400ms flush!"
     );
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 // ============================================================================
@@ -692,7 +652,7 @@ async fn v3_double_buffered_async_write_pipeline_overlaps_two_slabs_per_worker()
 
     let done = wait_completed(&repo, id, Duration::from_secs(15)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(183, file_size)
     );
     assert_eq!(
@@ -705,6 +665,10 @@ async fn v3_double_buffered_async_write_pipeline_overlaps_two_slabs_per_worker()
         file_size,
         "double-buffered lease handoff must never re-fetch or double-write bytes!"
     );
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 // ============================================================================
@@ -748,7 +712,7 @@ async fn v4_http2_85_percent_lookahead_prefetch_opens_next_stream_before_eof() {
 
     let done = wait_completed(&repo, id, Duration::from_secs(20)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(184, file_size)
     );
     let peak = lab.telemetry().h2_peak_streams;
@@ -756,6 +720,10 @@ async fn v4_http2_85_percent_lookahead_prefetch_opens_next_stream_before_eof() {
         peak >= 3,
         "expected HTTP/2 85% lookahead prefetch to overlap >= 3 concurrent streams with 2 workers, got peak={peak}"
     );
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 // ============================================================================
@@ -948,7 +916,7 @@ async fn v5_slow_edge_ip_quarantined_after_4s_below_25_percent_median() {
 
     let done = wait_completed(&repo, id, Duration::from_secs(30)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(185, file_size)
     );
 
@@ -961,6 +929,10 @@ async fn v5_slow_edge_ip_quarantined_after_4s_below_25_percent_median() {
         !recorded.contains(&fast_ip),
         "fast CDN Edge IP {fast_ip} must NOT be quarantined, got {recorded:?}"
     );
+
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 // ============================================================================
@@ -1105,27 +1077,19 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
     );
     sup.pause_download(id, TraceId::new()).await.unwrap();
 
-    // Resume from paused durable checkpoint and verify exact 100% SHA-256 completion!
-    let mut paused = repo.find(id, TraceId::new()).await.unwrap().unwrap();
+    // Resume via the real `EngineControlPort::resume_download` contract (no manual FSM bypass!)
+    let paused = repo.find(id, TraceId::new()).await.unwrap().unwrap();
     assert_eq!(paused.state().as_slug(), "paused");
     assert!(paused.downloaded_bytes() > 0);
     let resume_trace = TraceId::new();
-    let _ = paused
-        .apply(
-            vortex_domain::DownloadCommand::Resume,
-            1_764_250_010_000,
-            resume_trace,
-        )
-        .unwrap();
-    repo.save(&paused, resume_trace).await.unwrap();
-    sup.start_download(paused, None, resume_trace)
-        .await
-        .unwrap();
+    sup.resume_download(id, resume_trace).await.unwrap();
     let done = wait_completed(&repo, id, Duration::from_secs(20)).await;
     assert_eq!(
-        sha256_file(&done.final_path()),
+        sha256_file_hex(&done.final_path()),
         deterministic_sha256(186, file_size)
     );
+    sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
 
     // Part B: Background checkpoint `DiskInsufficientSpace` surfaces cleanly as `NeedsAttention`!
     let dir_b = tempdir().unwrap();
@@ -1174,4 +1138,8 @@ async fn v6_pause_awaits_inflight_background_checkpoint_and_flush_failure_surfac
         saw_needs_attention,
         "background checkpoint ENOSPC must transition download cleanly to needs_attention"
     );
+
+    sup_b.shutdown_gracefully(TraceId::new()).await.unwrap();
+    assert_eq!(sup_b.live_engine_tasks(), 0);
+    lab.shutdown();
 }

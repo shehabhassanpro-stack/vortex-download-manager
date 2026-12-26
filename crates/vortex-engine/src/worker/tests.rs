@@ -296,8 +296,21 @@ mod worker_unit_tests {
                 .active_lease_end(),
             4 * 1024 * 1024
         );
-        assert!(rrx.try_recv().is_ok());
-        assert!(rrx.try_recv().is_ok());
+        assert!(matches!(
+            rrx.try_recv(),
+            Ok(WorkerReport::ChunkWritten {
+                worker_id,
+                range,
+                ..
+            }) if worker_id == wid && range.start() == 0 && range.end() == 11
+        ));
+        assert!(matches!(
+            rrx.try_recv(),
+            Ok(WorkerReport::WorkerError {
+                worker_id,
+                ref error,
+            }) if worker_id == wid && error.code() == ErrorCode::NetConnectionLost
+        ));
     }
 
     #[tokio::test]
@@ -414,8 +427,20 @@ mod worker_unit_tests {
             failing_env.clone(),
         )
         .await;
-        assert!(rrx.try_recv().is_ok());
-        assert!(rrx.try_recv().is_ok());
+        assert!(matches!(
+            rrx.try_recv(),
+            Ok(WorkerReport::WorkerExited {
+                worker_id,
+                retired_via_cas: false,
+            }) if worker_id == WorkerId::new(2)
+        ));
+        assert!(matches!(
+            rrx.try_recv(),
+            Ok(WorkerReport::WorkerExited {
+                worker_id,
+                retired_via_cas: false,
+            }) if worker_id == wid
+        ));
 
         let mut retire_env = failing_env;
         retire_env.supports_range = true;

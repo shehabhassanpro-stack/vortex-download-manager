@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +18,10 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService,
-    BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort, DiagnosticBundleReportDto,
-    DiagnosticsPort, DownloadRepository, EngineControlPort, EventBus, EventLogRepository,
-    HealthStatusDto, LogEntryDto, PlatformIntegration, ProbeOutcome, QueueRepository, ResourceInfo,
-    ResourceRequest, SleepInhibitorGuard, TransportMetrics, UpsertQueueCommand,
+    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService, ByteSource, ByteStream,
+    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
+    EventBus, EventLogRepository, HealthStatusDto, LogEntryDto, ProbeOutcome, QueueRepository,
+    ResourceInfo, ResourceRequest, TransportMetrics, UpsertQueueCommand,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Clock, DomainEvent, Download, DownloadId, DownloadState, FakeClock,
@@ -37,6 +36,9 @@ use vortex_storage::{
     SqliteDownloadRepository, SqliteEventLogRepository, SqliteQueueRepository,
 };
 
+mod support;
+use support::StubPlatform;
+
 const TEST_PAYLOAD_LEN: usize = 131_072; // 128 KiB
 const TEST_PAYLOAD_SIZE: u64 = 131_072; // 128 KiB
 const HALF_PAYLOAD: usize = 65_536; // 64 KiB
@@ -46,131 +48,6 @@ fn utc_ms_for(day: Weekday, hour: u16, minute: u16) -> i64 {
     let days_since_epoch = 4_i64 + i64::from(day as u8);
     let secs = days_since_epoch * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60;
     secs * 1_000
-}
-
-#[derive(Debug)]
-struct NoopSleepGuard;
-impl SleepInhibitorGuard for NoopSleepGuard {}
-
-#[derive(Debug, Default)]
-struct MockSchedulerPlatform {
-    metered: AtomicBool,
-    sleep_calls: AtomicU32,
-    shutdown_calls: AtomicU32,
-    exit_calls: AtomicU32,
-}
-
-impl MockSchedulerPlatform {
-    fn set_metered(&self, metered: bool) {
-        self.metered.store(metered, Ordering::SeqCst);
-    }
-
-    fn sleep_calls(&self) -> u32 {
-        self.sleep_calls.load(Ordering::SeqCst)
-    }
-
-    fn shutdown_calls(&self) -> u32 {
-        self.shutdown_calls.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl PlatformIntegration for MockSchedulerPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(NoopSleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        self.metered.load(Ordering::SeqCst)
-    }
-
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        self.sleep_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        self.exit_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-
-    fn read_clipboard_unprotected_text(
-        &self,
-        _max_utf16_units: usize,
-    ) -> Option<vortex_observability::SecretString> {
-        None
-    }
 }
 
 #[derive(Debug)]
@@ -362,7 +239,7 @@ struct TestHarness {
     _dir: tempfile::TempDir,
     downloads_dir: PathBuf,
     clock: Arc<FakeClock>,
-    platform: Arc<MockSchedulerPlatform>,
+    platform: Arc<StubPlatform>,
     byte_source: Arc<GatedByteSource>,
     gate_tx: watch::Sender<bool>,
     dl_repo: Arc<SqliteDownloadRepository>,
@@ -375,7 +252,11 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    fn boot(initial_unix_ms: i64, cfg_patch: impl FnOnce(&mut AppConfig), gate_mid: bool) -> Self {
+    async fn boot(
+        initial_unix_ms: i64,
+        cfg_patch: impl FnOnce(&mut AppConfig),
+        gate_mid: bool,
+    ) -> Self {
         let dir = tempdir().unwrap();
         let downloads_dir = dir.path().join("Downloads");
         std::fs::create_dir_all(&downloads_dir).unwrap();
@@ -391,10 +272,8 @@ impl TestHarness {
         cfg.allow_private_network = true;
         cfg_patch(&mut cfg);
         let cfg_mgr = Arc::new(cfg_mgr);
-        let cfg_for_update = cfg;
-        let cfg_mgr_ref = Arc::clone(&cfg_mgr);
-        // Sync initial patched config before starting supervisor
-        futures_update_config(&cfg_mgr_ref, cfg_for_update, trace);
+        // Pure async config update before starting supervisor (zero `block_in_place` hack — `C2-043`)
+        cfg_mgr.update(cfg, trace).await.unwrap();
 
         let (db, _) = SqliteDatabase::open_with_self_healing(
             &dir.path().join("vortex.db"),
@@ -410,7 +289,7 @@ impl TestHarness {
         let ev_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
         let secrets = Arc::new(DpapiSecretStore::new(db, clock.clone()));
         let sink_factory = Arc::new(SparseFileSinkFactory::default());
-        let platform = Arc::new(MockSchedulerPlatform::default());
+        let platform = Arc::new(StubPlatform::default());
         let event_bus = Arc::new(BroadcastEventBus::default());
         let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
 
@@ -461,6 +340,15 @@ impl TestHarness {
             supervisor,
             app,
         }
+    }
+
+    async fn shutdown(self, trace: TraceId) {
+        self.supervisor.shutdown_gracefully(trace).await.unwrap();
+        assert_eq!(
+            self.supervisor.live_engine_tasks(),
+            0,
+            "EngineSupervisor leaked live tasks after shutdown_gracefully"
+        );
     }
 
     fn make_download(&self, name: &str, queue_id: QueueId, priority: Priority) -> Download {
@@ -516,15 +404,6 @@ impl TestHarness {
     }
 }
 
-fn futures_update_config(mgr: &Arc<ConfigManager>, cfg: AppConfig, trace: TraceId) {
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
-        handle.block_on(async {
-            mgr.update(cfg, trace).await.unwrap();
-        });
-    });
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
     let h = TestHarness::boot(
@@ -533,7 +412,8 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
             cfg.max_concurrent_downloads = 4;
         },
         true,
-    );
+    )
+    .await;
     let trace = TraceId::new();
     let custom_qid = QueueId::new("priority-q").unwrap();
 
@@ -621,13 +501,13 @@ async fn per_queue_max_parallel_priority_promotion_and_rate_limiter_sync() {
         "queued items must promote strictly by (Priority DESC, created_seq ASC)"
     );
 
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overnight_window_auto_starts_auto_pauses_without_retries_and_auto_resumes() {
     // Start at Monday 21:55 UTC (5 minutes BEFORE 22:00 -> 06:00 overnight window opens)
-    let h = TestHarness::boot(utc_ms_for(Weekday::Mon, 21, 55), |_| {}, true);
+    let h = TestHarness::boot(utc_ms_for(Weekday::Mon, 21, 55), |_| {}, true).await;
     let trace = TraceId::new();
     let night_qid = QueueId::new("night").unwrap();
 
@@ -697,7 +577,7 @@ async fn overnight_window_auto_starts_auto_pauses_without_retries_and_auto_resum
     assert_eq!(completed.downloaded_bytes(), TEST_PAYLOAD_SIZE);
     assert!(completed.final_path().exists());
 
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -708,7 +588,8 @@ async fn metered_network_guard_pauses_without_retries_and_resumes_when_unmetered
             cfg.pause_on_metered_network = true;
         },
         true,
-    );
+    )
+    .await;
     let trace = TraceId::new();
 
     let dl = h.make_download("metered-test.bin", QueueId::main_queue(), Priority::High);
@@ -752,12 +633,12 @@ async fn metered_network_guard_pauses_without_retries_and_resumes_when_unmetered
     let completed = h.wait_for_state(dl.id(), "completed").await;
     assert_eq!(completed.downloaded_bytes(), TEST_PAYLOAD_SIZE);
 
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_action_30s_countdown_cancels_at_12s_and_fires_once_on_uncancelled_expiry() {
-    let h = TestHarness::boot(utc_ms_for(Weekday::Thu, 10, 0), |_| {}, false);
+    let h = TestHarness::boot(utc_ms_for(Weekday::Thu, 10, 0), |_| {}, false).await;
     let trace = TraceId::new();
     let mut bus_rx = h.event_bus.subscribe();
 
@@ -885,12 +766,12 @@ async fn post_action_30s_countdown_cancels_at_12s_and_fires_once_on_uncancelled_
     }
     assert!(saw_start_30 && saw_mid_18 && saw_cancelled && saw_fired_zero);
 
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn application_service_queue_crud_assign_priority_start_stop_and_startup_sync() {
-    let h = TestHarness::boot(utc_ms_for(Weekday::Fri, 15, 0), |_| {}, false);
+    let h = TestHarness::boot(utc_ms_for(Weekday::Fri, 15, 0), |_| {}, false).await;
     let trace = TraceId::new();
 
     // Upsert custom queue with sleep post-action + speed limit
@@ -997,5 +878,5 @@ async fn application_service_queue_crud_assign_priority_start_stop_and_startup_s
     assert!(!h.config_mgr.current().pause_on_metered_network);
     assert_eq!(Queue::main_default().id, QueueId::main_queue());
 
-    h.supervisor.shutdown_gracefully(trace).await.unwrap();
+    h.shutdown(trace).await;
 }

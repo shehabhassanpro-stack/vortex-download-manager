@@ -11,16 +11,12 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
-    ResourceRequest, SecretStore, SleepInhibitorGuard,
+    AppConfig, ByteSource, ConfigPort, DownloadRepository, EngineControlPort, EventBus,
+    OriginPinnedCredentials, ProbeOutcome, ResourceRequest, SecretStore,
 };
 use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
@@ -34,106 +30,8 @@ use vortex_storage::{
 };
 use vortex_test_lab::{TestLabServer, deterministic_sha256};
 
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
-
-struct MockPlatform {
-    online: Arc<AtomicBool>,
-}
-
-impl Default for MockPlatform {
-    fn default() -> Self {
-        Self {
-            online: Arc::new(AtomicBool::new(true)),
-        }
-    }
-}
-
-#[async_trait]
-impl PlatformIntegration for MockPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &std::path::Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &std::path::Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-    fn is_internet_available(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn free_disk_bytes(&self, _target_dir: &std::path::Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&std::path::Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _path: &std::path::Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _path: &std::path::Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn enforce_owner_only_dir_acl(
-        &self,
-        _dir: &std::path::Path,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
-        None
-    }
-}
-
-fn sha256_file(path: &std::path::Path) -> String {
-    let bytes = std::fs::read(path).unwrap();
-    let digest = Sha256::digest(&bytes);
-    hex::encode(digest)
-}
+mod support;
+use support::{NetworkMetricsSpySource, StubPlatform, sha256_file_hex};
 
 async fn wait_download_state(
     repo: &SqliteDownloadRepository,
@@ -201,7 +99,7 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
         repo.clone(),
         ev_repo,
         secrets,
-        Arc::new(MockPlatform::default()),
+        Arc::new(StubPlatform::default()),
         cfg_mgr,
         bus,
         clock,
@@ -240,7 +138,7 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
     assert_eq!(done.downloaded_bytes(), size);
     let final_path = dl_dir.join("pixeldrain-file.zip");
     assert!(final_path.exists());
-    assert_eq!(sha256_file(&final_path), expected_sha);
+    assert_eq!(sha256_file_hex(&final_path), expected_sha);
 
     // 2nd download on the same host should start at capped concurrency (`HostCapabilityCache`) and finish cleanly too!
     let url2 = format!(
@@ -267,11 +165,13 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
     let done2 = wait_download_state(&repo, id2, |s| s == "completed").await;
     assert_eq!(done2.downloaded_bytes(), size);
     assert_eq!(
-        sha256_file(&dl_dir.join("pixeldrain-file-2.zip")),
+        sha256_file_hex(&dl_dir.join("pixeldrain-file-2.zip")),
         deterministic_sha256(78, size)
     );
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 #[tokio::test]
@@ -354,6 +254,7 @@ async fn classifies_quota_captcha_clock_skew_header_bomb_and_over_delivery_under
         saw_over_deliver_err,
         "HyperBodyStream must abort over-delivering response with VTX-NET-005 (TH-27)"
     );
+    lab.shutdown();
 }
 
 #[tokio::test]
@@ -401,7 +302,7 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
         repo.clone(),
         ev_repo,
         secrets,
-        Arc::new(MockPlatform::default()),
+        Arc::new(StubPlatform::default()),
         cfg_mgr,
         bus,
         clock,
@@ -458,9 +359,14 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
     sup.resume_download(id, trace).await.unwrap();
     let done = wait_download_state(&repo, id, |s| s == "completed").await;
     assert_eq!(done.downloaded_bytes(), size);
-    assert_eq!(sha256_file(&dl_dir.join("resume-clean.bin")), expected_sha);
+    assert_eq!(
+        sha256_file_hex(&dl_dir.join("resume-clean.bin")),
+        expected_sha
+    );
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 #[tokio::test]
@@ -501,7 +407,7 @@ async fn fat32_4gib_limit_fails_pre_flight_with_vtx_disk_005_ux_m02() {
         repo.clone(),
         ev_repo,
         secrets,
-        Arc::new(MockPlatform::default()),
+        Arc::new(StubPlatform::default()),
         Arc::new(cfg_mgr),
         bus,
         clock,
@@ -538,6 +444,8 @@ async fn fat32_4gib_limit_fails_pre_flight_with_vtx_disk_005_ux_m02() {
     assert!(!dl_dir.join("big-image.iso.vortex").exists());
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 #[tokio::test]
@@ -619,28 +527,27 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
         .await
         .unwrap();
 
-    let online = Arc::new(AtomicBool::new(true));
-    let platform = Arc::new(MockPlatform {
-        online: Arc::clone(&online),
-    });
-    let http = Arc::new(
+    let platform = Arc::new(StubPlatform::default());
+    let http: Arc<dyn ByteSource> = Arc::new(
         HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap(),
     );
+    let spy = NetworkMetricsSpySource::wrap(http);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
     let sup = EngineSupervisor::start(
-        http,
+        Arc::clone(&spy) as Arc<dyn ByteSource>,
         sink_factory,
         repo.clone(),
         ev_repo,
         secrets.clone(),
-        platform,
+        platform.clone(),
         cfg_mgr,
         bus,
         clock,
     );
 
-    // 1. Cross-Origin Secret Stripping in `worker.rs` (`TH-28`): stored creds belong to another origin
+    // 1. Cross-Origin Secret Stripping in `worker.rs` (`TH-28`, `C2-041`): stored creds belong to
+    // another origin; inspect EVERY outgoing request via spy to prove zero Cookie/Authorization leak!
     let size: u64 = 65_536;
     let url = format!("{}/files/{size}?seed=13", lab.base_url());
     let (dl_sec, _) = Download::new_pending(
@@ -672,6 +579,17 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     sup.start_download(dl_sec, None, trace).await.unwrap();
     let done_sec = wait_download_state(&repo, sec_id, |s| s == "completed").await;
     assert_eq!(done_sec.downloaded_bytes(), size);
+    let observed = spy.observed_requests();
+    assert!(
+        !observed.is_empty(),
+        "C2-041: NetworkMetricsSpySource must observe outgoing probe/range requests"
+    );
+    for (req_url, cookie, auth) in &observed {
+        assert!(
+            cookie.is_none() && auth.is_none(),
+            "TH-28 violation: cross-origin credentials leaked on request to {req_url}"
+        );
+    }
 
     // 2. Offline Network Freeze (`UX-M10`): allocate an unbound loopback port to trigger transient
     // `NetConnectionLost` while offline, then verify Pause, Cancel, and Online-Restoration!
@@ -680,9 +598,9 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     drop(unbound_listener);
     let dead_url = format!("http://127.0.0.1:{dead_port}/unreachable.bin");
 
-    online.store(false, Ordering::SeqCst);
+    platform.set_online(false);
 
-    // 2a. Pause while offline-frozen
+    // 2a. Pause while offline-frozen (deterministic state wait, no blind sleep!)
     let (dl_pause, _) = Download::new_pending(
         DownloadId::new(),
         Resource::new(dead_url.clone()),
@@ -700,7 +618,7 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     let pause_id = dl_pause.id();
     repo.save(&dl_pause, trace).await.unwrap();
     sup.start_download(dl_pause, None, trace).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = wait_download_state(&repo, pause_id, |s| s == "retrying").await;
     sup.pause_download(pause_id, trace).await.unwrap();
     let paused = wait_download_state(&repo, pause_id, |s| s == "paused").await;
     assert_eq!(paused.state().as_slug(), "paused");
@@ -723,7 +641,7 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     let cancel_id = dl_cancel.id();
     repo.save(&dl_cancel, trace).await.unwrap();
     sup.start_download(dl_cancel, None, trace).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = wait_download_state(&repo, cancel_id, |s| s == "retrying").await;
     sup.cancel_download(cancel_id, true, trace).await.unwrap();
 
     // 2c. Online restoration wakes offline freeze and resumes retry lifecycle cleanly
@@ -744,17 +662,17 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     let wake_id = dl_wake.id();
     repo.save(&dl_wake, trace).await.unwrap();
     sup.start_download(dl_wake, None, trace).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // Must still be frozen (not Failed!) while offline
-    let mid = repo.find(wake_id, trace).await.unwrap().unwrap();
+    let mid = wait_download_state(&repo, wake_id, |s| s == "retrying").await;
     assert_ne!(mid.state().as_slug(), "failed");
 
     // Flip internet back online -> offline freeze exits (`Ok(true)`) and proceeds to normal retry/fail
-    online.store(true, Ordering::SeqCst);
-    let woken = wait_download_state(&repo, wake_id, |s| s == "retrying" || s == "failed").await;
-    assert!(matches!(woken.state().as_slug(), "retrying" | "failed"));
+    platform.set_online(true);
+    let woken = wait_download_state(&repo, wake_id, |s| s == "failed").await;
+    assert_eq!(woken.state().as_slug(), "failed");
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }
 
 #[tokio::test]
@@ -795,9 +713,7 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         .await
         .unwrap();
 
-    let platform = Arc::new(MockPlatform {
-        online: Arc::new(AtomicBool::new(true)),
-    });
+    let platform = Arc::new(StubPlatform::default());
     let http = Arc::new(
         HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap(),
     );
@@ -984,4 +900,6 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
     assert!(user_final_path.exists());
 
     sup.shutdown_gracefully(trace).await.unwrap();
+    assert_eq!(sup.live_engine_tasks(), 0);
+    lab.shutdown();
 }

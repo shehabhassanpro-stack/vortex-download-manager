@@ -548,3 +548,8 @@ pub(super) async fn read_chunk_paced(
 ) -> Option<AppResult<Option<Bytes>>> {
     read_chunk_paced_with_cancel(stream, last_chunk_len, remaining, env, &env.cancel).await
 }
+
+#[cfg(test)]
+#[path = "io_pipeline_test.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

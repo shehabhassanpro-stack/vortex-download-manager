@@ -254,3 +254,8 @@ pub(super) fn resolve_checkpoint_join(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_test.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

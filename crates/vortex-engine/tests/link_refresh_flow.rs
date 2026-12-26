@@ -23,14 +23,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
-use tokio::sync::watch;
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService,
-    BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort, DiagnosticBundleReportDto,
-    DiagnosticsPort, DownloadRepository, EventBus, HealthStatusDto, LinkRefreshCandidateCommand,
-    LinkRefreshLaunchMode, LogEntryDto, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
-    ResourceInfo, ResourceRequest, SecretStore, SleepInhibitorGuard, TransportMetrics,
+    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService, ByteSource, ByteStream,
+    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
+    EventBus, HealthStatusDto, LinkRefreshCandidateCommand, LinkRefreshLaunchMode, LogEntryDto,
+    OriginPinnedCredentials, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore,
+    TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
@@ -42,152 +40,17 @@ use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::{ExposeSecret, SecretString};
 use vortex_storage::{
-    SqliteCategoryRepository, SqliteDatabase, SqliteDownloadRepository, SqliteEventLogRepository,
-    SqliteQueueRepository,
+    ConfigManager, SqliteCategoryRepository, SqliteDatabase, SqliteDownloadRepository,
+    SqliteEventLogRepository, SqliteQueueRepository,
 };
 use vortex_test_lab::{TestLabServer, deterministic_bytes, deterministic_sha256};
+
+mod support;
+use support::{StubPlatform, sha256_file_hex};
 
 // ----------------------------------------------------------------------------
 // Minimal Deterministic Test Harness Adapters
 // ----------------------------------------------------------------------------
-
-struct StaticConfigPort {
-    tx: watch::Sender<Arc<AppConfig>>,
-}
-
-impl StaticConfigPort {
-    fn new(cfg: AppConfig) -> Self {
-        let (tx, _) = watch::channel(Arc::new(cfg));
-        Self { tx }
-    }
-}
-
-#[async_trait]
-impl ConfigPort for StaticConfigPort {
-    fn current(&self) -> Arc<AppConfig> {
-        Arc::clone(&self.tx.borrow())
-    }
-
-    fn subscribe(&self) -> watch::Receiver<Arc<AppConfig>> {
-        self.tx.subscribe()
-    }
-
-    async fn update(&self, new_config: AppConfig, _trace_id: TraceId) -> AppResult<Arc<AppConfig>> {
-        let arc = Arc::new(new_config);
-        let _ = self.tx.send(Arc::clone(&arc));
-        Ok(arc)
-    }
-}
-
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
-
-#[derive(Default)]
-struct RecordingPlatform {
-    opened_urls: Mutex<Vec<String>>,
-}
-
-impl RecordingPlatform {
-    fn opened_urls(&self) -> Vec<String> {
-        self.opened_urls.lock().map_or_default(|v| v.clone())
-    }
-}
-
-#[async_trait]
-impl PlatformIntegration for RecordingPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, url: &str, _trace_id: TraceId) -> AppResult<()> {
-        if let Ok(mut guard) = self.opened_urls.lock() {
-            guard.push(url.to_owned());
-        }
-        Ok(())
-    }
-
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn clipboard_sequence_number(&self) -> u32 {
-        0
-    }
-
-    fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
-        None
-    }
-}
 
 #[derive(Default)]
 struct InMemorySecretStore {
@@ -290,25 +153,41 @@ impl DiagnosticsPort for StubDiagnostics {
 struct TestHarness {
     _tmp: tempfile::TempDir,
     save_dir: PathBuf,
+    supervisor: Arc<EngineSupervisor>,
     app: Arc<ApplicationService>,
     dl_repo: Arc<SqliteDownloadRepository>,
     secrets: Arc<InMemorySecretStore>,
-    platform: Arc<RecordingPlatform>,
+    platform: Arc<StubPlatform>,
     event_bus: Arc<BroadcastEventBus>,
 }
 
-fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness {
+impl TestHarness {
+    async fn shutdown(self) {
+        self.supervisor
+            .shutdown_gracefully(TraceId::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            self.supervisor.live_engine_tasks(),
+            0,
+            "EngineSupervisor leaked live tasks after shutdown_gracefully"
+        );
+    }
+}
+
+async fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness {
     let tmp = tempfile::tempdir().unwrap();
     let save_dir = tmp.path().join("downloads");
     std::fs::create_dir_all(&save_dir).unwrap();
 
+    let trace = TraceId::new();
     let clock = Arc::new(SystemClock::new());
     let (db, _) = SqliteDatabase::open_with_self_healing(
         &tmp.path().join("vortex.db"),
         std::slice::from_ref(&save_dir),
         &save_dir,
         clock.clone(),
-        TraceId::new(),
+        trace,
     )
     .unwrap();
     let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
@@ -316,20 +195,28 @@ fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness
     let queue_repo = Arc::new(SqliteQueueRepository::new(db.clone()));
     let ev_repo = Arc::new(SqliteEventLogRepository::new(db));
     let secrets = Arc::new(InMemorySecretStore::default());
-    let platform = Arc::new(RecordingPlatform::default());
+    let platform = Arc::new(StubPlatform::default());
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let event_bus = Arc::new(BroadcastEventBus::default());
     let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
 
-    let cfg = AppConfig {
-        default_download_dir: save_dir.clone(),
-        max_connections_per_download: max_conns,
-        auto_scale_connections: false,
-        allow_private_network: true,
-        min_free_disk_bytes: SafeJsUint::saturating_new(16 * 1024 * 1024),
-        ..AppConfig::default()
-    };
-    let cfg_port: Arc<dyn ConfigPort> = Arc::new(StaticConfigPort::new(cfg));
+    let (cfg_raw, _) = ConfigManager::load_or_init(&tmp.path().join("config.toml"), trace).unwrap();
+    let cfg_mgr = Arc::new(cfg_raw);
+    cfg_mgr
+        .update(
+            AppConfig {
+                default_download_dir: save_dir.clone(),
+                max_connections_per_download: max_conns,
+                auto_scale_connections: false,
+                allow_private_network: true,
+                min_free_disk_bytes: SafeJsUint::saturating_new(64 * 1024 * 1024),
+                ..AppConfig::default()
+            },
+            trace,
+        )
+        .await
+        .unwrap();
+    let cfg_port: Arc<dyn ConfigPort> = cfg_mgr;
 
     let supervisor = EngineSupervisor::start(
         Arc::clone(&byte_source),
@@ -346,7 +233,7 @@ fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness
     let app = Arc::new(
         ApplicationService::new(
             byte_source,
-            supervisor,
+            supervisor.clone(),
             dl_repo.clone(),
             cat_repo,
             ev_repo,
@@ -364,17 +251,13 @@ fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness
     TestHarness {
         _tmp: tmp,
         save_dir,
+        supervisor,
         app,
         dl_repo,
         secrets,
         platform,
         event_bus,
     }
-}
-
-fn sha256_file(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap();
-    hex::encode(Sha256::digest(&bytes))
 }
 
 async fn wait_until_state(
@@ -417,7 +300,7 @@ async fn expiring_signed_token_refreshes_with_64kib_prefix_check_and_completes_w
         )
         .unwrap(),
     );
-    let h = build_harness(http, 1);
+    let h = build_harness(http, 1).await;
 
     let size: u64 = 2 * 1024 * 1024; // 2 MiB
     let seed: u64 = 42;
@@ -519,7 +402,7 @@ async fn expiring_signed_token_refreshes_with_64kib_prefix_check_and_completes_w
     // 4. Wait for completion and verify 100% SHA-256 + resumed from saved offset!
     let completed = wait_until_state(&h.dl_repo, dl_id, "completed", Duration::from_secs(15)).await;
     assert!(completed.final_path().exists());
-    assert_eq!(sha256_file(&completed.final_path()), expected_sha256);
+    assert_eq!(sha256_file_hex(&completed.final_path()), expected_sha256);
 
     // Verify `tok-v2` resumed from saved offset (did NOT re-download the completed `[64 KiB, bytes_before_refresh)` region!)
     let tok2_ranges = lab.token_ranges("tok-v2");
@@ -529,6 +412,8 @@ async fn expiring_signed_token_refreshes_with_64kib_prefix_check_and_completes_w
             .any(|&(start, _)| start >= bytes_before_refresh),
         "Expected tok-v2 to resume from saved offset >= {bytes_before_refresh}, got {tok2_ranges:?}"
     );
+    h.shutdown().await;
+    lab.shutdown();
 }
 
 // ----------------------------------------------------------------------------
@@ -550,7 +435,7 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
         )
         .unwrap(),
     );
-    let h = build_harness(http, 2);
+    let h = build_harness(http, 2).await;
     let trace = TraceId::new();
 
     let size: u64 = 1024 * 1024; // 1 MiB
@@ -621,7 +506,7 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
     // Write real `seed = 42` partial bytes to `.vortex`
     let partial_bytes = deterministic_bytes(orig_seed, 0, usize::try_from(partial_len).unwrap());
     std::fs::write(dl.temp_path(), &partial_bytes).unwrap();
-    let disk_sha_before = sha256_file(&dl.temp_path());
+    let disk_sha_before = sha256_file_hex(&dl.temp_path());
     h.dl_repo.save(&dl, trace).await.unwrap();
 
     // Submit candidate with EXACT SAME `Content-Length` (`1 MiB`), but DIFFERENT bytes (`seed = 999`)!
@@ -634,7 +519,7 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
     assert_eq!(err.code(), ErrorCode::ResResourceChanged);
 
     // Verify `.vortex` bytes & SQLite state/URL/validators/segments are 100% untouched!
-    assert_eq!(sha256_file(&dl.temp_path()), disk_sha_before);
+    assert_eq!(sha256_file_hex(&dl.temp_path()), disk_sha_before);
     let stored = h.dl_repo.find(dl.id(), trace).await.unwrap().unwrap();
     assert_eq!(stored.state().as_slug(), "needs_attention");
     assert_eq!(stored.resource().url, orig_url);
@@ -651,6 +536,8 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
         .unwrap_err();
     assert_eq!(missing_err.code(), ErrorCode::DiskPartialFileMissing);
     assert!(!dl.temp_path().exists());
+    h.shutdown().await;
+    lab.shutdown();
 }
 
 // ----------------------------------------------------------------------------
@@ -672,7 +559,7 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
         )
         .unwrap(),
     );
-    let h = build_harness(http, 2);
+    let h = build_harness(http, 2).await;
     let trace = TraceId::new();
 
     let size: u64 = 512 * 1024;
@@ -765,7 +652,9 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
         .unwrap();
     let completed =
         wait_until_state(&h.dl_repo, dl.id(), "completed", Duration::from_secs(15)).await;
-    assert_eq!(sha256_file(&completed.final_path()), expected_sha256);
+    assert_eq!(sha256_file_hex(&completed.final_path()), expected_sha256);
+    h.shutdown().await;
+    lab.shutdown();
 }
 
 // ----------------------------------------------------------------------------
@@ -891,7 +780,7 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     let seed: u64 = 123;
     let expected_sha256 = deterministic_sha256(seed, size);
     let mock_cdn = Arc::new(MultiCdnRecordingByteSource::new(seed, size));
-    let h = build_harness(mock_cdn.clone(), 2);
+    let h = build_harness(mock_cdn.clone(), 2).await;
     let trace = TraceId::new();
 
     let old_url = "https://cdn-a.test/files/archive.bin?sig=old";
@@ -992,7 +881,7 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
     // Wait for completion and verify 100% SHA-256
     let completed =
         wait_until_state(&h.dl_repo, dl.id(), "completed", Duration::from_secs(10)).await;
-    assert_eq!(sha256_file(&completed.final_path()), expected_sha256);
+    assert_eq!(sha256_file_hex(&completed.final_path()), expected_sha256);
 
     // Assert old `cdn-a.test` secret was deleted (`TH-28`), and NO request to `cdn-b.test` ever saw `tok_a=secret1`!
     assert!(
@@ -1014,4 +903,5 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
             "Expected rotated cdn-b.test cookie on every request to cdn-b.test"
         );
     }
+    h.shutdown().await;
 }
