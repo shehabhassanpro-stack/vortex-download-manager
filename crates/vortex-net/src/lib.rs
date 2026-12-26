@@ -3,9 +3,12 @@
 //! Level 3, `P1-T14` → `P1-T17`).
 
 pub mod client;
+mod client_request;
 pub mod connector;
 pub mod digest;
+mod error_classify;
 pub mod headers;
+pub mod lru_pin;
 pub mod metrics;
 pub mod resilience;
 mod streams;
@@ -14,6 +17,7 @@ pub use client::{HttpByteSource, HttpClientConfig, MAX_REDIRECT_HOPS, MAX_RESPON
 pub use connector::{
     HTTP1_READ_BUF_BYTES, HTTP2_CONN_WINDOW_BYTES, HTTP2_MAX_FRAME_SIZE_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, MAX_HTTP1_HEADER_BUF_BYTES, TransportPool,
+    interleave_rfc8305_families, race_happy_eyeballs_with,
 };
 pub use digest::{extract_server_checksum, is_full_entity_for_content_md5};
 pub use headers::{
@@ -21,7 +25,14 @@ pub use headers::{
     parse_content_disposition_filename, parse_content_range, parse_disposition_raw_and_sanitized,
     parse_disposition_str, parse_http_date_epoch_secs, parse_retry_after_ms,
 };
-pub use metrics::{MIN_RTT_WINDOW_MS, SocketMetricsProbe, WindowedMinFilter};
+pub use lru_pin::{
+    BoundedLruMap, MAX_CIRCUIT_BREAKER_HOSTS, MAX_PUBLIC_PINNED_HOSTS, MAX_QUARANTINED_IPS,
+    normalize_fqdn,
+};
+pub use metrics::{
+    DEFAULT_MIN_RTT_WINDOW_NS, MIN_RTT_WINDOW_MS, SocketMetricsProbe, TrackedTcpStream,
+    WindowedMinFilter,
+};
 pub use resilience::{
     BASE_BACKOFF_MS, CircuitState, DEFAULT_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_CIRCUIT_OPEN_MS,
     HostCircuitBreaker, MAX_BACKOFF_MS, WatchdogByteStream, compute_backoff_delay_ms,

@@ -8,10 +8,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rustc_hash::FxHashMap;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::Clock;
 use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
+
+use crate::lru_pin::{BoundedLruMap, MAX_CIRCUIT_BREAKER_HOSTS, normalize_fqdn};
 
 /// Base retry delay (`500 ms` — `§8.6.2`).
 pub const BASE_BACKOFF_MS: u64 = 500;
@@ -69,13 +70,13 @@ pub enum CircuitState {
     HalfOpen,
 }
 
-/// Per-host Circuit Breaker registry preventing retry storms against overloaded servers (`P1-T17`).
+/// Per-host Circuit Breaker registry preventing retry storms against overloaded servers (`P1-T17` / `C3-008`).
 #[derive(Debug, Clone)]
 pub struct HostCircuitBreaker {
     clock: Arc<dyn Clock>,
     failure_threshold: u32,
     open_cooldown_ms: u64,
-    hosts: Arc<Mutex<FxHashMap<String, CircuitState>>>,
+    hosts: Arc<Mutex<BoundedLruMap<String, CircuitState>>>,
 }
 
 impl HostCircuitBreaker {
@@ -86,8 +87,19 @@ impl HostCircuitBreaker {
             clock,
             failure_threshold: failure_threshold.max(1),
             open_cooldown_ms: open_cooldown_ms.max(100),
-            hosts: Arc::new(Mutex::new(FxHashMap::default())),
+            hosts: Arc::new(Mutex::new(BoundedLruMap::with_capacity(
+                MAX_CIRCUIT_BREAKER_HOSTS,
+            ))),
         }
+    }
+
+    /// Current number of tracked failing/open host entries (`<= 1,024` — `C3-008`).
+    #[must_use]
+    pub fn tracked_host_count(&self) -> usize {
+        self.hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Checks whether a request to `host` is currently permitted.
@@ -95,17 +107,18 @@ impl HostCircuitBreaker {
     /// # Errors
     /// Returns transient `VTX-NET-002` with `retry_after_ms` if the circuit is `Open`.
     pub fn check_permitted(&self, host: &str, trace_id: TraceId) -> AppResult<()> {
+        let key = normalize_fqdn(host);
         let now_ms = self.clock.now_unix_ms();
         let mut map = self
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(&state) = map.get(host)
+        if let Some(&state) = map.get(&key)
             && let CircuitState::Open { reopen_at_ms } = state
         {
             if now_ms >= reopen_at_ms {
-                map.insert(host.to_owned(), CircuitState::HalfOpen);
+                map.insert(key, CircuitState::HalfOpen);
                 tracing::debug!(%trace_id, host = %host, "Circuit breaker transitioned Open -> HalfOpen");
             } else {
                 let wait_ms = u64::try_from(reopen_at_ms.saturating_sub(now_ms)).unwrap_or(1_000);
@@ -123,22 +136,20 @@ impl HostCircuitBreaker {
         Ok(())
     }
 
-    /// Records a successful response from `host`, resetting its circuit to `Closed(0)`.
+    /// Records a successful response from `host`, resetting its circuit to `Closed(0)` without
+    /// retaining healthy entries in the bounded LRU (`C3-008`).
     pub fn record_success(&self, host: &str) {
+        let key = normalize_fqdn(host);
         let mut map = self
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(
-            host.to_owned(),
-            CircuitState::Closed {
-                consecutive_failures: 0,
-            },
-        );
+        let _ = map.remove(&key);
     }
 
     /// Records a transient transport/5xx/429 failure on `host`, tripping `Open` on threshold or `HalfOpen` failure.
     pub fn record_transient_failure(&self, host: &str, trace_id: TraceId) -> CircuitState {
+        let key = normalize_fqdn(host);
         let now_ms = self.clock.now_unix_ms();
         let cooldown_i64 = i64::try_from(self.open_cooldown_ms).unwrap_or(15_000);
         let mut map = self
@@ -146,7 +157,7 @@ impl HostCircuitBreaker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let current = map.get(host).copied().unwrap_or(CircuitState::Closed {
+        let current = map.get(&key).copied().unwrap_or(CircuitState::Closed {
             consecutive_failures: 0,
         });
 
@@ -177,17 +188,18 @@ impl HostCircuitBreaker {
             },
         };
 
-        map.insert(host.to_owned(), next);
+        map.insert(key, next);
         next
     }
 
     /// Inspects current [`CircuitState`] for `host`.
     #[must_use]
     pub fn state_of(&self, host: &str) -> CircuitState {
+        let key = normalize_fqdn(host);
         self.hosts
             .lock()
             .ok()
-            .and_then(|m| m.get(host).copied())
+            .and_then(|m| m.peek(&key).copied())
             .unwrap_or(CircuitState::Closed {
                 consecutive_failures: 0,
             })
