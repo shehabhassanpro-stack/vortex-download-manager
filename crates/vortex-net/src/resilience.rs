@@ -1,13 +1,16 @@
-//! Network resilience engine: AWS Full-Jitter Backoff, Per-Host Circuit Breaker, and
-//! 30-second Stall Watchdog (`P1-T17` / `Vortex-Architecture-Design.md` §8.6.2).
+//! Network resilience engine: AWS Full-Jitter Backoff, Monotonic Origin-Keyed Single-Trial
+//! Half-Open Circuit Breaker (`C3-010` / `W3-R3-05`), and 30-second Stall Watchdog (`P1-T17`).
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::StatusCode;
+use url::Url;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::Clock;
 use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
@@ -25,6 +28,9 @@ pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 
 /// Default Circuit Breaker open-state cooldown (`15,000 ms`).
 pub const DEFAULT_CIRCUIT_OPEN_MS: u64 = 15_000;
+
+/// Default brief retry delay returned when a single `HalfOpen` trial is already in flight.
+const HALF_OPEN_IN_FLIGHT_RETRY_MS: u64 = 250;
 
 /// Computes Full-Jitter Exponential Backoff (`§8.6.2`):
 /// `d_k = Uniform(0, min(d_max, d_base * 2^k))`
@@ -53,47 +59,54 @@ pub fn compute_backoff_delay_ms(
     (rnd % (exp_cap + 1)).max(50)
 }
 
-/// Circuit breaker state for an origin host (`Closed -> Open -> HalfOpen`).
+/// Circuit breaker state for an origin (`Closed -> Open -> HalfOpen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
     /// Healthy traffic allowed.
     Closed {
-        /// Consecutive transient failures observed so far.
+        /// Consecutive `5xx` / transport failures observed so far.
         consecutive_failures: u32,
     },
-    /// Host temporarily tripped; fast-fails until `reopen_at_ms`.
+    /// Origin temporarily tripped; fast-fails until monotonic `reopen_at_mono_ns`.
     Open {
-        /// Unix timestamp (ms) when a `HalfOpen` probe is permitted.
-        reopen_at_ms: i64,
+        /// Monotonic nanosecond deadline when a single `HalfOpen` trial is permitted (`C3-010`).
+        reopen_at_mono_ns: u64,
     },
-    /// Single trial request permitted to test recovery.
+    /// Single trial request permitted via atomic CAS to test recovery (`C3-010`).
     HalfOpen,
 }
 
-/// Per-host Circuit Breaker registry preventing retry storms against overloaded servers (`P1-T17` / `C3-008`).
+#[derive(Debug, Clone)]
+struct BreakerEntry {
+    state: CircuitState,
+    trial_in_flight: Arc<AtomicBool>,
+}
+
+/// Per-origin Circuit Breaker registry preventing retry storms against overloaded servers
+/// (`P1-T17`, `C3-008`, `C3-010` / `W3-R3-05`).
 #[derive(Debug, Clone)]
 pub struct HostCircuitBreaker {
     clock: Arc<dyn Clock>,
     failure_threshold: u32,
-    open_cooldown_ms: u64,
-    hosts: Arc<Mutex<BoundedLruMap<String, CircuitState>>>,
+    open_cooldown_ns: u64,
+    hosts: Arc<Mutex<BoundedLruMap<String, BreakerEntry>>>,
 }
 
 impl HostCircuitBreaker {
-    /// Creates a new [`HostCircuitBreaker`] driven by `clock`.
+    /// Creates a new [`HostCircuitBreaker`] driven by `clock.monotonic_ns()`.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>, failure_threshold: u32, open_cooldown_ms: u64) -> Self {
         Self {
             clock,
             failure_threshold: failure_threshold.max(1),
-            open_cooldown_ms: open_cooldown_ms.max(100),
+            open_cooldown_ns: open_cooldown_ms.max(100).saturating_mul(1_000_000),
             hosts: Arc::new(Mutex::new(BoundedLruMap::with_capacity(
                 MAX_CIRCUIT_BREAKER_HOSTS,
             ))),
         }
     }
 
-    /// Current number of tracked failing/open host entries (`<= 1,024` — `C3-008`).
+    /// Current number of tracked failing/open origin entries (`<= 1,024` — `C3-008`).
     #[must_use]
     pub fn tracked_host_count(&self) -> usize {
         self.hosts
@@ -102,64 +115,141 @@ impl HostCircuitBreaker {
             .len()
     }
 
-    /// Checks whether a request to `host` is currently permitted.
+    /// Checks whether a request to `origin` is currently permitted, enforcing monotonic cooldowns
+    /// and strictly single-flight `HalfOpen` trial admission via `AtomicBool` CAS (`C3-010`).
     ///
     /// # Errors
-    /// Returns transient `VTX-NET-002` with `retry_after_ms` if the circuit is `Open`.
-    pub fn check_permitted(&self, host: &str, trace_id: TraceId) -> AppResult<()> {
-        let key = normalize_fqdn(host);
-        let now_ms = self.clock.now_unix_ms();
+    /// Returns transient `VTX-NET-002` with `retry_after_ms` if the circuit is `Open` or another
+    /// `HalfOpen` trial probe is already in flight.
+    pub fn check_permitted(&self, origin: &str, trace_id: TraceId) -> AppResult<()> {
+        let key = normalize_breaker_key(origin);
+        let now_mono_ns = self.clock.monotonic_ns();
         let mut map = self
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(&state) = map.get(&key)
-            && let CircuitState::Open { reopen_at_ms } = state
-        {
-            if now_ms >= reopen_at_ms {
-                map.insert(key, CircuitState::HalfOpen);
-                tracing::debug!(%trace_id, host = %host, "Circuit breaker transitioned Open -> HalfOpen");
-            } else {
-                let wait_ms = u64::try_from(reopen_at_ms.saturating_sub(now_ms)).unwrap_or(1_000);
-                return Err(VortexError::new(
-                    ApiError::new(ErrorCode::NetConnectionLost, trace_id)
-                        .with_recoverability(Recoverability::Transient {
-                            retry_after_ms: Some(SafeJsUint::saturating_new(wait_ms)),
-                        })
-                        .with_technical_detail(format!(
-                            "Circuit breaker OPEN for host `{host}` ({wait_ms}ms remaining)"
-                        )),
-                ));
+        let Some(entry) = map.get_mut(&key) else {
+            return Ok(());
+        };
+
+        match entry.state {
+            CircuitState::Closed { .. } => Ok(()),
+            CircuitState::Open { reopen_at_mono_ns } => {
+                if now_mono_ns < reopen_at_mono_ns {
+                    let wait_ms = reopen_at_mono_ns
+                        .saturating_sub(now_mono_ns)
+                        .div_ceil(1_000_000)
+                        .max(1);
+                    return Err(circuit_open_error(
+                        trace_id,
+                        wait_ms,
+                        format!("Circuit breaker OPEN for origin `{key}` ({wait_ms}ms remaining)"),
+                    ));
+                }
+                entry.state = CircuitState::HalfOpen;
+                if entry
+                    .trial_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    tracing::debug!(%trace_id, origin = %key, "Circuit breaker transitioned Open -> HalfOpen (single trial admitted)");
+                    Ok(())
+                } else {
+                    Err(circuit_open_error(
+                        trace_id,
+                        HALF_OPEN_IN_FLIGHT_RETRY_MS,
+                        format!("Circuit breaker HALF-OPEN trial already in flight for `{key}`"),
+                    ))
+                }
+            }
+            CircuitState::HalfOpen => {
+                if entry
+                    .trial_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    Ok(())
+                } else {
+                    Err(circuit_open_error(
+                        trace_id,
+                        HALF_OPEN_IN_FLIGHT_RETRY_MS,
+                        format!("Circuit breaker HALF-OPEN trial already in flight for `{key}`"),
+                    ))
+                }
             }
         }
-        Ok(())
     }
 
-    /// Records a successful response from `host`, resetting its circuit to `Closed(0)` without
+    /// Records an HTTP status response for `origin` (`C3-010` / `W3-R3-05`): ONLY `5xx` responses
+    /// increment consecutive failures; `2xx`, `3xx`, and `4xx` (including `404`/`416`/`429`) prove
+    /// origin reachability and close the circuit without tripping.
+    #[must_use]
+    pub fn record_http_status(
+        &self,
+        origin: &str,
+        status: StatusCode,
+        trace_id: TraceId,
+    ) -> CircuitState {
+        if status.is_server_error() {
+            self.record_transient_failure(origin, trace_id)
+        } else {
+            self.record_success(origin);
+            CircuitState::Closed {
+                consecutive_failures: 0,
+            }
+        }
+    }
+
+    /// Records a successful response from `origin`, resetting its circuit to `Closed(0)` without
     /// retaining healthy entries in the bounded LRU (`C3-008`).
-    pub fn record_success(&self, host: &str) {
-        let key = normalize_fqdn(host);
+    pub fn record_success(&self, origin: &str) {
+        let key = normalize_breaker_key(origin);
         let mut map = self
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = map.remove(&key);
+        if let Some(prev) = map.remove(&key) {
+            prev.trial_in_flight.store(false, Ordering::Release);
+        }
     }
 
-    /// Records a transient transport/5xx/429 failure on `host`, tripping `Open` on threshold or `HalfOpen` failure.
-    pub fn record_transient_failure(&self, host: &str, trace_id: TraceId) -> CircuitState {
-        let key = normalize_fqdn(host);
-        let now_ms = self.clock.now_unix_ms();
-        let cooldown_i64 = i64::try_from(self.open_cooldown_ms).unwrap_or(15_000);
+    /// Releases an in-flight `HalfOpen` trial slot if a request was cancelled before recording a
+    /// transport or HTTP outcome so the breaker never wedges.
+    pub fn release_half_open_trial(&self, origin: &str) {
+        let key = normalize_breaker_key(origin);
+        let map = self
+            .hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.peek(&key)
+            && matches!(entry.state, CircuitState::HalfOpen)
+        {
+            entry.trial_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Records a transient transport or `5xx` failure on `origin`, tripping `Open` on threshold or
+    /// `HalfOpen` trial failure.
+    pub fn record_transient_failure(&self, origin: &str, trace_id: TraceId) -> CircuitState {
+        let key = normalize_breaker_key(origin);
+        let now_mono_ns = self.clock.monotonic_ns();
+        let reopen_at_mono_ns = now_mono_ns.saturating_add(self.open_cooldown_ns);
         let mut map = self
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let current = map.get(&key).copied().unwrap_or(CircuitState::Closed {
-            consecutive_failures: 0,
-        });
+        let existing = map.get(&key).cloned();
+        let current = existing.as_ref().map_or(
+            CircuitState::Closed {
+                consecutive_failures: 0,
+            },
+            |e| e.state,
+        );
+        let trial_flag =
+            existing.map_or_else(|| Arc::new(AtomicBool::new(false)), |e| e.trial_in_flight);
+        trial_flag.store(false, Ordering::Release);
 
         let next = match current {
             CircuitState::Closed {
@@ -170,40 +260,69 @@ impl HostCircuitBreaker {
                     tracing::warn!(
                         error_code = %ErrorCode::NetConnectionLost,
                         %trace_id,
-                        host = %host,
+                        origin = %key,
                         failures = count,
                         "Circuit breaker tripped OPEN"
                     );
-                    CircuitState::Open {
-                        reopen_at_ms: now_ms.saturating_add(cooldown_i64),
-                    }
+                    CircuitState::Open { reopen_at_mono_ns }
                 } else {
                     CircuitState::Closed {
                         consecutive_failures: count,
                     }
                 }
             }
-            CircuitState::HalfOpen | CircuitState::Open { .. } => CircuitState::Open {
-                reopen_at_ms: now_ms.saturating_add(cooldown_i64),
-            },
+            CircuitState::HalfOpen | CircuitState::Open { .. } => {
+                CircuitState::Open { reopen_at_mono_ns }
+            }
         };
 
-        map.insert(key, next);
+        map.insert(
+            key,
+            BreakerEntry {
+                state: next,
+                trial_in_flight: trial_flag,
+            },
+        );
         next
     }
 
-    /// Inspects current [`CircuitState`] for `host`.
+    /// Inspects current [`CircuitState`] for `origin`.
     #[must_use]
-    pub fn state_of(&self, host: &str) -> CircuitState {
-        let key = normalize_fqdn(host);
+    pub fn state_of(&self, origin: &str) -> CircuitState {
+        let key = normalize_breaker_key(origin);
         self.hosts
             .lock()
             .ok()
-            .and_then(|m| m.peek(&key).copied())
+            .and_then(|m| m.peek(&key).map(|e| e.state))
             .unwrap_or(CircuitState::Closed {
                 consecutive_failures: 0,
             })
     }
+}
+
+fn normalize_breaker_key(origin_or_host: &str) -> String {
+    let trimmed = origin_or_host.trim();
+    if trimmed.contains("://")
+        && let Ok(parsed) = Url::parse(trimmed)
+        && let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
+    {
+        return format!(
+            "{}://{}:{port}",
+            parsed.scheme().to_ascii_lowercase(),
+            normalize_fqdn(host)
+        );
+    }
+    normalize_fqdn(trimmed)
+}
+
+fn circuit_open_error(trace_id: TraceId, retry_after_ms: u64, detail: String) -> VortexError {
+    VortexError::new(
+        ApiError::new(ErrorCode::NetConnectionLost, trace_id)
+            .with_recoverability(Recoverability::Transient {
+                retry_after_ms: Some(SafeJsUint::saturating_new(retry_after_ms)),
+            })
+            .with_technical_detail(detail),
+    )
 }
 
 /// Wraps an active [`ByteStream`] with a 30-second Stall Watchdog (`P1-T17` / `§8.6.2`, zero-box `C1-076`).
@@ -269,5 +388,75 @@ impl<S: ByteStream> ByteStream for WatchdogByteStream<S> {
 
     fn set_stop_offset(&self, stop_offset: u64) {
         self.inner.set_stop_offset(stop_offset);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use vortex_domain::FakeClock;
+
+    use super::*;
+
+    #[test]
+    fn w3_r3_05_circuit_breaker_5xx_only_origin_isolated_and_single_trial_cas() {
+        let clock = Arc::new(FakeClock::new(100_000));
+        let cb = HostCircuitBreaker::new(clock.clone(), 5, 5_000);
+        let trace = TraceId::new();
+
+        // 10x 404 & 416 keep circuit Closed!
+        for _ in 0..10 {
+            let st = cb.record_http_status("https://cdn.test:443", StatusCode::NOT_FOUND, trace);
+            assert_eq!(
+                st,
+                CircuitState::Closed {
+                    consecutive_failures: 0
+                }
+            );
+            let st2 = cb.record_http_status(
+                "https://cdn.test:443",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                trace,
+            );
+            assert_eq!(
+                st2,
+                CircuitState::Closed {
+                    consecutive_failures: 0
+                }
+            );
+        }
+
+        // 5x 503 on :443 opens :443 while leaving :8443 Closed!
+        for _ in 0..5 {
+            let _ = cb.record_http_status(
+                "https://cdn.test:443",
+                StatusCode::SERVICE_UNAVAILABLE,
+                trace,
+            );
+        }
+        assert!(matches!(
+            cb.state_of("https://cdn.test:443"),
+            CircuitState::Open { .. }
+        ));
+        assert_eq!(
+            cb.state_of("https://cdn.test:8443"),
+            CircuitState::Closed {
+                consecutive_failures: 0
+            }
+        );
+
+        // Wall-clock rollback does not prematurely reopen; monotonic advance admits strictly 1 trial!
+        clock.set_unix_ms(0);
+        assert!(cb.check_permitted("https://cdn.test:443", trace).is_err());
+        clock.advance_ms(5_001);
+        let admitted = (0..8)
+            .filter(|_| cb.check_permitted("https://cdn.test:443", trace).is_ok())
+            .count();
+        assert_eq!(admitted, 1);
+
+        // Releasing cancelled trial re-permits a single trial without wedging
+        cb.release_half_open_trial("https://cdn.test:443");
+        assert!(cb.check_permitted("https://cdn.test:443", trace).is_ok());
+        assert!(cb.check_permitted("https://cdn.test:443", trace).is_err());
     }
 }

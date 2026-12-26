@@ -1,6 +1,7 @@
-//! HTTP request construction, header-size accounting, and bounded `<= 64 KiB` redirect body
-//! draining (`C3-005` / `R3-T01`).
+//! HTTP request construction, strict header/URI scrubbing (`C3-003`, `C3-009`), header-size
+//! accounting, and bounded `<= 64 KiB` redirect body draining (`C3-005`, `C3-006`).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,9 +23,11 @@ use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey};
 use crate::digest::extract_server_checksum;
 use crate::error_classify::clean_mime;
 use crate::headers::{
-    ParsedContentRange, extract_resume_validators, parse_content_range,
+    ParsedContentRange, extract_resume_validators, is_stripped_caller_header, parse_content_range,
     parse_disposition_raw_and_sanitized,
 };
+use crate::lru_pin::normalize_fqdn;
+use crate::redirect_policy::RedirectSessionState;
 use crate::streams::EmptyByteStream;
 
 /// Maximum time spent draining a `3xx` redirect body to reuse an HTTP/1.1 Keep-Alive socket (`C3-005`).
@@ -50,6 +53,15 @@ pub(crate) fn origin_key_from_url(url: &Url, trace_id: TraceId) -> AppResult<Ori
         host: host.to_ascii_lowercase(),
         port,
     })
+}
+
+pub(crate) fn breaker_origin_key(origin: &OriginKey) -> String {
+    format!(
+        "{}://{}:{}",
+        origin.scheme,
+        normalize_fqdn(&origin.host),
+        origin.port
+    )
 }
 
 pub(crate) fn total_header_bytes(headers: &HeaderMap) -> usize {
@@ -91,39 +103,61 @@ pub(crate) async fn drain_redirect_body(mut body: Incoming) -> bool {
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_http_request(
+/// Builds a wire-safe request URI for HTTP/1.1 (`origin-form`) or HTTP/2 (`scheme://authority/path?query`),
+/// strictly scrubbing `#fragment` and any residual userinfo (`C3-009` / `W3-R3-04`).
+#[must_use]
+pub(crate) fn sanitize_request_uri_for_wire(
     url: &Url,
     origin: &OriginKey,
+    is_http2: bool,
+) -> String {
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    if is_http2 {
+        let authority = authority_for_origin(origin);
+        format!("{}://{authority}{path_and_query}", origin.scheme)
+    } else {
+        path_and_query
+    }
+}
+
+fn authority_for_origin(origin: &OriginKey) -> String {
+    match (origin.scheme.as_str(), origin.port) {
+        ("http", 80) | ("https", 443) => origin.host.clone(),
+        _ => format!("{}:{}", origin.host, origin.port),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_http_request(
+    session: &RedirectSessionState,
+    origin: &OriginKey,
     req: &ResourceRequest,
-    send_credentials: bool,
     range_header: &str,
     if_range_header: Option<&str>,
     is_http2: bool,
     trace_id: TraceId,
 ) -> AppResult<Request<Empty<Bytes>>> {
-    let mut builder = Request::builder().method(Method::GET);
+    let wire_uri = sanitize_request_uri_for_wire(session.current_url(), origin, is_http2);
+    let mut builder = Request::builder().method(Method::GET).uri(wire_uri);
 
-    if is_http2 {
-        builder = builder.uri(url.as_str());
-    } else {
-        let path_and_query = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_owned(),
-        };
-        let host_header = match (origin.scheme.as_str(), origin.port) {
-            ("http", 80) | ("https", 443) => origin.host.clone(),
-            _ => format!("{}:{}", origin.host, origin.port),
-        };
-        builder = builder.uri(path_and_query).header(HOST, host_header);
+    if !is_http2 {
+        builder = builder.header(HOST, authority_for_origin(origin));
     }
 
     builder = builder
         .header(RANGE, range_header)
         .header(ACCEPT_ENCODING, "identity");
 
-    let has_custom_accept = req.headers.keys().any(|k| k.eq_ignore_ascii_case("accept"));
-    if !has_custom_accept {
+    let has_valid_custom_accept = session.send_custom_headers()
+        && req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("accept")
+                && !is_stripped_caller_header(k, v, is_http2)
+                && HeaderValue::from_str(v).is_ok()
+        });
+    if !has_valid_custom_accept {
         builder = builder.header(ACCEPT, "*/*");
     }
     if let Some(if_range_val) = if_range_header {
@@ -137,11 +171,13 @@ pub(crate) fn build_http_request(
         .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Vortex/0.1");
     builder = builder.header(USER_AGENT, ua);
 
-    if let Some(refer) = req.referrer.as_deref().filter(|s| !s.is_empty()) {
-        builder = builder.header(REFERER, refer);
+    if let Some(refer) = session.effective_referer()
+        && let Ok(hv) = HeaderValue::from_str(refer)
+    {
+        builder = builder.header(REFERER, hv);
     }
 
-    builder = append_caller_and_secret_headers(builder, req, send_credentials);
+    builder = append_caller_and_secret_headers(builder, session, req, is_http2);
 
     builder.body(Empty::new()).map_err(|e| {
         VortexError::coded(
@@ -154,23 +190,30 @@ pub(crate) fn build_http_request(
 
 fn append_caller_and_secret_headers(
     mut builder: http::request::Builder,
+    session: &RedirectSessionState,
     req: &ResourceRequest,
-    send_credentials: bool,
+    is_http2: bool,
 ) -> http::request::Builder {
-    for (k, v) in &req.headers {
-        let lower = k.to_ascii_lowercase();
-        if !send_credentials && (lower == "cookie" || lower == "authorization") {
-            continue;
-        }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(hn, hv);
+    if session.send_custom_headers() {
+        let mut seen = HashSet::with_capacity(req.headers.len());
+        for (k, v) in &req.headers {
+            if is_stripped_caller_header(k, v, is_http2) {
+                continue;
+            }
+            let lower = k.to_ascii_lowercase();
+            if !seen.insert(lower) {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                builder = builder.header(hn, hv);
+            }
         }
     }
 
-    if send_credentials {
+    if session.send_credentials() {
         if let Some(cookie_sec) = &req.cookies
             && !cookie_sec.expose_secret().is_empty()
             && let Ok(hv) = HeaderValue::from_str(cookie_sec.expose_secret())
@@ -187,6 +230,7 @@ fn append_caller_and_secret_headers(
     builder
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ProbeRangeMeta {
     pub supports_range: bool,
     pub total_size: Option<u64>,
@@ -232,12 +276,22 @@ pub(crate) fn parse_probe_size_and_range(
                 start: 0,
                 end_inclusive,
                 total,
-            } => Ok(ProbeRangeMeta {
-                supports_range: true,
-                total_size: total,
-                probe_body_len: end_inclusive.checked_add(1),
-                parsed_cr: Some(parsed),
-            }),
+            } => {
+                let body_len = end_inclusive.checked_add(1).ok_or_else(|| {
+                    VortexError::coded(
+                        ErrorCode::NetMalformedResponse,
+                        trace_id,
+                        "Probe 206 Content-Range overflows u64 length (C3-006)",
+                    )
+                })?;
+                verify_206_content_length(headers, body_len, trace_id)?;
+                Ok(ProbeRangeMeta {
+                    supports_range: true,
+                    total_size: total,
+                    probe_body_len: Some(body_len),
+                    parsed_cr: Some(parsed),
+                })
+            }
             other => Err(VortexError::coded(
                 ErrorCode::NetMalformedResponse,
                 trace_id,
@@ -258,6 +312,8 @@ pub(crate) fn parse_probe_size_and_range(
     })
 }
 
+/// Validates RFC 9110 `Content-Range` AND matching `Content-Length` on `206 Partial Content`
+/// responses for `open_range` (`C3-006`).
 pub(crate) fn verify_open_range_content_range(
     headers: &HeaderMap,
     range: ByteRange,
@@ -270,7 +326,7 @@ pub(crate) fn verify_open_range_content_range(
             "206 Partial Content missing Content-Range header",
         ));
     };
-    match parse_content_range(cr_raw, trace_id)? {
+    let total = match parse_content_range(cr_raw, trace_id)? {
         ParsedContentRange::ByteInterval {
             start,
             end_inclusive,
@@ -287,14 +343,48 @@ pub(crate) fn verify_open_range_content_range(
                     ),
                 ));
             }
-            Ok(total)
+            total
         }
-        ParsedContentRange::Unsatisfied { total } => Err(VortexError::coded(
+        ParsedContentRange::Unsatisfied { total } => {
+            return Err(VortexError::coded(
+                ErrorCode::NetMalformedResponse,
+                trace_id,
+                format!("Unsatisfied Content-Range bytes */{total} on 206"),
+            ));
+        }
+    };
+
+    verify_206_content_length(headers, range.len(), trace_id)?;
+    Ok(total)
+}
+
+fn verify_206_content_length(
+    headers: &HeaderMap,
+    expected_len: u64,
+    trace_id: TraceId,
+) -> AppResult<()> {
+    let Some(cl_raw) = headers.get(CONTENT_LENGTH) else {
+        return Ok(());
+    };
+    let cl = cl_raw
+        .to_str()
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            VortexError::coded(
+                ErrorCode::NetMalformedResponse,
+                trace_id,
+                "206 Partial Content returned unparseable Content-Length header",
+            )
+        })?;
+    if cl != expected_len {
+        return Err(VortexError::coded(
             ErrorCode::NetMalformedResponse,
             trace_id,
-            format!("Unsatisfied Content-Range bytes */{total} on 206"),
-        )),
+            format!("206 Content-Length ({cl}) mismatches requested range length ({expected_len})"),
+        ));
     }
+    Ok(())
 }
 
 pub(crate) fn try_empty_416_probe(
@@ -337,4 +427,59 @@ pub(crate) fn try_empty_416_probe(
         info: Box::new(info),
         initial_stream: Box::new(EmptyByteStream { metrics }),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use vortex_domain::DownloadId;
+
+    use super::*;
+
+    #[test]
+    fn w3_r3_04_http2_and_http1_requests_strip_fragments_managed_and_hop_headers() {
+        let trace = TraceId::new();
+        let mut req = ResourceRequest::new(
+            DownloadId::new(),
+            "https://cdn.example.com/file.bin?id=1#secret_frag",
+            trace,
+        );
+        req.headers
+            .insert("Host".to_owned(), "evil.test".to_owned());
+        req.headers
+            .insert("Range".to_owned(), "bytes=0-1".to_owned());
+        req.headers
+            .insert("Connection".to_owned(), "keep-alive".to_owned());
+        req.headers
+            .insert("Keep-Alive".to_owned(), "timeout=5".to_owned());
+        req.headers
+            .insert("Proxy-Connection".to_owned(), "keep-alive".to_owned());
+        req.headers
+            .insert("Transfer-Encoding".to_owned(), "chunked".to_owned());
+        req.headers
+            .insert("X-Allowed".to_owned(), "good".to_owned());
+
+        let session = RedirectSessionState::try_new(&req, trace).unwrap();
+        let origin = origin_key_from_url(session.current_url(), trace).unwrap();
+
+        let h2_req =
+            build_http_request(&session, &origin, &req, "bytes=0-", None, true, trace).unwrap();
+        assert_eq!(
+            h2_req.uri().to_string(),
+            "https://cdn.example.com/file.bin?id=1"
+        );
+        assert!(h2_req.headers().get("host").is_none());
+        assert!(h2_req.headers().get("connection").is_none());
+        assert!(h2_req.headers().get("keep-alive").is_none());
+        assert!(h2_req.headers().get("proxy-connection").is_none());
+        assert!(h2_req.headers().get("transfer-encoding").is_none());
+        assert_eq!(h2_req.headers().get(RANGE).unwrap(), "bytes=0-");
+        assert_eq!(h2_req.headers().get("x-allowed").unwrap(), "good");
+
+        let h1_req =
+            build_http_request(&session, &origin, &req, "bytes=0-", None, false, trace).unwrap();
+        assert_eq!(h1_req.uri().to_string(), "/file.bin?id=1");
+        assert_eq!(h1_req.headers().get(HOST).unwrap(), "cdn.example.com");
+        assert_eq!(h1_req.headers().get(RANGE).unwrap(), "bytes=0-");
+    }
 }

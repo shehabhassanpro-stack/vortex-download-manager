@@ -68,8 +68,8 @@ async fn read_h2_frame(stream: &mut TcpStream) -> std::io::Result<(u8, u8, u32, 
 }
 
 fn h2_206_headers_payload(content_range: &str, content_len: usize) -> Vec<u8> {
-    // Static index 9 => `:status: 206` (`0x89`).
-    let mut blk = vec![0x89];
+    // RFC 7541 Appendix A static index 10 => `:status: 206` (`0x8a`; index 9 / `0x89` is 204).
+    let mut blk = vec![0x8a];
     for (name, val) in [
         ("content-range", content_range),
         ("content-length", &content_len.to_string()),

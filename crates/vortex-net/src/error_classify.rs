@@ -1,8 +1,10 @@
-//! HTTP response status classification, bounded error-body sniffing, and encoding checks
-//! extracted from `client.rs` (`P1.6-T03` / `R3-T01`).
+//! HTTP response status classification, bounded `8 KiB` gzip/deflate error-body decompression,
+//! XML-scoped `AuthClockSkew` detection, and encoding checks (`P1.6-T03`, `C3-014` / `W3-R3-09`).
 
+use std::io::Read;
 use std::time::Duration;
 
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, DATE};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
@@ -12,8 +14,8 @@ use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, Vor
 
 use crate::headers::{parse_http_date_epoch_secs, parse_retry_after_ms};
 
-/// Maximum sanitized error-body bytes sniffed on `403`/`429`/`503` for accurate classification (`P1.6-T03`).
-const MAX_ERROR_BODY_SNIFF_BYTES: usize = 1024;
+/// Maximum raw and decompressed error-body bytes sniffed on non-2xx responses (`8 KiB` — `C3-014`).
+pub const MAX_ERROR_BODY_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Maximum time spent sniffing a non-2xx error body (`500ms`).
 const ERROR_BODY_SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -62,10 +64,10 @@ pub(crate) fn classify_handoff_fallback(
     }
 }
 
-/// Reads at most `MAX_ERROR_BODY_SNIFF_BYTES` (`1 KiB`) from a non-2xx HTTP error body within
-/// `500ms` and strips control characters so error classifiers stay bounded and secret-safe (`P1.6-T03`).
-pub(crate) async fn read_bounded_error_snippet(mut body: Incoming) -> String {
-    let mut collected = Vec::with_capacity(MAX_ERROR_BODY_SNIFF_BYTES);
+/// Reads at most [`MAX_ERROR_BODY_SNIFF_BYTES`] (`8 KiB`) of raw wire bytes from a non-2xx HTTP
+/// error body within `500ms` so decompression and error classifiers remain strictly bounded.
+pub(crate) async fn read_bounded_error_bytes(mut body: Incoming) -> Vec<u8> {
+    let mut collected = Vec::with_capacity(MAX_ERROR_BODY_SNIFF_BYTES.min(2048));
     let _ = tokio::time::timeout(ERROR_BODY_SNIFF_TIMEOUT, async {
         while collected.len() < MAX_ERROR_BODY_SNIFF_BYTES {
             match body.frame().await {
@@ -82,13 +84,77 @@ pub(crate) async fn read_bounded_error_snippet(mut body: Incoming) -> String {
         }
     })
     .await;
+    collected
+}
 
-    let raw = String::from_utf8_lossy(&collected);
-    raw.chars()
+/// Bounded (`<= 8 KiB`) decompression & control-char sanitization of a non-2xx error body
+/// supporting `identity`, `gzip` / `x-gzip`, and `deflate` (`C3-014` / `TH-27` zip-bomb safe).
+#[must_use]
+pub fn decompress_error_body_bounded(headers: &HeaderMap, raw: &[u8]) -> String {
+    let encoding = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit(',').next())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let decoded = match encoding.as_deref() {
+        None | Some("" | "identity") => raw
+            .get(..raw.len().min(MAX_ERROR_BODY_SNIFF_BYTES))
+            .unwrap_or_default()
+            .to_vec(),
+        Some("gzip" | "x-gzip") => read_bounded_from_reader(GzDecoder::new(raw)),
+        Some("deflate") => {
+            let zlib_out = read_bounded_from_reader(ZlibDecoder::new(raw));
+            if zlib_out.is_empty() {
+                read_bounded_from_reader(DeflateDecoder::new(raw))
+            } else {
+                zlib_out
+            }
+        }
+        Some(_) => Vec::new(),
+    };
+
+    let text = String::from_utf8_lossy(&decoded);
+    text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn read_bounded_from_reader<R: Read>(reader: R) -> Vec<u8> {
+    let mut limited = reader.take(MAX_ERROR_BODY_SNIFF_BYTES as u64);
+    let mut out = Vec::with_capacity(MAX_ERROR_BODY_SNIFF_BYTES.min(2048));
+    let mut scratch = [0_u8; 1024];
+    while out.len() < MAX_ERROR_BODY_SNIFF_BYTES {
+        let want = (MAX_ERROR_BODY_SNIFF_BYTES - out.len()).min(scratch.len());
+        let Some(buf) = scratch.get_mut(..want) else {
+            break;
+        };
+        match limited.read(buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Some(chunk) = buf.get(..n) {
+                    out.extend_from_slice(chunk);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Classifies a non-2xx HTTP response (decompressing `gzip`/`deflate` up to `8 KiB`) into a
+/// canonical [`VortexError`] (`C3-014` / `W3-R3-09`).
+#[must_use]
+pub fn classify_http_error_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    now_unix_ms: i64,
+    trace_id: TraceId,
+) -> VortexError {
+    let snippet = decompress_error_body_bounded(headers, raw_body);
+    map_http_status_error(status, headers, &snippet, now_unix_ms, trace_id)
 }
 
 pub(crate) fn map_http_status_error(
@@ -108,6 +174,16 @@ pub(crate) fn map_http_status_error(
     }
 
     match status {
+        StatusCode::RANGE_NOT_SATISFIABLE => VortexError::coded(
+            ErrorCode::ResRangeUnsupported,
+            trace_id,
+            "HTTP 416 Range Not Satisfiable",
+        ),
+        s if s.is_redirection() => VortexError::coded(
+            ErrorCode::NetMalformedResponse,
+            trace_id,
+            format!("Unexpected non-redirect HTTP {} response", s.as_u16()),
+        ),
         StatusCode::NOT_FOUND => {
             VortexError::coded(ErrorCode::ResNotFound, trace_id, "HTTP 404 Not Found")
         }
@@ -161,9 +237,7 @@ fn classify_clock_skew(
     if status != StatusCode::FORBIDDEN {
         return None;
     }
-    let body_says_skew = lower_body.contains("requesttimetooskewed")
-        || lower_body.contains("clock skew")
-        || lower_body.contains("time too skewed");
+    let body_says_xml_skew = is_xml_clock_skew_error(headers, lower_body);
     let date_skew_secs = headers
         .get(DATE)
         .and_then(|v| v.to_str().ok())
@@ -172,7 +246,7 @@ fn classify_clock_skew(
         .map(|srv_secs| (srv_secs - (now_unix_ms / 1_000)).abs())
         .filter(|&delta| delta > CLOCK_SKEW_THRESHOLD_SECS);
 
-    if body_says_skew || date_skew_secs.is_some() {
+    if body_says_xml_skew || date_skew_secs.is_some() {
         let mins = date_skew_secs.map_or(5, |s| (s / 60).max(5));
         return Some(VortexError::new(
             ApiError::new(ErrorCode::AuthClockSkew, trace_id)
@@ -183,6 +257,29 @@ fn classify_clock_skew(
         ));
     }
     None
+}
+
+/// Returns `true` ONLY when the body is a structured XML error response whose `<Code>` element is
+/// `RequestTimeTooSkewed` (`C3-014` / `W3-R3-09`), eliminating HTML false positives.
+fn is_xml_clock_skew_error(headers: &HeaderMap, lower_body: &str) -> bool {
+    let ct_is_xml = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("xml"));
+    let trimmed = lower_body.trim_start();
+    let looks_like_xml = ct_is_xml || trimmed.starts_with("<?xml") || trimmed.starts_with("<error");
+    if !looks_like_xml {
+        return false;
+    }
+    extract_xml_code_tag(lower_body).is_some_and(|code| code == "requesttimetooskewed")
+}
+
+fn extract_xml_code_tag(lower_body: &str) -> Option<&str> {
+    let start_idx = lower_body.find("<code")?;
+    let after_open = lower_body.get(start_idx + 5..)?;
+    let (_, value_and_rest) = after_open.split_once('>')?;
+    let (code_val, _) = value_and_rest.split_once("</code>")?;
+    Some(code_val.trim())
 }
 
 fn classify_host_quota_or_cap(
@@ -253,4 +350,83 @@ pub(crate) fn clean_mime(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::{GzEncoder, ZlibEncoder};
+    use http::HeaderValue;
+
+    use super::*;
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn w3_r3_09_decompresses_gzip_deflate_caps_zip_bomb_and_scopes_xml_clock_skew() {
+        let trace = TraceId::new();
+
+        // 1. Gzipped XML RequestTimeTooSkewed -> AuthClockSkew
+        let mut h_gz = HeaderMap::new();
+        h_gz.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        h_gz.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let gz_xml = gzip_bytes(b"<Error><Code>RequestTimeTooSkewed</Code></Error>");
+        let err = classify_http_error_response(StatusCode::FORBIDDEN, &h_gz, &gz_xml, 0, trace);
+        assert_eq!(err.code(), ErrorCode::AuthClockSkew);
+
+        // 2. Deflate XML RequestTimeTooSkewed -> AuthClockSkew
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"<?xml version=\"1.0\"?><Error><Code>RequestTimeTooSkewed</Code></Error>")
+            .unwrap();
+        let def_xml = enc.finish().unwrap();
+        let mut h_def = HeaderMap::new();
+        h_def.insert(CONTENT_ENCODING, HeaderValue::from_static("deflate"));
+        assert_eq!(
+            classify_http_error_response(StatusCode::FORBIDDEN, &h_def, &def_xml, 0, trace).code(),
+            ErrorCode::AuthClockSkew
+        );
+
+        // 3. HTML page mentioning "clock skew" -> ResLinkExpired (NOT AuthClockSkew)
+        let mut h_html = HeaderMap::new();
+        h_html.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let html_err = classify_http_error_response(
+            StatusCode::FORBIDDEN,
+            &h_html,
+            b"<html><body>Avoid clock skew errors</body></html>",
+            0,
+            trace,
+        );
+        assert_eq!(html_err.code(), ErrorCode::ResLinkExpired);
+
+        // 4. 2 MiB gzip bomb strictly capped at <= 8 KiB decompressed bytes (TH-27)
+        let bomb = gzip_bytes(&vec![b'A'; 2 * 1024 * 1024]);
+        let decompressed = decompress_error_body_bounded(&h_gz, &bomb);
+        assert_eq!(decompressed.len(), MAX_ERROR_BODY_SNIFF_BYTES);
+
+        // 5. 416 -> ResRangeUnsupported, 304 -> NetMalformedResponse
+        let empty_hdrs = HeaderMap::new();
+        assert_eq!(
+            classify_http_error_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                &empty_hdrs,
+                b"",
+                0,
+                trace
+            )
+            .code(),
+            ErrorCode::ResRangeUnsupported
+        );
+        assert_eq!(
+            classify_http_error_response(StatusCode::NOT_MODIFIED, &empty_hdrs, b"", 0, trace)
+                .code(),
+            ErrorCode::NetMalformedResponse
+        );
+    }
 }

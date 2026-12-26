@@ -1,40 +1,54 @@
-//! RFC 9530 `Repr-Digest`, legacy RFC 3230 `Digest`, and `Content-MD5` response digest extraction
-//! (`P2-T04`).
+//! RFC 9530 `Repr-Digest` & `Content-Digest`, legacy RFC 3230 `Digest`, and `Content-MD5`
+//! response digest extraction (`P2-T04`, `C3-012` / `W3-R3-07`).
 //!
-//! Enforces strict algorithm precedence (`BLAKE3 > SHA-256 > SHA-1 > MD5`), tolerates malformed
-//! server headers via `tracing::debug!` without failing valid downloads, and guards `Content-MD5`
-//! against partial-range `206` corruption.
+//! Enforces strict header & algorithm precedence (`Repr-Digest > Content-Digest > Digest > Content-MD5`
+//! and `BLAKE3 > SHA-256 > SHA-1 > MD5`), supports both padded and unpadded RFC 8941 Base64 byte
+//! sequences, tolerates malformed server headers via `tracing::debug!`, and ignores all digests on
+//! partial `206 Partial Content` sub-ranges so partial-range hashes never corrupt full-file checksums.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
 use http::{HeaderMap, StatusCode};
 use vortex_domain::{Checksum, HashAlgorithm};
 
 use crate::headers::ParsedContentRange;
 
 const REPR_DIGEST_HEADER: &str = "repr-digest";
+const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const LEGACY_DIGEST_HEADER: &str = "digest";
 const CONTENT_MD5_HEADER: &str = "content-md5";
 
 /// Extracts the strongest valid full-representation [`Checksum`] advertised by an HTTP response.
 ///
-/// Header precedence:
+/// Header precedence (`C3-012` / `W3-R3-07`):
 /// 1. `Repr-Digest` (RFC 9530): `blake3=:b64:` > `sha-256=:b64:` > `sha-1=:b64:` > `md5=:b64:`
-///    (applies to the full selected representation even on `206 Partial Content` and `416` `*/0`).
-/// 2. Legacy `Digest` (RFC 3230): `BLAKE3=<b64>` > `SHA-256=<b64>` > `SHA=<b64>` > `MD5=<b64>`.
-/// 3. `Content-MD5` (RFC 1864): accepted **ONLY** when the response covers the complete entity
-///    (`200 OK`, or `206 Partial Content` with `Content-Range: bytes 0-(total-1)/total`) so
-///    partial-range MD5s can never corrupt expected full-file digests.
+/// 2. `Content-Digest` (RFC 9530): full-entity responses only.
+/// 3. Legacy `Digest` (RFC 3230): `BLAKE3=<b64>` > `SHA-256=<b64>` > `SHA=<b64>` > `MD5=<b64>`.
+/// 4. `Content-MD5` (RFC 1864): full-entity responses only.
 ///
-/// Any malformed header value logs `tracing::debug!` and is ignored (`None`), never aborting a
-/// valid download.
+/// Partial `206 Partial Content` responses (any range other than `0-(total-1)/total`) return
+/// `None` so partial-range digests can never corrupt full-representation integrity checks.
 #[must_use]
 pub fn extract_server_checksum(
     headers: &HeaderMap,
     status: StatusCode,
     content_range: Option<ParsedContentRange>,
 ) -> Option<Checksum> {
-    if let Some(cs) = parse_repr_digest_headers(headers) {
+    let is_full = is_full_entity_for_content_md5(status, content_range);
+    if status == StatusCode::PARTIAL_CONTENT && !is_full {
+        tracing::debug!(
+            ?content_range,
+            "Skipping response digests on partial 206 sub-range (C3-012)"
+        );
+        return None;
+    }
+
+    if let Some(cs) = parse_sfv_digest_headers(headers, REPR_DIGEST_HEADER) {
+        return Some(cs);
+    }
+    if is_full && let Some(cs) = parse_sfv_digest_headers(headers, CONTENT_DIGEST_HEADER) {
         return Some(cs);
     }
     if let Some(cs) = parse_legacy_digest_headers(headers) {
@@ -43,7 +57,7 @@ pub fn extract_server_checksum(
     parse_content_md5_header(headers, status, content_range)
 }
 
-/// Returns `true` iff `status` and `content_range` prove that `Content-MD5` covers the entire file.
+/// Returns `true` iff `status` and `content_range` prove that the payload covers the entire file.
 #[must_use]
 pub fn is_full_entity_for_content_md5(
     status: StatusCode,
@@ -73,48 +87,57 @@ const fn algorithm_priority(algo: HashAlgorithm) -> u8 {
     }
 }
 
-fn parse_repr_digest_headers(headers: &HeaderMap) -> Option<Checksum> {
+fn parse_sfv_digest_headers(headers: &HeaderMap, header_name: &'static str) -> Option<Checksum> {
     let mut best: Option<(u8, Checksum)> = None;
 
-    for raw_val in headers.get_all(REPR_DIGEST_HEADER) {
+    for raw_val in headers.get_all(header_name) {
         let Ok(header_str) = raw_val.to_str() else {
-            tracing::debug!("Ignoring non-UTF8 Repr-Digest header");
+            tracing::debug!(header = header_name, "Ignoring non-UTF8 SFV digest header");
             continue;
         };
         for member in split_sfv_members(header_str) {
-            let trimmed = member.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((algo_raw, val_raw)) = trimmed.split_once('=') else {
-                tracing::debug!(entry = trimmed, "Ignoring malformed Repr-Digest entry");
-                continue;
-            };
-            let Some(algo) = parse_repr_digest_algo(algo_raw) else {
-                tracing::debug!(
-                    algorithm = algo_raw.trim(),
-                    "Skipping unsupported Repr-Digest algorithm"
-                );
-                continue;
-            };
-            let Some(b64_payload) = extract_sfv_byte_sequence(val_raw) else {
-                tracing::debug!(
-                    algorithm = algo.as_str(),
-                    "Ignoring Repr-Digest entry with invalid RFC 8941 byte sequence"
-                );
-                continue;
-            };
-            let Some(cs) = decode_base64_checksum(algo, b64_payload, REPR_DIGEST_HEADER) else {
-                continue;
-            };
-            let rank = algorithm_priority(algo);
-            if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
-                best = Some((rank, cs));
+            if let Some(cs) = parse_single_sfv_member(member, header_name) {
+                let rank = algorithm_priority(cs.algorithm());
+                if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                    best = Some((rank, cs));
+                }
             }
         }
     }
 
     best.map(|(_, cs)| cs)
+}
+
+fn parse_single_sfv_member(member: &str, header_name: &'static str) -> Option<Checksum> {
+    let trimmed = member.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((algo_raw, val_raw)) = trimmed.split_once('=') else {
+        tracing::debug!(
+            header = header_name,
+            entry = trimmed,
+            "Ignoring malformed SFV digest entry"
+        );
+        return None;
+    };
+    let Some(algo) = parse_repr_digest_algo(algo_raw) else {
+        tracing::debug!(
+            header = header_name,
+            algorithm = algo_raw.trim(),
+            "Skipping unsupported SFV digest algorithm"
+        );
+        return None;
+    };
+    let Some(b64_payload) = extract_sfv_byte_sequence(val_raw) else {
+        tracing::debug!(
+            header = header_name,
+            algorithm = algo.as_str(),
+            "Ignoring SFV digest entry with invalid RFC 8941 byte sequence"
+        );
+        return None;
+    };
+    decode_base64_checksum(algo, b64_payload, header_name)
 }
 
 fn parse_legacy_digest_headers(headers: &HeaderMap) -> Option<Checksum> {
@@ -212,12 +235,18 @@ fn extract_sfv_byte_sequence(raw: &str) -> Option<&str> {
     Some(b64_trimmed)
 }
 
+/// Decodes either padded or unpadded RFC 8941 Base64 into a length-validated [`Checksum`].
 fn decode_base64_checksum(
     algo: HashAlgorithm,
     b64: &str,
     header_name: &'static str,
 ) -> Option<Checksum> {
-    let decoded = match BASE64_STANDARD.decode(b64) {
+    let decoded_res = if b64.contains('=') {
+        BASE64_STANDARD.decode(b64)
+    } else {
+        BASE64_STANDARD_NO_PAD.decode(b64)
+    };
+    let decoded = match decoded_res {
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::debug!(
@@ -295,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn repr_digest_enforces_strict_algorithm_priority_even_on_206() {
+    fn repr_digest_enforces_strict_algorithm_priority_on_full_entity_and_ignores_partial_206() {
         let md5_bytes = [0x11_u8; 16];
         let sha1_bytes = [0x22_u8; 20];
         let sha256_bytes = [0x33_u8; 32];
@@ -314,16 +343,25 @@ mod tests {
             HeaderValue::from_str(&val).unwrap(),
         );
 
+        // Full-representation `206` (`0..4095/4096`) accepts Repr-Digest priority!
+        let full_206 = Some(ParsedContentRange::ByteInterval {
+            start: 0,
+            end_inclusive: 4095,
+            total: Some(4096),
+        });
+        let cs = extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, full_206).unwrap();
+        assert_eq!(cs.algorithm(), HashAlgorithm::Blake3);
+        assert_eq!(cs.hex_digest(), "44".repeat(32));
+
+        // Partial sub-range `206` (`0..1023/4096`) returns `None` (`C3-012` / `W3-R3-07`)!
         let partial = Some(ParsedContentRange::ByteInterval {
             start: 0,
             end_inclusive: 1023,
             total: Some(4096),
         });
-        let cs = extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, partial).unwrap();
-        assert_eq!(cs.algorithm(), HashAlgorithm::Blake3);
-        assert_eq!(cs.hex_digest(), "44".repeat(32));
+        assert!(extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, partial).is_none());
 
-        // Without blake3, sha-256 beats sha-1 and md5 across multiple Repr-Digest header lines
+        // Without blake3, sha-256 beats sha-1 across multiple Repr-Digest header lines
         let mut h2 = HeaderMap::new();
         h2.append(
             HeaderName::from_static("repr-digest"),
@@ -333,7 +371,7 @@ mod tests {
             HeaderName::from_static("repr-digest"),
             HeaderValue::from_str(&format!("sha-256=:{}:", b64(&sha256_bytes))).unwrap(),
         );
-        let cs2 = extract_server_checksum(&h2, StatusCode::PARTIAL_CONTENT, partial).unwrap();
+        let cs2 = extract_server_checksum(&h2, StatusCode::PARTIAL_CONTENT, full_206).unwrap();
         assert_eq!(cs2.algorithm(), HashAlgorithm::Sha256);
         assert_eq!(cs2.hex_digest(), "33".repeat(32));
     }
@@ -364,7 +402,6 @@ mod tests {
         assert_eq!(cs.algorithm(), HashAlgorithm::Sha256);
         assert_eq!(cs.hex_digest(), "bb".repeat(32));
 
-        // Legacy `SHA=` maps to SHA-1 when SHA-256 absent
         let mut h_sha1 = HeaderMap::new();
         h_sha1.insert(
             HeaderName::from_static("digest"),
@@ -384,12 +421,10 @@ mod tests {
             HeaderValue::from_str(&b64(&md5_bytes)).unwrap(),
         );
 
-        // 200 OK -> full entity -> ACCEPTED
         let ok_cs = extract_server_checksum(&headers, StatusCode::OK, None).unwrap();
         assert_eq!(ok_cs.algorithm(), HashAlgorithm::Md5);
         assert_eq!(ok_cs.hex_digest(), "5a".repeat(16));
 
-        // 206 covering exact 0..total -> full entity -> ACCEPTED
         let full_206 = Some(ParsedContentRange::ByteInterval {
             start: 0,
             end_inclusive: 999,
@@ -397,7 +432,6 @@ mod tests {
         });
         assert!(extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, full_206).is_some());
 
-        // 206 partial sub-range (0..511/1000) -> REJECTED so partial MD5 never corrupts full-file hash!
         let partial_206 = Some(ParsedContentRange::ByteInterval {
             start: 0,
             end_inclusive: 511,
@@ -407,7 +441,6 @@ mod tests {
             extract_server_checksum(&headers, StatusCode::PARTIAL_CONTENT, partial_206).is_none()
         );
 
-        // 206 with unknown total (`*`) -> REJECTED
         let unknown_total_206 = Some(ParsedContentRange::ByteInterval {
             start: 0,
             end_inclusive: 511,
@@ -418,7 +451,6 @@ mod tests {
                 .is_none()
         );
 
-        // 416 `bytes */0` -> Content-MD5 ignored (no entity body), whereas Repr-Digest still works
         let empty_416 = Some(ParsedContentRange::Unsatisfied { total: 0 });
         assert!(
             extract_server_checksum(&headers, StatusCode::RANGE_NOT_SATISFIABLE, empty_416)
@@ -430,7 +462,6 @@ mod tests {
     fn malformed_digest_headers_return_none_or_skip_gracefully() {
         let valid_sha256 = [0x99_u8; 32];
 
-        // Completely malformed Repr-Digest + malformed Digest + malformed Content-MD5 -> None (no panic!)
         let mut bad = HeaderMap::new();
         bad.insert(
             HeaderName::from_static("repr-digest"),
@@ -446,7 +477,6 @@ mod tests {
         );
         assert!(extract_server_checksum(&bad, StatusCode::OK, None).is_none());
 
-        // Malformed higher-priority blake3 entry is skipped, falling back to valid sha-256 in same header
         let mut mixed = HeaderMap::new();
         mixed.insert(
             HeaderName::from_static("repr-digest"),

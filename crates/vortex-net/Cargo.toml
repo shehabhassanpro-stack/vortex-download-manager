@@ -17,6 +17,7 @@ vortex-application.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 base64.workspace = true
+flate2.workspace = true
 http.workspace = true
 httpdate.workspace = true
 hyper.workspace = true

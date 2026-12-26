@@ -20,6 +20,7 @@ use super::{
     ActiveHttpConn, HTTP1_READ_BUF_BYTES, MAX_HTTP1_HEADER_BUF_BYTES, PoolKey, PooledHttp1Conn,
     TransportPool,
 };
+use crate::client::MAX_RESPONSE_HEADERS;
 use crate::metrics::{SocketMetricsProbe, TrackedTcpStream};
 
 /// Maximum TLS failover attempts across distinct resolved CDN edge IPs (`C3-015`).
@@ -288,6 +289,8 @@ where
 {
     let (sender, conn) = http1::Builder::new()
         .preserve_header_case(true)
+        .max_header_size(MAX_HTTP1_HEADER_BUF_BYTES)
+        .max_headers(MAX_RESPONSE_HEADERS)
         .max_buf_size(HTTP1_READ_BUF_BYTES)
         .handshake(io)
         .await

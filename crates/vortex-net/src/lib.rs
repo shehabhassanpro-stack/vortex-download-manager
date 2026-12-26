@@ -6,10 +6,12 @@ pub mod client;
 mod client_request;
 pub mod connector;
 pub mod digest;
-mod error_classify;
+pub mod error_classify;
 pub mod headers;
 pub mod lru_pin;
 pub mod metrics;
+pub mod probe_pump;
+pub mod redirect_policy;
 pub mod resilience;
 mod streams;
 
@@ -20,10 +22,14 @@ pub use connector::{
     interleave_rfc8305_families, race_happy_eyeballs_with,
 };
 pub use digest::{extract_server_checksum, is_full_entity_for_content_md5};
+pub use error_classify::{
+    MAX_ERROR_BODY_SNIFF_BYTES, classify_http_error_response, decompress_error_body_bounded,
+};
 pub use headers::{
-    ParsedContentRange, extract_resume_validators, is_forbidden_ssrf_ip, is_same_origin,
-    parse_content_disposition_filename, parse_content_range, parse_disposition_raw_and_sanitized,
-    parse_disposition_str, parse_http_date_epoch_secs, parse_retry_after_ms,
+    MAX_RETRY_AFTER_MS, ParsedContentRange, extract_resume_validators, is_forbidden_ssrf_ip,
+    is_same_origin, is_stripped_caller_header, parse_content_disposition_filename,
+    parse_content_range, parse_disposition_raw_and_sanitized, parse_disposition_str,
+    parse_http_date_epoch_secs, parse_retry_after_ms,
 };
 pub use lru_pin::{
     BoundedLruMap, MAX_CIRCUIT_BREAKER_HOSTS, MAX_PUBLIC_PINNED_HOSTS, MAX_QUARANTINED_IPS,
@@ -32,6 +38,11 @@ pub use lru_pin::{
 pub use metrics::{
     DEFAULT_MIN_RTT_WINDOW_NS, MIN_RTT_WINDOW_MS, SocketMetricsProbe, TrackedTcpStream,
     WindowedMinFilter,
+};
+pub use probe_pump::{BufferedProbeStream, PROBE_RAM_PUMP_MAX_BYTES};
+pub use redirect_policy::{
+    RedirectSessionState, RedirectStatusClass, classify_redirect_status, evaluate_redirect_target,
+    scrub_referer_cross_origin,
 };
 pub use resilience::{
     BASE_BACKOFF_MS, CircuitState, DEFAULT_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_CIRCUIT_OPEN_MS,

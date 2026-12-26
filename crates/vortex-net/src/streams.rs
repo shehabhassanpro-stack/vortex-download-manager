@@ -1,24 +1,18 @@
-//! Zero-box HTTP [`ByteStream`] adapters and bounded `16 MiB` RAM probe pump (`C1-076`).
+//! Zero-box HTTP [`ByteStream`] adapters with `TH-27` chunked-trailer bounds (`C1-076`, `C3-006`).
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::body::{Body, Incoming};
-use tokio::sync::mpsc;
-use vortex_application::{AppResult, ByteStream, ByteStreamExt, TransportMetrics};
+use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::Clock;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-use crate::connector::{ActiveHttpConn, OriginKey, TransportPool};
-use crate::metrics::SocketMetricsProbe;
-use crate::resilience::WatchdogByteStream;
-
-/// Bounded `16 MiB` probe stream RAM buffer (`256 * 64 KiB` slots) for `0ms` effective start (`§8.2`).
-const PROBE_CHANNEL_SLOTS: usize = 256;
+use crate::client::MAX_RESPONSE_HEADERS;
+use crate::client_request::total_header_bytes;
+use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey, TransportPool};
 
 pub(crate) struct EmptyByteStream {
     pub(crate) metrics: TransportMetrics,
@@ -40,19 +34,60 @@ impl ByteStream for EmptyByteStream {
 }
 
 pub(crate) struct HyperBodyStream {
-    pub(crate) body: Option<Incoming>,
-    pub(crate) conn: Option<(OriginKey, ActiveHttpConn, TransportPool)>,
-    pub(crate) expected_remaining: Option<u64>,
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) trace_id: TraceId,
+    body: Option<Incoming>,
+    conn: Option<(OriginKey, ActiveHttpConn, TransportPool)>,
+    expected_remaining: Option<u64>,
+    trailer_count: usize,
+    trailer_bytes: usize,
+    clock: Arc<dyn Clock>,
+    trace_id: TraceId,
 }
 
 impl HyperBodyStream {
+    pub(crate) fn new(
+        body: Incoming,
+        conn: (OriginKey, ActiveHttpConn, TransportPool),
+        expected_remaining: Option<u64>,
+        clock: Arc<dyn Clock>,
+        trace_id: TraceId,
+    ) -> Self {
+        Self {
+            body: Some(body),
+            conn: Some(conn),
+            expected_remaining,
+            trailer_count: 0,
+            trailer_bytes: 0,
+            clock,
+            trace_id,
+        }
+    }
+
     fn abort_conn(&mut self) {
         self.body = None;
         if let Some((origin, conn, pool)) = self.conn.take() {
             pool.release_aborted(&origin, conn);
         }
+    }
+
+    fn handle_trailer_frame(&mut self, trailers: &http::HeaderMap) -> AppResult<()> {
+        self.trailer_count = self.trailer_count.saturating_add(trailers.len());
+        self.trailer_bytes = self
+            .trailer_bytes
+            .saturating_add(total_header_bytes(trailers));
+        if self.trailer_count > MAX_RESPONSE_HEADERS
+            || self.trailer_bytes > MAX_HTTP1_HEADER_BUF_BYTES
+        {
+            self.abort_conn();
+            return Err(VortexError::coded(
+                ErrorCode::NetMalformedResponse,
+                self.trace_id,
+                format!(
+                    "HTTP chunked trailers exceeded bounds (count={} / max={}, bytes={} / max={MAX_HTTP1_HEADER_BUF_BYTES}) (TH-27)",
+                    self.trailer_count, MAX_RESPONSE_HEADERS, self.trailer_bytes
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -74,10 +109,8 @@ impl ByteStream for HyperBodyStream {
             };
             match Pin::new(body).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                    {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) if !data.is_empty() => {
                         if let Some(rem) = &mut this.expected_remaining {
                             let len = data.len() as u64;
                             if len > *rem {
@@ -95,11 +128,24 @@ impl ByteStream for HyperBodyStream {
                         }
                         return Poll::Ready(Ok(Some(data)));
                     }
-                }
+                    Ok(_) => {}
+                    Err(non_data_frame) => {
+                        if let Ok(trailers) = non_data_frame.into_trailers()
+                            && let Err(err) = this.handle_trailer_frame(&trailers)
+                        {
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                },
                 Poll::Ready(Some(Err(err))) => {
                     this.abort_conn();
+                    let code = if is_malformed_body_error(&err) {
+                        ErrorCode::NetMalformedResponse
+                    } else {
+                        ErrorCode::NetConnectionLost
+                    };
                     return Poll::Ready(Err(VortexError::coded(
-                        ErrorCode::NetConnectionLost,
+                        code,
                         this.trace_id,
                         format!("Mid-stream HTTP read error: {err}"),
                     )));
@@ -136,97 +182,21 @@ impl ByteStream for HyperBodyStream {
     fn set_stop_offset(&self, _stop_offset: u64) {}
 }
 
-pub(crate) struct BufferedProbeStream {
-    rx: mpsc::Receiver<AppResult<Bytes>>,
-    metrics_probe: SocketMetricsProbe,
-    clock: Arc<dyn Clock>,
-    stop_at_offset: Arc<AtomicU64>,
-}
-
-impl ByteStream for BufferedProbeStream {
-    fn poll_next_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<AppResult<Option<Bytes>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Ok(Some(bytes))),
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Err(err)),
-            Poll::Ready(None) => Poll::Ready(Ok(None)),
+fn is_malformed_body_error(err: &hyper::Error) -> bool {
+    if err.is_parse() || err.is_parse_too_large() || err.is_parse_status() {
+        return true;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(cur) = source {
+        if let Some(io_err) = cur.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            )
+        {
+            return true;
         }
+        source = cur.source();
     }
-
-    fn transport_metrics(&self) -> TransportMetrics {
-        self.metrics_probe.sample(self.clock.now_unix_ms())
-    }
-
-    fn set_stop_offset(&self, stop_offset: u64) {
-        self.stop_at_offset.fetch_min(stop_offset, Ordering::SeqCst);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_probe_ram_pump(
-    body: Incoming,
-    conn: ActiveHttpConn,
-    origin: OriginKey,
-    pool: TransportPool,
-    clock: Arc<dyn Clock>,
-    expected_total_size: Option<u64>,
-    idle_timeout: Duration,
-    trace_id: TraceId,
-) -> BufferedProbeStream {
-    let (tx, rx) = mpsc::channel::<AppResult<Bytes>>(PROBE_CHANNEL_SLOTS);
-    let metrics_probe = conn.metrics_probe().clone();
-    let pump_clock = Arc::clone(&clock);
-    let stop_at_offset = Arc::new(AtomicU64::new(u64::MAX));
-    let pump_stop = Arc::clone(&stop_at_offset);
-
-    tokio::spawn(async move {
-        let raw_stream = HyperBodyStream {
-            body: Some(body),
-            conn: Some((origin, conn, pool)),
-            expected_remaining: expected_total_size,
-            clock: pump_clock,
-            trace_id,
-        };
-        let mut watchdog = WatchdogByteStream::new(raw_stream, idle_timeout, trace_id);
-        let mut pumped_bytes = 0_u64;
-        loop {
-            let stop_limit = pump_stop.load(Ordering::Acquire);
-            if pumped_bytes >= stop_limit {
-                // Zero-waste stop (`P1.7-T03`): stop pumping past Worker #1's stolen split boundary!
-                break;
-            }
-            match watchdog.next_chunk().await {
-                Ok(Some(mut chunk)) => {
-                    let live_limit = pump_stop.load(Ordering::Acquire);
-                    if pumped_bytes >= live_limit {
-                        break;
-                    }
-                    let max_take = usize::try_from(live_limit - pumped_bytes).unwrap_or(usize::MAX);
-                    let hit_stop = chunk.len() > max_take;
-                    if hit_stop {
-                        chunk = chunk.slice(..max_take);
-                    }
-                    pumped_bytes = pumped_bytes.saturating_add(chunk.len() as u64);
-                    if tx.send(Ok(chunk)).await.is_err() || hit_stop || pumped_bytes >= live_limit {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    let _ = tx.send(Err(err)).await;
-                    break;
-                }
-            }
-        }
-    });
-
-    BufferedProbeStream {
-        rx,
-        metrics_probe,
-        clock,
-        stop_at_offset,
-    }
+    false
 }
