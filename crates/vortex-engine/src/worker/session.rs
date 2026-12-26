@@ -1,35 +1,42 @@
-//! Transfer session coordinator, Smart Staggered Launch (`P1.7-T06`), worker report dispatcher,
-//! and `20Hz` progress snapshot publisher (`P1.8-T08`).
+//! Transfer session coordinator, Smart Staggered Launch (`P1.7-T06`, `C2-023`), guarded fair
+//! `tokio::select!` (`C2-015`), live `ConfigPort` watch (`C2-024`), isolated `End-Game` hedge
+//! `JoinSet` (`C2-016`), and `10 Hz` progress snapshot publisher (`C2-026`).
 
-use std::collections::BTreeSet;
-use std::ops::ControlFlow;
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as SyncMutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, ByteStream, FileSink, ProgressSnapshotDto, ResourceRequest,
-    SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+    SpaceReservationId, TransportMetrics,
 };
 use vortex_domain::{
-    Download, DownloadId, DualHorizonEwma, SegmentationPolicy, SlidingWindowSpeed, WorkerId,
+    Download, DualHorizonEwma, SegmentationPolicy, SlidingWindowSpeed, WorkerId,
     compute_chunk_lease_bytes_for_protocol,
 };
-use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
+use vortex_error::{SafeJsUint, TraceId, VortexError};
 
+use super::adaptation::apply_live_config_update;
 use super::checkpoint::{CheckpointCoordinator, FinalizeContext, finalize_transfer_session};
 pub(super) use super::env::{LaunchPhase, SharedWorkerEnv, WorkerReport};
 use super::range_loop::run_worker_loop;
 use super::scaling::{
-    ScalingState, WorkerLiveTracker, apply_concurrency_step_down, compute_initial_concurrency,
-    evaluate_bbr_tick, evaluate_endgame_and_rtt_tick,
+    ScalingState, WorkerLiveTracker, compute_initial_concurrency, evaluate_bbr_tick,
+    evaluate_endgame_and_rtt_tick,
+};
+use super::session_events::{
+    apply_control_msg, handle_hedge_join_outcome, handle_worker_join_outcome, handle_worker_report,
 };
 use super::{
     ActorControlMsg, BBR_EVAL_INTERVAL_MS, ENDGAME_POLL_INTERVAL_MS, EngineContext,
-    MAX_TRANSIENT_WORKER_RESPAWNS, RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS,
-    SLOW_START_WAVE1_MIN_BYTES, SessionExit, TOTAL_WRITE_PERMITS, WORKER_EVENT_CAPACITY,
+    RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS, SLOW_START_WAVE1_MIN_BYTES, SessionExit,
+    TOTAL_WRITE_PERMITS, WORKER_EVENT_CAPACITY,
 };
 
 pub(super) struct SessionArgs<'a> {
@@ -38,9 +45,9 @@ pub(super) struct SessionArgs<'a> {
     pub(super) initial_stream_opt: Option<Box<dyn ByteStream>>,
     pub(super) initial_metrics: TransportMetrics,
     pub(super) space_reservation: SpaceReservationId,
-    pub(super) cfg: &'a AppConfig,
     pub(super) ctx: &'a EngineContext,
     pub(super) ctrl_rx: &'a mut mpsc::Receiver<ActorControlMsg>,
+    pub(super) ctrl_closed: &'a mut bool,
     pub(super) snapshot_tx: &'a watch::Sender<Option<ProgressSnapshotDto>>,
     pub(super) shutdown_token: &'a CancellationToken,
     pub(super) trace_id: TraceId,
@@ -51,8 +58,11 @@ pub(super) struct SessionState {
     pub(super) launch_phase: LaunchPhase,
     pub(super) worker_env: SharedWorkerEnv,
     pub(super) worker_joins: tokio::task::JoinSet<()>,
+    /// Separate `JoinSet` for `End-Game` hedges so hedge panics never kill the download (`C2-016`).
+    pub(super) hedge_joins: tokio::task::JoinSet<()>,
     next_worker_id: u16,
     pub(super) active_workers_set: BTreeSet<WorkerId>,
+    pub(super) worker_cancels: BTreeMap<WorkerId, CancellationToken>,
     pub(super) workers_with_progress: BTreeSet<WorkerId>,
     pub(super) transient_respawns: u16,
     pub(super) peak_healthy_workers: u16,
@@ -70,13 +80,13 @@ pub(super) struct SessionState {
 impl SessionState {
     fn initialize(
         args: &mut SessionArgs<'_>,
+        live_cfg: &AppConfig,
         sink: &Arc<dyn FileSink>,
         report_tx: mpsc::Sender<WorkerReport>,
     ) -> (Self, bool, bool) {
-        let plan = compute_initial_concurrency(args.download, args.cfg, args.ctx);
+        let plan = compute_initial_concurrency(args.download, live_cfg, args.ctx);
         let has_proven_workers = plan.has_proven_workers;
 
-        // If resuming with existing bytes > 0, discard byte-0 `initial_stream` unless `[0, ...)` is still needed!
         let dl = &args.download;
         let needs_offset_zero = dl.total_size().is_none()
             || dl
@@ -103,6 +113,7 @@ impl SessionState {
             target_workers_atomic: Arc::new(AtomicU16::new(plan.effective_max_workers.max(1))),
             active_worker_count: Arc::new(AtomicU16::new(0)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(plan.hard_cap_active == Some(1))),
+            active_hedges: Arc::new(SyncMutex::new(BTreeMap::new())),
             rate_limiter: Arc::clone(&args.ctx.rate_limiter),
             queue_id: Arc::new(RwLock::new(args.download.queue_id().clone())),
             download_id: args.download.id(),
@@ -117,13 +128,15 @@ impl SessionState {
             launch_phase: LaunchPhase::FullLaunched,
             worker_env,
             worker_joins: tokio::task::JoinSet::new(),
+            hedge_joins: tokio::task::JoinSet::new(),
             next_worker_id: 1,
             active_workers_set: BTreeSet::new(),
+            worker_cancels: BTreeMap::new(),
             workers_with_progress: BTreeSet::new(),
             transient_respawns: 0,
             peak_healthy_workers: 0,
             session_start_ms: args.ctx.clock.now_unix_ms(),
-            scaling: ScalingState::new(plan, args.initial_metrics),
+            scaling: ScalingState::new(plan, args.initial_metrics, start_ns),
             ewma: DualHorizonEwma::new(),
             sliding_speed: SlidingWindowSpeed::new_at(start_ns),
             last_rate_ns: start_ns,
@@ -135,31 +148,47 @@ impl SessionState {
         (state, needs_offset_zero, has_proven_workers)
     }
 
-    fn sync_active_worker_count(&self) {
-        let count = u16::try_from(self.active_workers_set.len()).unwrap_or(u16::MAX);
-        self.worker_env
-            .active_worker_count
-            .store(count, Ordering::Release);
+    pub(super) fn alloc_worker_id(&mut self) -> WorkerId {
+        let wid = WorkerId::new(self.next_worker_id);
+        self.next_worker_id = self.next_worker_id.saturating_add(1);
+        wid
     }
 
     pub(super) fn spawn_one_worker(&mut self) -> WorkerId {
-        let wid = WorkerId::new(self.next_worker_id);
-        self.next_worker_id = self.next_worker_id.saturating_add(1);
+        let wid = self.alloc_worker_id();
+        let worker_cancel = self.worker_env.cancel.child_token();
         self.active_workers_set.insert(wid);
-        self.sync_active_worker_count();
+        self.worker_cancels.insert(wid, worker_cancel.clone());
+        self.worker_env
+            .active_worker_count
+            .fetch_add(1, Ordering::AcqRel);
         let tracker = Arc::new(WorkerLiveTracker::default());
         self.scaling
             .worker_trackers
             .insert(wid, Arc::clone(&tracker));
         let env = self.worker_env.clone();
-        self.worker_joins.spawn(run_worker_loop(wid, tracker, env));
+        self.worker_joins
+            .spawn(run_worker_loop(wid, worker_cancel, tracker, env));
         wid
     }
 
-    fn remove_worker_tracking(&mut self, worker_id: WorkerId) {
-        self.active_workers_set.remove(&worker_id);
+    /// Removes `worker_id` from all tracking collections (`C2-023`) and decrements
+    /// `active_worker_count` ONLY when the worker did NOT already claim a CAS retirement slot (`C2-021`).
+    pub(super) fn remove_worker_tracking(&mut self, worker_id: WorkerId, retired_via_cas: bool) {
+        let was_active = self.active_workers_set.remove(&worker_id);
+        self.worker_cancels.remove(&worker_id);
+        self.workers_with_progress.remove(&worker_id);
+        if let Some(tracker) = self.scaling.worker_trackers.get(&worker_id) {
+            tracker.flush_live_bytes(&self.worker_env.session_live_bytes);
+        }
         self.scaling.remove_worker(worker_id);
-        self.sync_active_worker_count();
+        if was_active && !retired_via_cas {
+            let _ = self.worker_env.active_worker_count.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |c| Some(c.saturating_sub(1)),
+            );
+        }
     }
 
     fn is_finished(&self, download: &Download) -> bool {
@@ -180,12 +209,20 @@ struct SessionTickers {
 impl SessionTickers {
     async fn start() -> Self {
         let mut checkpoint_poll = tokio::time::interval(Duration::from_secs(1));
+        checkpoint_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         checkpoint_poll.tick().await;
-        let rate = tokio::time::interval(Duration::from_millis(RATE_TICK_INTERVAL_MS));
+
+        let mut rate = tokio::time::interval(Duration::from_millis(RATE_TICK_INTERVAL_MS));
+        rate.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         let mut bbr = tokio::time::interval(Duration::from_millis(BBR_EVAL_INTERVAL_MS));
+        bbr.set_missed_tick_behavior(MissedTickBehavior::Skip);
         bbr.tick().await;
+
         let mut endgame = tokio::time::interval(Duration::from_millis(ENDGAME_POLL_INTERVAL_MS));
+        endgame.set_missed_tick_behavior(MissedTickBehavior::Skip);
         endgame.tick().await;
+
         Self {
             checkpoint_poll,
             rate,
@@ -207,7 +244,12 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
 
     let (report_tx, mut report_rx) = mpsc::channel::<WorkerReport>(WORKER_EVENT_CAPACITY);
     let ledger = sink_factory.space_ledger();
-    let (mut state, needs_zero, has_proven) = SessionState::initialize(&mut args, &sink, report_tx);
+    // Subscribe & snapshot live config BEFORE spawning workers so zero `ConfigPort` updates can
+    // slip between `SessionState::initialize` and the main `select!` loop (`C2-024`).
+    let mut config_rx = args.ctx.config_rx.clone();
+    let mut live_cfg = Arc::clone(&config_rx.borrow_and_update());
+    let (mut state, needs_zero, has_proven) =
+        SessionState::initialize(&mut args, &live_cfg, &sink, report_tx);
     launch_initial_workers(&mut state, args.download, needs_zero, has_proven).await;
 
     let mut cp_coord = CheckpointCoordinator::new(
@@ -216,51 +258,18 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     );
     let mut tickers = SessionTickers::start().await;
 
-    loop {
-        if state.is_finished(args.download) {
-            break;
-        }
-        maybe_launch_wave1_probe(&mut state, args.download, args.ctx);
-
-        tokio::select! {
-            biased;
-
-            () = args.shutdown_token.cancelled() => {
-                state.os_shutdown_triggered = true;
-                state.worker_env.cancel.cancel();
-                break;
-            }
-            ctrl_opt = args.ctrl_rx.recv() => {
-                if let Some(ctrl) = ctrl_opt
-                    && apply_control_msg(&mut state, args.download, args.ctx.clock.now_unix_ms(), ctrl).is_break()
-                {
-                    break;
-                }
-            }
-            Some(join_res) = state.worker_joins.join_next(), if !state.worker_joins.is_empty() => {
-                if handle_worker_join_outcome(join_res, &mut state, args.download.id(), args.trace_id).is_break() {
-                    break;
-                }
-            }
-            rep_opt = report_rx.recv() => {
-                let Some(rep) = rep_opt else { break; };
-                if handle_worker_report(rep, &mut state, args.download, &ledger, args.space_reservation, args.ctx).await.is_break() {
-                    break;
-                }
-            }
-            _ = tickers.bbr.tick() => evaluate_bbr_tick(&mut state, args.download, args.cfg, args.ctx),
-            _ = tickers.endgame.tick() => evaluate_endgame_and_rtt_tick(&mut state, args.download, args.ctx),
-            _ = tickers.rate.tick() => publish_rate_snapshot(&mut state, args.download, args.cfg, args.ctx, args.snapshot_tx).await,
-            cp_join = cp_coord.next_join() => {
-                if let Err(err) = cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
-                    state.fatal_worker_err = Some(err);
-                    state.worker_env.cancel.cancel();
-                    break;
-                }
-            }
-            _ = tickers.checkpoint_poll.tick() => cp_coord.maybe_spawn_paced(args.download, &sink, args.cfg, args.ctx, args.trace_id),
-        }
-    }
+    run_session_event_loop(
+        &mut args,
+        &mut state,
+        &sink,
+        &ledger,
+        &mut report_rx,
+        &mut config_rx,
+        &mut live_cfg,
+        &mut cp_coord,
+        &mut tickers,
+    )
+    .await;
 
     finalize_transfer_session(FinalizeContext {
         state: &mut state,
@@ -276,59 +285,89 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     .await
 }
 
-fn handle_worker_join_outcome(
-    join_res: Result<(), tokio::task::JoinError>,
+#[allow(clippy::too_many_arguments)]
+async fn run_session_event_loop(
+    args: &mut SessionArgs<'_>,
     state: &mut SessionState,
-    download_id: DownloadId,
-    trace_id: TraceId,
-) -> ControlFlow<()> {
-    match join_res {
-        Err(join_err) if join_err.is_panic() || !state.worker_env.cancel.is_cancelled() => {
-            tracing::error!(
-                error_code = %ErrorCode::BugInternalIsolated,
-                %download_id,
-                %trace_id,
-                "Worker/hedge task panicked; isolating session as VTX-BUG-001"
-            );
-            state.fatal_worker_err = Some(VortexError::coded(
-                ErrorCode::BugInternalIsolated,
-                trace_id,
-                format!("Isolated panic inside worker/hedge task: {join_err}"),
-            ));
-            state.worker_env.cancel.cancel();
-            ControlFlow::Break(())
+    sink: &Arc<dyn FileSink>,
+    ledger: &Arc<dyn vortex_application::VolumeSpaceLedger>,
+    report_rx: &mut mpsc::Receiver<WorkerReport>,
+    config_rx: &mut watch::Receiver<Arc<AppConfig>>,
+    live_cfg: &mut Arc<AppConfig>,
+    cp_coord: &mut CheckpointCoordinator,
+    tickers: &mut SessionTickers,
+) {
+    loop {
+        if state.is_finished(args.download) {
+            break;
         }
-        Ok(()) | Err(_) => ControlFlow::Continue(()),
+        if args.shutdown_token.is_cancelled() {
+            state.os_shutdown_triggered = true;
+            state.worker_env.cancel.cancel();
+            break;
+        }
+        maybe_launch_wave1_probe(state, args.download, args.ctx);
+
+        // Fair `tokio::select!` (no `biased;` checkpoint starvation) + guarded `if !*args.ctrl_closed`
+        // (`C2-015` / `W2-T08`) + live `ConfigPort` watch (`C2-024`) + isolated `hedge_joins` (`C2-016`).
+        tokio::select! {
+            () = args.shutdown_token.cancelled() => {
+                state.os_shutdown_triggered = true;
+                state.worker_env.cancel.cancel();
+                break;
+            }
+            ctrl_opt = args.ctrl_rx.recv(), if !*args.ctrl_closed => {
+                if handle_ctrl_recv(ctrl_opt, args.ctrl_closed, state, args.download, args.ctx).is_break() {
+                    break;
+                }
+            }
+            Ok(()) = config_rx.changed() => {
+                *live_cfg = Arc::clone(&config_rx.borrow_and_update());
+                apply_live_config_update(state, args.download, live_cfg).await;
+            }
+            Some(join_res) = state.worker_joins.join_next(), if !state.worker_joins.is_empty() => {
+                if handle_worker_join_outcome(join_res, state, args.download.id(), args.trace_id).is_break() {
+                    break;
+                }
+            }
+            Some(hedge_res) = state.hedge_joins.join_next(), if !state.hedge_joins.is_empty() => {
+                handle_hedge_join_outcome(hedge_res, state, args.download, args.trace_id);
+            }
+            rep_opt = report_rx.recv() => {
+                let Some(rep) = rep_opt else { break; };
+                if handle_worker_report(rep, state, args.download, ledger, args.space_reservation, live_cfg, args.ctx).await.is_break() {
+                    break;
+                }
+            }
+            _ = tickers.bbr.tick() => evaluate_bbr_tick(state, args.download, live_cfg, args.ctx),
+            _ = tickers.endgame.tick() => evaluate_endgame_and_rtt_tick(state, args.download, args.ctx).await,
+            _ = tickers.rate.tick() => publish_rate_snapshot(state, args.download, live_cfg, args.ctx, args.snapshot_tx).await,
+            cp_join = cp_coord.next_join() => {
+                if let Err(err) = cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
+                    state.fatal_worker_err = Some(err);
+                    state.worker_env.cancel.cancel();
+                    break;
+                }
+            }
+            _ = tickers.checkpoint_poll.tick() => cp_coord.maybe_spawn_paced(args.download, sink, live_cfg, args.ctx, args.trace_id),
+        }
     }
 }
 
-fn apply_control_msg(
+fn handle_ctrl_recv(
+    ctrl_opt: Option<ActorControlMsg>,
+    ctrl_closed: &mut bool,
     state: &mut SessionState,
     download: &mut Download,
-    now_ms: i64,
-    ctrl: ActorControlMsg,
-) -> ControlFlow<()> {
-    match ctrl {
-        ActorControlMsg::Pause { trace_id, ack } => {
-            state.pause_ack_opt = Some((trace_id, ack));
-            state.worker_env.cancel.cancel();
-            ControlFlow::Break(())
-        }
-        ActorControlMsg::Cancel {
-            delete_partial,
-            trace_id,
-            ack,
-        } => {
-            state.cancel_req_opt = Some((delete_partial, trace_id, ack));
-            state.worker_env.cancel.cancel();
-            ControlFlow::Break(())
-        }
-        ActorControlMsg::MigrateQueue { new_queue_id, ack } => {
-            state.worker_env.set_queue_id(new_queue_id.clone());
-            download.set_queue_id(new_queue_id, now_ms);
-            let _ = ack.send(());
-            ControlFlow::Continue(())
-        }
+    ctx: &EngineContext,
+) -> std::ops::ControlFlow<()> {
+    if let Some(ctrl) = ctrl_opt {
+        apply_control_msg(state, download, ctx.clock.now_unix_ms(), ctrl)
+    } else {
+        *ctrl_closed = true;
+        state.os_shutdown_triggered = true;
+        state.worker_env.cancel.cancel();
+        std::ops::ControlFlow::Break(())
     }
 }
 
@@ -338,32 +377,37 @@ async fn launch_initial_workers(
     needs_offset_zero: bool,
     has_proven_workers: bool,
 ) {
-    // Smart Staggered Launch (`P1.7-T06`): proven hosts burst at `t = 0ms`; unknown hosts probe `W1 -> W2 -> burst`!
+    // C2-023 (`W2-R3-09`): ALWAYS reserve Worker #1's byte-0 lease synchronously BEFORE spawning
+    // ANY parallel or Wave-2 workers so buffered probe bytes are NEVER overlapped or re-fetched!
+    if state.scaling.effective_max_workers >= 1 && download.supports_range() && needs_offset_zero {
+        let mut map = state.worker_env.shared_map.lock().await;
+        let raw_span = compute_chunk_lease_bytes_for_protocol(
+            1_048_576.0,
+            state.scaling.saw_http2,
+            WorkerId::new(1),
+            true,
+            download.total_size(),
+        );
+        let w1_span = vortex_domain::clamp_lease_span_to_ceiling(
+            raw_span,
+            state.worker_env.req.max_chunk_lease_bytes,
+        );
+        let _ = SegmentationPolicy::acquire_next_lease_with_span(
+            &mut map,
+            WorkerId::new(1),
+            w1_span,
+            1_048_576.0,
+            0.025,
+            false,
+        );
+    }
+
     state.launch_phase = if state.scaling.effective_max_workers == 0 {
         LaunchPhase::FullLaunched
     } else if state.scaling.effective_max_workers == 1 {
         let _ = state.spawn_one_worker();
         LaunchPhase::FullLaunched
     } else if has_proven_workers && state.scaling.hard_cap_active.is_none() {
-        // Reserve Worker #1's byte-0 lease synchronously BEFORE launching the parallel burst!
-        if download.supports_range() && needs_offset_zero {
-            let mut map = state.worker_env.shared_map.lock().await;
-            let w1_span = compute_chunk_lease_bytes_for_protocol(
-                1_048_576.0,
-                state.scaling.saw_http2,
-                WorkerId::new(1),
-                true,
-                download.total_size(),
-            );
-            let _ = SegmentationPolicy::acquire_next_lease_with_span(
-                &mut map,
-                WorkerId::new(1),
-                w1_span,
-                1_048_576.0,
-                0.025,
-                false,
-            );
-        }
         for _ in 0..state.scaling.effective_max_workers {
             let _ = state.spawn_one_worker();
         }
@@ -401,170 +445,6 @@ fn maybe_launch_wave1_probe(state: &mut SessionState, download: &Download, ctx: 
     }
 }
 
-async fn handle_worker_report(
-    rep: WorkerReport,
-    state: &mut SessionState,
-    download: &mut Download,
-    ledger: &Arc<dyn VolumeSpaceLedger>,
-    space_reservation: SpaceReservationId,
-    ctx: &EngineContext,
-) -> ControlFlow<()> {
-    match rep {
-        WorkerReport::StreamOpened {
-            worker_id,
-            is_http2,
-            rtt_us,
-            min_rtt_us,
-            remote_ip,
-        } => handle_stream_opened(state, worker_id, is_http2, rtt_us, min_rtt_us, remote_ip),
-        WorkerReport::ChunkWritten {
-            worker_id,
-            range,
-            speed_bps,
-        } => {
-            let len = range.len();
-            state.workers_with_progress.insert(worker_id);
-            if speed_bps.is_finite() && speed_bps > 0.0 {
-                state.scaling.worker_speeds.insert(worker_id, speed_bps);
-            }
-            let healthy_now = u16::try_from(state.workers_with_progress.len()).unwrap_or(1);
-            state.peak_healthy_workers = state.peak_healthy_workers.max(healthy_now);
-            ledger.record_written(space_reservation, len);
-            let _ = download.record_completed_range(range, state.worker_env.trace_id);
-        }
-        WorkerReport::LeaseFinished {
-            worker_id,
-            rtt_us,
-            min_rtt_us,
-            is_http2,
-            reused_conn,
-            speed_bps,
-        } => {
-            state.scaling.saw_http2 = state.scaling.saw_http2 || is_http2;
-            state.scaling.record_rtt(rtt_us, min_rtt_us);
-            if speed_bps.is_finite() && speed_bps > 0.0 {
-                state.scaling.worker_speeds.insert(worker_id, speed_bps);
-            }
-            tracing::trace!(
-                worker_id = worker_id.get(),
-                ?rtt_us,
-                is_http2,
-                reused_conn,
-                "Lease finished"
-            );
-            let map_snap = state.worker_env.shared_map.lock().await;
-            download.sync_active_segments_from(&map_snap);
-        }
-        WorkerReport::WorkerExited { worker_id } => state.remove_worker_tracking(worker_id),
-        WorkerReport::HedgeFinished {
-            victim_id,
-            succeeded,
-        } => {
-            state.scaling.active_hedges = state.scaling.active_hedges.saturating_sub(1);
-            if !succeeded {
-                state.scaling.hedged_victims.remove(&victim_id);
-            }
-        }
-        WorkerReport::WorkerError { worker_id, error } => {
-            return handle_worker_error(worker_id, error, state, download, ctx).await;
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-fn handle_stream_opened(
-    state: &mut SessionState,
-    worker_id: WorkerId,
-    is_http2: bool,
-    rtt_us: Option<u64>,
-    min_rtt_us: Option<u64>,
-    remote_ip: Option<std::net::IpAddr>,
-) {
-    state.workers_with_progress.insert(worker_id);
-    state.scaling.saw_http2 = state.scaling.saw_http2 || is_http2;
-    if let Some(ip) = remote_ip {
-        state.scaling.worker_ips.insert(worker_id, ip);
-    }
-    state.scaling.record_rtt(rtt_us, min_rtt_us);
-
-    if !state.scaling.step_down_locked
-        && state.launch_phase == LaunchPhase::AwaitingWave2Burst
-        && worker_id.get() >= 2
-    {
-        let missing = usize::from(state.scaling.effective_max_workers)
-            .saturating_sub(state.active_workers_set.len());
-        for _ in 0..missing {
-            let _ = state.spawn_one_worker();
-        }
-        state.launch_phase = LaunchPhase::FullLaunched;
-    }
-}
-
-async fn handle_worker_error(
-    worker_id: WorkerId,
-    error: VortexError,
-    state: &mut SessionState,
-    download: &mut Download,
-    ctx: &EngineContext,
-) -> ControlFlow<()> {
-    state.remove_worker_tracking(worker_id);
-
-    let is_concurrency_rejection = matches!(
-        error.code(),
-        ErrorCode::ResLinkExpired
-            | ErrorCode::ResConcurrencyCapped
-            | ErrorCode::ResQuotaOrCaptcha
-            | ErrorCode::NetRateLimited
-    );
-    let is_transient_socket_drop = matches!(
-        error.code(),
-        ErrorCode::NetConnectionLost | ErrorCode::NetDnsFailure
-    );
-    let active = &state.active_workers_set;
-    let has_healthy_sibling = !active.is_empty()
-        && (active.contains(&WorkerId::new(1))
-            || active
-                .iter()
-                .any(|w| state.workers_with_progress.contains(w)));
-
-    if worker_id.get() > 1
-        && has_healthy_sibling
-        && (is_transient_socket_drop || is_concurrency_rejection)
-    {
-        let mut map = state.worker_env.shared_map.lock().await;
-        let _ = map.abort_and_reclaim_worker(worker_id);
-        drop(map);
-        let _ = download.abort_and_reclaim_worker(worker_id);
-
-        if is_transient_socket_drop {
-            // DECOUPLED TRANSIENT DROP (`P1.7-T06`): NEVER poison `SmartHostProfileCache`!
-            let is_done = download
-                .total_size()
-                .is_some_and(|t| download.segments().completed().is_complete(t));
-            if !is_done
-                && state.transient_respawns < MAX_TRANSIENT_WORKER_RESPAWNS
-                && state.active_workers_set.len() < usize::from(state.scaling.effective_max_workers)
-            {
-                state.transient_respawns = state.transient_respawns.saturating_add(1);
-                let replacement_id = state.spawn_one_worker();
-                tracing::info!(
-                    failed_worker = worker_id.get(), replacement_worker = replacement_id.get(),
-                    error_code = %error.code(), respawn_count = state.transient_respawns,
-                    "Transient secondary worker drop reclaimed and respawned without poisoning host profile"
-                );
-            }
-        } else {
-            apply_concurrency_step_down(state, worker_id, error.code(), ctx);
-        }
-        ControlFlow::Continue(())
-    } else {
-        tracing::warn!(worker_id = worker_id.get(), error_code = %error.code(), "Worker reported unrecoverable transfer error");
-        state.fatal_worker_err = Some(error);
-        state.worker_env.cancel.cancel();
-        ControlFlow::Break(())
-    }
-}
-
 async fn publish_rate_snapshot(
     state: &mut SessionState,
     download: &mut Download,
@@ -573,6 +453,10 @@ async fn publish_rate_snapshot(
     snapshot_tx: &watch::Sender<Option<ProgressSnapshotDto>>,
 ) {
     let env = &state.worker_env;
+    // Flush any sub-64KiB local worker deltas before sampling `10 Hz` telemetry (`C2-026`)!
+    for tracker in state.scaling.worker_trackers.values() {
+        tracker.flush_live_bytes(&env.session_live_bytes);
+    }
     let now_ns = ctx.clock.monotonic_ns();
     #[allow(clippy::cast_precision_loss)]
     let dt_s = (now_ns.saturating_sub(state.last_rate_ns) as f64) / 1_000_000_000.0;

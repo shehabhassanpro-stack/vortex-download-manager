@@ -43,12 +43,41 @@ impl PendingCountdown {
     }
 }
 
-/// Authoritative tracking entry mapping each tracked [`DownloadId`] to its queue, priority, and FIFO seq.
+/// Monotonic wait-time interval (`5 minutes` = `300,000 ms`) per `+1` priority tier aging step
+/// (`Low -> Normal -> High -> Critical`) preventing low-priority starvation (`C2-026`).
+pub const PRIORITY_AGING_INTERVAL_MS: u64 = 300_000;
+
+/// Authoritative tracking entry mapping each tracked [`DownloadId`] to its queue, base/effective
+/// priority, FIFO sequence, and monotonic wait-start timestamp for priority aging (`C2-026`).
 #[derive(Debug, Clone)]
 pub(super) struct DownloadTrack {
     pub(super) queue_id: QueueId,
+    pub(super) base_priority: Priority,
     pub(super) priority: Priority,
     pub(super) seq: u64,
+    pub(super) waiting_since_mono_ms: Option<u64>,
+}
+
+/// Computes the monotonic wait-time aged priority (`+1` tier every [`PRIORITY_AGING_INTERVAL_MS`],
+/// clamped at [`Priority::Critical`]) so waiting low-priority downloads never starve (`C2-026`).
+#[must_use]
+pub(super) const fn compute_aged_priority(base: Priority, waited_ms: u64) -> Priority {
+    let steps = waited_ms / PRIORITY_AGING_INTERVAL_MS;
+    if steps == 0 {
+        return base;
+    }
+    let base_rank: u64 = match base {
+        Priority::Low => 1,
+        Priority::Normal => 2,
+        Priority::High => 3,
+        Priority::Critical => 4,
+    };
+    match base_rank.saturating_add(steps) {
+        1 => Priority::Low,
+        2 => Priority::Normal,
+        3 => Priority::High,
+        _ => Priority::Critical,
+    }
 }
 
 /// Live scheduling state for one registered [`Queue`].

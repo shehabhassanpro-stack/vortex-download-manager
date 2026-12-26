@@ -667,7 +667,7 @@ flowchart LR
   - **Blueprints & Gates:** `BP02 §2.2.3, §2.2.9, §2.2.10` (`W2-T07`, `W2-T09`, `W2-T10`); `BP03 §2.2.4, §2.2.7` (`W2-R3-06`, `W2-R3-07`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-engine --lib --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-engine --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `scheduler.rs` (`647` LOC) & `supervisor_scheduler.rs` (`527` LOC) receive final modular split in Wave 5 (`C2-027`, `C2-028`).
-- [ ] **`R2-T05`** **Level 3 `vortex-engine` `worker/{session,scaling,endgame}` (`BBRv3` CAS Scaling, Victim-Cancelling End-Game, Seqlock Tracker & Livelock/Deadlock Fixes)** *(Tier: `Neon extra high`)*
+- [x] **`R2-T05`** **Level 3 `vortex-engine` `worker/{session,scaling,endgame}` (`BBRv3` CAS Scaling, Victim-Cancelling End-Game, Seqlock Tracker & Livelock/Deadlock Fixes)** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-engine/src/worker/{session,scaling,endgame}.rs` (plus `worker/mod.rs:344-428` closed-`ctrl_rx` guard & `scheduler.rs:365-430` aging).
   - **Defects (`9`):** `C2-015`, `C2-016`, `C2-021`, `C2-022`, `C2-023`, `C2-024`, `C2-025`, `C2-026`, `C2-030`
   - **Blueprints & Gates:** `BP02 §2.2.6, §2.2.11` (`W2-T08`, `W2-T11`, `W2-T12`); `BP03 §2.2.5, §2.2.7` (`W2-R3-05`, `W2-R3-08`..`W2-R3-11`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 19 | 0 | 39 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 20 | 0 | 38 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **155** | **3** | **71** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **156** | **3** | **70** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_application::{AppEvent, PostActionCountdownDto};
 use vortex_domain::{DownloadId, PostCompleteAction, Priority, Queue, QueueId};
 
+pub use self::state::PRIORITY_AGING_INTERVAL_MS;
 use self::state::{DownloadTrack, QueueRuntimeState};
 
 /// Immediate admission result when submitting a download into [`MultiQueueScheduler`].
@@ -218,8 +219,10 @@ impl MultiQueueScheduler {
             id,
             DownloadTrack {
                 queue_id: queue_id.clone(),
+                base_priority: priority,
                 priority,
                 seq,
+                waiting_since_mono_ms: None,
             },
         );
 
@@ -351,12 +354,15 @@ impl MultiQueueScheduler {
         self.promote_eligible(now_unix_ms, metered_hold)
     }
 
-    /// Updates `id`'s scheduling priority in place (preserving original FIFO sequence number).
+    /// Updates `id`'s scheduling priority in place (preserving original FIFO sequence number) and
+    /// resets monotonic priority aging from the explicit priority change (`C2-026`).
     pub fn set_download_priority(&mut self, id: DownloadId, new_priority: Priority) {
         let Some(track) = self.tracked.get_mut(&id) else {
             return;
         };
+        track.base_priority = new_priority;
         track.priority = new_priority;
+        track.waiting_since_mono_ms = None;
         if let Some(q) = self.queues.get_mut(&track.queue_id) {
             let _ = q.waiting.update_priority(id, new_priority);
             if let Some(meta) = q.pausing_for_hold.get_mut(&id) {

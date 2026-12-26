@@ -10,12 +10,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use tokio_util::sync::CancellationToken;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::{ByteRange, WorkerId};
 use vortex_error::{ErrorCode, VortexError};
 
-use super::scaling::WorkerLiveTracker;
-use super::session::{SharedWorkerEnv, WorkerReport};
+use super::env::{SharedWorkerEnv, WorkerReport};
+use super::tracker::WorkerLiveTracker;
 use super::{
     LIVE_RTT_POLL_INTERVAL_MS, MAX_INFLIGHT_WRITES_PER_WORKER, PERMIT_QUANTUM_BYTES,
     SLOW_LINK_FLUSH_MAX_MS, SLOW_LINK_FLUSH_MIN_BYTES, TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES,
@@ -24,7 +25,7 @@ use super::{
 /// Result returned by an in-flight double-buffered async `write_at` task so the owning worker
 /// commits `SegmentMap::record_written` and `WorkerReport::ChunkWritten` in strict FIFO byte order!
 pub(super) struct PendingDiskWrite {
-    handle: tokio::task::JoinHandle<AppResult<()>>,
+    pub(super) handle: tokio::task::JoinHandle<AppResult<()>>,
     range: ByteRange,
     speed_bps: f64,
     update_shared_map: bool,
@@ -80,12 +81,13 @@ impl WorkerWriteQueue {
     }
 }
 
-pub(super) async fn commit_completed_write(
+pub(super) async fn commit_resolved_write(
     worker_id: WorkerId,
     pending: PendingDiskWrite,
+    join_res: Result<AppResult<()>, tokio::task::JoinError>,
     env: &SharedWorkerEnv,
 ) -> AppResult<()> {
-    pending.handle.await.map_err(|e| {
+    join_res.map_err(|e| {
         VortexError::coded(
             ErrorCode::BugInternalIsolated,
             env.trace_id,
@@ -100,15 +102,22 @@ pub(super) async fn commit_completed_write(
             map.update_worker_speed(worker_id, pending.speed_bps);
         }
     }
-    let _ = env
-        .report_tx
-        .send(WorkerReport::ChunkWritten {
-            worker_id,
-            range: pending.range,
-            speed_bps: pending.speed_bps,
-        })
-        .await;
+    env.send_chunk_written(WorkerReport::ChunkWritten {
+        worker_id,
+        range: pending.range,
+        speed_bps: pending.speed_bps,
+    })
+    .await;
     Ok(())
+}
+
+pub(super) async fn commit_completed_write(
+    worker_id: WorkerId,
+    mut pending: PendingDiskWrite,
+    env: &SharedWorkerEnv,
+) -> AppResult<()> {
+    let join_res = (&mut pending.handle).await;
+    commit_resolved_write(worker_id, pending, join_res, env).await
 }
 
 /// Opportunistically commits any already-finished front disk writes in strict FIFO order without waiting.
@@ -232,13 +241,79 @@ pub(super) async fn flush_coalesced_slab(
 const MIN_READ_PERMIT_BYTES: u64 = 16_384;
 const MAX_READ_PERMIT_BYTES: u64 = 65_536;
 
+/// Acquires a hierarchical bandwidth permit strictly BEFORE `stream.next_chunk()`, concurrently
+/// committing any finishing `WorkerWriteQueue` slabs while waiting on the socket so `SegmentMap`
+/// and `End-Game` tail detection never lag behind completed disk writes (`C2-016`, `P2-T03`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_chunk_paced_draining_writes(
+    worker_id: WorkerId,
+    stream: &mut dyn ByteStream,
+    last_chunk_len: &mut u64,
+    remaining: Option<u64>,
+    writes: &mut WorkerWriteQueue,
+    env: &SharedWorkerEnv,
+    cancel: &CancellationToken,
+) -> Option<AppResult<Option<Bytes>>> {
+    let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
+    let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
+    let qid = env.current_queue_id();
+    if !env
+        .rate_limiter
+        .acquire(&qid, env.download_id, permit_bytes, cancel)
+        .await
+    {
+        return None;
+    }
+
+    let next_res = loop {
+        let has_inflight = !writes.inflight.is_empty();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
+                return None;
+            }
+            join_res = async {
+                match writes.inflight.front_mut() {
+                    Some(front) => (&mut front.handle).await,
+                    None => std::future::pending().await,
+                }
+            }, if has_inflight => {
+                if let Some(front) = writes.inflight.pop_front()
+                    && let Err(disk_err) = commit_resolved_write(worker_id, front, join_res, env).await
+                {
+                    env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
+                    return Some(Err(disk_err));
+                }
+            }
+            r = stream.next_chunk() => break r,
+        }
+    };
+
+    match &next_res {
+        Ok(Some(chunk)) => {
+            let actual = chunk.len() as u64;
+            if actual > 0 {
+                *last_chunk_len = actual;
+            }
+            env.rate_limiter
+                .reconcile(&qid, env.download_id, permit_bytes, actual);
+        }
+        Ok(None) | Err(_) => {
+            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
+        }
+    }
+    Some(next_res)
+}
+
 /// Acquires a hierarchical bandwidth permit strictly BEFORE `stream.next_chunk()`, returning `None`
-/// if cancelled, and reconciles/refunds unused bytes immediately after reading (`P2-T03`).
-pub(super) async fn read_chunk_paced(
+/// if `cancel` fires, and reconciles/refunds unused bytes immediately after reading (`P2-T03`, `C2-016`).
+pub(super) async fn read_chunk_paced_with_cancel(
     stream: &mut dyn ByteStream,
     last_chunk_len: &mut u64,
     remaining: Option<u64>,
     env: &SharedWorkerEnv,
+    cancel: &CancellationToken,
 ) -> Option<AppResult<Option<Bytes>>> {
     let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
     let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
@@ -246,14 +321,14 @@ pub(super) async fn read_chunk_paced(
     let qid = env.current_queue_id();
     if !env
         .rate_limiter
-        .acquire(&qid, env.download_id, permit_bytes, &env.cancel)
+        .acquire(&qid, env.download_id, permit_bytes, cancel)
         .await
     {
         return None;
     }
     let next_res = tokio::select! {
         biased;
-        () = env.cancel.cancelled() => {
+        () = cancel.cancelled() => {
             env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
             return None;
         }
@@ -275,28 +350,25 @@ pub(super) async fn read_chunk_paced(
     Some(next_res)
 }
 
+/// Acquires a hierarchical bandwidth permit using the session-wide cancel token.
+pub(super) async fn read_chunk_paced(
+    stream: &mut dyn ByteStream,
+    last_chunk_len: &mut u64,
+    remaining: Option<u64>,
+    env: &SharedWorkerEnv,
+) -> Option<AppResult<Option<Bytes>>> {
+    read_chunk_paced_with_cancel(stream, last_chunk_len, remaining, env, &env.cancel).await
+}
+
 /// Drains a non-range or unknown-size `initial_stream` sequentially from byte `0` to EOF on Worker #1.
 pub(super) async fn run_unbounded_worker(
     worker_id: WorkerId,
     tracker: Arc<WorkerLiveTracker>,
     env: SharedWorkerEnv,
 ) {
-    if worker_id.get() != 1 {
-        let _ = env
-            .report_tx
-            .send(WorkerReport::WorkerExited { worker_id })
-            .await;
-        return;
-    }
-    let mut stream_opt = env.preopened_holder.lock().await.take();
-    let Some(mut stream) = stream_opt.take() else {
-        let _ = env
-            .report_tx
-            .send(WorkerReport::WorkerExited { worker_id })
-            .await;
+    let Some(mut stream) = take_unbounded_stream(worker_id, &env).await else {
         return;
     };
-
     let mut writes = WorkerWriteQueue::new();
     let mut slab_start = 0_u64;
     let mut last_flush = Instant::now();
@@ -338,15 +410,7 @@ pub(super) async fn run_unbounded_worker(
                 }
             }
             Ok(None) => {
-                let res = writes
-                    .enqueue(worker_id, slab_start, 0.0, false, &env)
-                    .await
-                    .and(writes.drain(worker_id, &env).await);
-                let report = match res {
-                    Ok(()) => WorkerReport::WorkerExited { worker_id },
-                    Err(error) => WorkerReport::WorkerError { worker_id, error },
-                };
-                let _ = env.report_tx.send(report).await;
+                finish_unbounded_eof(worker_id, slab_start, &mut writes, &env).await;
                 return;
             }
             Err(err) => {
@@ -355,6 +419,43 @@ pub(super) async fn run_unbounded_worker(
             }
         }
     }
+}
+
+async fn take_unbounded_stream(
+    worker_id: WorkerId,
+    env: &SharedWorkerEnv,
+) -> Option<Box<dyn ByteStream>> {
+    if worker_id.get() == 1
+        && let Some(stream) = env.preopened_holder.lock().await.take()
+    {
+        return Some(stream);
+    }
+    env.send_report(WorkerReport::WorkerExited {
+        worker_id,
+        retired_via_cas: false,
+    })
+    .await;
+    None
+}
+
+async fn finish_unbounded_eof(
+    worker_id: WorkerId,
+    slab_start: u64,
+    writes: &mut WorkerWriteQueue,
+    env: &SharedWorkerEnv,
+) {
+    let res = writes
+        .enqueue(worker_id, slab_start, 0.0, false, env)
+        .await
+        .and(writes.drain(worker_id, env).await);
+    let report = match res {
+        Ok(()) => WorkerReport::WorkerExited {
+            worker_id,
+            retired_via_cas: false,
+        },
+        Err(error) => WorkerReport::WorkerError { worker_id, error },
+    };
+    env.send_report(report).await;
 }
 
 async fn append_unbounded_bytes(
@@ -379,13 +480,11 @@ async fn append_unbounded_bytes(
             .await
         {
             let _ = writes.drain(worker_id, env).await;
-            let _ = env
-                .report_tx
-                .send(WorkerReport::WorkerError {
-                    worker_id,
-                    error: err,
-                })
-                .await;
+            env.send_report(WorkerReport::WorkerError {
+                worker_id,
+                error: err,
+            })
+            .await;
             return false;
         }
         *slab_start = slab_start.saturating_add(written_len);
@@ -431,9 +530,12 @@ async fn finish_unbounded_exit(
     let _ = writes.drain(worker_id, env).await;
     let report = match err_opt {
         Some(error) => WorkerReport::WorkerError { worker_id, error },
-        None => WorkerReport::WorkerExited { worker_id },
+        None => WorkerReport::WorkerExited {
+            worker_id,
+            retired_via_cas: false,
+        },
     };
-    let _ = env.report_tx.send(report).await;
+    env.send_report(report).await;
 }
 
 /// Prepends one leftover `Bytes` prefix slice ahead of an existing [`ByteStream`] with zero copies.

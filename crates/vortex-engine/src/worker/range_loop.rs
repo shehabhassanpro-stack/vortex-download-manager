@@ -1,72 +1,34 @@
-//! Range-capable worker loop, protocol-aware long desynchronized leases, `HTTP/2 85%` lookahead
-//! stream prefetch (`0.0 ms` RTT renewal gap — `P1.8-T07` / `ADR-022`), and continuous `bytes=0-`
-//! probe stream reuse (`P1.7-T03`).
+//! Range-capable worker loop, atomic CAS step-down retirement (`C2-021`), End-Game victim
+//! single-write gating (`C2-016`), protocol-aware long desynchronized leases, `HTTP/2 85%`
+//! lookahead stream prefetch, and continuous `bytes=0-` probe stream reuse.
 
-use std::collections::VecDeque;
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
 use vortex_domain::{
     ByteRange, LEASE_ALIGN_BYTES, LeaseDecision, SegmentationPolicy, WorkerId,
     clamp_lease_span_to_ceiling, compute_chunk_lease_bytes_for_protocol, effective_lease_ceiling,
 };
-use vortex_error::{ErrorCode, VortexError};
+use vortex_error::VortexError;
 
-use super::io_pipeline::{
-    PendingDiskWrite, SinglePrefixStream, WorkerWriteQueue, drain_inflight_writes,
-    read_chunk_paced, run_unbounded_worker,
+use super::env::{SharedWorkerEnv, WorkerReport};
+use super::io_pipeline::{WorkerWriteQueue, run_unbounded_worker};
+use super::prefetch::{
+    PrefetchedStreamHandle, abort_prefetch_if_any, await_prefetched_stream, fail_worker_cleanly,
 };
-use super::scaling::WorkerLiveTracker;
-use super::session::{SharedWorkerEnv, WorkerReport};
-use super::{
-    EARLY_SPEED_MIN_BYTES, EARLY_SPEED_MIN_MS, H2_LOOKAHEAD_TRIGGER_DEN, H2_LOOKAHEAD_TRIGGER_NUM,
-    LIVE_RTT_POLL_INTERVAL_MS,
-};
-
-/// Background `HTTP/2 85%` lookahead stream-open handle (`P1.8-T07` / `ADR-022`).
-pub(super) type PrefetchedStreamHandle =
-    tokio::task::JoinHandle<AppResult<(Box<dyn ByteStream>, TransportMetrics)>>;
-
-/// Aborts any pending `HTTP/2 85%` lookahead stream open and rolls back its unused lease tail.
-pub(super) async fn abort_prefetch_if_any(
-    prefetched: &mut Option<(ByteRange, PrefetchedStreamHandle)>,
-    worker_id: WorkerId,
-    env: &SharedWorkerEnv,
-) {
-    if let Some((pf_range, pf_handle)) = prefetched.take() {
-        pf_handle.abort();
-        let mut map = env.shared_map.lock().await;
-        SegmentationPolicy::rollback_prefetched_lease(&mut map, worker_id, pf_range);
-    }
-}
-
-/// Cleanly aborts any prefetched handle, drains all in-flight writes, clears the live tracker,
-/// and reports `err` to `DownloadActor`.
-pub(super) async fn fail_worker_cleanly(
-    worker_id: WorkerId,
-    err: VortexError,
-    prefetched: &mut Option<(ByteRange, PrefetchedStreamHandle)>,
-    inflight: &mut VecDeque<PendingDiskWrite>,
-    tracker: &WorkerLiveTracker,
-    env: &SharedWorkerEnv,
-) {
-    abort_prefetch_if_any(prefetched, worker_id, env).await;
-    let _ = drain_inflight_writes(worker_id, inflight, env).await;
-    tracker.clear_lease();
-    let msg = WorkerReport::WorkerError {
-        worker_id,
-        error: err,
-    };
-    let _ = env.report_tx.send(msg).await;
-}
+use super::scaling::try_claim_retirement_slot;
+use super::tracker::WorkerLiveTracker;
 
 /// Entrypoint for every spawned transfer worker (dispatches non-range/unknown-size streams to
 /// [`run_unbounded_worker`] and range-capable downloads to the adaptive lease loop).
 pub(super) async fn run_worker_loop(
     worker_id: WorkerId,
+    worker_cancel: CancellationToken,
     tracker: Arc<WorkerLiveTracker>,
     env: SharedWorkerEnv,
 ) {
@@ -74,7 +36,9 @@ pub(super) async fn run_worker_loop(
         run_unbounded_worker(worker_id, tracker, env).await;
         return;
     }
-    RangeWorkerState::new(worker_id, tracker, env).run().await;
+    RangeWorkerState::new(worker_id, worker_cancel, tracker, env)
+        .run()
+        .await;
 }
 
 enum Step<T> {
@@ -84,45 +48,39 @@ enum Step<T> {
     Return,
 }
 
-type OpenedLease = (ByteRange, Box<dyn ByteStream>, bool);
+pub(super) type OpenedLease = (ByteRange, Box<dyn ByteStream>, bool);
 
 #[derive(Default)]
-struct ProtoState {
-    warm_conn: bool,
-    using_http2: bool,
+pub(super) struct ProtoState {
+    pub(super) warm_conn: bool,
+    pub(super) using_http2: bool,
 }
 
-struct ActiveLeaseCursor {
-    lease_t0: Instant,
-    last_flush: Instant,
-    last_rtt_poll: Instant,
-    cursor: u64,
-    slab_start: u64,
-    lease_end: u64,
-    h2_trigger: u64,
-    lease_bytes_read: u64,
-    using_continuous_probe: bool,
-    leftover_from_probe: Option<Bytes>,
-}
-
-struct RangeWorkerState {
-    worker_id: WorkerId,
-    tracker: Arc<WorkerLiveTracker>,
-    env: SharedWorkerEnv,
-    worker_speed_bps: f64,
+pub(super) struct RangeWorkerState {
+    pub(super) worker_id: WorkerId,
+    pub(super) worker_cancel: CancellationToken,
+    pub(super) tracker: Arc<WorkerLiveTracker>,
+    pub(super) env: SharedWorkerEnv,
+    pub(super) worker_speed_bps: f64,
     rtt_secs: f64,
-    proto: ProtoState,
-    is_first_lease: bool,
+    pub(super) proto: ProtoState,
+    pub(super) is_first_lease: bool,
     has_active_assignment: bool,
-    carried_preopened: Option<(Box<dyn ByteStream>, u64)>,
-    writes: WorkerWriteQueue,
-    prefetched_next: Option<(ByteRange, PrefetchedStreamHandle)>,
+    pub(super) carried_preopened: Option<(Box<dyn ByteStream>, u64)>,
+    pub(super) writes: WorkerWriteQueue,
+    pub(super) prefetched_next: Option<(ByteRange, PrefetchedStreamHandle)>,
 }
 
 impl RangeWorkerState {
-    fn new(worker_id: WorkerId, tracker: Arc<WorkerLiveTracker>, env: SharedWorkerEnv) -> Self {
+    fn new(
+        worker_id: WorkerId,
+        worker_cancel: CancellationToken,
+        tracker: Arc<WorkerLiveTracker>,
+        env: SharedWorkerEnv,
+    ) -> Self {
         Self {
             worker_id,
+            worker_cancel,
             tracker,
             env,
             worker_speed_bps: 1_048_576.0,
@@ -136,14 +94,42 @@ impl RangeWorkerState {
         }
     }
 
-    async fn flush_slab(&mut self, slab_start: u64) -> AppResult<()> {
+    /// Flushes coalesced slab respecting any active `End-Game` victim takeover fence (`C2-016`).
+    /// Returns `Ok(true)` if normal, `Ok(false)` if hedge already took over and victim must stop.
+    pub(super) async fn flush_slab(&mut self, slab_start: u64) -> AppResult<bool> {
+        if self.writes.coalesced.is_empty() {
+            return Ok(true);
+        }
+        if let Some(hedge) = self.env.active_hedge_for(self.worker_id) {
+            let slab_end = slab_start.saturating_add(self.writes.coalesced.len() as u64);
+            match hedge.victim_claim_write(slab_start, slab_end) {
+                None => {
+                    self.writes.coalesced.clear();
+                    return Ok(false);
+                }
+                Some(allowed_end) if allowed_end < slab_end => {
+                    let keep = usize::try_from(allowed_end.saturating_sub(slab_start)).unwrap_or(0);
+                    self.writes.coalesced.truncate(keep);
+                    if self.writes.coalesced.is_empty() {
+                        return Ok(false);
+                    }
+                    let (wid, spd) = (self.worker_id, self.worker_speed_bps);
+                    self.writes
+                        .enqueue(wid, slab_start, spd, true, &self.env)
+                        .await?;
+                    return Ok(false);
+                }
+                Some(_) => {}
+            }
+        }
         let (wid, spd) = (self.worker_id, self.worker_speed_bps);
         self.writes
             .enqueue(wid, slab_start, spd, true, &self.env)
-            .await
+            .await?;
+        Ok(true)
     }
 
-    async fn fail_cleanly(&mut self, err: VortexError) {
+    pub(super) async fn fail_cleanly(&mut self, err: VortexError) {
         let wid = self.worker_id;
         let (pf, inf) = (&mut self.prefetched_next, &mut self.writes.inflight);
         fail_worker_cleanly(wid, err, pf, inf, &self.tracker, &self.env).await;
@@ -151,6 +137,10 @@ impl RangeWorkerState {
 
     fn emit_stream_opened(&self, m: &TransportMetrics) {
         self.tracker.record_rtt(m.rtt_us, m.min_rtt_us);
+        if let Some(ip) = m.remote_ip {
+            self.tracker
+                .record_peer_ip(ip, self.env.clock.monotonic_ns());
+        }
         let opened = WorkerReport::StreamOpened {
             worker_id: self.worker_id,
             is_http2: m.is_http2,
@@ -174,14 +164,20 @@ impl RangeWorkerState {
     }
 
     async fn run(&mut self) {
+        let mut retired_via_cas = false;
         loop {
-            if self.env.cancel.is_cancelled() {
+            if self.worker_cancel.is_cancelled() {
                 break;
             }
-            // Graceful `BBRv3` / `AIMD` step-down retirement at lease boundary (never retire Worker #1!)
-            let desired = self.env.target_workers_atomic.load(Ordering::Acquire);
-            let current_active = self.env.active_worker_count.load(Ordering::Acquire);
-            if self.worker_id.get() > 1 && current_active > desired {
+            // C2-021 (`W2-R3-08`): Atomic CAS retirement guarantees strictly `cur - desired`
+            // workers retire at a simultaneous lease boundary (never collapsing `16 -> 1`)!
+            if self.worker_id.get() > 1
+                && try_claim_retirement_slot(
+                    &self.env.active_worker_count,
+                    &self.env.target_workers_atomic,
+                )
+            {
+                retired_via_cas = true;
                 abort_prefetch_if_any(&mut self.prefetched_next, self.worker_id, &self.env).await;
                 let _ = self.writes.drain(self.worker_id, &self.env).await;
                 let mut map = self.env.shared_map.lock().await;
@@ -217,63 +213,52 @@ impl RangeWorkerState {
             self.fail_cleanly(err).await;
             return;
         }
+        self.tracker.flush_live_bytes(&self.env.session_live_bytes);
         self.tracker.clear_lease();
-        let exited = WorkerReport::WorkerExited {
-            worker_id: self.worker_id,
-        };
-        let _ = self.env.report_tx.send(exited).await;
+        self.env
+            .send_report(WorkerReport::WorkerExited {
+                worker_id: self.worker_id,
+                retired_via_cas,
+            })
+            .await;
     }
 
     async fn consume_prefetched_stream(
         &mut self,
         pf_range: ByteRange,
-        mut pf_handle: PrefetchedStreamHandle,
+        pf_handle: PrefetchedStreamHandle,
     ) -> Step<OpenedLease> {
-        let join_res = tokio::select! {
-            biased;
-            () = self.env.cancel.cancelled() => {
-                pf_handle.abort();
-                let mut map = self.env.shared_map.lock().await;
-                SegmentationPolicy::rollback_prefetched_lease(&mut map, self.worker_id, pf_range);
-                return Step::Break;
-            }
-            r = &mut pf_handle => r,
+        let Some(opened) = await_prefetched_stream(
+            self.worker_id,
+            pf_range,
+            pf_handle,
+            &self.worker_cancel,
+            &self.env,
+        )
+        .await
+        else {
+            return Step::Break;
         };
-        let opened = join_res.unwrap_or_else(|e| {
-            Err(VortexError::coded(
-                ErrorCode::BugInternalIsolated,
-                self.env.trace_id,
-                format!("H2 lookahead prefetch task panicked: {e}"),
-            ))
-        });
         match opened {
             Ok((stream, metrics)) => {
                 self.record_opened_metrics(metrics);
                 Step::Ready((pf_range, stream, false))
             }
             Err(err) => {
-                {
-                    let mut map = self.env.shared_map.lock().await;
-                    SegmentationPolicy::rollback_prefetched_lease(
-                        &mut map,
-                        self.worker_id,
-                        pf_range,
-                    );
-                }
                 self.fail_cleanly(err).await;
                 Step::Return
             }
         }
     }
 
-    fn probe_cap(&self) -> u64 {
+    pub(super) fn probe_cap(&self) -> u64 {
         self.env
             .req
             .max_chunk_lease_bytes
             .map_or(u64::MAX, effective_lease_ceiling)
     }
 
-    fn clamped_lease_span(&self, is_http2: bool, is_first_lease: bool) -> u64 {
+    pub(super) fn clamped_lease_span(&self, is_http2: bool, is_first_lease: bool) -> u64 {
         let raw = compute_chunk_lease_bytes_for_protocol(
             self.worker_speed_bps,
             is_http2,
@@ -309,7 +294,6 @@ impl RangeWorkerState {
             exhausted_assignment = true;
         }
 
-        // Only drain in-flight writes when transitioning to a completely new gap/stolen segment!
         if exhausted_assignment {
             if let Err(err) = self.writes.drain(self.worker_id, &self.env).await {
                 self.fail_cleanly(err).await;
@@ -355,7 +339,7 @@ impl RangeWorkerState {
             return Step::Return;
         }
         tokio::select! {
-            () = self.env.cancel.cancelled() => Step::Break,
+            () = self.worker_cancel.cancelled() => Step::Break,
             () = tokio::time::sleep(Duration::from_millis(15)) => {
                 if self.env.shared_map.lock().await.is_complete() { Step::Break } else { Step::Continue }
             }
@@ -367,7 +351,6 @@ impl RangeWorkerState {
         http_lease: ByteRange,
         stolen_from_w1_start: Option<u64>,
     ) -> Step<OpenedLease> {
-        // Reuse continuous `probe_and_stream` whenever `http_lease` lies within its bounded span.
         let probe_cap = self.probe_cap();
         if let Some((carried, stream_pos)) = self.carried_preopened.take()
             && stream_pos == http_lease.start()
@@ -391,7 +374,7 @@ impl RangeWorkerState {
 
         let open_res = tokio::select! {
             biased;
-            () = self.env.cancel.cancelled() => return Step::Break,
+            () = self.worker_cancel.cancelled() => return Step::Break,
             r = self.env.byte_source.open_range(&self.env.req, http_lease) => r,
         };
         match open_res {
@@ -409,237 +392,5 @@ impl RangeWorkerState {
                 Step::Return
             }
         }
-    }
-
-    /// Pumps `opened` until `lease_end`. Returns `true` to continue outer loop or `false` if worker exited/failed.
-    async fn pump_active_lease(
-        &mut self,
-        (http_lease, mut stream, using_continuous_probe): OpenedLease,
-    ) -> bool {
-        let now = Instant::now();
-        let mut lc = ActiveLeaseCursor {
-            lease_t0: now,
-            last_flush: now,
-            last_rtt_poll: now,
-            cursor: http_lease.start(),
-            slab_start: http_lease.start(),
-            lease_end: http_lease.end(),
-            h2_trigger: http_lease.start().saturating_add(
-                (http_lease.len().saturating_mul(H2_LOOKAHEAD_TRIGGER_NUM))
-                    / H2_LOOKAHEAD_TRIGGER_DEN,
-            ),
-            lease_bytes_read: 0,
-            using_continuous_probe,
-            leftover_from_probe: None,
-        };
-        let mut last_applied_stop = u64::MAX;
-        let mut last_chunk_len = 16_384_u64;
-
-        self.tracker
-            .reset_lease(lc.cursor, lc.lease_end, self.env.clock.now_unix_ms());
-        self.writes.coalesced.clear();
-
-        while lc.cursor < lc.lease_end {
-            if lc.using_continuous_probe {
-                let stop = self.env.probe_stop_offset.load(Ordering::Acquire);
-                if stop < last_applied_stop {
-                    stream.set_stop_offset(stop);
-                    last_applied_stop = stop;
-                }
-            }
-
-            let rem = Some(lc.lease_end.saturating_sub(lc.cursor));
-            let Some(next_res) =
-                read_chunk_paced(stream.as_mut(), &mut last_chunk_len, rem, &self.env).await
-            else {
-                abort_prefetch_if_any(&mut self.prefetched_next, self.worker_id, &self.env).await;
-                let _ = self.flush_slab(lc.slab_start).await;
-                let _ = self.writes.drain(self.worker_id, &self.env).await;
-                self.tracker.clear_lease();
-                let msg = WorkerReport::WorkerExited {
-                    worker_id: self.worker_id,
-                };
-                let _ = self.env.report_tx.send(msg).await;
-                return false;
-            };
-
-            match next_res {
-                Ok(Some(chunk)) => {
-                    let live_m = (!chunk.is_empty()
-                        && lc.last_rtt_poll.elapsed()
-                            >= Duration::from_millis(LIVE_RTT_POLL_INTERVAL_MS))
-                    .then(|| stream.transport_metrics());
-                    if !self.handle_lease_chunk(chunk, &mut lc, live_m).await {
-                        return false;
-                    }
-                }
-                Ok(None) => {
-                    if let Err(err) = self.flush_slab(lc.slab_start).await {
-                        self.fail_cleanly(err).await;
-                        return false;
-                    }
-                    if lc.cursor < lc.lease_end {
-                        self.fail_cleanly(VortexError::coded(
-                            ErrorCode::NetConnectionLost,
-                            self.env.trace_id,
-                            format!(
-                                "Worker {} premature EOF at {} before lease_end {}",
-                                self.worker_id, lc.cursor, lc.lease_end
-                            ),
-                        ))
-                        .await;
-                        return false;
-                    }
-                    break;
-                }
-                Err(err) => {
-                    let _ = self.flush_slab(lc.slab_start).await;
-                    self.fail_cleanly(err).await;
-                    return false;
-                }
-            }
-        }
-
-        self.finalize_completed_lease(http_lease, &mut lc, stream)
-            .await;
-        true
-    }
-
-    async fn handle_lease_chunk(
-        &mut self,
-        mut chunk: Bytes,
-        lc: &mut ActiveLeaseCursor,
-        live_metrics: Option<TransportMetrics>,
-    ) -> bool {
-        if chunk.is_empty() {
-            return true;
-        }
-        let max_take = usize::try_from(lc.lease_end - lc.cursor).unwrap_or(usize::MAX);
-        if chunk.len() > max_take {
-            if lc.using_continuous_probe {
-                lc.leftover_from_probe = Some(chunk.slice(max_take..));
-            }
-            chunk = chunk.slice(..max_take);
-        }
-        let chunk_len = chunk.len() as u64;
-        self.env
-            .session_live_bytes
-            .fetch_add(chunk_len, Ordering::Relaxed);
-        if self.worker_id.get() == 1 {
-            self.env
-                .worker_one_live_bytes
-                .fetch_add(chunk_len, Ordering::Relaxed);
-        }
-        self.tracker.record_rx(chunk_len);
-        lc.lease_bytes_read = lc.lease_bytes_read.saturating_add(chunk_len);
-
-        if lc.lease_bytes_read >= EARLY_SPEED_MIN_BYTES
-            && lc.lease_t0.elapsed() >= Duration::from_millis(EARLY_SPEED_MIN_MS)
-        {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                self.worker_speed_bps =
-                    (lc.lease_bytes_read as f64) / lc.lease_t0.elapsed().as_secs_f64().max(0.001);
-            }
-        }
-        if let Some(live_m) = live_metrics {
-            self.tracker.record_rtt(live_m.rtt_us, live_m.min_rtt_us);
-            lc.last_rtt_poll = Instant::now();
-        }
-
-        if self.writes.coalesced.is_empty() {
-            lc.slab_start = lc.cursor;
-        }
-        self.writes.coalesced.extend_from_slice(&chunk);
-        lc.cursor = lc.cursor.saturating_add(chunk_len);
-        self.tracker.advance_cursor(lc.cursor);
-
-        self.maybe_spawn_h2_prefetch(lc).await;
-
-        if self
-            .writes
-            .should_flush(lc.cursor >= lc.lease_end, lc.last_flush)
-        {
-            if let Err(err) = self.flush_slab(lc.slab_start).await {
-                self.fail_cleanly(err).await;
-                return false;
-            }
-            lc.slab_start = lc.cursor;
-            lc.last_flush = Instant::now();
-        }
-        true
-    }
-
-    async fn maybe_spawn_h2_prefetch(&mut self, lc: &ActiveLeaseCursor) {
-        let active_cnt = self.env.active_worker_count.load(Ordering::Acquire);
-        let desired = self.env.target_workers_atomic.load(Ordering::Acquire);
-        if !self.proto.using_http2
-            || lc.using_continuous_probe
-            || self.prefetched_next.is_some()
-            || lc.cursor < lc.h2_trigger
-            || lc.cursor >= lc.lease_end
-            || self.env.hard_cap_single_stream.load(Ordering::Acquire)
-            || active_cnt > desired
-        {
-            return;
-        }
-        let next_span = self.clamped_lease_span(true, false);
-        let next_lease_opt = {
-            let mut map = self.env.shared_map.lock().await;
-            let (wid, spd) = (self.worker_id, self.worker_speed_bps);
-            SegmentationPolicy::advance_active_lease(&mut map, wid, next_span, spd)
-        };
-        if let Some(next_lease) = next_lease_opt {
-            let pf_source = Arc::clone(&self.env.byte_source);
-            let pf_req = self.env.req.clone();
-            let pf_handle =
-                tokio::spawn(async move { pf_source.open_range(&pf_req, next_lease).await });
-            self.prefetched_next = Some((next_lease, pf_handle));
-        }
-    }
-
-    async fn finalize_completed_lease(
-        &mut self,
-        http_lease: ByteRange,
-        lc: &mut ActiveLeaseCursor,
-        stream: Box<dyn ByteStream>,
-    ) {
-        self.is_first_lease = false;
-        self.tracker.clear_lease();
-        let elapsed_s = lc.lease_t0.elapsed().as_secs_f64().max(0.001);
-        #[allow(clippy::cast_precision_loss)]
-        {
-            self.worker_speed_bps = (http_lease.len() as f64) / elapsed_s;
-        }
-        let m = stream.transport_metrics();
-        self.tracker.record_rtt(m.rtt_us, m.min_rtt_us);
-        let probe_limit = self
-            .env
-            .probe_stop_offset
-            .load(Ordering::Acquire)
-            .min(self.probe_cap());
-        if lc.using_continuous_probe
-            && self.env.known_total.is_none_or(|tot| lc.cursor < tot)
-            && lc.cursor < probe_limit
-        {
-            let carried: Box<dyn ByteStream> = if let Some(rem) = lc.leftover_from_probe.take() {
-                Box::new(SinglePrefixStream {
-                    prefix: Some(rem),
-                    inner: stream,
-                })
-            } else {
-                stream
-            };
-            self.carried_preopened = Some((carried, lc.cursor));
-        }
-        let fin = WorkerReport::LeaseFinished {
-            worker_id: self.worker_id,
-            rtt_us: m.rtt_us,
-            min_rtt_us: m.min_rtt_us,
-            is_http2: m.is_http2,
-            reused_conn: m.reused_connection,
-            speed_bps: self.worker_speed_bps,
-        };
-        let _ = self.env.report_tx.send(fin).await;
     }
 }

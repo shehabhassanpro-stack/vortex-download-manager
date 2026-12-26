@@ -145,34 +145,7 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
     } = fctx;
 
     state.worker_env.cancel.cancel();
-    while let Some(join_res) = state.worker_joins.join_next().await {
-        if let Err(join_err) = join_res
-            && join_err.is_panic()
-            && state.fatal_worker_err.is_none()
-            && state.cancel_req_opt.is_none()
-            && state.pause_ack_opt.is_none()
-            && !state.os_shutdown_triggered
-        {
-            tracing::error!(
-                error_code = %ErrorCode::BugInternalIsolated,
-                download_id = %download.id(),
-                %trace_id,
-                "Worker/hedge task panicked during post-loop drain; isolating session as VTX-BUG-001"
-            );
-            state.fatal_worker_err = Some(VortexError::coded(
-                ErrorCode::BugInternalIsolated,
-                trace_id,
-                format!("Isolated panic inside worker/hedge task: {join_err}"),
-            ));
-        }
-    }
-
-    // Drain any remaining `ChunkWritten` notifications already written cleanly to `FileSink`
-    while let Ok(rep) = report_rx.try_recv() {
-        if let WorkerReport::ChunkWritten { range, .. } = rep {
-            let _ = download.record_completed_range(range, trace_id);
-        }
-    }
+    drain_workers_and_reports(state, download, report_rx, trace_id).await;
 
     // Strictly await any in-flight background checkpoint BEFORE Pause / Cancel / Finalize so
     // `.vortex.meta` and SQLite WAL commits remain strictly monotonic (`S_bg <= S_final`, `ADR-008` + `ADR-022`)!
@@ -183,40 +156,13 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
         state.fatal_worker_err = Some(err);
     }
 
-    // Handle explicit `Cancel`
-    if let Some((delete_partial, _c_trace, ack)) = state.cancel_req_opt.take() {
+    if let Some(early_res) = handle_early_session_exit(
+        state, download, &sink, &temp_path, &meta_path, cp_coord, ctx, trace_id,
+    )
+    .await
+    {
         drop(sink);
-        if delete_partial {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            let _ = tokio::fs::remove_file(&meta_path).await;
-        }
-        let _ = ack.send(Ok(()));
-        return Ok(SessionExit::PausedOrCancelled);
-    }
-
-    // Handle explicit `Pause` or OS `Graceful Shutdown` (`WM_QUERYENDSESSION`): MANDATORY Durable Checkpoint!
-    if state.pause_ack_opt.is_some() || state.os_shutdown_triggered {
-        let p_trace = state.pause_ack_opt.as_ref().map_or(trace_id, |(t, _)| *t);
-        let now_ms = ctx.clock.now_unix_ms();
-        let evs = download.apply(DownloadCommand::Pause, now_ms, p_trace)?;
-        let candidate = download.segments().completed().clone();
-        let res = execute_durable_checkpoint(download, &candidate, &sink, ctx, evs, p_trace).await;
-        drop(sink);
-        if let Some((_, ack)) = state.pause_ack_opt.take() {
-            let _ = ack.send(res);
-        }
-        return Ok(SessionExit::PausedOrCancelled);
-    }
-
-    // Handle worker error: flush whatever bytes already landed safely so zero progress is wasted!
-    if let Some(err) = state.fatal_worker_err.take() {
-        let candidate = download.segments().completed().clone();
-        if candidate.total_bytes() > cp_coord.durable_total_bytes() {
-            let _ = execute_durable_checkpoint(download, &candidate, &sink, ctx, vec![], trace_id)
-                .await;
-        }
-        drop(sink);
-        return Err(err);
+        return early_res;
     }
 
     // Unknown-size stream finished cleanly: lock in its actual total byte length!
@@ -243,6 +189,126 @@ pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppR
     complete_and_finalize_file(state, download, sink, ctx, trace_id).await
 }
 
+/// Drains `report_rx` CONCURRENTLY while reaping `worker_joins` & `hedge_joins` (`C2-030` / `W2-T12`),
+/// then reconciles `shared_map.completed()` so zero committed bytes are lost on Pause/Shutdown.
+async fn drain_workers_and_reports(
+    state: &mut SessionState,
+    download: &mut Download,
+    report_rx: &mut mpsc::Receiver<WorkerReport>,
+    trace_id: TraceId,
+) {
+    while !state.worker_joins.is_empty() || !state.hedge_joins.is_empty() {
+        tokio::select! {
+            maybe_rep = report_rx.recv() => {
+                if let Some(WorkerReport::ChunkWritten { range, .. }) = maybe_rep {
+                    let _ = download.record_completed_range(range, trace_id);
+                }
+            }
+            Some(join_res) = state.worker_joins.join_next(), if !state.worker_joins.is_empty() => {
+                record_post_loop_worker_panic(join_res, state, download, trace_id);
+            }
+            Some(hedge_res) = state.hedge_joins.join_next(), if !state.hedge_joins.is_empty() => {
+                if let Err(join_err) = hedge_res && join_err.is_panic() {
+                    tracing::error!(
+                        error_code = %ErrorCode::BugInternalIsolated,
+                        download_id = %download.id(),
+                        %trace_id,
+                        "End-Game hedge task panicked during post-loop drain; isolated cleanly (C2-016)"
+                    );
+                }
+            }
+        }
+    }
+
+    while let Ok(rep) = report_rx.try_recv() {
+        if let WorkerReport::ChunkWritten { range, .. } = rep {
+            let _ = download.record_completed_range(range, trace_id);
+        }
+    }
+    let map_guard = state.worker_env.shared_map.lock().await;
+    for range in map_guard.completed().iter() {
+        let _ = download.record_completed_range(range, trace_id);
+    }
+}
+
+fn record_post_loop_worker_panic(
+    join_res: Result<(), tokio::task::JoinError>,
+    state: &mut SessionState,
+    download: &Download,
+    trace_id: TraceId,
+) {
+    if let Err(join_err) = join_res
+        && join_err.is_panic()
+        && state.fatal_worker_err.is_none()
+        && state.cancel_req_opt.is_none()
+        && state.pause_ack_opt.is_none()
+        && !state.os_shutdown_triggered
+    {
+        tracing::error!(
+            error_code = %ErrorCode::BugInternalIsolated,
+            download_id = %download.id(),
+            %trace_id,
+            "Worker task panicked during post-loop drain; isolating session as VTX-BUG-001"
+        );
+        state.fatal_worker_err = Some(VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            trace_id,
+            format!("Isolated panic inside worker task: {join_err}"),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_early_session_exit(
+    state: &mut SessionState,
+    download: &mut Download,
+    sink: &Arc<dyn FileSink>,
+    temp_path: &std::path::Path,
+    meta_path: &std::path::Path,
+    cp_coord: &CheckpointCoordinator,
+    ctx: &EngineContext,
+    trace_id: TraceId,
+) -> Option<AppResult<SessionExit>> {
+    if let Some((delete_partial, _c_trace, ack)) = state.cancel_req_opt.take() {
+        if delete_partial {
+            let _ = tokio::fs::remove_file(temp_path).await;
+            let _ = tokio::fs::remove_file(meta_path).await;
+        }
+        let _ = ack.send(Ok(()));
+        return Some(Ok(SessionExit::PausedOrCancelled));
+    }
+
+    if state.pause_ack_opt.is_some() || state.os_shutdown_triggered {
+        let p_trace = state.pause_ack_opt.as_ref().map_or(trace_id, |(t, _)| *t);
+        let now_ms = ctx.clock.now_unix_ms();
+        let evs = match download.apply(DownloadCommand::Pause, now_ms, p_trace) {
+            Ok(evs) => evs,
+            Err(err) => return Some(Err(err)),
+        };
+        let candidate = download.segments().completed().clone();
+        let res = execute_durable_checkpoint(download, &candidate, sink, ctx, evs, p_trace).await;
+        if let Some((_, ack)) = state.pause_ack_opt.take() {
+            let _ = ack.send(res);
+        }
+        return Some(Ok(SessionExit::PausedOrCancelled));
+    }
+
+    if let Some(err) = state.fatal_worker_err.take() {
+        let candidate = download.segments().completed().clone();
+        if candidate.total_bytes() > cp_coord.durable_total_bytes() {
+            let _ =
+                execute_durable_checkpoint(download, &candidate, sink, ctx, vec![], trace_id).await;
+        }
+        return Some(Err(err));
+    }
+    None
+}
+
+enum PreRenameHashCheck {
+    Proceed(Option<String>),
+    MismatchPersisted,
+}
+
 async fn complete_and_finalize_file(
     state: &SessionState,
     download: &mut Download,
@@ -250,7 +316,6 @@ async fn complete_and_finalize_file(
     ctx: &EngineContext,
     trace_id: TraceId,
 ) -> AppResult<SessionExit> {
-    // Record proven multi-stream concurrency in `SmartHostProfileCache` (`P1.7-T06`)!
     if !state.scaling.origin_host.is_empty()
         && download.supports_range()
         && state.scaling.hard_cap_active.is_none()
@@ -263,7 +328,6 @@ async fn complete_and_finalize_file(
         );
     }
 
-    // MANDATORY 100% Completion Durable Checkpoint (`FlushFileBuffers` -> `SQLite COMMIT`) BEFORE rename!
     let full_completed = download.segments().completed().clone();
     let post_evs = download.apply(
         DownloadCommand::BeginPostProcessing {
@@ -274,52 +338,18 @@ async fn complete_and_finalize_file(
     )?;
     execute_durable_checkpoint(download, &full_completed, &sink, ctx, post_evs, trace_id).await?;
 
-    // CRITICAL ATOMIC SAFETY (`P2-T04`): Verify cryptographic digest STRICTLY BEFORE calling
-    // `sink.finalize(&final_path)` so a corrupted `.vortex` temp file is NEVER renamed over `final_path`!
-    let final_path = download.final_path();
-    let computed_hash_opt = if let Some(expected) = download.expected_hash().cloned() {
-        let actual_hex = sink.verify_hash(expected.algorithm(), trace_id).await?;
-        if !expected.matches_hex(&actual_hex) {
-            tracing::error!(
-                error_code = %ErrorCode::IntgHashMismatch,
-                download_id = %download.id(),
-                algorithm = expected.algorithm().as_str(),
-                %trace_id,
-                "Pre-finalize cryptographic integrity verification failed; aborting rename to final path"
-            );
+    let computed_hash_opt = match verify_pre_rename_hash(download, &sink, ctx, trace_id).await? {
+        PreRenameHashCheck::Proceed(hash_opt) => hash_opt,
+        PreRenameHashCheck::MismatchPersisted => {
             drop(sink);
-            let now_ms = ctx.clock.now_unix_ms();
-            let staged_size_bytes = download.downloaded_bytes();
-            let mut fail_events = download.apply(
-                DownloadCommand::AdvanceAfterPostProcessing {
-                    final_size_bytes: staged_size_bytes,
-                },
-                now_ms,
-                trace_id,
-            )?;
-            let verify_fail_evs = download.apply(
-                DownloadCommand::CompleteVerification {
-                    actual_hex,
-                    final_size_bytes: staged_size_bytes,
-                },
-                now_ms,
-                trace_id,
-            )?;
-            fail_events.extend(verify_fail_evs);
-            ctx.persistence
-                .save_and_wait(download.clone(), fail_events, trace_id)
-                .await?;
             return Ok(SessionExit::Completed);
         }
-        Some(actual_hex)
-    } else {
-        None
     };
 
+    let final_path = download.final_path();
     let final_size_bytes = sink.finalize(&final_path, trace_id).await?;
     drop(sink);
 
-    // Apply Windows Mark-of-the-Web (`:Zone.Identifier`) + `IAttachmentExecute` AV scan (`TH-07`)
     ctx.platform
         .apply_motw_and_av_scan(
             &final_path,
@@ -329,7 +359,6 @@ async fn complete_and_finalize_file(
         )
         .await?;
 
-    // Advance FSM to `Verifying` / `Completed` (or `Failed` on hash mismatch!)
     let mut final_events = download.apply(
         DownloadCommand::AdvanceAfterPostProcessing { final_size_bytes },
         ctx.clock.now_unix_ms(),
@@ -347,7 +376,6 @@ async fn complete_and_finalize_file(
         final_events.extend(verify_evs);
     }
 
-    // Delete stored secret cookies once download has completed (`TH-08` least-retention!)
     if matches!(download.state(), DownloadState::Completed { .. }) {
         let _ = ctx.secret_store.delete(download.id(), trace_id).await;
     }
@@ -355,8 +383,51 @@ async fn complete_and_finalize_file(
     ctx.persistence
         .save_and_wait(download.clone(), final_events, trace_id)
         .await?;
-
     Ok(SessionExit::Completed)
+}
+
+async fn verify_pre_rename_hash(
+    download: &mut Download,
+    sink: &Arc<dyn FileSink>,
+    ctx: &EngineContext,
+    trace_id: TraceId,
+) -> AppResult<PreRenameHashCheck> {
+    let Some(expected) = download.expected_hash().cloned() else {
+        return Ok(PreRenameHashCheck::Proceed(None));
+    };
+    let actual_hex = sink.verify_hash(expected.algorithm(), trace_id).await?;
+    if expected.matches_hex(&actual_hex) {
+        return Ok(PreRenameHashCheck::Proceed(Some(actual_hex)));
+    }
+    tracing::error!(
+        error_code = %ErrorCode::IntgHashMismatch,
+        download_id = %download.id(),
+        algorithm = expected.algorithm().as_str(),
+        %trace_id,
+        "Pre-finalize cryptographic integrity verification failed; aborting rename to final path"
+    );
+    let now_ms = ctx.clock.now_unix_ms();
+    let staged_size_bytes = download.downloaded_bytes();
+    let mut fail_events = download.apply(
+        DownloadCommand::AdvanceAfterPostProcessing {
+            final_size_bytes: staged_size_bytes,
+        },
+        now_ms,
+        trace_id,
+    )?;
+    let verify_fail_evs = download.apply(
+        DownloadCommand::CompleteVerification {
+            actual_hex,
+            final_size_bytes: staged_size_bytes,
+        },
+        now_ms,
+        trace_id,
+    )?;
+    fail_events.extend(verify_fail_evs);
+    ctx.persistence
+        .save_and_wait(download.clone(), fail_events, trace_id)
+        .await?;
+    Ok(PreRenameHashCheck::MismatchPersisted)
 }
 
 /// Executes the strict Two-Tier Durable Checkpoint Protocol (`ADR-008` / `P1-T20` / `P1.7-T02`):

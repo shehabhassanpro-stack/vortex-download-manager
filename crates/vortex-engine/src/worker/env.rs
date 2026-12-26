@@ -1,11 +1,13 @@
 //! Shared transfer worker environment (`SharedWorkerEnv`), live queue-ID migration handle
-//! (`C2-019`), worker telemetry report enum (`WorkerReport`), and staggered launch phase.
+//! (`C2-019`), active `End-Game` hedge registry (`C2-016`), cancel-safe report dispatch
+//! (`C2-030`), worker telemetry report enum (`WorkerReport`), and staggered launch phase.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock};
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +16,8 @@ use vortex_domain::{ByteRange, Clock, DownloadId, QueueId, SegmentMap, WorkerId}
 use vortex_error::{TraceId, VortexError};
 
 use crate::rate_limiter::HierarchicalRateLimiter;
+
+use super::endgame::EndGameHedgeState;
 
 #[derive(Debug)]
 pub(super) enum WorkerReport {
@@ -39,6 +43,8 @@ pub(super) enum WorkerReport {
     },
     WorkerExited {
         worker_id: WorkerId,
+        /// `true` when the worker already atomically decremented `active_worker_count` via CAS (`C2-021`).
+        retired_via_cas: bool,
     },
     HedgeFinished {
         victim_id: WorkerId,
@@ -68,6 +74,7 @@ pub(super) struct SharedWorkerEnv {
     pub(super) target_workers_atomic: Arc<AtomicU16>,
     pub(super) active_worker_count: Arc<AtomicU16>,
     pub(super) hard_cap_single_stream: Arc<AtomicBool>,
+    pub(super) active_hedges: Arc<SyncMutex<BTreeMap<WorkerId, Arc<EndGameHedgeState>>>>,
     pub(super) rate_limiter: Arc<HierarchicalRateLimiter>,
     pub(super) queue_id: Arc<RwLock<QueueId>>,
     pub(super) download_id: DownloadId,
@@ -94,6 +101,57 @@ impl SharedWorkerEnv {
             .queue_id
             .write()
             .unwrap_or_else(PoisonError::into_inner) = new_queue_id;
+    }
+
+    /// Registers an active `End-Game` hedge coordinator for `victim_id` (`C2-016`).
+    pub(super) fn register_hedge(&self, victim_id: WorkerId, hedge: Arc<EndGameHedgeState>) {
+        self.active_hedges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(victim_id, hedge);
+    }
+
+    /// Removes the `End-Game` hedge coordinator for `victim_id` once finished or panicked (`C2-016`).
+    pub(super) fn unregister_hedge(&self, victim_id: WorkerId) {
+        self.active_hedges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&victim_id);
+    }
+
+    /// Looks up the active `End-Game` hedge coordinator for `victim_id`, if any (`C2-016`).
+    pub(super) fn active_hedge_for(&self, victim_id: WorkerId) -> Option<Arc<EndGameHedgeState>> {
+        self.active_hedges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&victim_id)
+            .cloned()
+    }
+
+    /// Sends a control/lifecycle [`WorkerReport`] cancel-safely so workers can never block forever
+    /// on a saturated `report_tx` when `self.cancel` fires (`C2-030` / `W2-T12`).
+    pub(super) async fn send_report(&self, report: WorkerReport) {
+        if self.cancel.is_cancelled() {
+            let _ = self.report_tx.try_send(report);
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                let _ = self.report_tx.try_send(report);
+            }
+            res = self.report_tx.reserve() => {
+                if let Ok(permit) = res {
+                    permit.send(report);
+                }
+            }
+        }
+    }
+
+    /// Sends a committed `ChunkWritten` notification (concurrently drained by session teardown so
+    /// zero written ranges are lost and zero join deadlock can occur — `C2-030`).
+    pub(super) async fn send_chunk_written(&self, report: WorkerReport) {
+        let _ = self.report_tx.send(report).await;
     }
 }
 

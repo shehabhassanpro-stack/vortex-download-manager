@@ -9,7 +9,7 @@ use vortex_domain::{
     DownloadId, POST_ACTION_COUNTDOWN_SECS, PostCompleteAction, Priority, QueueId,
 };
 
-use super::state::PendingCountdown;
+use super::state::{PendingCountdown, compute_aged_priority};
 use super::{ActorExitDisposition, MultiQueueScheduler, SchedulerActions};
 
 impl MultiQueueScheduler {
@@ -129,6 +129,7 @@ impl MultiQueueScheduler {
             self.tracked.remove(&id);
         }
 
+        self.apply_priority_aging(now_mono_ms);
         actions.to_promote = self.promote_eligible(now_unix_ms, metered_hold);
         if let Some(qid) = finished_queue {
             self.maybe_arm_post_action_if_all_idle(&qid, now_mono_ms, &mut actions.events);
@@ -157,6 +158,7 @@ impl MultiQueueScheduler {
         }
 
         self.enforce_admitting_and_caps(now_unix_ms, metered_hold, &mut actions.to_pause_and_hold);
+        self.apply_priority_aging(now_mono_ms);
         actions.to_promote = self.promote_eligible(now_unix_ms, metered_hold);
         self.advance_countdowns(now_mono_ms, &mut actions);
         actions
@@ -254,10 +256,37 @@ impl MultiQueueScheduler {
                 break;
             };
             self.reserved_slots.insert(next_id);
+            if let Some(tr) = self.tracked.get_mut(&next_id) {
+                tr.waiting_since_mono_ms = None;
+            }
             total_active += 1;
             promoted.push(next_id);
         }
         promoted
+    }
+
+    /// Applies monotonic wait-time priority aging (`+1` tier every `5 min` of waiting) across all
+    /// queued downloads so low-priority entries cannot starve behind fresh arrivals (`C2-026`).
+    pub(super) fn apply_priority_aging(&mut self, now_mono_ms: u64) -> usize {
+        let mut boosted = 0_usize;
+        for (&id, track) in &mut self.tracked {
+            let Some(q) = self.queues.get_mut(&track.queue_id) else {
+                continue;
+            };
+            if !q.waiting.contains(id) {
+                track.waiting_since_mono_ms = None;
+                continue;
+            }
+            let since = *track.waiting_since_mono_ms.get_or_insert(now_mono_ms);
+            let waited_ms = now_mono_ms.saturating_sub(since);
+            let aged = compute_aged_priority(track.base_priority, waited_ms);
+            if aged > track.priority {
+                track.priority = aged;
+                let _ = q.waiting.update_priority(id, aged);
+                boosted += 1;
+            }
+        }
+        boosted
     }
 
     fn advance_countdowns(&mut self, now_mono_ms: u64, actions: &mut SchedulerActions) {
