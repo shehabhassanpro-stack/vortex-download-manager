@@ -1,46 +1,36 @@
-//! Async Passive FTP / Explicit & Implicit FTPS [`FtpByteSource`] implementation (`P2-T06`).
+//! Async Passive FTP / Explicit & Implicit FTPS [`FtpByteSource`] facade (`P2-T06` / `R3-T03`).
 //!
-//! Built directly on workspace `tokio` + `tokio-rustls 0.26` + `rustls-platform-verifier 0.7`
-//! (`ring` crypto provider, zero `openssl` / `native-tls`, zero `danger_accept_invalid_certs`,
-//! `#![forbid(unsafe_code)]`) with strict `TH-26` control & `PASV` Anti-FTP-Bounce guards.
+//! Coordinates [`FtpResolver`] (`TH-26` + Happy Eyeballs v2), [`IsolatedFtpsConfig`] (`C3-020`),
+//! [`FtpControlPool`] (`C3-025`), and [`FtpByteStream`] (`C3-019`) with `#![forbid(unsafe_code)]`.
 
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
 use rustls::ClientConfig;
-use rustls::client::Resumption;
-use rustls::pki_types::ServerName;
-use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 use vortex_application::{
     AppResult, ByteSource, ByteStream, ProbeOutcome, ResourceInfo, ResourceRequest,
     TransportMetrics,
 };
-use vortex_domain::{ByteRange, ResumeValidators};
+use vortex_domain::{ByteRange, Clock, ResumeValidators, SystemClock};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
+use crate::handshake::{handshake_and_login, verify_range_validators};
+use crate::pool::{ControlSession, FtpControlPool, FtpPoolKey, FtpPoolStats};
 use crate::protocol::{
-    FtpReply, FtpUrlTarget, FtpsMode, encode_pass_command, encode_user_command,
-    map_ftp_reply_error, parse_mdtm_validator, parse_size_reply, read_ftp_reply,
+    FtpSecurityMode, FtpUrlTarget, FtpsMode, MdtmTimestamp, map_ftp_reply_error,
+    parse_mdtm_from_reply, parse_size_from_reply,
 };
 use crate::ssrf::{
     FtpResolver, connect_configured_socket, parse_epsv_port, parse_pasv_addr,
-    verify_passive_data_target,
+    race_happy_eyeballs_v2, verify_passive_data_target_for_control,
 };
-use crate::transport::{ControlStream, DataStream};
-
-/// Chunk size read per `next_chunk()` call (`64 KiB`, aligned with `vortex-io` coalescing).
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+use crate::tls_session::{IsolatedFtpsConfig, build_base_tls_config, open_transfer_data_stream};
+use crate::transfer_stream::{FtpByteStream, FtpStreamMode};
+use crate::transport::ControlStream;
 
 /// Configuration for [`FtpByteSource`].
 #[derive(Clone)]
@@ -53,7 +43,7 @@ pub struct FtpClientConfig {
     pub stall_timeout: Duration,
     /// Explicit opt-in allowing loopback/RFC1918 targets (strictly `false` in production — `TH-26`).
     pub allow_private_network: bool,
-    /// TLS negotiation mode for `ftps://` URLs (`Auto`, `Explicit`, or `Implicit`).
+    /// TLS negotiation mode for FTP/FTPS URLs (`Auto`, `Explicit`, or `Implicit`).
     pub ftps_mode: FtpsMode,
     /// Optional custom `rustls::ClientConfig` (intended strictly for deterministic local FTPS
     /// integration tests using an ephemeral test root CA; production uses `rustls-platform-verifier`).
@@ -101,11 +91,13 @@ impl FtpClientConfig {
     }
 }
 
-/// Level 3 Passive FTP / Explicit & Implicit FTPS [`ByteSource`] adapter (`P2-T06`).
+/// Level 3 Passive FTP / Explicit & Implicit FTPS [`ByteSource`] adapter (`P2-T06` / `R3-T03`).
 #[derive(Clone)]
 pub struct FtpByteSource {
     resolver: FtpResolver,
-    tls_connector: TlsConnector,
+    base_tls_config: Arc<ClientConfig>,
+    pool: FtpControlPool,
+    clock: Arc<dyn Clock>,
     config: FtpClientConfig,
 }
 
@@ -118,43 +110,28 @@ impl std::fmt::Debug for FtpByteSource {
 }
 
 impl FtpByteSource {
-    /// Initializes [`FtpByteSource`] with system DNS (`hickory-resolver`) and OS TLS certificate
-    /// verification (`rustls-platform-verifier` + `ring`, zero `danger_accept_invalid_certs`).
+    /// Initializes [`FtpByteSource`] with system DNS (`hickory-resolver`), OS TLS certificate
+    /// verification (`rustls-platform-verifier` + `ring`), and [`SystemClock`].
     ///
     /// # Errors
     /// Returns `VTX-NET-001` if DNS init fails or `VTX-NET-003` if OS TLS verifier init fails.
     pub fn new(config: FtpClientConfig) -> AppResult<Self> {
-        let resolver = FtpResolver::new()?;
-        let tls_cfg = if let Some(custom) = &config.custom_tls_config {
-            Arc::clone(custom)
-        } else {
-            let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
-            let mut cfg = ClientConfig::builder_with_provider(crypto_provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    VortexError::coded(
-                        ErrorCode::NetTlsCertificate,
-                        TraceId::new(),
-                        format!("FTPS TLS protocol config error: {e}"),
-                    )
-                })?
-                .with_platform_verifier()
-                .map_err(|e| {
-                    VortexError::coded(
-                        ErrorCode::NetTlsCertificate,
-                        TraceId::new(),
-                        format!("FTPS platform TLS verifier init error: {e}"),
-                    )
-                })?
-                .with_no_client_auth();
-            // RFC 4217 FTPS servers frequently require TLS session resumption on PROT P data channels.
-            cfg.resumption = Resumption::in_memory_sessions(256);
-            Arc::new(cfg)
-        };
+        Self::with_clock(config, Arc::new(SystemClock::new()))
+    }
 
+    /// Initializes [`FtpByteSource`] with an explicit deterministic [`Clock`].
+    ///
+    /// # Errors
+    /// Returns `VTX-NET-001` if DNS init fails or `VTX-NET-003` if OS TLS verifier init fails.
+    pub fn with_clock(config: FtpClientConfig, clock: Arc<dyn Clock>) -> AppResult<Self> {
+        let resolver = FtpResolver::with_clock(Arc::clone(&clock))?;
+        let base_tls_config = build_base_tls_config(config.custom_tls_config.as_ref())?;
+        let pool = FtpControlPool::new(Arc::clone(&clock));
         Ok(Self {
             resolver,
-            tls_connector: TlsConnector::from(tls_cfg),
+            base_tls_config,
+            pool,
+            clock,
             config,
         })
     }
@@ -165,27 +142,90 @@ impl FtpByteSource {
         &self.resolver
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn open_control_session(
+    /// Returns a snapshot of current [`FtpControlPool`] metrics.
+    #[must_use]
+    pub fn pool_stats(&self) -> FtpPoolStats {
+        self.pool.stats()
+    }
+
+    async fn acquire_control_session(
         &self,
         target: &FtpUrlTarget,
-        req: &ResourceRequest,
+        trace_id: TraceId,
     ) -> AppResult<ControlSession> {
-        let allow_private = self.config.allow_private_network || req.allow_private_redirect;
+        // CRITICAL (`C3-022`): Direct FTP dials MUST ignore HTTP `req.allow_private_redirect`!
+        let allow_private = self.config.allow_private_network;
+        let security_mode = target.resolve_security_mode(self.config.ftps_mode);
+        let pool_key = self.pool.make_key(
+            target.origin_key.clone(),
+            security_mode,
+            &target.credentials,
+            !allow_private,
+        );
+
+        if let Some(pooled) = self
+            .pool
+            .checkout(&pool_key, &self.resolver, trace_id)
+            .await
+        {
+            return Ok(pooled);
+        }
+        self.dial_and_authenticate_control(
+            target,
+            security_mode,
+            pool_key,
+            !allow_private,
+            trace_id,
+        )
+        .await
+    }
+
+    async fn dial_and_authenticate_control(
+        &self,
+        target: &FtpUrlTarget,
+        security_mode: FtpSecurityMode,
+        pool_key: FtpPoolKey,
+        enforce_public_ip: bool,
+        trace_id: TraceId,
+    ) -> AppResult<ControlSession> {
         let ips = self
             .resolver
-            .resolve_and_validate(&target.host, !allow_private, req.trace_id)
+            .resolve_and_validate(&target.host, enforce_public_ip, trace_id)
             .await?;
 
-        let t0 = Instant::now();
-        let (tcp, peer_ip) = self
-            .dial_verified_ips(&ips, target.port, req.trace_id)
-            .await?;
-        let connect_rtt_us = u64::try_from(t0.elapsed().as_micros()).ok();
+        let t0_ns = self.clock.monotonic_ns();
+        let (peer_ip, tcp) = race_happy_eyeballs_v2(
+            &ips,
+            target.port,
+            self.config.connect_timeout,
+            trace_id,
+            |bad_ip| self.resolver.quarantine_ip(bad_ip),
+        )
+        .await?;
+        let connect_rtt_us = (self.clock.monotonic_ns().saturating_sub(t0_ns) / 1_000).max(1);
+        let min_rtt_us = self.pool.record_rtt(&target.origin_key, connect_rtt_us);
 
-        let implicit_tls = target.is_implicit_tls(self.config.ftps_mode);
-        let control_stream = if implicit_tls {
-            let tls = self.upgrade_tls(&target.host, tcp, req.trace_id).await?;
+        let tls_session = if security_mode.uses_tls() {
+            Some(IsolatedFtpsConfig::new_for_control_session(
+                &self.base_tls_config,
+                &target.host,
+                trace_id,
+            )?)
+        } else {
+            None
+        };
+
+        let control_stream = if security_mode == FtpSecurityMode::ImplicitTls {
+            let Some(ref cfg) = tls_session else {
+                return Err(VortexError::coded(
+                    ErrorCode::NetTlsCertificate,
+                    trace_id,
+                    "Missing FTPS TLS config for Implicit TLS mode",
+                ));
+            };
+            let tls = cfg
+                .connect(tcp, self.config.connect_timeout, trace_id)
+                .await?;
             ControlStream::Tls(Box::new(tls))
         } else {
             ControlStream::Plain(tcp)
@@ -193,125 +233,60 @@ impl FtpByteSource {
 
         let mut session = ControlSession {
             reader: BufReader::new(control_stream),
-            peer_ip,
-            connect_rtt_us,
-            command_timeout: self.config.command_timeout,
+            peer_addr: SocketAddr::new(peer_ip, target.port),
+            host: target.host.clone(),
+            pool_key,
+            tls_session,
+            current_cwd: Vec::new(),
+            cwd_supported: true,
             data_tls_protected: false,
-            trace_id: req.trace_id,
+            command_timeout: self.config.command_timeout,
+            last_rtt_us: Some(connect_rtt_us),
+            min_rtt_us: Some(min_rtt_us),
+            reused_connection: false,
+            trace_id,
         };
 
-        // 1. Server greeting (`220`)
-        let greeting = session.read_reply().await?;
-        if greeting.code != 220 {
-            return Err(map_ftp_reply_error("GREETING", &greeting, req.trace_id));
-        }
-
-        // 2. Explicit FTPS (`AUTH TLS` -> `234` -> TLS handshake)
-        if target.use_tls && !implicit_tls {
-            let auth_reply = session.send_command("AUTH TLS").await?;
-            if auth_reply.code != 234 {
-                return Err(VortexError::coded(
-                    ErrorCode::NetTlsCertificate,
-                    req.trace_id,
-                    format!(
-                        "FTPS server rejected `AUTH TLS` with status {}",
-                        auth_reply.code
-                    ),
-                ));
-            }
-            let raw_stream = session.reader.into_inner();
-            let ControlStream::Plain(tcp_inner) = raw_stream else {
-                return Err(VortexError::coded(
-                    ErrorCode::NetTlsCertificate,
-                    req.trace_id,
-                    "Unexpected TLS state during AUTH TLS upgrade",
-                ));
-            };
-            let tls = self
-                .upgrade_tls(&target.host, tcp_inner, req.trace_id)
-                .await?;
-            session.reader = BufReader::new(ControlStream::Tls(Box::new(tls)));
-        }
-
-        // 3. Authenticate (`USER` + optional `PASS` via zeroized buffer — never logged!)
-        let user_buf = encode_user_command(&target.credentials.username);
-        let user_reply = session.send_raw_secret(&user_buf, "USER").await?;
-        drop(user_buf);
-        match user_reply.code {
-            230 => {}
-            331 => {
-                let pass_buf = encode_pass_command(&target.credentials.password);
-                let pass_reply = session.send_raw_secret(&pass_buf, "PASS").await?;
-                drop(pass_buf);
-                if pass_reply.code != 230 {
-                    return Err(map_ftp_reply_error("PASS", &pass_reply, req.trace_id));
-                }
-            }
-            _ => return Err(map_ftp_reply_error("USER", &user_reply, req.trace_id)),
-        }
-
-        // 4. Protect FTPS data channel (`PBSZ 0` + `PROT P` — RFC 4217 §5.2)
-        if target.use_tls {
-            let pbsz = session.send_command("PBSZ 0").await?;
-            if pbsz.code != 200 {
-                return Err(VortexError::coded(
-                    ErrorCode::NetTlsCertificate,
-                    req.trace_id,
-                    format!("FTPS server rejected `PBSZ 0` with status {}", pbsz.code),
-                ));
-            }
-            let prot = session.send_command("PROT P").await?;
-            if prot.code != 200 {
-                return Err(VortexError::coded(
-                    ErrorCode::NetTlsCertificate,
-                    req.trace_id,
-                    format!("FTPS server rejected `PROT P` with status {}", prot.code),
-                ));
-            }
-            session.data_tls_protected = true;
-        }
-
-        // 5. Binary transfer mode (`TYPE I`)
-        let type_reply = session.send_command("TYPE I").await?;
-        if type_reply.code != 200 {
-            return Err(map_ftp_reply_error("TYPE I", &type_reply, req.trace_id));
-        }
-
+        handshake_and_login(
+            &mut session,
+            target,
+            security_mode,
+            &self.pool,
+            self.config.connect_timeout,
+        )
+        .await?;
         Ok(session)
     }
 
-    /// Negotiates passive data endpoint (`EPSV` preferred, falling back to `PASV`) and enforces
-    /// `TH-26` Anti-FTP-Bounce BEFORE connecting the data TCP socket.
     async fn open_passive_data_tcp(
         &self,
         session: &mut ControlSession,
+        target: &FtpUrlTarget,
         allow_private: bool,
         trace_id: TraceId,
     ) -> AppResult<TcpStream> {
-        let epsv_reply = session.send_command("EPSV").await?;
-        let data_addr = if epsv_reply.code == 229 {
-            let port = parse_epsv_port(epsv_reply.last_line(), trace_id)?;
-            verify_passive_data_target(
-                session.peer_ip,
-                session.peer_ip,
-                port,
-                allow_private,
-                trace_id,
-            )?
-        } else {
-            let pasv_reply = session.send_command("PASV").await?;
-            if pasv_reply.code != 227 {
-                return Err(map_ftp_reply_error("PASV", &pasv_reply, trace_id));
+        let data_addr = if self.pool.origin_supports_epsv(&target.origin_key) {
+            let epsv_reply = session.send_command("EPSV", Some(&self.pool)).await?;
+            if epsv_reply.code == 229 {
+                let port = parse_epsv_port(&epsv_reply.all_text(), trace_id)?;
+                verify_passive_data_target_for_control(
+                    session.peer_addr,
+                    session.peer_addr.ip(),
+                    port,
+                    allow_private,
+                    trace_id,
+                )?
+            } else {
+                if matches!(epsv_reply.code, 500..=502) {
+                    self.pool
+                        .set_origin_epsv_supported(&target.origin_key, false);
+                }
+                self.negotiate_pasv_addr(session, allow_private, trace_id)
+                    .await?
             }
-            let (data_ip, data_port) = parse_pasv_addr(pasv_reply.last_line(), trace_id)?;
-            // CRITICAL (`TH-26`): Validate same-peer IP & SSRF policy BEFORE dialing TCP!
-            verify_passive_data_target(
-                session.peer_ip,
-                data_ip,
-                data_port,
-                allow_private,
-                trace_id,
-            )?
+        } else {
+            self.negotiate_pasv_addr(session, allow_private, trace_id)
+                .await?
         };
 
         connect_configured_socket(data_addr, self.config.connect_timeout)
@@ -325,253 +300,117 @@ impl FtpByteSource {
             })
     }
 
-    async fn finalize_data_stream(
+    async fn negotiate_pasv_addr(
         &self,
-        target: &FtpUrlTarget,
-        data_tcp: TcpStream,
-        tls_protected: bool,
+        session: &mut ControlSession,
+        allow_private: bool,
         trace_id: TraceId,
-    ) -> AppResult<DataStream> {
-        if tls_protected {
-            let tls = self.upgrade_tls(&target.host, data_tcp, trace_id).await?;
-            Ok(DataStream::Tls(Box::new(tls)))
-        } else {
-            Ok(DataStream::Plain(data_tcp))
+    ) -> AppResult<SocketAddr> {
+        let pasv_reply = session.send_command("PASV", Some(&self.pool)).await?;
+        if pasv_reply.code != 227 {
+            return Err(map_ftp_reply_error("PASV", &pasv_reply, trace_id));
         }
-    }
-
-    async fn upgrade_tls(
-        &self,
-        host: &str,
-        stream: TcpStream,
-        trace_id: TraceId,
-    ) -> AppResult<TlsStream<TcpStream>> {
-        let server_name = ServerName::try_from(host.to_owned()).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::NetTlsCertificate,
-                trace_id,
-                format!("Invalid FTPS TLS SNI host `{host}`: {e}"),
-            )
-        })?;
-        tokio::time::timeout(
-            self.config.connect_timeout,
-            self.tls_connector.connect(server_name, stream),
-        )
-        .await
-        .map_err(|_| {
-            VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                trace_id,
-                "FTPS TLS handshake timed out",
-            )
-        })?
-        .map_err(|err| {
-            VortexError::coded(
-                ErrorCode::NetTlsCertificate,
-                trace_id,
-                format!("FTPS TLS handshake/certificate verification failed: {err}"),
-            )
-        })
-    }
-
-    async fn dial_verified_ips(
-        &self,
-        ips: &[IpAddr],
-        port: u16,
-        trace_id: TraceId,
-    ) -> AppResult<(TcpStream, IpAddr)> {
-        let mut last_err = String::from("no candidate IP addresses");
-        for &ip in ips.iter().take(6) {
-            let addr = SocketAddr::new(ip, port);
-            match connect_configured_socket(addr, self.config.connect_timeout).await {
-                Ok(stream) => return Ok((stream, ip)),
-                Err(err) => {
-                    self.resolver.quarantine_ip(ip);
-                    last_err = format!("{ip}:{port}: {err}");
-                }
-            }
-        }
-        Err(VortexError::coded(
-            ErrorCode::NetConnectionLost,
+        let (data_ip, data_port) = parse_pasv_addr(&pasv_reply.all_text(), trace_id)?;
+        verify_passive_data_target_for_control(
+            session.peer_addr,
+            data_ip,
+            data_port,
+            allow_private,
             trace_id,
-            format!("FTP control TCP connect failed: {last_err}"),
-        ))
+        )
     }
-}
 
-#[async_trait]
-impl ByteSource for FtpByteSource {
-    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
-        let target = FtpUrlTarget::from_request(req)?;
-        let allow_private = self.config.allow_private_network || req.allow_private_redirect;
-
-        tracing::debug!(
-            trace_id = %req.trace_id,
-            url = %target.redacted_url,
-            ftps = target.use_tls,
-            "Probing remote FTP/FTPS resource"
-        );
-
-        let mut session = self.open_control_session(&target, req).await?;
-
-        // Query SIZE (RFC 3659)
+    async fn probe_with_session(
+        &self,
+        mut session: ControlSession,
+        target: &FtpUrlTarget,
+        trace_id: TraceId,
+    ) -> AppResult<ProbeOutcome> {
+        let allow_private = self.config.allow_private_network;
+        let remote_arg = session.ensure_cwd(target, &self.pool).await?;
         let total_size = {
             let reply = session
-                .send_command(&format!("SIZE {}", target.remote_path))
+                .send_command(&format!("SIZE {remote_arg}"), Some(&self.pool))
                 .await?;
-            if reply.code == 213 {
-                parse_size_reply(reply.message())
-            } else {
-                None
-            }
+            (reply.code == 213)
+                .then(|| parse_size_from_reply(&reply))
+                .flatten()
         };
-
-        // Query MDTM (RFC 3659 -> ResumeValidators::last_modified)
-        let last_modified = {
+        let mdtm = {
             let reply = session
-                .send_command(&format!("MDTM {}", target.remote_path))
+                .send_command(&format!("MDTM {remote_arg}"), Some(&self.pool))
                 .await?;
-            if reply.code == 213 {
-                parse_mdtm_validator(reply.message())
-            } else {
-                None
-            }
+            (reply.code == 213)
+                .then(|| parse_mdtm_from_reply(&reply))
+                .flatten()
         };
+        let supports_range = session.send_command("REST 0", Some(&self.pool)).await?.code == 350;
 
-        // Probe byte-range capability via `REST 0`
-        let supports_range = {
-            let reply = session.send_command("REST 0").await?;
-            reply.code == 350
-        };
-
-        // Open passive data channel (`EPSV` -> `PASV` + `TH-26` anti-bounce verification)
         let data_tcp = self
-            .open_passive_data_tcp(&mut session, allow_private, req.trace_id)
+            .open_passive_data_tcp(&mut session, target, allow_private, trace_id)
             .await?;
-
-        // Issue `RETR <path>` and verify `150`/`125` before TLS data handshake (`550` -> `VTX-RES-001`)
-        let retr_reply = session
-            .send_command(&format!("RETR {}", target.remote_path))
+        session
+            .write_command_only(&format!("RETR {remote_arg}"))
             .await?;
-        if !matches!(retr_reply.code, 125 | 150) {
-            drop(data_tcp);
-            return Err(map_ftp_reply_error("RETR", &retr_reply, req.trace_id));
-        }
-
-        let data_stream = self
-            .finalize_data_stream(&target, data_tcp, session.data_tls_protected, req.trace_id)
-            .await?;
+        let data_stream = open_transfer_data_stream(
+            &mut session,
+            data_tcp,
+            self.config.connect_timeout,
+            trace_id,
+        )
+        .await?;
 
         let metrics = session.transport_metrics();
         let validators = ResumeValidators {
-            etag: None,
-            last_modified,
+            etag: mdtm.as_ref().map(MdtmTimestamp::strong_etag),
+            last_modified: mdtm.map(|ts| ts.validator),
             content_length: total_size,
         };
         let info = ResourceInfo {
-            final_url: target.redacted_url,
+            final_url: target.redacted_url.clone(),
             total_size,
             supports_range,
             mime_type: None,
-            suggested_filename: Some(target.suggested_filename),
-            raw_suggested_filename: target.raw_filename,
+            suggested_filename: Some(target.suggested_filename.clone()),
+            raw_suggested_filename: target.raw_filename.clone(),
             validators,
             server_checksum: None,
             transport_metrics: metrics,
         };
-
         let stream = FtpByteStream::new(
             data_stream,
             session,
-            total_size,
-            false,
+            self.pool.downgrade(),
+            FtpStreamMode::ToEof {
+                expected_bytes: total_size,
+            },
             self.config.stall_timeout,
             metrics,
-            req.trace_id,
+            trace_id,
         );
-
         Ok(ProbeOutcome::Transferable {
             info: Box::new(info),
             initial_stream: Box::new(stream),
         })
     }
 
-    async fn open_range(
+    async fn open_range_with_session(
         &self,
+        mut session: ControlSession,
+        target: &FtpUrlTarget,
         req: &ResourceRequest,
         range: ByteRange,
     ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
-        let target = FtpUrlTarget::from_request(req)?;
-        let allow_private = self.config.allow_private_network || req.allow_private_redirect;
+        let allow_private = self.config.allow_private_network;
+        let remote_arg = session.ensure_cwd(target, &self.pool).await?;
+        let actual_size =
+            verify_range_validators(&mut session, &remote_arg, req, range, &self.pool).await?;
 
-        tracing::debug!(
-            trace_id = %req.trace_id,
-            url = %target.redacted_url,
-            start = range.start(),
-            end = range.end(),
-            "Opening ranged FTP/FTPS stream"
-        );
-
-        let mut session = self.open_control_session(&target, req).await?;
-
-        // Re-verify `SIZE` against `req.validators` (`VTX-RES-003` on remote mutation!)
-        let size_reply = session
-            .send_command(&format!("SIZE {}", target.remote_path))
-            .await?;
-        if size_reply.code == 213
-            && let Some(actual_size) = parse_size_reply(size_reply.message())
-        {
-            if let Some(expected_size) = req.validators.content_length
-                && actual_size != expected_size
-            {
-                return Err(VortexError::coded(
-                    ErrorCode::ResResourceChanged,
-                    req.trace_id,
-                    format!(
-                        "FTP remote file size changed during resume (expected {expected_size}, actual {actual_size})"
-                    ),
-                ));
-            }
-            if actual_size < range.end() {
-                return Err(VortexError::coded(
-                    ErrorCode::ResResourceChanged,
-                    req.trace_id,
-                    format!(
-                        "FTP remote file truncated below requested range end ({actual_size} < {})",
-                        range.end()
-                    ),
-                ));
-            }
-        } else if size_reply.code == 550 {
-            return Err(map_ftp_reply_error("SIZE", &size_reply, req.trace_id));
-        }
-
-        // Re-verify `MDTM` against `req.validators.last_modified` (`VTX-RES-003` on remote mutation!)
-        if let Some(expected_lm) = &req.validators.last_modified {
-            let mdtm_reply = session
-                .send_command(&format!("MDTM {}", target.remote_path))
-                .await?;
-            if mdtm_reply.code == 213
-                && let Some(actual_lm) = parse_mdtm_validator(mdtm_reply.message())
-                && (actual_lm.last_modified_epoch_secs != expected_lm.last_modified_epoch_secs
-                    || actual_lm.raw_http_date != expected_lm.raw_http_date)
-            {
-                return Err(VortexError::coded(
-                    ErrorCode::ResResourceChanged,
-                    req.trace_id,
-                    "FTP remote MDTM modification timestamp changed during resume",
-                ));
-            }
-        }
-
-        // Open passive data channel (`EPSV` -> `PASV` + `TH-26` anti-bounce guard)
         let data_tcp = self
-            .open_passive_data_tcp(&mut session, allow_private, req.trace_id)
+            .open_passive_data_tcp(&mut session, target, allow_private, req.trace_id)
             .await?;
-
-        // Issue `REST <range.start>`
         let rest_reply = session
-            .send_command(&format!("REST {}", range.start()))
+            .send_command(&format!("REST {}", range.start()), Some(&self.pool))
             .await?;
         if rest_reply.code != 350 {
             drop(data_tcp);
@@ -580,7 +419,7 @@ impl ByteSource for FtpByteSource {
                     ErrorCode::ResRangeUnsupported,
                     req.trace_id,
                     format!(
-                        "FTP server rejected `REST {}` with status {}",
+                        "FTP server rejected `REST {}` with {}",
                         range.start(),
                         rest_reply.code
                     ),
@@ -589,277 +428,131 @@ impl ByteSource for FtpByteSource {
             return Err(map_ftp_reply_error("REST", &rest_reply, req.trace_id));
         }
 
-        // Issue `RETR <path>`
-        let retr_reply = session
-            .send_command(&format!("RETR {}", target.remote_path))
+        session
+            .write_command_only(&format!("RETR {remote_arg}"))
             .await?;
-        if !matches!(retr_reply.code, 125 | 150) {
-            drop(data_tcp);
-            return Err(map_ftp_reply_error("RETR", &retr_reply, req.trace_id));
-        }
-
-        let data_stream = self
-            .finalize_data_stream(&target, data_tcp, session.data_tls_protected, req.trace_id)
-            .await?;
+        let data_stream = open_transfer_data_stream(
+            &mut session,
+            data_tcp,
+            self.config.connect_timeout,
+            req.trace_id,
+        )
+        .await?;
 
         let metrics = session.transport_metrics();
+        let mode = if actual_size == Some(range.end()) {
+            FtpStreamMode::ToEof {
+                expected_bytes: Some(range.len()),
+            }
+        } else {
+            FtpStreamMode::BoundedLease {
+                lease_len: range.len(),
+            }
+        };
         let stream = FtpByteStream::new(
             data_stream,
             session,
-            Some(range.len()),
-            true,
+            self.pool.downgrade(),
+            mode,
             self.config.stall_timeout,
             metrics,
             req.trace_id,
         );
-
         Ok((Box::new(stream), metrics))
+    }
+}
+
+#[async_trait]
+impl ByteSource for FtpByteSource {
+    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        let target = FtpUrlTarget::from_request(req)?;
+        tracing::debug!(
+            trace_id = %req.trace_id,
+            url = %target.redacted_url,
+            ftps = target.use_tls,
+            "Probing remote FTP/FTPS resource"
+        );
+        let session = self.acquire_control_session(&target, req.trace_id).await?;
+        let was_reused = session.reused_connection;
+        match self
+            .probe_with_session(session, &target, req.trace_id)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if was_reused && err.code() == ErrorCode::NetConnectionLost => {
+                let security_mode = target.resolve_security_mode(self.config.ftps_mode);
+                let pool_key = self.pool.make_key(
+                    target.origin_key.clone(),
+                    security_mode,
+                    &target.credentials,
+                    !self.config.allow_private_network,
+                );
+                let fresh = self
+                    .dial_and_authenticate_control(
+                        &target,
+                        security_mode,
+                        pool_key,
+                        !self.config.allow_private_network,
+                        req.trace_id,
+                    )
+                    .await?;
+                self.probe_with_session(fresh, &target, req.trace_id).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn open_range(
+        &self,
+        req: &ResourceRequest,
+        range: ByteRange,
+    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
+        let target = FtpUrlTarget::from_request(req)?;
+        tracing::debug!(
+            trace_id = %req.trace_id,
+            url = %target.redacted_url,
+            start = range.start(),
+            end = range.end(),
+            "Opening ranged FTP/FTPS stream"
+        );
+        let session = self.acquire_control_session(&target, req.trace_id).await?;
+        let was_reused = session.reused_connection;
+        match self
+            .open_range_with_session(session, &target, req, range)
+            .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(err) if was_reused && err.code() == ErrorCode::NetConnectionLost => {
+                let security_mode = target.resolve_security_mode(self.config.ftps_mode);
+                let pool_key = self.pool.make_key(
+                    target.origin_key.clone(),
+                    security_mode,
+                    &target.credentials,
+                    !self.config.allow_private_network,
+                );
+                let fresh = self
+                    .dial_and_authenticate_control(
+                        &target,
+                        security_mode,
+                        pool_key,
+                        !self.config.allow_private_network,
+                        req.trace_id,
+                    )
+                    .await?;
+                self.open_range_with_session(fresh, &target, req, range)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn report_slow_peer(&self, ip: IpAddr) {
         self.resolver.quarantine_ip(ip);
     }
 
-    fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, _ttl: Duration) {
+    fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, ttl: Duration) {
         if scheme.eq_ignore_ascii_case("ftp") || scheme.eq_ignore_ascii_case("ftps") {
-            self.resolver.quarantine_ip(ip);
+            self.resolver.quarantine_ip_for(ip, ttl);
         }
-    }
-}
-
-/// Active FTP/FTPS control channel wrapper.
-struct ControlSession {
-    reader: BufReader<ControlStream>,
-    peer_ip: IpAddr,
-    connect_rtt_us: Option<u64>,
-    command_timeout: Duration,
-    data_tls_protected: bool,
-    trace_id: TraceId,
-}
-
-impl ControlSession {
-    fn transport_metrics(&self) -> TransportMetrics {
-        TransportMetrics {
-            rtt_us: self.connect_rtt_us,
-            min_rtt_us: self.connect_rtt_us,
-            is_proxied: false,
-            reused_connection: false,
-            is_http2: false,
-            remote_ip: Some(self.peer_ip),
-        }
-    }
-
-    async fn read_reply(&mut self) -> AppResult<FtpReply> {
-        read_ftp_reply(&mut self.reader, self.command_timeout, self.trace_id).await
-    }
-
-    async fn send_command(&mut self, cmd: &str) -> AppResult<FtpReply> {
-        let mut wire = Vec::with_capacity(cmd.len() + 2);
-        wire.extend_from_slice(cmd.as_bytes());
-        wire.extend_from_slice(b"\r\n");
-        self.write_all_timed(&wire, cmd).await?;
-        self.read_reply().await
-    }
-
-    async fn send_raw_secret(&mut self, wire: &[u8], label: &str) -> AppResult<FtpReply> {
-        self.write_all_timed(wire, label).await?;
-        self.read_reply().await
-    }
-
-    async fn write_all_timed(&mut self, wire: &[u8], label: &str) -> AppResult<()> {
-        tokio::time::timeout(self.command_timeout, async {
-            let inner = self.reader.get_mut();
-            inner.write_all(wire).await?;
-            inner.flush().await
-        })
-        .await
-        .map_err(|_| {
-            VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                self.trace_id,
-                format!("FTP control channel timed out sending `{label}`"),
-            )
-        })?
-        .map_err(|err| {
-            VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                self.trace_id,
-                format!("FTP control channel write error on `{label}`: {err}"),
-            )
-        })
-    }
-
-    async fn finish_full_transfer(mut self) {
-        let short_timeout = self.command_timeout.min(Duration::from_secs(2));
-        let _ = read_ftp_reply(&mut self.reader, short_timeout, self.trace_id).await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            let inner = self.reader.get_mut();
-            let _ = inner.write_all(b"QUIT\r\n").await;
-            let _ = inner.flush().await;
-        })
-        .await;
-    }
-}
-
-/// Bounded FTP/FTPS data stream with `TH-27` exact over-delivery cap, `set_stop_offset` early
-/// abort, and zero-box idle stall timeout (`VTX-NET-002`, `C1-076`).
-struct FtpByteStream {
-    data: Option<DataStream>,
-    control: Option<ControlSession>,
-    finish_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    read_buf: BytesMut,
-    bytes_delivered: u64,
-    max_bytes: Option<u64>,
-    is_bounded_range: bool,
-    stop_offset: Arc<AtomicU64>,
-    stall_timeout: Duration,
-    stall_sleep: Pin<Box<tokio::time::Sleep>>,
-    stall_armed: bool,
-    metrics: TransportMetrics,
-    trace_id: TraceId,
-}
-
-impl FtpByteStream {
-    fn new(
-        data: DataStream,
-        control: ControlSession,
-        max_bytes: Option<u64>,
-        is_bounded_range: bool,
-        stall_timeout: Duration,
-        metrics: TransportMetrics,
-        trace_id: TraceId,
-    ) -> Self {
-        Self {
-            data: Some(data),
-            control: Some(control),
-            finish_fut: None,
-            read_buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
-            bytes_delivered: 0,
-            max_bytes,
-            is_bounded_range,
-            stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
-            stall_timeout,
-            stall_sleep: Box::pin(tokio::time::sleep(stall_timeout)),
-            stall_armed: false,
-            metrics,
-            trace_id,
-        }
-    }
-
-    fn close_early(&mut self) {
-        self.data = None;
-        self.control = None;
-        self.stall_armed = false;
-    }
-}
-
-impl ByteStream for FtpByteStream {
-    fn poll_next_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<AppResult<Option<Bytes>>> {
-        let this = self.as_mut().get_mut();
-        if let Some(fut) = this.finish_fut.as_mut() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.finish_fut = None;
-                    Poll::Ready(Ok(None))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-        let stop = this.stop_offset.load(Ordering::Acquire);
-        let effective_cap = this.max_bytes.map_or(stop, |max| max.min(stop));
-        if this.bytes_delivered >= effective_cap {
-            this.close_early();
-            return Poll::Ready(Ok(None));
-        }
-        let Some(data) = this.data.as_mut() else {
-            return Poll::Ready(Ok(None));
-        };
-        let rem = effective_cap.saturating_sub(this.bytes_delivered);
-        let read_limit =
-            usize::try_from(rem.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
-        if this.read_buf.capacity() < read_limit {
-            this.read_buf.reserve(read_limit);
-        }
-        this.read_buf.clear();
-        this.read_buf.resize(read_limit, 0);
-        let mut rb = ReadBuf::new(&mut this.read_buf);
-        match Pin::new(data).poll_read(cx, &mut rb) {
-            Poll::Pending => {
-                if !this.stall_armed {
-                    this.stall_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + this.stall_timeout);
-                    this.stall_armed = true;
-                }
-                if this.stall_sleep.as_mut().poll(cx).is_ready() {
-                    this.close_early();
-                    return Poll::Ready(Err(VortexError::coded(
-                        ErrorCode::NetConnectionLost,
-                        this.trace_id,
-                        format!(
-                            "FTP data stream stalled for {}ms",
-                            this.stall_timeout.as_millis()
-                        ),
-                    )));
-                }
-                Poll::Pending
-            }
-            Poll::Ready(Err(err)) => {
-                this.close_early();
-                Poll::Ready(Err(VortexError::coded(
-                    ErrorCode::NetConnectionLost,
-                    this.trace_id,
-                    format!("FTP data stream read error: {err}"),
-                )))
-            }
-            Poll::Ready(Ok(())) => {
-                this.stall_armed = false;
-                let n = rb.filled().len();
-                if n == 0 {
-                    this.data = None;
-                    if let Some(expected) = this.max_bytes
-                        && this.bytes_delivered < expected
-                        && this.bytes_delivered < stop
-                    {
-                        this.control = None;
-                        return Poll::Ready(Err(VortexError::coded(
-                            ErrorCode::NetConnectionLost,
-                            this.trace_id,
-                            format!(
-                                "FTP data stream ended prematurely after {} of {expected} expected bytes",
-                                this.bytes_delivered
-                            ),
-                        )));
-                    }
-                    if !this.is_bounded_range
-                        && let Some(control) = this.control.take()
-                    {
-                        let mut fut = Box::pin(control.finish_full_transfer());
-                        if fut.as_mut().poll(cx).is_pending() {
-                            this.finish_fut = Some(fut);
-                            return Poll::Pending;
-                        }
-                    }
-                    return Poll::Ready(Ok(None));
-                }
-                let chunk = this.read_buf.split_to(n).freeze();
-                this.bytes_delivered = this.bytes_delivered.saturating_add(n as u64);
-                if this.bytes_delivered >= effective_cap && this.is_bounded_range {
-                    this.close_early();
-                }
-                Poll::Ready(Ok(Some(chunk)))
-            }
-        }
-    }
-
-    fn transport_metrics(&self) -> TransportMetrics {
-        self.metrics
-    }
-
-    fn set_stop_offset(&self, stop_offset: u64) {
-        let _ = self.stop_offset.fetch_min(stop_offset, Ordering::Release);
     }
 }
