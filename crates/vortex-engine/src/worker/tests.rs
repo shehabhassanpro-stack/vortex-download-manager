@@ -123,9 +123,51 @@ async fn helper_telemetry_prefix_stream_and_backoff_cover_all_edge_branches() {
     assert!((50..=4_000).contains(&j));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_test_worker_env(
+    url: &str,
+    fail_open: bool,
+    fail_write: bool,
+    seg_map: SegmentMap,
+    preopened: Option<Box<dyn ByteStream>>,
+    supports_range: bool,
+    known_total: Option<u64>,
+    cancel: CancellationToken,
+    trace: TraceId,
+) -> (SharedWorkerEnv, mpsc::Receiver<WorkerReport>) {
+    let (report_tx, report_rx) = mpsc::channel(16);
+    let env = SharedWorkerEnv {
+        req: ResourceRequest::new(vortex_domain::DownloadId::new(), url, trace),
+        byte_source: Arc::new(FailingOrShortSource { fail_open }),
+        sink: Arc::new(NoopSink { fail_write }),
+        write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+        shared_map: Arc::new(AsyncMutex::new(seg_map)),
+        report_tx,
+        cancel,
+        preopened_holder: Arc::new(AsyncMutex::new(preopened)),
+        first_stream_taken: Arc::new(AtomicBool::new(false)),
+        probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
+        session_live_bytes: Arc::new(AtomicU64::new(0)),
+        worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
+        target_workers_atomic: Arc::new(AtomicU16::new(2)),
+        active_worker_count: Arc::new(AtomicU16::new(2)),
+        hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
+        rate_limiter: Arc::new(crate::rate_limiter::HierarchicalRateLimiter::new(
+            None,
+            Arc::new(vortex_domain::FakeClock::new(1_000)),
+        )),
+        queue_id: Arc::new(std::sync::RwLock::new(vortex_domain::QueueId::main_queue())),
+        download_id: vortex_domain::DownloadId::new(),
+        clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
+        supports_range,
+        known_total,
+        trace_id: trace,
+    };
+    (env, report_rx)
+}
+
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branches() {
+async fn phase_1_8_checkpoint_join_and_tracker_rtt_edges() {
     let tracker = WorkerLiveTracker::default();
     tracker.record_rtt(Some(28_000), Some(20_000));
     tracker.record_rtt(Some(24_000), Some(18_000));
@@ -149,10 +191,13 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
         Ok(RangeSet::new())
     });
     aborted_handle.abort();
-    let join_err = aborted_handle.await;
-    assert!(resolve_checkpoint_join(join_err, trace).is_err());
+    assert!(resolve_checkpoint_join(aborted_handle.await, trace).is_err());
+}
 
-    let (rtx, mut rrx) = mpsc::channel(8);
+#[tokio::test]
+async fn phase_1_8_prefetch_rollback_and_closed_semaphore_edges() {
+    let trace = TraceId::new();
+    let tracker = WorkerLiveTracker::default();
     let mut seg_map = SegmentMap::new(Some(16 * 1024 * 1024));
     let wid = WorkerId::new(2);
     let _ = SegmentationPolicy::acquire_next_lease_with_span(
@@ -166,37 +211,17 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
     let pf_range =
         SegmentationPolicy::advance_active_lease(&mut seg_map, wid, 4 * 1024 * 1024, 2_000_000.0)
             .unwrap();
-    let test_env = SharedWorkerEnv {
-        req: ResourceRequest::new(
-            vortex_domain::DownloadId::new(),
-            "http://127.0.0.1/x",
-            trace,
-        ),
-        byte_source: Arc::new(FailingOrShortSource { fail_open: true }),
-        sink: Arc::new(NoopSink { fail_write: false }),
-        write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
-        shared_map: Arc::new(AsyncMutex::new(seg_map)),
-        report_tx: rtx,
-        cancel: CancellationToken::new(),
-        preopened_holder: Arc::new(AsyncMutex::new(None)),
-        first_stream_taken: Arc::new(AtomicBool::new(false)),
-        probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
-        session_live_bytes: Arc::new(AtomicU64::new(0)),
-        worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
-        target_workers_atomic: Arc::new(AtomicU16::new(2)),
-        active_worker_count: Arc::new(AtomicU16::new(2)),
-        hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
-        rate_limiter: Arc::new(crate::rate_limiter::HierarchicalRateLimiter::new(
-            None,
-            Arc::new(vortex_domain::FakeClock::new(1_000)),
-        )),
-        queue_id: vortex_domain::QueueId::main_queue(),
-        download_id: vortex_domain::DownloadId::new(),
-        clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
-        supports_range: true,
-        known_total: Some(16 * 1024 * 1024),
-        trace_id: trace,
-    };
+    let (test_env, mut rrx) = build_test_worker_env(
+        "http://127.0.0.1/x",
+        true,
+        false,
+        seg_map,
+        None,
+        true,
+        Some(16 * 1024 * 1024),
+        CancellationToken::new(),
+        trace,
+    );
     let pf_handle: PrefetchedStreamHandle = tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(10)).await;
         Err(VortexError::coded(
@@ -230,9 +255,11 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
     .await;
     assert!(pf_opt.is_none());
     assert!(inflight.is_empty());
-    let snap_map = test_env.shared_map.lock().await;
     assert_eq!(
-        snap_map
+        test_env
+            .shared_map
+            .lock()
+            .await
             .active_segments()
             .first()
             .unwrap()
@@ -241,8 +268,24 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
     );
     assert!(rrx.try_recv().is_ok());
     assert!(rrx.try_recv().is_ok());
+}
 
-    // Closed semaphore error branch in `enqueue_coalesced_slab` + empty buf fast-path
+#[tokio::test]
+async fn enqueue_coalesced_slab_handles_empty_buf_and_closed_semaphore() {
+    let trace = TraceId::new();
+    let wid = WorkerId::new(2);
+    let (test_env, _rrx) = build_test_worker_env(
+        "http://127.0.0.1/sem",
+        true,
+        false,
+        SegmentMap::new(Some(16 * 1024 * 1024)),
+        None,
+        true,
+        Some(16 * 1024 * 1024),
+        CancellationToken::new(),
+        trace,
+    );
+    let mut inflight = VecDeque::new();
     let mut empty_slab = BytesMut::new();
     enqueue_coalesced_slab(
         wid,
@@ -265,7 +308,7 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
             1_000_000.0,
             false,
             &mut inflight,
-            &test_env,
+            &test_env
         )
         .await
         .is_err()
@@ -275,44 +318,27 @@ async fn phase_1_8_checkpoint_prefetch_and_async_write_helpers_cover_error_branc
 #[tokio::test]
 async fn async_write_pipeline_and_unknown_size_worker_propagate_disk_and_cancel_paths() {
     let trace = TraceId::new();
-    let (rtx, mut rrx) = mpsc::channel(16);
     let wid = WorkerId::new(1);
-    let failing_env = SharedWorkerEnv {
-        req: ResourceRequest::new(
-            vortex_domain::DownloadId::new(),
-            "http://127.0.0.1/diskfail",
-            trace,
-        ),
-        byte_source: Arc::new(FailingOrShortSource { fail_open: true }),
-        sink: Arc::new(NoopSink { fail_write: true }),
-        write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
-        shared_map: Arc::new(AsyncMutex::new(SegmentMap::new(None))),
-        report_tx: rtx,
-        cancel: CancellationToken::new(),
-        preopened_holder: Arc::new(AsyncMutex::new(Some(Box::new(DummyStopStream {
-            stop_seen: Arc::new(AtomicU64::new(u64::MAX)),
-            tail: Some(Bytes::from(vec![9_u8; WORKER_COALESCE_BYTES])),
-        })))),
-        first_stream_taken: Arc::new(AtomicBool::new(false)),
-        probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
-        session_live_bytes: Arc::new(AtomicU64::new(0)),
-        worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
-        target_workers_atomic: Arc::new(AtomicU16::new(1)),
-        active_worker_count: Arc::new(AtomicU16::new(1)),
-        hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
-        rate_limiter: Arc::new(crate::rate_limiter::HierarchicalRateLimiter::new(
-            None,
-            Arc::new(vortex_domain::FakeClock::new(1_000)),
-        )),
-        queue_id: vortex_domain::QueueId::main_queue(),
-        download_id: vortex_domain::DownloadId::new(),
-        clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
-        supports_range: false,
-        known_total: None,
-        trace_id: trace,
-    };
+    let preopened: Box<dyn ByteStream> = Box::new(DummyStopStream {
+        stop_seen: Arc::new(AtomicU64::new(u64::MAX)),
+        tail: Some(Bytes::from(vec![9_u8; WORKER_COALESCE_BYTES])),
+    });
+    let (failing_env, mut rrx) = build_test_worker_env(
+        "http://127.0.0.1/diskfail",
+        true,
+        true,
+        SegmentMap::new(None),
+        Some(preopened),
+        false,
+        None,
+        CancellationToken::new(),
+        trace,
+    );
+    failing_env
+        .target_workers_atomic
+        .store(1, Ordering::Release);
+    failing_env.active_worker_count.store(1, Ordering::Release);
 
-    // 1. Direct `drain_inflight_writes` propagates async disk write errors cleanly!
     let mut inflight = VecDeque::new();
     let mut s1 = BytesMut::from(&b"aaaa"[..]);
     let mut s2 = BytesMut::from(&b"bbbb"[..]);
@@ -322,10 +348,12 @@ async fn async_write_pipeline_and_unknown_size_worker_propagate_disk_and_cancel_
     enqueue_coalesced_slab(wid, 4, &mut s2, 0.0, false, &mut inflight, &failing_env)
         .await
         .unwrap();
-    let drain_err = drain_inflight_writes(wid, &mut inflight, &failing_env).await;
-    assert!(drain_err.is_err());
+    assert!(
+        drain_inflight_writes(wid, &mut inflight, &failing_env)
+            .await
+            .is_err()
+    );
 
-    // 2. Unknown-size `run_worker_loop` catches failing write on EOF drain & emits `WorkerError`!
     let tracker = Arc::new(WorkerLiveTracker::default());
     run_worker_loop(wid, Arc::clone(&tracker), failing_env.clone()).await;
     let mut saw_disk_err = false;
@@ -336,13 +364,11 @@ async fn async_write_pipeline_and_unknown_size_worker_propagate_disk_and_cancel_
     }
     assert!(saw_disk_err);
 
-    // 3. Unknown-size `run_worker_loop` exits immediately when `worker_id != 1` or preopened is None
     run_worker_loop(WorkerId::new(2), Arc::clone(&tracker), failing_env.clone()).await;
     run_worker_loop(wid, Arc::clone(&tracker), failing_env.clone()).await;
     assert!(rrx.try_recv().is_ok());
     assert!(rrx.try_recv().is_ok());
 
-    // 4. Graceful BBRv3 step-down retirement on range-capable worker (`active > desired`)
     let mut retire_env = failing_env;
     retire_env.supports_range = true;
     retire_env.known_total = Some(16 * 1024 * 1024);
@@ -454,39 +480,17 @@ impl FileSink for NoopSink {
 async fn hedged_race_worker_handles_open_failure_cancel_and_short_eof_cleanly() {
     let trace = TraceId::new();
     let make_env = |fail_open: bool, cancel: CancellationToken| {
-        let (report_tx, report_rx) = mpsc::channel(16);
-        let env = SharedWorkerEnv {
-            req: ResourceRequest::new(
-                vortex_domain::DownloadId::new(),
-                "http://127.0.0.1/test",
-                trace,
-            ),
-            byte_source: Arc::new(FailingOrShortSource { fail_open }),
-            sink: Arc::new(NoopSink { fail_write: false }),
-            write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
-            shared_map: Arc::new(AsyncMutex::new(SegmentMap::new(Some(1024)))),
-            report_tx,
+        build_test_worker_env(
+            "http://127.0.0.1/test",
+            fail_open,
+            false,
+            SegmentMap::new(Some(1024)),
+            None,
+            true,
+            Some(1024),
             cancel,
-            preopened_holder: Arc::new(AsyncMutex::new(None)),
-            first_stream_taken: Arc::new(AtomicBool::new(false)),
-            probe_stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
-            session_live_bytes: Arc::new(AtomicU64::new(0)),
-            worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
-            target_workers_atomic: Arc::new(AtomicU16::new(2)),
-            active_worker_count: Arc::new(AtomicU16::new(2)),
-            hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
-            rate_limiter: Arc::new(crate::rate_limiter::HierarchicalRateLimiter::new(
-                None,
-                Arc::new(vortex_domain::FakeClock::new(1_000)),
-            )),
-            queue_id: vortex_domain::QueueId::main_queue(),
-            download_id: vortex_domain::DownloadId::new(),
-            clock: Arc::new(vortex_domain::FakeClock::new(1_000)),
-            supports_range: true,
-            known_total: Some(1024),
-            trace_id: trace,
-        };
-        (env, report_rx)
+            trace,
+        )
     };
 
     let range = ByteRange::new(0, 512, trace).unwrap();

@@ -4,21 +4,22 @@
 //! `Weak<SupervisorCore>` supervision, and tiered `4.5s` graceful shutdown (`C2-001`, `C2-002`,
 //! `C2-005`, `C2-006`, `C2-007`, `C2-008`).
 
+mod metered;
 mod port_impl;
 mod reaper;
 mod slots;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository, EventBus,
-    EventLogRepository, FileSinkFactory, PlatformIntegration, ProgressSnapshotDto, ResourceInfo,
-    SecretStore,
+    AppResult, ByteSource, ByteStream, ConfigPort, DatabaseHealthPort, DownloadRepository,
+    EventBus, EventLogRepository, FileSinkFactory, PlatformIntegration, ProgressSnapshotDto,
+    ResourceInfo, SecretStore,
 };
 use vortex_domain::{Clock, Download, DownloadId};
 use vortex_error::{ErrorCode, TraceId, VortexError};
@@ -29,6 +30,7 @@ use crate::rate_limiter::HierarchicalRateLimiter;
 use crate::scheduler::MultiQueueScheduler;
 use crate::worker::{EngineContext, MidCheckpointHook, run_download_actor};
 
+use metered::MeteredNetworkWatcher;
 use reaper::{
     ReaperActorReg, spawn_config_scheduler_loop, spawn_projection_loop, spawn_reaper_loop,
 };
@@ -52,6 +54,8 @@ pub(crate) struct SupervisorCore {
     pub(crate) download_repo: Arc<dyn DownloadRepository>,
     pub(crate) event_bus: Arc<dyn EventBus>,
     pub(crate) ctx: EngineContext,
+    pub(crate) metered_watcher: Arc<MeteredNetworkWatcher>,
+    pub(crate) db_health: OnceLock<Arc<dyn DatabaseHealthPort>>,
     pub(crate) root_cancel: CancellationToken,
     pub(crate) hard_kill_cancel: CancellationToken,
 }
@@ -62,12 +66,15 @@ impl SupervisorCore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Lock-free `O(1)` metered-network state read backed by [`MeteredNetworkWatcher`] (`0` COM
+    /// calls on Tokio worker threads — `C2-017` / `W2-T09`).
+    #[inline]
     pub(crate) fn current_metered_flags(&self) -> (bool, bool) {
         let pause_on_metered = self.ctx.config_rx.borrow().pause_on_metered_network;
         if !pause_on_metered {
             return (false, false);
         }
-        let raw_metered = self.ctx.platform.is_metered_connection();
+        let raw_metered = self.metered_watcher.is_metered();
         (raw_metered, raw_metered)
     }
 
@@ -79,6 +86,14 @@ impl SupervisorCore {
         promoted_ids: Vec<DownloadId>,
     ) -> Vec<ReservedPromotion> {
         if guard.shutting_down {
+            let now_ms = self.ctx.clock.now_unix_ms();
+            let (metered_hold, _) = self.current_metered_flags();
+            for pid in promoted_ids {
+                let _ = guard
+                    .scheduler
+                    .rollback_reserved_slot(pid, now_ms, metered_hold);
+            }
+            guard.maybe_release_sleep_guard();
             return Vec::new();
         }
         let mut out = Vec::with_capacity(promoted_ids.len());
@@ -152,6 +167,7 @@ impl SupervisorCore {
                     done,
                 },
             );
+            let _ = guard.scheduler.commit_reserved_slot(id);
             guard.ensure_sleep_guard(self, trace_id);
         }
 
@@ -221,6 +237,7 @@ impl Drop for EngineSupervisor {
         }
         self.core.root_cancel.cancel();
         self.core.hard_kill_cancel.cancel();
+        self.core.metered_watcher.shutdown();
         self.core.ctx.persistence.signal_stop_immediate();
         let mut handles = self
             .bg_abort_handles
@@ -256,6 +273,9 @@ impl EngineSupervisor {
         );
         let config_rx = config_port.subscribe();
         let initial_max = usize::from(config_rx.borrow().max_concurrent_downloads);
+        let initial_pause_metered = config_rx.borrow().pause_on_metered_network;
+        let metered_watcher =
+            MeteredNetworkWatcher::spawn(Arc::clone(&platform), initial_pause_metered);
         let rate_limiter = Arc::new(HierarchicalRateLimiter::new(
             config_rx
                 .borrow()
@@ -290,6 +310,8 @@ impl EngineSupervisor {
             download_repo,
             event_bus: Arc::clone(&event_bus),
             ctx,
+            metered_watcher: Arc::clone(&metered_watcher),
+            db_health: OnceLock::new(),
             root_cancel: root_cancel.clone(),
             hard_kill_cancel: hard_kill_cancel.clone(),
         });
@@ -299,6 +321,7 @@ impl EngineSupervisor {
             event_bus,
             rate_limiter,
             config_rx,
+            metered_watcher.subscribe(),
             root_cancel,
             hard_kill_cancel,
             reaper_done_tx,
@@ -310,6 +333,21 @@ impl EngineSupervisor {
             persistence_join: AsyncMutex::new(Some(persist_join)),
             bg_abort_handles: SyncMutex::new(bg_handles),
         })
+    }
+
+    /// Attaches a [`DatabaseHealthPort`] so `30s` post-completion OS power actions execute
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` strictly AFTER `PersistenceActor::flush_all` and strictly
+    /// BEFORE invoking OS sleep/shutdown/exit (`C2-018` / `W2-R3-06`).
+    pub fn attach_db_health(&self, db_health: Arc<dyn DatabaseHealthPort>) {
+        let _ = self.core.db_health.set(db_health);
+    }
+
+    /// Attaches an external `watch::Receiver<bool>` metered-network feed (e.g., Wave 3
+    /// `vortex-win32-mta` or deterministic test channel), stopping internal OS polling (`C2-017`).
+    pub fn attach_metered_watch(&self, metered_rx: watch::Receiver<bool>) {
+        self.core
+            .metered_watcher
+            .attach_external_watch(metered_rx, self.core.root_cancel.clone());
     }
 
     /// Returns the shared 3-tier [`HierarchicalRateLimiter`] (`Global -> Queue -> Download`).
@@ -341,6 +379,7 @@ impl EngineSupervisor {
         }
         self.core.hard_kill_cancel.cancel();
         self.core.root_cancel.cancel();
+        self.core.metered_watcher.shutdown();
         self.core.ctx.persistence.signal_stop_immediate();
         if let Some(rx) = self.reaper_done_rx.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
@@ -389,6 +428,7 @@ impl EngineSupervisor {
             }
         }
         self.abort_background_watchers();
+        self.core.metered_watcher.shutdown();
 
         // Phase 3 (`3,800..4,400ms`): FIFO drain and join `PersistenceActor` (`C2-007`, `C2-008`).
         let persist_handle = self.persistence_join.lock().await.take();
@@ -427,10 +467,12 @@ fn spawn_background_tasks(
     event_bus: Arc<dyn EventBus>,
     rate_limiter: Arc<HierarchicalRateLimiter>,
     config_rx: watch::Receiver<Arc<vortex_application::AppConfig>>,
+    metered_rx: watch::Receiver<bool>,
     root_cancel: CancellationToken,
     hard_kill_cancel: CancellationToken,
     reaper_done_tx: oneshot::Sender<()>,
 ) -> Vec<tokio::task::AbortHandle> {
+    let event_rx = event_bus.subscribe();
     vec![
         spawn_reaper_loop(
             Arc::downgrade(core),
@@ -441,8 +483,15 @@ fn spawn_background_tasks(
         )
         .abort_handle(),
         spawn_projection_loop(Arc::downgrade(core), event_bus, root_cancel.clone()).abort_handle(),
-        spawn_config_scheduler_loop(Arc::downgrade(core), rate_limiter, config_rx, root_cancel)
-            .abort_handle(),
+        spawn_config_scheduler_loop(
+            Arc::downgrade(core),
+            rate_limiter,
+            config_rx,
+            metered_rx,
+            event_rx,
+            root_cancel,
+        )
+        .abort_handle(),
     ]
 }
 

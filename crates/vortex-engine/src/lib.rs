@@ -27,7 +27,9 @@ pub use host_capability::{
 pub use rate_limiter::{
     HierarchicalRateLimiter, MIN_BURST_BYTES, RatePermitGuard, TokenBucket, burst_capacity_bytes,
 };
-pub use scheduler::{MultiQueueScheduler, SchedulerActions, SubmitDecision};
+pub use scheduler::{
+    ActorExitDisposition, MultiQueueScheduler, RemoveQueueOutcome, SchedulerActions, SubmitDecision,
+};
 pub use supervisor::EngineSupervisor;
 pub use worker::{ActorControlMsg, EngineContext, MidCheckpointHook, run_download_actor};
 

@@ -242,9 +242,11 @@ pub(super) async fn read_chunk_paced(
 ) -> Option<AppResult<Option<Bytes>>> {
     let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
     let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
+    // Snapshot live queue ID once per chunk so acquire + reconcile/refund hit the exact same bucket (`C2-019`).
+    let qid = env.current_queue_id();
     if !env
         .rate_limiter
-        .acquire(&env.queue_id, env.download_id, permit_bytes, &env.cancel)
+        .acquire(&qid, env.download_id, permit_bytes, &env.cancel)
         .await
     {
         return None;
@@ -252,7 +254,7 @@ pub(super) async fn read_chunk_paced(
     let next_res = tokio::select! {
         biased;
         () = env.cancel.cancelled() => {
-            env.rate_limiter.refund(&env.queue_id, env.download_id, permit_bytes);
+            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
             return None;
         }
         r = stream.next_chunk() => r,
@@ -264,11 +266,10 @@ pub(super) async fn read_chunk_paced(
                 *last_chunk_len = actual;
             }
             env.rate_limiter
-                .reconcile(&env.queue_id, env.download_id, permit_bytes, actual);
+                .reconcile(&qid, env.download_id, permit_bytes, actual);
         }
         Ok(None) | Err(_) => {
-            env.rate_limiter
-                .refund(&env.queue_id, env.download_id, permit_bytes);
+            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
         }
     }
     Some(next_res)
@@ -315,9 +316,6 @@ pub(super) async fn run_unbounded_worker(
                 if bytes.is_empty() {
                     continue;
                 }
-                let len = bytes.len() as u64;
-                env.session_live_bytes.fetch_add(len, Ordering::Relaxed);
-                env.worker_one_live_bytes.fetch_add(len, Ordering::Relaxed);
                 poll_unbounded_metrics(
                     worker_id,
                     stream.as_ref(),
@@ -326,28 +324,17 @@ pub(super) async fn run_unbounded_worker(
                     &mut announced_open,
                     &mut last_rtt_poll,
                 );
-                if writes.coalesced.is_empty() {
-                    last_flush = Instant::now();
-                }
-                writes.coalesced.extend_from_slice(&bytes);
-                if writes.should_flush(false, last_flush) {
-                    let written_len = writes.coalesced.len() as u64;
-                    if let Err(err) = writes
-                        .enqueue(worker_id, slab_start, 0.0, false, &env)
-                        .await
-                    {
-                        let _ = writes.drain(worker_id, &env).await;
-                        let _ = env
-                            .report_tx
-                            .send(WorkerReport::WorkerError {
-                                worker_id,
-                                error: err,
-                            })
-                            .await;
-                        return;
-                    }
-                    slab_start = slab_start.saturating_add(written_len);
-                    last_flush = Instant::now();
+                if !append_unbounded_bytes(
+                    worker_id,
+                    &bytes,
+                    &mut writes,
+                    &mut slab_start,
+                    &mut last_flush,
+                    &env,
+                )
+                .await
+                {
+                    return;
                 }
             }
             Ok(None) => {
@@ -368,6 +355,43 @@ pub(super) async fn run_unbounded_worker(
             }
         }
     }
+}
+
+async fn append_unbounded_bytes(
+    worker_id: WorkerId,
+    bytes: &Bytes,
+    writes: &mut WorkerWriteQueue,
+    slab_start: &mut u64,
+    last_flush: &mut Instant,
+    env: &SharedWorkerEnv,
+) -> bool {
+    let len = bytes.len() as u64;
+    env.session_live_bytes.fetch_add(len, Ordering::Relaxed);
+    env.worker_one_live_bytes.fetch_add(len, Ordering::Relaxed);
+    if writes.coalesced.is_empty() {
+        *last_flush = Instant::now();
+    }
+    writes.coalesced.extend_from_slice(bytes);
+    if writes.should_flush(false, *last_flush) {
+        let written_len = writes.coalesced.len() as u64;
+        if let Err(err) = writes
+            .enqueue(worker_id, *slab_start, 0.0, false, env)
+            .await
+        {
+            let _ = writes.drain(worker_id, env).await;
+            let _ = env
+                .report_tx
+                .send(WorkerReport::WorkerError {
+                    worker_id,
+                    error: err,
+                })
+                .await;
+            return false;
+        }
+        *slab_start = slab_start.saturating_add(written_len);
+        *last_flush = Instant::now();
+    }
+    true
 }
 
 fn poll_unbounded_metrics(

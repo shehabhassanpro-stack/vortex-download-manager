@@ -421,10 +421,8 @@ fn evaluate_slow_edge_quarantine(
     median_bps: f64,
 ) {
     let env = &state.worker_env;
-    if env
-        .rate_limiter
-        .is_throttled(&env.queue_id, env.download_id)
-    {
+    let qid = env.current_queue_id();
+    if env.rate_limiter.is_throttled(&qid, env.download_id) {
         state.scaling.slow_worker_since.clear();
         return;
     }

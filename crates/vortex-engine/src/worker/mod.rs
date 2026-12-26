@@ -13,6 +13,7 @@
 //!   continuous `bytes=0-` probe stream reuse.
 
 mod checkpoint;
+mod env;
 mod io_pipeline;
 mod range_loop;
 mod scaling;
@@ -33,7 +34,7 @@ use vortex_application::{
     ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretStore,
     SpaceReservationId,
 };
-use vortex_domain::{Clock, Download, DownloadCommand, DownloadState};
+use vortex_domain::{Clock, Download, DownloadCommand, DownloadState, QueueId};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::actors::PersistenceHandle;
@@ -91,6 +92,14 @@ pub enum ActorControlMsg {
         trace_id: TraceId,
         /// Completion reply.
         ack: oneshot::Sender<AppResult<()>>,
+    },
+    /// Atomically migrates this live actor's queue ID so its `HierarchicalRateLimiter` bucket
+    /// switches on the very next chunk read without interrupting the transfer (`C2-019`).
+    MigrateQueue {
+        /// Replacement queue ID.
+        new_queue_id: QueueId,
+        /// Acknowledgement fired once `SharedWorkerEnv.queue_id` has been updated.
+        ack: oneshot::Sender<()>,
     },
 }
 
@@ -587,30 +596,40 @@ async fn wait_for_retry_or_control(
 ) -> AppResult<bool> {
     let ctx = retry_ctx.ctx;
     let trace_id = retry_ctx.trace_id;
-    tokio::select! {
-        () = retry_ctx.shutdown_token.cancelled() => {
-            let p_evs = download.apply(DownloadCommand::Pause, ctx.clock.now_unix_ms(), trace_id)?;
-            let _ = ctx.persistence.save_and_wait(download.clone(), p_evs, trace_id).await;
-            Ok(false)
-        }
-        ctrl_opt = retry_ctx.ctrl_rx.recv() => {
-            if let Some(ActorControlMsg::Pause { trace_id: pt, ack }) = ctrl_opt {
-                let p_evs = download.apply(DownloadCommand::Pause, ctx.clock.now_unix_ms(), pt)?;
-                let r = ctx.persistence.save_and_wait(download.clone(), p_evs, pt).await;
-                let _ = ack.send(r);
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = retry_ctx.shutdown_token.cancelled() => {
+                let p_evs = download.apply(DownloadCommand::Pause, ctx.clock.now_unix_ms(), trace_id)?;
+                let _ = ctx.persistence.save_and_wait(download.clone(), p_evs, trace_id).await;
                 return Ok(false);
             }
-            if let Some(ActorControlMsg::Cancel { delete_partial, ack, .. }) = ctrl_opt {
-                if delete_partial {
-                    let _ = tokio::fs::remove_file(download.temp_path()).await;
-                    let _ = tokio::fs::remove_file(download.meta_sidecar_path()).await;
+            ctrl_opt = retry_ctx.ctrl_rx.recv() => {
+                match ctrl_opt {
+                    Some(ActorControlMsg::Pause { trace_id: pt, ack }) => {
+                        let p_evs = download.apply(DownloadCommand::Pause, ctx.clock.now_unix_ms(), pt)?;
+                        let r = ctx.persistence.save_and_wait(download.clone(), p_evs, pt).await;
+                        let _ = ack.send(r);
+                        return Ok(false);
+                    }
+                    Some(ActorControlMsg::Cancel { delete_partial, ack, .. }) => {
+                        if delete_partial {
+                            let _ = tokio::fs::remove_file(download.temp_path()).await;
+                            let _ = tokio::fs::remove_file(download.meta_sidecar_path()).await;
+                        }
+                        let _ = ack.send(Ok(()));
+                        return Ok(false);
+                    }
+                    Some(ActorControlMsg::MigrateQueue { new_queue_id, ack }) => {
+                        download.set_queue_id(new_queue_id, ctx.clock.now_unix_ms());
+                        let _ = ack.send(());
+                    }
+                    None => return Ok(true),
                 }
-                let _ = ack.send(Ok(()));
-                return Ok(false);
             }
-            Ok(true)
+            () = &mut sleep => return Ok(true),
         }
-        () = tokio::time::sleep(delay) => Ok(true),
     }
 }
 

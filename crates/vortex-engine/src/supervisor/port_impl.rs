@@ -130,7 +130,7 @@ impl SupervisorCore {
         }
         let cfg_max = usize::from(self.ctx.config_rx.borrow().max_concurrent_downloads);
         guard.scheduler.set_global_max_parallel(cfg_max);
-        let (decision, events) = guard.scheduler.submit(
+        let (decision, events) = guard.scheduler.try_reserve_slot(
             id,
             download.queue_id(),
             download.priority(),
@@ -203,7 +203,7 @@ impl SupervisorCore {
             }
             let cfg_max = usize::from(self.ctx.config_rx.borrow().max_concurrent_downloads);
             guard.scheduler.set_global_max_parallel(cfg_max);
-            let res = guard.scheduler.submit(
+            let res = guard.scheduler.try_reserve_slot(
                 stored.id(),
                 stored.queue_id(),
                 stored.priority(),
@@ -291,19 +291,7 @@ impl EngineControlPort for EngineSupervisor {
     }
 
     async fn pause_all(&self, trace_id: TraceId) -> AppResult<()> {
-        let ids: Vec<DownloadId> = {
-            let guard = self.core.lock_inner();
-            guard
-                .actors
-                .keys()
-                .chain(guard.waiting.keys())
-                .copied()
-                .collect()
-        };
-        for id in ids {
-            let _ = self.pause_download(id, trace_id).await;
-        }
-        Ok(())
+        self.core.run_pause_all(trace_id).await
     }
 
     async fn resume_download(&self, id: DownloadId, trace_id: TraceId) -> AppResult<()> {

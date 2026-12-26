@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{AppConfig, AppEvent, AppResult, EventBus};
@@ -12,6 +12,7 @@ use vortex_domain::{DownloadCommand, DownloadId, DownloadState};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::rate_limiter::HierarchicalRateLimiter;
+use crate::scheduler::ActorExitDisposition;
 
 use super::SupervisorCore;
 
@@ -165,17 +166,26 @@ async fn handle_actor_exit(
         }
     }
 
-    let was_completed = core
+    let persisted_state = core
         .download_repo
         .find(finished_id, trace_id)
         .await
         .ok()
         .flatten()
-        .is_some_and(|dl| matches!(dl.state(), DownloadState::Completed { .. }));
+        .map(|dl| dl.state().clone());
+
+    let disposition = match persisted_state {
+        Some(DownloadState::Completed { .. }) => ActorExitDisposition::Completed,
+        Some(DownloadState::Failed { .. } | DownloadState::NeedsAttention { .. }) => {
+            ActorExitDisposition::FailedOrAttention
+        }
+        _ if outcome.is_err() => ActorExitDisposition::FailedOrAttention,
+        _ => ActorExitDisposition::PausedOrCancelled,
+    };
 
     // C2-005: Preserve per-download speed caps across Pause / Hold / Retry; purge ONLY on
     // terminal completion (and Cancel / Delete)!
-    if was_completed {
+    if disposition == ActorExitDisposition::Completed {
         core.ctx.rate_limiter.purge_download_state(finished_id);
     }
 
@@ -188,9 +198,9 @@ async fn handle_actor_exit(
         if let Some(slot) = guard.actors.remove(&finished_id) {
             slot.done_notify().notify_waiters();
         }
-        let mut acts = guard.scheduler.on_actor_exited(
+        let mut acts = guard.scheduler.on_actor_exited_with_disposition(
             finished_id,
-            was_completed,
+            disposition,
             now_unix_ms,
             now_mono_ms,
             metered_hold,
@@ -237,39 +247,76 @@ pub(crate) fn spawn_config_scheduler_loop(
     weak_core: Weak<SupervisorCore>,
     rate_limiter: Arc<HierarchicalRateLimiter>,
     mut limit_cfg_rx: watch::Receiver<Arc<AppConfig>>,
+    mut metered_rx: watch::Receiver<bool>,
+    mut event_rx: broadcast::Receiver<AppEvent>,
     root_cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut sched_ticker = tokio::time::interval(Duration::from_secs(1));
         sched_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cfg_closed = false;
+        let mut metered_closed = false;
+        let mut events_closed = false;
+
         loop {
             tokio::select! {
                 biased;
                 () = root_cancel.cancelled() => break,
-                res = limit_cfg_rx.changed() => {
+                res = limit_cfg_rx.changed(), if !cfg_closed => {
                     if res.is_err() {
-                        break;
+                        cfg_closed = true;
+                        continue;
                     }
                     let Some(core) = weak_core.upgrade() else {
                         break;
                     };
-                    let (new_limit, new_max) = {
+                    let (new_limit, new_max, pause_metered) = {
                         let cfg = limit_cfg_rx.borrow_and_update();
                         (
                             cfg.global_speed_limit_bps
                                 .map(vortex_error::SafeJsUint::get),
                             usize::from(cfg.max_concurrent_downloads),
+                            cfg.pause_on_metered_network,
                         )
                     };
                     rate_limiter.set_global_limit(new_limit);
+                    core.metered_watcher.set_enabled(pause_metered);
                     core.lock_inner().scheduler.set_global_max_parallel(new_max);
-                    let _ = core.run_tick_scheduler(TraceId::new()).await;
+                    let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
+                }
+                res = metered_rx.changed(), if !metered_closed => {
+                    if res.is_err() {
+                        metered_closed = true;
+                        continue;
+                    }
+                    let _ = metered_rx.borrow_and_update();
+                    let Some(core) = weak_core.upgrade() else {
+                        break;
+                    };
+                    let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
+                }
+                res = event_rx.recv(), if !events_closed => {
+                    match res {
+                        Ok(AppEvent::LowDiskSpace { free_bytes, .. }) => {
+                            let Some(core) = weak_core.upgrade() else {
+                                break;
+                            };
+                            tracing::warn!(
+                                free_bytes,
+                                "LowDiskSpace event received; auto-pausing active downloads cleanly"
+                            );
+                            let _ = core.run_pause_all(TraceId::new()).await;
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => events_closed = true,
+                    }
                 }
                 _ = sched_ticker.tick() => {
                     let Some(core) = weak_core.upgrade() else {
                         break;
                     };
-                    let _ = core.run_tick_scheduler(TraceId::new()).await;
+                    // Lock-free cached metered read (`0` COM calls on Tokio worker threads — `C2-017`).
+                    let _ = core.run_tick_scheduler_cached(TraceId::new()).await;
                 }
             }
         }

@@ -2,27 +2,25 @@
 //! and `20Hz` progress snapshot publisher (`P1.8-T08`).
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, ByteSource, ByteStream, FileSink, ProgressSnapshotDto, ResourceRequest,
+    AppConfig, AppResult, ByteStream, FileSink, ProgressSnapshotDto, ResourceRequest,
     SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
-    ByteRange, Clock, Download, DownloadId, DualHorizonEwma, QueueId, SegmentMap,
-    SegmentationPolicy, SlidingWindowSpeed, WorkerId, compute_chunk_lease_bytes_for_protocol,
+    Download, DownloadId, DualHorizonEwma, SegmentationPolicy, SlidingWindowSpeed, WorkerId,
+    compute_chunk_lease_bytes_for_protocol,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 
-use crate::rate_limiter::HierarchicalRateLimiter;
-
 use super::checkpoint::{CheckpointCoordinator, FinalizeContext, finalize_transfer_session};
+pub(super) use super::env::{LaunchPhase, SharedWorkerEnv, WorkerReport};
 use super::range_loop::run_worker_loop;
 use super::scaling::{
     ScalingState, WorkerLiveTracker, apply_concurrency_step_down, compute_initial_concurrency,
@@ -33,75 +31,6 @@ use super::{
     MAX_TRANSIENT_WORKER_RESPAWNS, RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS,
     SLOW_START_WAVE1_MIN_BYTES, SessionExit, TOTAL_WRITE_PERMITS, WORKER_EVENT_CAPACITY,
 };
-
-#[derive(Debug)]
-pub(super) enum WorkerReport {
-    StreamOpened {
-        worker_id: WorkerId,
-        is_http2: bool,
-        rtt_us: Option<u64>,
-        min_rtt_us: Option<u64>,
-        remote_ip: Option<IpAddr>,
-    },
-    ChunkWritten {
-        worker_id: WorkerId,
-        range: ByteRange,
-        speed_bps: f64,
-    },
-    LeaseFinished {
-        worker_id: WorkerId,
-        rtt_us: Option<u64>,
-        min_rtt_us: Option<u64>,
-        is_http2: bool,
-        reused_conn: bool,
-        speed_bps: f64,
-    },
-    WorkerExited {
-        worker_id: WorkerId,
-    },
-    HedgeFinished {
-        victim_id: WorkerId,
-        succeeded: bool,
-    },
-    WorkerError {
-        worker_id: WorkerId,
-        error: VortexError,
-    },
-}
-
-/// Shared session state passed to every worker task (zero per-16KiB mutex overhead!).
-#[derive(Clone)]
-pub(super) struct SharedWorkerEnv {
-    pub(super) req: ResourceRequest,
-    pub(super) byte_source: Arc<dyn ByteSource>,
-    pub(super) sink: Arc<dyn FileSink>,
-    pub(super) write_permits: Arc<Semaphore>,
-    pub(super) shared_map: Arc<AsyncMutex<SegmentMap>>,
-    pub(super) report_tx: mpsc::Sender<WorkerReport>,
-    pub(super) cancel: CancellationToken,
-    pub(super) preopened_holder: Arc<AsyncMutex<Option<Box<dyn ByteStream>>>>,
-    pub(super) first_stream_taken: Arc<AtomicBool>,
-    pub(super) probe_stop_offset: Arc<AtomicU64>,
-    pub(super) session_live_bytes: Arc<AtomicU64>,
-    pub(super) worker_one_live_bytes: Arc<AtomicU64>,
-    pub(super) target_workers_atomic: Arc<AtomicU16>,
-    pub(super) active_worker_count: Arc<AtomicU16>,
-    pub(super) hard_cap_single_stream: Arc<AtomicBool>,
-    pub(super) rate_limiter: Arc<HierarchicalRateLimiter>,
-    pub(super) queue_id: QueueId,
-    pub(super) download_id: DownloadId,
-    pub(super) clock: Arc<dyn Clock>,
-    pub(super) supports_range: bool,
-    pub(super) known_total: Option<u64>,
-    pub(super) trace_id: TraceId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LaunchPhase {
-    FullLaunched,
-    AwaitingWave1Probe,
-    AwaitingWave2Burst,
-}
 
 pub(super) struct SessionArgs<'a> {
     pub(super) download: &'a mut Download,
@@ -175,7 +104,7 @@ impl SessionState {
             active_worker_count: Arc::new(AtomicU16::new(0)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(plan.hard_cap_active == Some(1))),
             rate_limiter: Arc::clone(&args.ctx.rate_limiter),
-            queue_id: args.download.queue_id().clone(),
+            queue_id: Arc::new(RwLock::new(args.download.queue_id().clone())),
             download_id: args.download.id(),
             clock: Arc::clone(&args.ctx.clock),
             supports_range: args.download.supports_range(),
@@ -241,6 +170,31 @@ impl SessionState {
     }
 }
 
+struct SessionTickers {
+    checkpoint_poll: tokio::time::Interval,
+    rate: tokio::time::Interval,
+    bbr: tokio::time::Interval,
+    endgame: tokio::time::Interval,
+}
+
+impl SessionTickers {
+    async fn start() -> Self {
+        let mut checkpoint_poll = tokio::time::interval(Duration::from_secs(1));
+        checkpoint_poll.tick().await;
+        let rate = tokio::time::interval(Duration::from_millis(RATE_TICK_INTERVAL_MS));
+        let mut bbr = tokio::time::interval(Duration::from_millis(BBR_EVAL_INTERVAL_MS));
+        bbr.tick().await;
+        let mut endgame = tokio::time::interval(Duration::from_millis(ENDGAME_POLL_INTERVAL_MS));
+        endgame.tick().await;
+        Self {
+            checkpoint_poll,
+            rate,
+            bbr,
+            endgame,
+        }
+    }
+}
+
 pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult<SessionExit> {
     let (temp_path, meta_path) = (args.download.temp_path(), args.download.meta_sidecar_path());
     let sink_factory = &args.ctx.sink_factory;
@@ -260,13 +214,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
         args.download.segments().completed().clone(),
         args.ctx.clock.monotonic_ns(),
     );
-    let mut checkpoint_poll_ticker = tokio::time::interval(Duration::from_secs(1));
-    checkpoint_poll_ticker.tick().await;
-    let mut rate_ticker = tokio::time::interval(Duration::from_millis(RATE_TICK_INTERVAL_MS));
-    let mut bbr_ticker = tokio::time::interval(Duration::from_millis(BBR_EVAL_INTERVAL_MS));
-    bbr_ticker.tick().await;
-    let mut endgame_ticker = tokio::time::interval(Duration::from_millis(ENDGAME_POLL_INTERVAL_MS));
-    endgame_ticker.tick().await;
+    let mut tickers = SessionTickers::start().await;
 
     loop {
         if state.is_finished(args.download) {
@@ -283,8 +231,9 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                 break;
             }
             ctrl_opt = args.ctrl_rx.recv() => {
-                if let Some(ctrl) = ctrl_opt {
-                    apply_control_msg(&mut state, ctrl);
+                if let Some(ctrl) = ctrl_opt
+                    && apply_control_msg(&mut state, args.download, args.ctx.clock.now_unix_ms(), ctrl).is_break()
+                {
                     break;
                 }
             }
@@ -299,9 +248,9 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                     break;
                 }
             }
-            _ = bbr_ticker.tick() => evaluate_bbr_tick(&mut state, args.download, args.cfg, args.ctx),
-            _ = endgame_ticker.tick() => evaluate_endgame_and_rtt_tick(&mut state, args.download, args.ctx),
-            _ = rate_ticker.tick() => publish_rate_snapshot(&mut state, args.download, args.cfg, args.ctx, args.snapshot_tx).await,
+            _ = tickers.bbr.tick() => evaluate_bbr_tick(&mut state, args.download, args.cfg, args.ctx),
+            _ = tickers.endgame.tick() => evaluate_endgame_and_rtt_tick(&mut state, args.download, args.ctx),
+            _ = tickers.rate.tick() => publish_rate_snapshot(&mut state, args.download, args.cfg, args.ctx, args.snapshot_tx).await,
             cp_join = cp_coord.next_join() => {
                 if let Err(err) = cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
                     state.fatal_worker_err = Some(err);
@@ -309,7 +258,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
                     break;
                 }
             }
-            _ = checkpoint_poll_ticker.tick() => cp_coord.maybe_spawn_paced(args.download, &sink, args.cfg, args.ctx, args.trace_id),
+            _ = tickers.checkpoint_poll.tick() => cp_coord.maybe_spawn_paced(args.download, &sink, args.cfg, args.ctx, args.trace_id),
         }
     }
 
@@ -353,16 +302,34 @@ fn handle_worker_join_outcome(
     }
 }
 
-fn apply_control_msg(state: &mut SessionState, ctrl: ActorControlMsg) {
+fn apply_control_msg(
+    state: &mut SessionState,
+    download: &mut Download,
+    now_ms: i64,
+    ctrl: ActorControlMsg,
+) -> ControlFlow<()> {
     match ctrl {
-        ActorControlMsg::Pause { trace_id, ack } => state.pause_ack_opt = Some((trace_id, ack)),
+        ActorControlMsg::Pause { trace_id, ack } => {
+            state.pause_ack_opt = Some((trace_id, ack));
+            state.worker_env.cancel.cancel();
+            ControlFlow::Break(())
+        }
         ActorControlMsg::Cancel {
             delete_partial,
             trace_id,
             ack,
-        } => state.cancel_req_opt = Some((delete_partial, trace_id, ack)),
+        } => {
+            state.cancel_req_opt = Some((delete_partial, trace_id, ack));
+            state.worker_env.cancel.cancel();
+            ControlFlow::Break(())
+        }
+        ActorControlMsg::MigrateQueue { new_queue_id, ack } => {
+            state.worker_env.set_queue_id(new_queue_id.clone());
+            download.set_queue_id(new_queue_id, now_ms);
+            let _ = ack.send(());
+            ControlFlow::Continue(())
+        }
     }
-    state.worker_env.cancel.cancel();
 }
 
 async fn launch_initial_workers(
@@ -449,27 +416,7 @@ async fn handle_worker_report(
             rtt_us,
             min_rtt_us,
             remote_ip,
-        } => {
-            state.workers_with_progress.insert(worker_id);
-            state.scaling.saw_http2 = state.scaling.saw_http2 || is_http2;
-            if let Some(ip) = remote_ip {
-                state.scaling.worker_ips.insert(worker_id, ip);
-            }
-            state.scaling.record_rtt(rtt_us, min_rtt_us);
-
-            // Wave 2 Parallel Burst (`P1.7-T06`): once Probe Guard `W2` confirms `206 OK`, launch `3..=max`!
-            if !state.scaling.step_down_locked
-                && state.launch_phase == LaunchPhase::AwaitingWave2Burst
-                && worker_id.get() >= 2
-            {
-                let missing = usize::from(state.scaling.effective_max_workers)
-                    .saturating_sub(state.active_workers_set.len());
-                for _ in 0..missing {
-                    let _ = state.spawn_one_worker();
-                }
-                state.launch_phase = LaunchPhase::FullLaunched;
-            }
-        }
+        } => handle_stream_opened(state, worker_id, is_http2, rtt_us, min_rtt_us, remote_ip),
         WorkerReport::ChunkWritten {
             worker_id,
             range,
@@ -523,6 +470,34 @@ async fn handle_worker_report(
         }
     }
     ControlFlow::Continue(())
+}
+
+fn handle_stream_opened(
+    state: &mut SessionState,
+    worker_id: WorkerId,
+    is_http2: bool,
+    rtt_us: Option<u64>,
+    min_rtt_us: Option<u64>,
+    remote_ip: Option<std::net::IpAddr>,
+) {
+    state.workers_with_progress.insert(worker_id);
+    state.scaling.saw_http2 = state.scaling.saw_http2 || is_http2;
+    if let Some(ip) = remote_ip {
+        state.scaling.worker_ips.insert(worker_id, ip);
+    }
+    state.scaling.record_rtt(rtt_us, min_rtt_us);
+
+    if !state.scaling.step_down_locked
+        && state.launch_phase == LaunchPhase::AwaitingWave2Burst
+        && worker_id.get() >= 2
+    {
+        let missing = usize::from(state.scaling.effective_max_workers)
+            .saturating_sub(state.active_workers_set.len());
+        for _ in 0..missing {
+            let _ = state.spawn_one_worker();
+        }
+        state.launch_phase = LaunchPhase::FullLaunched;
+    }
 }
 
 async fn handle_worker_error(

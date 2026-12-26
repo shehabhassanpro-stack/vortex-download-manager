@@ -155,7 +155,7 @@ impl Drop for SlotReservationGuard {
             let promoted = if self.scheduler_reserved {
                 guard
                     .scheduler
-                    .remove_download(self.id, now_ms, metered_hold)
+                    .rollback_reserved_slot(self.id, now_ms, metered_hold)
             } else {
                 Vec::new()
             };
