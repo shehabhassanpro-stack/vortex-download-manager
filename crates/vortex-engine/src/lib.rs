@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actors;
+pub mod failpoints;
 pub mod host_capability;
 pub mod rate_limiter;
 pub mod scheduler;
@@ -31,7 +32,7 @@ pub use scheduler::{
     ActorExitDisposition, MultiQueueScheduler, RemoveQueueOutcome, SchedulerActions, SubmitDecision,
 };
 pub use supervisor::EngineSupervisor;
-pub use worker::{ActorControlMsg, EngineContext, MidCheckpointHook, run_download_actor};
+pub use worker::{ActorControlMsg, EngineContext, run_download_actor};
 
 /// Layer identifier used by Composition Root smoke checks.
 #[must_use]

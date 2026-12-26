@@ -402,6 +402,26 @@ impl FileSink for SparseFileSink {
         Ok(sparse_supported)
     }
 
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
+        let _barrier = self.io_gate.write().await;
+        let file = self.clone_open_file(trace_id)?;
+        let temp_path = self.temp_path.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            file.set_len(0)
+                .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))?;
+            file.sync_data()
+                .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))
+        })
+        .await
+        .map_err(|e| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                format!("truncate_to_zero blocking task panicked: {e}"),
+            )
+        })?
+    }
+
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
         if data.is_empty() {
             return Ok(());
@@ -451,6 +471,48 @@ impl FileSink for SparseFileSink {
         }
         check_failpoint("io.after_flush_before_sidecar", trace_id)?;
         let _ = self.sidecar.write_sidecar_auto(sidecar, trace_id).await?;
+        Ok(())
+    }
+
+    async fn flush_durable_fenced(
+        &self,
+        sidecar: &SidecarMetadata,
+        epoch: u64,
+        concurrent: bool,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        check_failpoint("io.before_flush", trace_id)?;
+        if concurrent {
+            let _shared = self.io_gate.read().await;
+            let file = self.clone_open_file(trace_id)?;
+            sync_file_data(file, self.temp_path.clone(), trace_id).await?;
+        } else {
+            let _barrier = self.io_gate.write().await;
+            let file = self.clone_open_file(trace_id)?;
+            sync_file_data(file, self.temp_path.clone(), trace_id).await?;
+        }
+        check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+        self.sidecar
+            .write_sidecar_fenced(sidecar, epoch, trace_id)
+            .await
+    }
+
+    async fn fence_cancelled(&self) {
+        self.sidecar.mark_finalized().await;
+    }
+
+    async fn close_for_scan(&self, trace_id: TraceId) -> AppResult<()> {
+        let _barrier = self.io_gate.write().await;
+        let (file_opt, is_sparse) = self.snapshot_file_and_sparse(trace_id)?;
+        if let Some(file) = file_opt {
+            sync_file_data(Arc::clone(&file), self.temp_path.clone(), trace_id).await?;
+            if is_sparse {
+                self.try_clear_sparse_non_fatal(Arc::clone(&file), trace_id)
+                    .await;
+            }
+            drop(file);
+            self.release_open_handle(trace_id)?;
+        }
         Ok(())
     }
 

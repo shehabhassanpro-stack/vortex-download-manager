@@ -719,7 +719,6 @@ async fn spawn_test_supervisor(
         cfg_mgr,
         bus as Arc<dyn EventBus>,
         clock,
-        None,
     );
     (sup, repo)
 }

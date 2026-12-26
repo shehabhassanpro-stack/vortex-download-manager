@@ -292,7 +292,6 @@ async fn zero_ms_add_download_stream_start_and_95_percent_test_lab_throughput() 
         cfg_mgr.clone(),
         bus_dyn.clone(),
         clock.clone(),
-        None,
     );
 
     let diagnostics = Arc::new(DiagnosticBundleBuilder::new(

@@ -1,5 +1,5 @@
 //! `DownloadActor` lifecycle and modular worker subsystem (`P1-T19`, `P1-T20`, `P1.6-T04`,
-//! `P1.7-T06`..`T08`, `P1.8-T06`..`T10`, `R2-T05`).
+//! `P1.7-T06`..`T08`, `P1.8-T06`..`T10`, `R2-T05`, `R2-T06`).
 //!
 //! Submodule layout:
 //! - [`session`] & [`session_events`]: `run_transfer_session` coordinator, staggered wave launcher,
@@ -9,18 +9,24 @@
 //! - [`endgame`]: victim-cancelling `End-Game Mode` hedged racing with single-write invariant and
 //!   isolated hedge panic recovery (`C2-016`).
 //! - [`tracker`]: `64 B`-aligned seqlock [`tracker::WorkerLiveTracker`] (`C2-022`, `C2-026`).
-//! - [`checkpoint`]: `ADR-008` + `ADR-022` non-blocking Epoch-Snapshot background checkpointer,
-//!   concurrent `report_rx` drain barrier (`C2-030`), durable `Pause`/`Cancel`/`Finalize` commit.
-//! - [`io_pipeline`]: double-buffered async `2 MiB` coalesced write pipeline under global `32 MiB`
-//!   semaphore backpressure, unbounded non-range stream worker, and `SinglePrefixStream`.
-//! - [`range_loop`] & [`prefetch`]: range-capable worker loop, `HTTP/2 85%` lookahead stream
-//!   prefetch, and continuous `bytes=0-` probe stream reuse.
-//! - [`retry`]: probe resolution, disk space reservation, and guarded retry backoff (`C2-015`).
+//! - [`checkpoint`] & [`finalize`]: `ADR-008` + `ADR-022` `AbortOnDrop` Epoch-Snapshot background
+//!   checkpointer (`C2-035`), concurrent `report_rx` drain barrier (`C2-030`), durable `Pause`/
+//!   `Cancel`/`Finalize` commit, and pre-rename `MotW`/AV quarantine purge (`C2-034`).
+//! - [`io_pipeline`] & [`unbounded`]: ordered zero-hole double-buffered async `2 MiB` write
+//!   pipeline (`C2-032`) under process-global `32 MiB` `EngineWriteBudget` (`C2-038`), unbounded
+//!   non-range stream worker, and `SinglePrefixStream`.
+//! - [`range_loop`], [`lease_pump`] & [`prefetch`]: event-driven range worker loop (`C2-038`),
+//!   `100%` HTTP/1.1 Keep-Alive EOF drain (`C2-033`), bounded `AbortOnDrop` `HTTP/2 85%` lookahead
+//!   prefetch (`C2-037`), and continuous `bytes=0-` probe stream reuse.
+//! - [`retry`]: cancel-selectable probe resolution, RAII `SpaceReservationGuard`, pre-`CompleteProbe`
+//!   `UX-M03`, `TH-28` cross-origin stripping (`C2-029`), `UX-M10` legal FSM freeze (`C2-031`), and
+//!   forward-progress retry reset (`C2-036`).
 
 mod adaptation;
 mod checkpoint;
 mod endgame;
 mod env;
+mod finalize;
 mod io_pipeline;
 mod lease_pump;
 mod prefetch;
@@ -30,17 +36,21 @@ mod scaling;
 mod session;
 mod session_events;
 mod tracker;
+mod unbounded;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, ByteSource, ByteStream, FileSinkFactory, PlatformIntegration,
-    ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretStore,
+    AppConfig, AppResult, ByteSource, ByteStream, FileSinkFactory, OriginPinnedCredentials,
+    PlatformIntegration, ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretStore,
 };
-use vortex_domain::{Clock, Download, DownloadCommand, DownloadState, QueueId};
+use vortex_domain::{
+    CanonicalUrl, Clock, Download, DownloadCommand, DownloadState, OriginKey, QueueId,
+};
 use vortex_error::{ErrorCode, TraceId};
 
 use crate::actors::PersistenceHandle;
@@ -60,13 +70,15 @@ pub const WORKER_COALESCE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_INFLIGHT_WRITES_PER_WORKER: usize = 2;
 const BYTE_BACKPRESSURE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const PERMIT_QUANTUM_BYTES: usize = 64 * 1024;
-const TOTAL_WRITE_PERMITS: usize = BYTE_BACKPRESSURE_BUDGET_BYTES / PERMIT_QUANTUM_BYTES;
+/// Total `64 KiB` fallback budget permits shared process-wide (`32 MiB` ceiling — `C2-038`).
+pub(crate) const TOTAL_WRITE_PERMITS: usize = BYTE_BACKPRESSURE_BUDGET_BYTES / PERMIT_QUANTUM_BYTES;
 const SLOW_LINK_FLUSH_MIN_BYTES: usize = 256 * 1024;
-const SLOW_LINK_FLUSH_MAX_MS: u64 = 750;
-const CHECKPOINT_PACING_MAX_SECS: u64 = 10;
+const SLOW_LINK_FLUSH_MAX_NS: u64 = 750_000_000;
+/// Maximum honored `checkpoint_interval_secs` (`1..=120s` — `C2-035`, removing `10s` clamp).
+const CHECKPOINT_PACING_MAX_SECS: u64 = 120;
 const CHECKPOINT_PACING_MIN_SECS: u64 = 4;
 const CHECKPOINT_DIRTY_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
-const LIVE_RTT_POLL_INTERVAL_MS: u64 = 500;
+const LIVE_RTT_POLL_INTERVAL_NS: u64 = 500_000_000;
 const H2_LOOKAHEAD_TRIGGER_NUM: u64 = 85;
 const H2_LOOKAHEAD_TRIGGER_DEN: u64 = 100;
 const SLOW_EDGE_SPEED_RATIO: f64 = 0.25;
@@ -83,9 +95,6 @@ const MAX_CONCURRENT_HEDGES: usize = 2;
 const MAX_TRANSIENT_WORKER_RESPAWNS: u16 = 16;
 const EARLY_SPEED_MIN_BYTES: u64 = 1024 * 1024;
 const EARLY_SPEED_MIN_MS: u64 = 250;
-
-/// Optional test-only fault hook injected between `FlushFileBuffers` and `SQLite COMMIT` (`P1-T20`).
-pub type MidCheckpointHook = Arc<dyn Fn() -> AppResult<()> + Send + Sync>;
 
 /// Control messages sent from `Supervisor` to a running `DownloadActor`.
 pub enum ActorControlMsg {
@@ -138,8 +147,72 @@ pub struct EngineContext {
     pub rate_limiter: Arc<HierarchicalRateLimiter>,
     /// Cumulative count of `BBRv3` `ProbeSaturationRollback` step-downs (telemetry & verification).
     pub bbr_saturation_rollbacks: Arc<AtomicU64>,
-    /// Optional failpoint hook executed strictly between `FlushFileBuffers` and `SQLite COMMIT`.
-    pub mid_checkpoint_hook: Option<MidCheckpointHook>,
+    /// Process-global `32 MiB` fallback write backpressure semaphore shared across ALL active
+    /// downloads when `sink_factory.slab_port()` is absent (`C2-038`).
+    pub write_budget: Arc<Semaphore>,
+}
+
+/// Immutable pre-redirect origin & pinned credential context enforced across every hop (`C2-029`).
+pub(super) struct OriginAuthPolicy {
+    initial_origin: Option<OriginKey>,
+    initial_referrer: Option<String>,
+    initial_headers: BTreeMap<String, String>,
+    pinned_creds: Option<OriginPinnedCredentials>,
+}
+
+impl OriginAuthPolicy {
+    /// Synchronizes `base_req` for `target_url`, attaching `Cookie`/`Authorization` ONLY when
+    /// `pinned_creds.origin_matches(target_url)` and stripping `cookies`, `authorization`,
+    /// `referrer`, and custom `headers` whenever `target_url` crosses origins (`TH-28` / `C2-029`).
+    pub(super) fn sync_request_for_target_url(
+        &self,
+        base_req: &mut ResourceRequest,
+        target_url: &str,
+        download_id: vortex_domain::DownloadId,
+    ) {
+        target_url.clone_into(&mut base_req.url);
+        let target_origin = CanonicalUrl::parse_download(target_url, true)
+            .ok()
+            .map(CanonicalUrl::into_origin_key);
+        let same_initial_origin = matches!(
+            (&self.initial_origin, target_origin.as_ref()),
+            (Some(init), Some(tgt)) if init == tgt
+        );
+
+        if same_initial_origin {
+            base_req.referrer.clone_from(&self.initial_referrer);
+            base_req.headers.clone_from(&self.initial_headers);
+        } else {
+            if base_req.referrer.is_some() || !base_req.headers.is_empty() {
+                tracing::info!(
+                    %download_id,
+                    "Cross-origin redirect detected; stripping Referer and custom headers (TH-28)"
+                );
+            }
+            base_req.referrer = None;
+            base_req.headers.clear();
+        }
+
+        if let Some(creds) = &self.pinned_creds {
+            if creds.origin_matches(target_url) {
+                base_req.cookies = creds.cookies().cloned();
+                base_req.authorization = creds.authorization().cloned();
+            } else {
+                if base_req.cookies.is_some() || base_req.authorization.is_some() {
+                    tracing::warn!(
+                        error_code = %ErrorCode::SecPolicyViolation,
+                        %download_id,
+                        "Target origin mismatch against pinned credentials; stripping Cookie/Authorization (TH-28)"
+                    );
+                }
+                base_req.cookies = None;
+                base_req.authorization = None;
+            }
+        } else {
+            base_req.cookies = None;
+            base_req.authorization = None;
+        }
+    }
 }
 
 enum SessionExit {
@@ -166,7 +239,7 @@ pub async fn run_download_actor(
     ctx: EngineContext,
     initial_trace: TraceId,
 ) -> AppResult<()> {
-    let mut base_req = build_base_request(&download, &ctx, initial_trace).await;
+    let (mut base_req, auth_policy) = build_base_request(&download, &ctx, initial_trace).await;
     let mut attempt: u32 = 0;
     let mut ctrl_closed = false;
 
@@ -175,6 +248,7 @@ pub async fn run_download_actor(
         let mut retry_ctx = RetryContext {
             cfg: &cfg,
             ctx: &ctx,
+            auth_policy: &auth_policy,
             ctrl_rx: &mut ctrl_rx,
             ctrl_closed: &mut ctrl_closed,
             shutdown_token: &shutdown_token,
@@ -222,19 +296,38 @@ async fn run_actor_attempt(
         };
 
     let initial_metrics = probe_info.transport_metrics;
-    let snap = retry_ctx.snapshot_tx;
-    if !apply_probe_and_guard_partial(download, base_req, &probe_info, ctx, snap, trace_id).await? {
+    if !apply_probe_and_guard_partial(
+        download,
+        base_req,
+        &probe_info,
+        retry_ctx.auth_policy,
+        ctx,
+        retry_ctx.snapshot_tx,
+        trace_id,
+    )
+    .await?
+    {
         return Ok(AttemptOutcome::Done);
     }
-    let space_reservation =
-        reserve_download_space(download, retry_ctx.cfg, ctx, snap, trace_id).await?;
 
+    // RAII `EngineSpaceReservationGuard` guarantees exact volume-byte release on normal exit,
+    // error, cancellation, or unwind (`C2-036` / `W2-T16`).
+    let space_guard = reserve_download_space(
+        download,
+        retry_ctx.cfg,
+        ctx,
+        retry_ctx.snapshot_tx,
+        trace_id,
+    )
+    .await?;
+
+    let bytes_before_session = download.downloaded_bytes();
     let session_res = run_transfer_session(SessionArgs {
         download,
         base_req,
         initial_stream_opt,
         initial_metrics,
-        space_reservation,
+        space_reservation: space_guard.id(),
         ctx,
         ctrl_rx: retry_ctx.ctrl_rx,
         ctrl_closed: retry_ctx.ctrl_closed,
@@ -243,15 +336,35 @@ async fn run_actor_attempt(
         trace_id,
     })
     .await;
+    drop(space_guard);
 
-    ctx.sink_factory.space_ledger().release(space_reservation);
+    handle_session_exit(
+        download,
+        session_res,
+        bytes_before_session,
+        attempt,
+        retry_ctx,
+    )
+    .await
+}
 
+async fn handle_session_exit(
+    download: &mut Download,
+    session_res: AppResult<SessionExit>,
+    bytes_before_session: u64,
+    attempt: &mut u32,
+    retry_ctx: &mut RetryContext<'_>,
+) -> AppResult<AttemptOutcome> {
     match session_res {
         Ok(SessionExit::Completed | SessionExit::PausedOrCancelled) => {
             let _ = retry_ctx.snapshot_tx.send(None);
             Ok(AttemptOutcome::Done)
         }
         Err(transfer_err) => {
+            // C2-036 (`W2-T16`): Reset retry attempt counter whenever forward progress occurred!
+            if download.downloaded_bytes() > bytes_before_session {
+                *attempt = 0;
+            }
             if handle_error_or_schedule_retry(download, &transfer_err, attempt, retry_ctx).await? {
                 Ok(AttemptOutcome::Retry)
             } else {
@@ -266,43 +379,47 @@ async fn build_base_request(
     download: &Download,
     ctx: &EngineContext,
     initial_trace: TraceId,
-) -> ResourceRequest {
-    let creds = ctx
+) -> (ResourceRequest, OriginAuthPolicy) {
+    let pinned_creds = ctx
         .secret_store
         .load(download.id(), initial_trace)
         .await
         .unwrap_or(None);
+
+    let initial_origin = pinned_creds
+        .as_ref()
+        .map(|c| c.pinned_origin().clone())
+        .or_else(|| OriginKey::from_url(&download.resource().url));
+
+    let auth_policy = OriginAuthPolicy {
+        initial_origin,
+        initial_referrer: download.resource().referrer.clone(),
+        initial_headers: download.resource().headers.clone(),
+        pinned_creds,
+    };
 
     let mut base_req = ResourceRequest::new(
         download.id(),
         download.resource().effective_url(),
         initial_trace,
     );
-    base_req.referrer.clone_from(&download.resource().referrer);
     base_req
         .top_level_site
         .clone_from(&download.resource().top_level_site);
     base_req
         .user_agent
         .clone_from(&download.resource().user_agent);
-    base_req.headers.clone_from(&download.resource().headers);
     base_req
         .validators
         .clone_from(&download.resource().validators);
     base_req.max_chunk_lease_bytes = download.resource().max_chunk_lease_bytes;
-    if let Some(c) = creds {
-        if c.origin_matches(download.resource().effective_url()) {
-            base_req.cookies = c.cookies().cloned();
-            base_req.authorization = c.authorization().cloned();
-        } else {
-            tracing::warn!(
-                error_code = %ErrorCode::SecPolicyViolation,
-                download_id = %download.id(),
-                "Stored credentials origin mismatch detected; refusing to attach cookies/auth (TH-28)"
-            );
-        }
-    }
-    base_req
+
+    auth_policy.sync_request_for_target_url(
+        &mut base_req,
+        download.resource().effective_url(),
+        download.id(),
+    );
+    (base_req, auth_policy)
 }
 
 #[cfg(test)]

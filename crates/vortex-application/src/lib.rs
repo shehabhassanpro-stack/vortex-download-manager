@@ -66,8 +66,8 @@ pub use ports::{
     DownloadRepository, EngineControlPort, EventBus, EventLogRepository, FallbackReason, FileSink,
     FileSinkFactory, LinkRefreshBeginPayload, NextChunkFuture, PlatformIntegration, ProbeOutcome,
     QueueRecord, QueueRepository, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
-    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
-    next_stream_chunk,
+    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger, WriteSlabMut,
+    WriteSlabPort, next_stream_chunk,
 };
 pub use router::ProtocolRouterByteSource;
 pub use use_cases::{

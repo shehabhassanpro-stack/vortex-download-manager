@@ -383,6 +383,7 @@ async fn reclaim_failed_worker(
     let mut map = state.worker_env.shared_map.lock().await;
     let _ = map.abort_and_reclaim_worker(worker_id);
     drop(map);
+    state.worker_env.work_notify.notify_waiters();
     let _ = download.abort_and_reclaim_worker(worker_id);
 }
 

@@ -341,7 +341,6 @@ fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestHarness
         cfg_port.clone(),
         bus_dyn.clone(),
         clock.clone(),
-        None,
     );
 
     let app = Arc::new(

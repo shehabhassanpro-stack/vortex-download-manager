@@ -510,7 +510,6 @@ async fn setup_env(
         cfg,
         bus,
         clock,
-        None,
     );
     (sup, dl_repo, secrets)
 }
@@ -761,7 +760,7 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
 async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
     let trace = TraceId::new();
 
-    // Case A: WAF FallbackToBrowser -> `Failed(ResLinkExpired)`
+    // Case A: WAF FallbackToBrowser -> `NeedsAttention(ResQuotaOrCaptcha)` (`C2-036`)
     {
         let dir = tempdir().unwrap();
         let (sup, repo, _) = setup_env(
@@ -789,9 +788,11 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
         sup.start_download(dl, None, trace).await.unwrap();
-        let res = wait_state(&repo, id, |s| s.as_slug() == "failed").await;
-        if let DownloadState::Failed { error, .. } = res.state() {
-            assert_eq!(error.code(), ErrorCode::ResLinkExpired);
+        let res = wait_state(&repo, id, |s| s.as_slug() == "needs_attention").await;
+        if let DownloadState::NeedsAttention { reason_code, .. } = res.state() {
+            assert_eq!(*reason_code, ErrorCode::ResQuotaOrCaptcha);
+        } else {
+            panic!("expected NeedsAttention, got {:?}", res.state());
         }
         sup.shutdown_gracefully(trace).await.unwrap();
     }
@@ -879,6 +880,10 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             .unwrap();
         dl.record_completed_range(ByteRange::try_new(0, 4_096).unwrap(), trace)
             .unwrap();
+        // Materialize the 4 KiB partial `.vortex` file on disk so resume validates ETag drift
+        // instead of triggering `UX-M03` missing-partial reset (`C2-036`)!
+        std::fs::create_dir_all(dl.save_dir()).unwrap();
+        std::fs::write(dl.temp_path(), vec![0_u8; 4_096]).unwrap();
         let _ = dl.apply(DownloadCommand::Pause, 200, trace).unwrap();
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
@@ -1107,6 +1112,10 @@ struct WriteErrorSink;
 impl FileSink for WriteErrorSink {
     async fn prepare(&self, _total_size: Option<u64>, _trace_id: TraceId) -> AppResult<bool> {
         Ok(true)
+    }
+
+    async fn truncate_to_zero(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
     }
 
     async fn write_at(&self, _offset: u64, _data: Bytes, trace_id: TraceId) -> AppResult<()> {

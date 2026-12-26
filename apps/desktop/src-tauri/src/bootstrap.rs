@@ -194,7 +194,6 @@ async fn boot_vortex_core_with_sid(
         cfg_mgr.clone(),
         bus_dyn.clone(),
         clock.clone(),
-        None,
     );
 
     let pipe_active = Arc::new(AtomicBool::new(false));

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use vortex_application::{AppResult, FileSink, FileSinkFactory, VolumeSpaceLedger};
+use vortex_application::{AppResult, FileSink, FileSinkFactory, VolumeSpaceLedger, WriteSlabPort};
 use vortex_domain::HashAlgorithm;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
@@ -125,6 +125,10 @@ impl FileSinkFactory for SparseFileSinkFactory {
 
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger> {
         Arc::clone(&self.space_manager) as Arc<dyn VolumeSpaceLedger>
+    }
+
+    fn slab_port(&self) -> Option<Arc<dyn WriteSlabPort>> {
+        Some(Arc::clone(&self.slab_pool) as Arc<dyn WriteSlabPort>)
     }
 
     async fn compute_file_hash(

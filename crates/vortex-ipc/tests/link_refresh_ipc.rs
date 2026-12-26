@@ -605,6 +605,9 @@ mod server_roundtrip {
         async fn prepare(&self, _s: Option<u64>, _t: TraceId) -> AppResult<bool> {
             Ok(true)
         }
+        async fn truncate_to_zero(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
         async fn write_at(&self, _o: u64, _d: Bytes, _t: TraceId) -> AppResult<()> {
             Ok(())
         }

@@ -1,12 +1,11 @@
 //! Range-capable worker loop, atomic CAS step-down retirement (`C2-021`), End-Game victim
-//! single-write gating (`C2-016`), protocol-aware long desynchronized leases, `HTTP/2 85%`
-//! lookahead stream prefetch, and continuous `bytes=0-` probe stream reuse.
+//! single-write gating (`C2-016`), event-driven idle-worker wakeup (`C2-038`), `HTTP/2 85%`
+//! lookahead stream prefetch (`C2-037`), and continuous `bytes=0-` probe stream reuse.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use vortex_application::{AppResult, ByteStream, TransportMetrics};
@@ -17,12 +16,13 @@ use vortex_domain::{
 use vortex_error::VortexError;
 
 use super::env::{SharedWorkerEnv, WorkerReport};
-use super::io_pipeline::{WorkerWriteQueue, run_unbounded_worker};
+use super::io_pipeline::WorkerWriteQueue;
 use super::prefetch::{
     PrefetchedStreamHandle, abort_prefetch_if_any, await_prefetched_stream, fail_worker_cleanly,
 };
 use super::scaling::try_claim_retirement_slot;
 use super::tracker::WorkerLiveTracker;
+use super::unbounded::run_unbounded_worker;
 
 /// Entrypoint for every spawned transfer worker (dispatches non-range/unknown-size streams to
 /// [`run_unbounded_worker`] and range-capable downloads to the adaptive lease loop).
@@ -97,20 +97,20 @@ impl RangeWorkerState {
     /// Flushes coalesced slab respecting any active `End-Game` victim takeover fence (`C2-016`).
     /// Returns `Ok(true)` if normal, `Ok(false)` if hedge already took over and victim must stop.
     pub(super) async fn flush_slab(&mut self, slab_start: u64) -> AppResult<bool> {
-        if self.writes.coalesced.is_empty() {
+        if self.writes.is_staged_empty() {
             return Ok(true);
         }
         if let Some(hedge) = self.env.active_hedge_for(self.worker_id) {
-            let slab_end = slab_start.saturating_add(self.writes.coalesced.len() as u64);
+            let slab_end = slab_start.saturating_add(self.writes.staged_len() as u64);
             match hedge.victim_claim_write(slab_start, slab_end) {
                 None => {
-                    self.writes.coalesced.clear();
+                    self.writes.clear_staged();
                     return Ok(false);
                 }
                 Some(allowed_end) if allowed_end < slab_end => {
                     let keep = usize::try_from(allowed_end.saturating_sub(slab_start)).unwrap_or(0);
-                    self.writes.coalesced.truncate(keep);
-                    if self.writes.coalesced.is_empty() {
+                    self.writes.truncate_staged(keep);
+                    if self.writes.is_staged_empty() {
                         return Ok(false);
                     }
                     let (wid, spd) = (self.worker_id, self.worker_speed_bps);
@@ -169,8 +169,6 @@ impl RangeWorkerState {
             if self.worker_cancel.is_cancelled() {
                 break;
             }
-            // C2-021 (`W2-R3-08`): Atomic CAS retirement guarantees strictly `cur - desired`
-            // workers retire at a simultaneous lease boundary (never collapsing `16 -> 1`)!
             if self.worker_id.get() > 1
                 && try_claim_retirement_slot(
                     &self.env.active_worker_count,
@@ -182,6 +180,8 @@ impl RangeWorkerState {
                 let _ = self.writes.drain(self.worker_id, &self.env).await;
                 let mut map = self.env.shared_map.lock().await;
                 let _ = map.abort_and_reclaim_worker(self.worker_id);
+                drop(map);
+                self.env.work_notify.notify_waiters();
                 break;
             }
 
@@ -278,28 +278,9 @@ impl RangeWorkerState {
         {
             lease_span = lease_span.min(cap.saturating_sub(pos).max(LEASE_ALIGN_BYTES));
         }
-        let mut exhausted_assignment = false;
 
-        if self.has_active_assignment {
-            let mut map = self.env.shared_map.lock().await;
-            if map.is_complete() {
-                return Step::Break;
-            }
-            let (wid, spd) = (self.worker_id, self.worker_speed_bps);
-            if let Some(next_range) =
-                SegmentationPolicy::advance_active_lease(&mut map, wid, lease_span, spd)
-            {
-                return Step::Ready((next_range, None));
-            }
-            exhausted_assignment = true;
-        }
-
-        if exhausted_assignment {
-            if let Err(err) = self.writes.drain(self.worker_id, &self.env).await {
-                self.fail_cleanly(err).await;
-                return Step::Return;
-            }
-            self.has_active_assignment = false;
+        if let Some(step) = self.try_continue_active_assignment(lease_span).await {
+            return step;
         }
 
         let decision = {
@@ -338,10 +319,53 @@ impl RangeWorkerState {
             self.fail_cleanly(err).await;
             return Step::Return;
         }
+        self.await_event_driven_work().await
+    }
+
+    async fn try_continue_active_assignment(
+        &mut self,
+        lease_span: u64,
+    ) -> Option<Step<(ByteRange, Option<u64>)>> {
+        if !self.has_active_assignment {
+            return None;
+        }
+        {
+            let mut map = self.env.shared_map.lock().await;
+            if map.is_complete() {
+                return Some(Step::Break);
+            }
+            let (wid, spd) = (self.worker_id, self.worker_speed_bps);
+            if let Some(next_range) =
+                SegmentationPolicy::advance_active_lease(&mut map, wid, lease_span, spd)
+            {
+                return Some(Step::Ready((next_range, None)));
+            }
+        }
+        if let Err(err) = self.writes.drain(self.worker_id, &self.env).await {
+            self.fail_cleanly(err).await;
+            return Some(Step::Return);
+        }
+        self.has_active_assignment = false;
+        None
+    }
+
+    /// Event-driven idle-worker wakeup replacing the legacy `15ms` spin sleep (`C2-038` / `BP03 §2.2.6`).
+    async fn await_event_driven_work(&mut self) -> Step<(ByteRange, Option<u64>)> {
+        let notified = self.env.work_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.env.shared_map.lock().await.is_complete() {
+            return Step::Break;
+        }
         tokio::select! {
+            biased;
             () = self.worker_cancel.cancelled() => Step::Break,
-            () = tokio::time::sleep(Duration::from_millis(15)) => {
-                if self.env.shared_map.lock().await.is_complete() { Step::Break } else { Step::Continue }
+            () = &mut notified => {
+                if self.env.shared_map.lock().await.is_complete() {
+                    Step::Break
+                } else {
+                    Step::Continue
+                }
             }
         }
     }

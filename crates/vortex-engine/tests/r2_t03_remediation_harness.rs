@@ -644,7 +644,6 @@ fn make_supervisor(
         cfg_port,
         bus,
         clock,
-        None,
     )
 }
 

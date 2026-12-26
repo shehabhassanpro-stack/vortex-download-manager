@@ -1117,7 +1117,7 @@ fn c1_060_exhaustive_11_by_16_download_fsm_transition_matrix() {
             E(BUG),
             O("failed"),
         ],
-        // 7: post_processing
+        // 7: post_processing (C2-031: ScheduleRetry & MarkNeedsAttention permitted for transient disk/AV/post-proc recovery)
         [
             E(BUG),
             E(BUG),
@@ -1127,9 +1127,9 @@ fn c1_060_exhaustive_11_by_16_download_fsm_transition_matrix() {
             E(BUG),
             E(BUG),
             E(BUG),
+            O("retrying"),
             E(BUG),
-            E(BUG),
-            E(BUG),
+            O("needs_attention"),
             E(BUG),
             O("post_processing"),
             O("verifying"),

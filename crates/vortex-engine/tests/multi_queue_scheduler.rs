@@ -427,7 +427,6 @@ impl TestHarness {
             cfg_mgr.clone(),
             bus_dyn.clone(),
             clock.clone(),
-            None,
         );
 
         let app = Arc::new(

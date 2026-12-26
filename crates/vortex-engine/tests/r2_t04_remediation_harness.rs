@@ -702,6 +702,10 @@ impl FileSink for FaultSink {
         Ok(true)
     }
 
+    async fn truncate_to_zero(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     async fn write_at(&self, _offset: u64, _data: Bytes, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -1025,7 +1029,6 @@ async fn c2_017_w2_t09_zero_tokio_com_calls_and_transient_pause_hold_retries_cle
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     // Part A: Run 8 active downloads and drive 10 scheduler ticks -> ZERO COM calls on Tokio threads!
@@ -1218,7 +1221,6 @@ async fn c2_018_w2_r3_06_post_action_30s_safety_gate_and_pre_poweroff_flush() {
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     let q_main = QueueId::main_queue();
@@ -1430,7 +1432,6 @@ async fn c2_019_w2_r3_07_main_tracks_global_limit_live_actor_migration_and_delet
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     // (1) Upsert `"main"` with max_parallel = 1 while global_max_parallel = 4 ->
@@ -1590,7 +1591,6 @@ async fn c2_020_w2_t10_cancel_paused_unlinks_partial_files_and_indexed_start_que
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     // (a) Paused download on disk with NO live actor + existing `.vortex` & `.vortex.meta` files!
@@ -1706,7 +1706,6 @@ async fn c2_020_w2_t10_parallel_pause_all_and_stop_queue_fan_out_concurrently() 
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     for i in 0..8 {
@@ -1823,7 +1822,6 @@ async fn c2_017_external_metered_watch_and_low_disk_space_event_auto_pause_clean
         cfg_port,
         bus.clone(),
         clock.clone(),
-        None,
     );
 
     // Attach external watch::Receiver<bool> (`W2-T09` `metered_tx.send(true)` path).
@@ -1895,7 +1893,6 @@ async fn c2_020_control_timeout_escalates_and_returns_bug_internal_isolated() {
         cfg_port,
         bus,
         clock.clone(),
-        None,
     );
 
     let dl = make_download(

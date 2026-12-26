@@ -159,6 +159,9 @@ impl FileSink for CountingSink {
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
         self.inner.prepare(total_size, trace_id).await
     }
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
+        self.inner.truncate_to_zero(trace_id).await
+    }
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
         let len = data.len() as u64;
         self.inner.write_at(offset, data, trace_id).await?;
@@ -317,7 +320,6 @@ async fn build_test_harness_with_config(
         cfg_mgr.clone(),
         bus,
         clock,
-        None,
     );
     (sup, repo, http, cfg_mgr, dl_dir)
 }

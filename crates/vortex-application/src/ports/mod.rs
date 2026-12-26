@@ -15,7 +15,10 @@ pub use crate::media_port::{
 };
 pub use crate::origin_credentials::OriginPinnedCredentials;
 pub use engine::{DiagnosticsPort, EngineControlPort};
-pub use io::{FileSink, FileSinkFactory, SidecarMetadata, SpaceReservationId, VolumeSpaceLedger};
+pub use io::{
+    FileSink, FileSinkFactory, SidecarMetadata, SpaceReservationId, VolumeSpaceLedger,
+    WriteSlabMut, WriteSlabPort,
+};
 pub use network::{
     ByteSource, ByteStream, ByteStreamExt, FallbackReason, NextChunkFuture, ProbeOutcome,
     ResourceInfo, ResourceRequest, TransportMetrics, next_stream_chunk,

@@ -205,7 +205,6 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
         cfg_mgr,
         bus,
         clock,
-        None,
     );
 
     // 8 MiB leaves >= 5 MiB unleased after Worker #1's initial 3 MiB lease so Worker #2 genuinely
@@ -406,7 +405,6 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
         cfg_mgr,
         bus,
         clock,
-        None,
     );
 
     let size: u64 = 2 * 1024 * 1024;
@@ -507,7 +505,6 @@ async fn fat32_4gib_limit_fails_pre_flight_with_vtx_disk_005_ux_m02() {
         Arc::new(cfg_mgr),
         bus,
         clock,
-        None,
     );
 
     // Virtual 5 GiB file on Test Lab -> blocked immediately before disk allocation!
@@ -641,7 +638,6 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
         cfg_mgr,
         bus,
         clock,
-        None,
     );
 
     // 1. Cross-Origin Secret Stripping in `worker.rs` (`TH-28`): stored creds belong to another origin
@@ -817,7 +813,6 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         cfg_mgr,
         bus,
         clock,
-        None,
     );
 
     // 1a. Automatic RFC 9530 `Repr-Digest: sha-256=:...:` capture & verification pass
@@ -942,8 +937,8 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         "Corrupted file MUST NEVER be renamed to final_path on VTX-INTG-001 mismatch!"
     );
     assert!(
-        bad_temp_path.exists(),
-        "Temp .vortex file remains un-finalized when pre-rename verification fails"
+        !bad_temp_path.exists(),
+        "Corrupt .vortex staging file must be purged on pre-rename VTX-INTG-001 mismatch (C2-034)"
     );
 
     // 3. User-provided `expected_hash` ALWAYS takes precedence over a tampered server `Repr-Digest`!

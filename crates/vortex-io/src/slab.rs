@@ -11,10 +11,11 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
-use vortex_application::AppResult;
+use vortex_application::{AppResult, WriteSlabMut, WriteSlabPort};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Hardware sector / OS page alignment unit (`4 KiB`).
@@ -249,6 +250,11 @@ impl AlignedWriteSlabMut {
             .map_or(&[], |block| block.as_slice(self.len))
     }
 
+    /// Truncates the occupied length to at most `new_len` bytes.
+    pub fn truncate(&mut self, new_len: usize) {
+        self.len = self.len.min(new_len);
+    }
+
     /// Resets `len` to `0` while keeping the `4 KiB`-aligned allocation intact.
     pub const fn clear(&mut self) {
         self.len = 0;
@@ -335,6 +341,11 @@ impl AlignedStagingBuffer {
         }
         self.len += src.len();
         true
+    }
+
+    /// Truncates the occupied length to at most `new_len` bytes.
+    pub fn truncate(&mut self, new_len: usize) {
+        self.len = self.len.min(new_len);
     }
 
     /// Resets `len` to `0` while keeping the `4 KiB`-aligned allocation intact.
@@ -499,5 +510,55 @@ impl AlignedSlabPool {
 impl Default for AlignedSlabPool {
     fn default() -> Self {
         Self::new(DEFAULT_COALESCE_BYTES, DEFAULT_MAX_SLABS)
+    }
+}
+
+impl WriteSlabMut for AlignedWriteSlabMut {
+    fn capacity(&self) -> usize {
+        Self::capacity(self)
+    }
+
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn try_append(&mut self, src: &[u8]) -> bool {
+        Self::try_append(self, src)
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        Self::truncate(self, new_len);
+    }
+
+    fn clear(&mut self) {
+        Self::clear(self);
+    }
+
+    fn freeze(self: Box<Self>) -> Bytes {
+        Self::freeze(*self)
+    }
+}
+
+#[async_trait]
+impl WriteSlabPort for AlignedSlabPool {
+    fn slab_bytes(&self) -> usize {
+        Self::slab_bytes(self)
+    }
+
+    fn total_budget_bytes(&self) -> usize {
+        Self::total_budget_bytes(self)
+    }
+
+    fn available_slabs(&self) -> usize {
+        Self::available_slabs(self)
+    }
+
+    async fn acquire_slab(
+        &self,
+        cancel: &CancellationToken,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn WriteSlabMut>> {
+        let slab = Self::acquire_slab(self, cancel, trace_id).await?;
+        Ok(Box::new(slab))
     }
 }

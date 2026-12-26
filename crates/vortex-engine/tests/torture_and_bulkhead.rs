@@ -27,10 +27,8 @@ use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,
     HashAlgorithm, Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
-use vortex_engine::{
-    BroadcastEventBus, EngineSupervisor, MidCheckpointHook, PriorityQueueScheduler,
-};
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, PriorityQueueScheduler};
+use vortex_error::{ErrorCode, TraceId};
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_storage::{
@@ -207,7 +205,6 @@ async fn build_harness(
     max_parallel: u8,
     checkpoint_secs: u64,
     custom_source: Option<Arc<dyn ByteSource>>,
-    mid_hook: Option<MidCheckpointHook>,
 ) -> Harness {
     let trace = TraceId::new();
     let clock = Arc::new(SystemClock::new());
@@ -260,7 +257,6 @@ async fn build_harness(
         cfg_mgr.clone(),
         event_bus.clone(),
         clock,
-        mid_hook,
     );
 
     Harness {
@@ -298,7 +294,7 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     )
     .unwrap();
     let panicking_source = Arc::new(PanickingByteSource { inner: http });
-    let h = build_harness(&state_dir, &dl_dir, 8, 2, 5, Some(panicking_source), None).await;
+    let h = build_harness(&state_dir, &dl_dir, 8, 2, 5, Some(panicking_source)).await;
     let mut sub = h.event_bus.subscribe();
 
     // Launch Download A (panics inside actor!) AND Download B (6 MiB multi-connection file with SHA-256!)
@@ -496,28 +492,26 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
 
     let fault_counter = Arc::new(AtomicU32::new(0));
     {
-        let h0 = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
+        let h0 = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
         h0.dl_repo.save(&initial_dl, trace).await.unwrap();
     }
 
     // Execute 100 abrupt crash / failpoint cycles!
     for kill_round in 0..100_u32 {
         let inject_mid_commit_fault = kill_round % 5 == 0;
-        let fc = Arc::clone(&fault_counter);
-        let hook: Option<MidCheckpointHook> = if inject_mid_commit_fault {
-            Some(Arc::new(move || {
-                fc.fetch_add(1, Ordering::Relaxed);
-                Err(VortexError::coded(
+        #[cfg(feature = "failpoints")]
+        let _mid_fp = if inject_mid_commit_fault {
+            Some(vortex_engine::failpoints::ScopedFailpoint::arm(
+                "engine::mid_checkpoint",
+                vortex_engine::failpoints::FailAction::AlwaysError(
                     ErrorCode::DbCorruptOrIncompatible,
-                    TraceId::new(),
-                    "Simulated power loss right AFTER FlushFileBuffers and BEFORE SQLite COMMIT",
-                ))
-            }))
+                ),
+            ))
         } else {
             None
         };
 
-        let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, hook).await;
+        let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
         let mut stored = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
         if matches!(stored.state(), DownloadState::Completed { .. }) {
             break;
@@ -533,17 +527,22 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
 
         if inject_mid_commit_fault {
             // Trigger checkpoint path via pause so the `Flush -> COMMIT` failpoint fires!
-            let _ = h.supervisor.pause_download(dl_id, trace).await;
+            if h.supervisor.pause_download(dl_id, trace).await.is_err() {
+                fault_counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
         // Abruptly abort all actor tasks WITHOUT graceful checkpoint flush (simulates sudden `kill -9` / power cut!)
         h.supervisor.abort_abruptly().await;
         drop(h);
     }
 
+    #[cfg(feature = "failpoints")]
     assert!(fault_counter.load(Ordering::Relaxed) > 0);
+    #[cfg(not(feature = "failpoints"))]
+    let _ = fault_counter.load(Ordering::Relaxed);
 
     // Final clean resume run to 100% completion and SHA-256 verification!
-    let h_final = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
+    let h_final = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
     let mut stored = h_final.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
     if !matches!(stored.state(), DownloadState::Completed { .. }) {
         stored.clear_active_workers();
@@ -580,7 +579,7 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
         let dl_id = DownloadId::parse(&id_str).unwrap();
         let trace = TraceId::new();
 
-        let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
+        let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
         if let Some(mut existing) = h.dl_repo.find(dl_id, trace).await.unwrap() {
             existing.clear_active_workers();
             let _ = existing.apply(DownloadCommand::Pause, 1_500, trace);
@@ -643,7 +642,7 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
 
     // Resume in parent process from on-disk SQLite + `.vortex` sparse file and verify SHA-256!
     let trace = TraceId::new();
-    let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None, None).await;
+    let h = build_harness(&state_dir, &dl_dir, 8, 1, 5, None).await;
     let mut stored = h.dl_repo.find(dl_id, trace).await.unwrap().unwrap();
     if !matches!(stored.state(), DownloadState::Completed { .. }) {
         stored.clear_active_workers();
@@ -895,7 +894,7 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
         inner: http,
         worker_panicked: Arc::clone(&worker_panicked),
     });
-    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source), None).await;
+    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source)).await;
 
     let (panic_dl, _) = Download::new_pending(
         DownloadId::new(),
@@ -985,7 +984,7 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
         total_size: 4 * 1024 * 1024,
         hedge_panicked: Arc::clone(&hedge_panicked),
     });
-    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source), None).await;
+    let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source)).await;
 
     let (dl, _) = Download::new_pending(
         DownloadId::new(),

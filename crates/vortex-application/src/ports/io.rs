@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use vortex_domain::{Checksum, DownloadId, HashAlgorithm, RangeSet, ResumeValidators};
 use vortex_error::TraceId;
 
@@ -84,12 +85,70 @@ pub trait VolumeSpaceLedger: Send + Sync {
     ) -> AppResult<()>;
 }
 
+/// Mutable `4 KiB`-aligned staging slab leased from the process-global `32–64 MiB`
+/// `EngineWriteBudget` (`C2-038`, `C2-051`).
+pub trait WriteSlabMut: Send {
+    /// Total slab capacity in bytes (multiple of `4,096`).
+    fn capacity(&self) -> usize;
+
+    /// Currently populated byte count.
+    fn len(&self) -> usize;
+
+    /// Returns `true` when `len() == 0`.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Remaining writable bytes in this slab.
+    fn remaining_capacity(&self) -> usize {
+        self.capacity().saturating_sub(self.len())
+    }
+
+    /// Appends `src` if it fits within `capacity()`, returning `true` on success.
+    fn try_append(&mut self, src: &[u8]) -> bool;
+
+    /// Truncates the populated length to at most `new_len` bytes.
+    fn truncate(&mut self, new_len: usize);
+
+    /// Resets `len()` to `0` while keeping the underlying aligned allocation intact.
+    fn clear(&mut self);
+
+    /// Freezes the populated prefix into a zero-copy [`Bytes`] (`Bytes::from_owner` in `vortex-io`),
+    /// automatically returning both the `4 KiB`-aligned block and its global budget permit on drop.
+    fn freeze(self: Box<Self>) -> Bytes;
+}
+
+/// Process-global `32–64 MiB` `EngineWriteBudget` slab allocator port (`C2-038`, `C2-051`).
+#[async_trait]
+pub trait WriteSlabPort: Send + Sync {
+    /// Bytes per aligned staging slab (typically `2 MiB`).
+    fn slab_bytes(&self) -> usize;
+
+    /// Total staging RAM ceiling across all concurrent downloads (`32–64 MiB`).
+    fn total_budget_bytes(&self) -> usize;
+
+    /// Currently available budget slab permits.
+    fn available_slabs(&self) -> usize;
+
+    /// Acquires one `4 KiB`-aligned mutable slab, awaiting clean backpressure or aborting promptly
+    /// if `cancel` fires.
+    async fn acquire_slab(
+        &self,
+        cancel: &CancellationToken,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn WriteSlabMut>>;
+}
+
 /// Positional sparse file writer port (`FSCTL_SET_SPARSE` + coalescing + durable flush — `P1-T11`..`T12`).
 #[async_trait]
 pub trait FileSink: Send + Sync {
     /// Prepares `.vortex` file: enables `FSCTL_SET_SPARSE` on NTFS/ReFS before setting EOF (or
     /// sequential fallback on exFAT/FAT32). Returns `true` if sparse mode is active.
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool>;
+
+    /// Truncates `.vortex` to `0` bytes and flushes metadata (mandatory before restarting an
+    /// unknown-size or non-range single-stream download from byte `0` — `C2-032`).
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()>;
 
     /// Writes `data` at exact byte `offset` (coalescing aligned blocks internally).
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()>;
@@ -106,6 +165,35 @@ pub trait FileSink: Send + Sync {
         sidecar: &SidecarMetadata,
         trace_id: TraceId,
     ) -> AppResult<()>;
+
+    /// Executes a monotonic epoch-fenced checkpoint flush (`C2-035`, `C2-046`): writes `.vortex.meta`
+    /// strictly if `!finalized && epoch > last_epoch` so stale background checkpoints can never
+    /// overwrite `S_final` or resurrect `.vortex.meta` after `Cancel` / `Finalize`.
+    async fn flush_durable_fenced(
+        &self,
+        sidecar: &SidecarMetadata,
+        epoch: u64,
+        concurrent: bool,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        let _ = epoch;
+        if concurrent {
+            self.flush_durable_concurrent(sidecar, trace_id).await
+        } else {
+            self.flush_durable(sidecar, trace_id).await
+        }
+    }
+
+    /// Permanently fences sidecar writes on `Cancel` / quarantine purge so no delayed background
+    /// checkpoint can resurrect `.vortex.meta` after unlink (`C2-035`, `C2-046`).
+    async fn fence_cancelled(&self) {}
+
+    /// Flushes remaining data, clears `SetSparse = FALSE` non-fatally, and closes the active write
+    /// handle on `.vortex` strictly BEFORE pre-rename MotW/AV scan (`C2-034`).
+    async fn close_for_scan(&self, trace_id: TraceId) -> AppResult<()> {
+        let _ = trace_id;
+        Ok(())
+    }
 
     /// Reads up to `len` bytes from `offset` (used for 64 KiB Link Refresh prefix sanity check).
     async fn read_at(&self, offset: u64, len: usize, trace_id: TraceId) -> AppResult<Bytes>;
@@ -138,6 +226,11 @@ pub trait FileSinkFactory: Send + Sync {
 
     /// Shared logical volume space ledger.
     fn space_ledger(&self) -> Arc<dyn VolumeSpaceLedger>;
+
+    /// Optional process-global `4 KiB`-aligned `EngineWriteBudget` slab pool (`C2-038`, `C2-051`).
+    fn slab_port(&self) -> Option<Arc<dyn WriteSlabPort>> {
+        None
+    }
 
     /// Computes the cryptographic lowercase hex digest of an existing file on disk (`P2-T04` / `C1-071`).
     async fn compute_file_hash(

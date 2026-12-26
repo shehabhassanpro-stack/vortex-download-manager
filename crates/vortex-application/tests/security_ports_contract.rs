@@ -71,6 +71,10 @@ impl FileSink for StrictSink {
         Ok(false)
     }
 
+    async fn truncate_to_zero(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
     async fn write_at(&self, _offset: u64, _data: Bytes, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }

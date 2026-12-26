@@ -33,7 +33,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use tempfile::tempdir;
-use tokio::sync::{Barrier, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Barrier, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, DownloadListFilter,
@@ -403,6 +403,9 @@ impl FileSink for RecordingSink {
         }
         Ok(true)
     }
+    async fn truncate_to_zero(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
     async fn write_at(&self, offset: u64, data: Bytes, _trace_id: TraceId) -> AppResult<()> {
         let delay = *self.write_delay.lock().unwrap();
         if let Some(d) = delay {
@@ -540,7 +543,7 @@ fn build_actor_env(
         host_capabilities,
         rate_limiter,
         bbr_saturation_rollbacks: Arc::new(AtomicU64::new(0)),
-        mid_checkpoint_hook: None,
+        write_budget: Arc::new(Semaphore::new(512)),
     };
     (ctx, repo, cfg_tx, persist_join)
 }

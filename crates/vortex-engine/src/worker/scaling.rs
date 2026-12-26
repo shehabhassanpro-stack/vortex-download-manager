@@ -171,6 +171,18 @@ impl ScalingState {
             .map_or(self.auto_scale_ceiling, |c| c.min(self.auto_scale_ceiling));
         cap.max(1)
     }
+
+    /// Stream concurrency ceiling governing `active_workers + active_prefetches` (`C2-037`).
+    ///
+    /// When a host has an enforced concurrency cap (`hard_cap_active = Some(cap)`), prefetching
+    /// MUST NEVER push `active_workers + active_prefetches` past `cap`. On uncapped HTTP/2 hosts
+    /// (`hard_cap_active = None`), each worker may overlap 1 multiplexed lookahead stream (up to `32`).
+    pub(super) fn effective_prefetch_stream_cap(&self) -> u16 {
+        match self.hard_cap_active {
+            Some(cap) => cap.min(self.auto_scale_ceiling).max(1),
+            None => self.auto_scale_ceiling.saturating_mul(2).clamp(1, 32),
+        }
+    }
 }
 
 /// Atomically claims one retirement slot when `active_worker_count > target_workers_atomic` (`C2-021`).
@@ -318,6 +330,8 @@ pub(super) fn apply_concurrency_step_down(
     sc.hard_cap_active = Some(sc.effective_max_workers);
     env.target_workers_atomic
         .store(sc.effective_max_workers, Ordering::Release);
+    env.effective_hard_cap
+        .store(sc.effective_prefetch_stream_cap(), Ordering::Release);
     if !sc.origin_host.is_empty() {
         ctx.host_capabilities
             .record_concurrency_cap(&sc.origin_host, sc.effective_max_workers);
@@ -445,6 +459,7 @@ pub(super) async fn evaluate_endgame_and_rtt_tick(
     replenish_worker_deficit(state, download);
     evaluate_slow_edge_quarantine(state, download, ctx, now_mono_ns, median_bps).await;
     evaluate_endgame_hedging(state, download, now_mono_ns, median_bps);
+    state.worker_env.work_notify.notify_waiters();
 }
 
 fn aggregate_live_worker_rtts(sc: &mut ScalingState, now_mono_ns: u64) {

@@ -11,7 +11,7 @@ mod worker_unit_tests {
     use std::time::Duration;
 
     use bytes::{Bytes, BytesMut};
-    use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+    use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
     use tokio_util::sync::CancellationToken;
     use vortex_application::{
         AppResult, ByteSource, ByteStream, ByteStreamExt, FileSink, ProbeOutcome, ResourceRequest,
@@ -25,9 +25,7 @@ mod worker_unit_tests {
     use super::super::checkpoint::resolve_checkpoint_join;
     use super::super::endgame::{EndGameHedgeState, run_hedged_race_worker};
     use super::super::env::{SharedWorkerEnv, WorkerReport};
-    use super::super::io_pipeline::{
-        SinglePrefixStream, drain_inflight_writes, enqueue_coalesced_slab,
-    };
+    use super::super::io_pipeline::{drain_inflight_writes, enqueue_coalesced_slab};
     use super::super::prefetch::{PrefetchedStreamHandle, fail_worker_cleanly};
     use super::super::range_loop::run_worker_loop;
     use super::super::retry::compute_jittered_backoff;
@@ -35,6 +33,7 @@ mod worker_unit_tests {
     use super::super::tracker::{
         LIVE_BYTES_BATCH_THRESHOLD, WorkerLiveTracker, compute_median_speed, update_rtt_bounds,
     };
+    use super::super::unbounded::SinglePrefixStream;
     use super::super::{TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES};
 
     struct DummyStopStream {
@@ -159,8 +158,10 @@ mod worker_unit_tests {
             req: ResourceRequest::new(vortex_domain::DownloadId::new(), url, trace),
             byte_source: Arc::new(FailingOrShortSource { fail_open }),
             sink: Arc::new(NoopSink { fail_write }),
+            slab_port: None,
             write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
             shared_map: Arc::new(AsyncMutex::new(seg_map)),
+            work_notify: Arc::new(Notify::new()),
             report_tx,
             cancel,
             preopened_holder: Arc::new(AsyncMutex::new(preopened)),
@@ -170,6 +171,8 @@ mod worker_unit_tests {
             worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
             target_workers_atomic: Arc::new(AtomicU16::new(2)),
             active_worker_count: Arc::new(AtomicU16::new(2)),
+            active_prefetch_count: Arc::new(AtomicU16::new(0)),
+            effective_hard_cap: Arc::new(AtomicU16::new(2)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(false)),
             active_hedges: Arc::new(SyncMutex::new(BTreeMap::new())),
             rate_limiter: Arc::new(crate::rate_limiter::HierarchicalRateLimiter::new(
@@ -246,14 +249,17 @@ mod worker_unit_tests {
             CancellationToken::new(),
             trace,
         );
-        let pf_handle: PrefetchedStreamHandle = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            Err(VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                TraceId::new(),
-                "never",
-            ))
-        });
+        let pf_handle = PrefetchedStreamHandle::new(
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(VortexError::coded(
+                    ErrorCode::NetConnectionLost,
+                    TraceId::new(),
+                    "never",
+                ))
+            }),
+            None,
+        );
         let mut pf_opt = Some((pf_range, pf_handle));
         let mut inflight = VecDeque::new();
         let mut slab = BytesMut::from(&b"hello-world"[..]);
@@ -481,6 +487,9 @@ mod worker_unit_tests {
     impl FileSink for NoopSink {
         async fn prepare(&self, _total_size: Option<u64>, _trace_id: TraceId) -> AppResult<bool> {
             Ok(true)
+        }
+        async fn truncate_to_zero(&self, _trace_id: TraceId) -> AppResult<()> {
+            Ok(())
         }
         async fn write_at(&self, _offset: u64, _data: Bytes, trace_id: TraceId) -> AppResult<()> {
             if self.fail_write {

@@ -1,30 +1,35 @@
-//! Active lease chunk pumping, End-Game pre-takeover cancel flush (`C2-016`), `HTTP/2 85%`
-//! lookahead trigger, and continuous `bytes=0-` stream carry-over (extracted from `range_loop.rs`
-//! to keep every worker module `<= 450` Prod LOC and every function `<= 80` LOC).
+//! Active lease chunk pumping, `100%` HTTP/1.1 Keep-Alive trailing-EOF drain & `TH-27`
+//! over-delivery rejection (`C2-033`), End-Game pre-takeover cancel flush (`C2-016`), `HTTP/2 85%`
+//! lookahead trigger (`C2-037`), monotonic `Clock` pacing (`C2-038`), and continuous `bytes=0-`
+//! stream carry-over.
 
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
-use vortex_application::{AppResult, ByteStream, TransportMetrics};
+use vortex_application::{AppResult, ByteStream, TransportMetrics, next_stream_chunk};
 use vortex_domain::ByteRange;
-use vortex_error::ErrorCode;
+use vortex_error::{ErrorCode, VortexError};
 
 use super::env::WorkerReport;
-use super::io_pipeline::{SinglePrefixStream, read_chunk_paced_draining_writes};
+use super::io_pipeline::read_chunk_paced_draining_writes;
 use super::prefetch::{abort_prefetch_if_any, try_spawn_h2_prefetch};
 use super::range_loop::{OpenedLease, RangeWorkerState};
+use super::unbounded::SinglePrefixStream;
 use super::{
     EARLY_SPEED_MIN_BYTES, EARLY_SPEED_MIN_MS, H2_LOOKAHEAD_TRIGGER_DEN, H2_LOOKAHEAD_TRIGGER_NUM,
-    LIVE_RTT_POLL_INTERVAL_MS,
+    LIVE_RTT_POLL_INTERVAL_NS,
 };
+
+const HTTP1_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_EMPTY_EOF_POLLS: usize = 8;
 
 struct ActiveLeaseCursor {
     lease_t0_ns: u64,
-    last_flush: Instant,
-    last_rtt_poll: Instant,
+    last_flush_ns: u64,
+    last_rtt_poll_ns: u64,
     cursor: u64,
     slab_start: u64,
     lease_end: u64,
@@ -45,12 +50,11 @@ impl RangeWorkerState {
         &mut self,
         (http_lease, mut stream, using_continuous_probe): OpenedLease,
     ) -> bool {
-        let now = Instant::now();
         let now_mono_ns = self.env.clock.monotonic_ns();
         let mut lc = ActiveLeaseCursor {
             lease_t0_ns: now_mono_ns,
-            last_flush: now,
-            last_rtt_poll: now,
+            last_flush_ns: now_mono_ns,
+            last_rtt_poll_ns: now_mono_ns,
             cursor: http_lease.start(),
             slab_start: http_lease.start(),
             lease_end: http_lease.end(),
@@ -67,7 +71,7 @@ impl RangeWorkerState {
 
         self.tracker
             .reset_lease(lc.cursor, lc.lease_end, now_mono_ns);
-        self.writes.coalesced.clear();
+        self.writes.clear_staged();
 
         while lc.cursor < lc.lease_end {
             if lc.using_continuous_probe {
@@ -93,18 +97,29 @@ impl RangeWorkerState {
                 return false;
             };
 
+            let tick_ns = self.env.clock.monotonic_ns();
             let live_m = matches!(&next_res, Ok(Some(c)) if !c.is_empty())
-                .then(|| {
-                    lc.last_rtt_poll.elapsed() >= Duration::from_millis(LIVE_RTT_POLL_INTERVAL_MS)
-                })
+                .then(|| tick_ns.saturating_sub(lc.last_rtt_poll_ns) >= LIVE_RTT_POLL_INTERVAL_NS)
                 .filter(|&due| due)
                 .map(|_| stream.transport_metrics());
 
-            match self.dispatch_lease_read(next_res, live_m, &mut lc).await {
+            match self
+                .dispatch_lease_read(next_res, live_m, tick_ns, &mut lc)
+                .await
+            {
                 ReadAction::Continue => {}
                 ReadAction::BreakLease => break,
                 ReadAction::AbortWorker => return false,
             }
+        }
+
+        // C2-033 (`W2-R3-12`): On bounded HTTP `206` leases, drain the trailing `None` EOF frame
+        // BEFORE dropping `stream` so `hyper::Incoming` returns the socket to the Keep-Alive pool!
+        if !lc.using_continuous_probe
+            && lc.cursor == lc.lease_end
+            && !self.drain_bounded_lease_eof(stream.as_mut(), &lc).await
+        {
+            return false;
         }
 
         self.finalize_completed_lease(http_lease, &mut lc, stream)
@@ -112,15 +127,54 @@ impl RangeWorkerState {
         true
     }
 
+    async fn drain_bounded_lease_eof(
+        &mut self,
+        stream: &mut dyn ByteStream,
+        lc: &ActiveLeaseCursor,
+    ) -> bool {
+        for _ in 0..MAX_EMPTY_EOF_POLLS {
+            let poll_res = tokio::select! {
+                biased;
+                () = self.worker_cancel.cancelled() => {
+                    self.exit_on_cancel(lc.slab_start).await;
+                    return false;
+                }
+                r = tokio::time::timeout(HTTP1_EOF_DRAIN_TIMEOUT, next_stream_chunk(stream)) => r,
+            };
+            match poll_res {
+                Ok(Ok(Some(extra))) if extra.is_empty() => {}
+                Ok(Ok(Some(extra))) => {
+                    // C2-033 / TH-27: Server over-delivered beyond the bounded `206` lease!
+                    self.writes.poison_and_abort().await;
+                    self.fail_cleanly(VortexError::coded(
+                        ErrorCode::NetMalformedResponse,
+                        self.env.trace_id,
+                        format!(
+                            "Worker {} received {} unexpected trailing bytes beyond bounded lease_end {}",
+                            self.worker_id,
+                            extra.len(),
+                            lc.lease_end
+                        ),
+                    ))
+                    .await;
+                    return false;
+                }
+                Ok(Ok(None) | Err(_)) | Err(_) => return true,
+            }
+        }
+        true
+    }
+
     async fn dispatch_lease_read(
         &mut self,
         next_res: AppResult<Option<Bytes>>,
         live_m: Option<TransportMetrics>,
+        now_ns: u64,
         lc: &mut ActiveLeaseCursor,
     ) -> ReadAction {
         match next_res {
             Ok(Some(chunk)) => {
-                if self.handle_lease_chunk(chunk, lc, live_m).await {
+                if self.handle_lease_chunk(chunk, lc, live_m, now_ns).await {
                     ReadAction::Continue
                 } else {
                     ReadAction::AbortWorker
@@ -143,8 +197,6 @@ impl RangeWorkerState {
 
     async fn exit_on_cancel(&mut self, slab_start: u64) {
         abort_prefetch_if_any(&mut self.prefetched_next, self.worker_id, &self.env).await;
-        // Flush ONLY bytes strictly `< takeover` (bytes `>= takeover` are trimmed/discarded
-        // by `EndGameHedgeState::victim_claim_write` inside `flush_slab` — zero overlap/hole!).
         let _ = self.flush_slab(slab_start).await;
         let _ = self.writes.drain(self.worker_id, &self.env).await;
         self.tracker.flush_live_bytes(&self.env.session_live_bytes);
@@ -170,7 +222,7 @@ impl RangeWorkerState {
             }
         }
         if lc.cursor < lc.lease_end {
-            self.fail_cleanly(vortex_error::VortexError::coded(
+            self.fail_cleanly(VortexError::coded(
                 ErrorCode::NetConnectionLost,
                 self.env.trace_id,
                 format!(
@@ -189,6 +241,7 @@ impl RangeWorkerState {
         mut chunk: Bytes,
         lc: &mut ActiveLeaseCursor,
         live_metrics: Option<TransportMetrics>,
+        now_ns: u64,
     ) -> bool {
         if chunk.is_empty() {
             return true;
@@ -198,35 +251,83 @@ impl RangeWorkerState {
         if chunk.len() > max_take {
             if lc.using_continuous_probe {
                 lc.leftover_from_probe = Some(chunk.slice(max_take..));
+                chunk = chunk.slice(..max_take);
+            } else {
+                // C2-033 / TH-27: Bounded `206` lease over-delivered -> fail closed immediately!
+                self.writes.poison_and_abort().await;
+                self.fail_cleanly(VortexError::coded(
+                    ErrorCode::NetMalformedResponse,
+                    self.env.trace_id,
+                    format!(
+                        "Worker {} received {} bytes exceeding remaining lease window {} (TH-27)",
+                        self.worker_id,
+                        chunk.len(),
+                        max_take
+                    ),
+                ))
+                .await;
+                return false;
             }
-            chunk = chunk.slice(..max_take);
         }
+
         let chunk_len = chunk.len() as u64;
-        if self.writes.coalesced.is_empty() {
-            lc.slab_start = lc.cursor;
+        if !self.append_and_flush_chunk(&chunk, lc, now_ns).await {
+            return false;
         }
-        self.writes.coalesced.extend_from_slice(&chunk);
-        lc.cursor = lc.cursor.saturating_add(chunk_len);
-
-        self.update_chunk_telemetry_and_prefetch(chunk_len, lc, live_metrics)
+        self.update_chunk_telemetry_and_prefetch(chunk_len, lc, live_metrics, now_ns)
             .await;
+        true
+    }
 
-        if self
-            .writes
-            .should_flush(lc.cursor >= lc.lease_end, lc.last_flush)
-        {
-            match self.flush_slab(lc.slab_start).await {
-                Ok(true) => {
-                    lc.slab_start = lc.cursor;
-                    lc.last_flush = Instant::now();
-                }
-                Ok(false) => {
+    async fn append_and_flush_chunk(
+        &mut self,
+        chunk: &Bytes,
+        lc: &mut ActiveLeaseCursor,
+        now_ns: u64,
+    ) -> bool {
+        let mut offset = 0_usize;
+        while offset < chunk.len() {
+            if self.writes.is_staged_empty() {
+                lc.slab_start = lc.cursor;
+                lc.last_flush_ns = now_ns;
+            }
+            let room = self.writes.remaining_slab_capacity().max(1);
+            let step = (chunk.len() - offset).min(room);
+            let Some(slice) = chunk.get(offset..offset + step) else {
+                break;
+            };
+            if let Err(err) = self
+                .writes
+                .append_staged(slice, &self.worker_cancel, &self.env)
+                .await
+            {
+                if self.worker_cancel.is_cancelled() {
                     self.exit_on_cancel(lc.slab_start).await;
-                    return false;
-                }
-                Err(err) => {
+                } else {
                     self.fail_cleanly(err).await;
-                    return false;
+                }
+                return false;
+            }
+            offset += step;
+            lc.cursor = lc.cursor.saturating_add(step as u64);
+
+            if self
+                .writes
+                .should_flush(lc.cursor >= lc.lease_end, lc.last_flush_ns, now_ns)
+            {
+                match self.flush_slab(lc.slab_start).await {
+                    Ok(true) => {
+                        lc.slab_start = lc.cursor;
+                        lc.last_flush_ns = now_ns;
+                    }
+                    Ok(false) => {
+                        self.exit_on_cancel(lc.slab_start).await;
+                        return false;
+                    }
+                    Err(err) => {
+                        self.fail_cleanly(err).await;
+                        return false;
+                    }
                 }
             }
         }
@@ -238,6 +339,7 @@ impl RangeWorkerState {
         chunk_len: u64,
         lc: &mut ActiveLeaseCursor,
         live_metrics: Option<TransportMetrics>,
+        now_mono_ns: u64,
     ) {
         self.tracker
             .add_live_bytes(chunk_len, &self.env.session_live_bytes);
@@ -248,7 +350,6 @@ impl RangeWorkerState {
         }
         lc.lease_bytes_read = lc.lease_bytes_read.saturating_add(chunk_len);
 
-        let now_mono_ns = self.env.clock.monotonic_ns();
         let elapsed_ns = now_mono_ns.saturating_sub(lc.lease_t0_ns);
         if lc.lease_bytes_read >= EARLY_SPEED_MIN_BYTES
             && elapsed_ns >= EARLY_SPEED_MIN_MS.saturating_mul(1_000_000)
@@ -261,7 +362,7 @@ impl RangeWorkerState {
         }
         if let Some(live_m) = live_metrics {
             self.tracker.record_rtt(live_m.rtt_us, live_m.min_rtt_us);
-            lc.last_rtt_poll = Instant::now();
+            lc.last_rtt_poll_ns = now_mono_ns;
         }
         self.tracker.record_bytes(chunk_len, lc.cursor, now_mono_ns);
 
@@ -314,6 +415,7 @@ impl RangeWorkerState {
             };
             self.carried_preopened = Some((carried, lc.cursor));
         }
+        self.env.work_notify.notify_waiters();
         self.env
             .send_report(WorkerReport::LeaseFinished {
                 worker_id: self.worker_id,

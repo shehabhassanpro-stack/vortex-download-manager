@@ -1,6 +1,7 @@
 //! Shared transfer worker environment (`SharedWorkerEnv`), live queue-ID migration handle
 //! (`C2-019`), active `End-Game` hedge registry (`C2-016`), cancel-safe report dispatch
-//! (`C2-030`), worker telemetry report enum (`WorkerReport`), and staggered launch phase.
+//! (`C2-030`), event-driven `work_notify` (`C2-038`), bounded H2 prefetch cap atomics (`C2-037`),
+//! worker telemetry report enum (`WorkerReport`), and staggered launch phase.
 
 #![forbid(unsafe_code)]
 
@@ -9,9 +10,9 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock};
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use vortex_application::{ByteSource, ByteStream, FileSink, ResourceRequest};
+use vortex_application::{ByteSource, ByteStream, FileSink, ResourceRequest, WriteSlabPort};
 use vortex_domain::{ByteRange, Clock, DownloadId, QueueId, SegmentMap, WorkerId};
 use vortex_error::{TraceId, VortexError};
 
@@ -62,8 +63,13 @@ pub(super) struct SharedWorkerEnv {
     pub(super) req: ResourceRequest,
     pub(super) byte_source: Arc<dyn ByteSource>,
     pub(super) sink: Arc<dyn FileSink>,
+    /// Optional process-global `4 KiB`-aligned `EngineWriteBudget` slab allocator (`C2-038`, `C2-051`).
+    pub(super) slab_port: Option<Arc<dyn WriteSlabPort>>,
+    /// Process-global `32 MiB` fallback semaphore when `slab_port` is absent (`C2-038`).
     pub(super) write_permits: Arc<Semaphore>,
     pub(super) shared_map: Arc<AsyncMutex<SegmentMap>>,
+    /// Event-driven wakeup for idle workers awaiting reclaimed/splittable work (`C2-038`).
+    pub(super) work_notify: Arc<Notify>,
     pub(super) report_tx: mpsc::Sender<WorkerReport>,
     pub(super) cancel: CancellationToken,
     pub(super) preopened_holder: Arc<AsyncMutex<Option<Box<dyn ByteStream>>>>,
@@ -73,6 +79,10 @@ pub(super) struct SharedWorkerEnv {
     pub(super) worker_one_live_bytes: Arc<AtomicU64>,
     pub(super) target_workers_atomic: Arc<AtomicU16>,
     pub(super) active_worker_count: Arc<AtomicU16>,
+    /// Active concurrent `HTTP/2 85%` lookahead prefetch dials (`C2-037`).
+    pub(super) active_prefetch_count: Arc<AtomicU16>,
+    /// Hard concurrency ceiling bounding `active_worker_count + active_prefetch_count` (`C2-037`).
+    pub(super) effective_hard_cap: Arc<AtomicU16>,
     pub(super) hard_cap_single_stream: Arc<AtomicBool>,
     pub(super) active_hedges: Arc<SyncMutex<BTreeMap<WorkerId, Arc<EndGameHedgeState>>>>,
     pub(super) rate_limiter: Arc<HierarchicalRateLimiter>,

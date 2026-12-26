@@ -119,7 +119,8 @@ impl Download {
         match &self.state {
             DownloadState::Probing { .. }
             | DownloadState::Downloading { .. }
-            | DownloadState::Retrying { .. } => {
+            | DownloadState::Retrying { .. }
+            | DownloadState::PostProcessing { .. } => {
                 self.segments.clear_active_workers();
                 let signed_delay = i64::try_from(retry_after_ms).unwrap_or(i64::MAX);
                 self.state = DownloadState::Retrying {
@@ -182,7 +183,8 @@ impl Download {
             DownloadState::Probing { .. }
             | DownloadState::Downloading { .. }
             | DownloadState::Retrying { .. }
-            | DownloadState::Paused { .. } => {
+            | DownloadState::Paused { .. }
+            | DownloadState::PostProcessing { .. } => {
                 self.segments.clear_active_workers();
                 self.state = DownloadState::NeedsAttention {
                     reason_code,

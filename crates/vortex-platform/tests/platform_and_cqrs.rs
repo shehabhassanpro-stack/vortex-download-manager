@@ -359,7 +359,6 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
         cfg.clone(),
         bus.clone(),
         clock.clone(),
-        None,
     );
 
     let recorder = FlightRecorder::new(500, None);
@@ -756,7 +755,6 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         cfg.clone(),
         bus.clone(),
         clock.clone(),
-        None,
     );
 
     let diag = Arc::new(DiagnosticBundleBuilder::new(

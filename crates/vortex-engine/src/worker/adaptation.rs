@@ -43,6 +43,10 @@ pub(super) async fn apply_live_config_update(
         .hard_cap_active
         .map_or(new_ceiling, |c| c.min(new_ceiling))
         .max(1);
+    state.worker_env.effective_hard_cap.store(
+        state.scaling.effective_prefetch_stream_cap(),
+        Ordering::Release,
+    );
 
     if state.scaling.effective_max_workers > hard_bound {
         state.scaling.effective_max_workers = hard_bound;
@@ -103,6 +107,7 @@ async fn retire_excess_workers_for_config(
         let mut map = state.worker_env.shared_map.lock().await;
         let _ = map.abort_and_reclaim_worker(vid);
         drop(map);
+        state.worker_env.work_notify.notify_waiters();
         let _ = download.abort_and_reclaim_worker(vid);
     }
 }
@@ -206,6 +211,7 @@ async fn retire_degraded_worker(
         let mut map = state.worker_env.shared_map.lock().await;
         let _ = map.abort_and_reclaim_worker(vid);
         drop(map);
+        state.worker_env.work_notify.notify_waiters();
         let _ = download.abort_and_reclaim_worker(vid);
         state.remove_worker_tracking(vid, false);
         let _ = state.spawn_one_worker();

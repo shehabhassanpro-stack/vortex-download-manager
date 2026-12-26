@@ -455,7 +455,6 @@ async fn engine_supervisor_multi_worker_ranged_ftp_download_exact_sha256() {
         cfg_mgr,
         bus_dyn,
         clock,
-        None,
     );
 
     let url = server.url("/pub/release-8m.bin");

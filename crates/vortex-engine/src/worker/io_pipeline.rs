@@ -1,29 +1,32 @@
-//! Double-buffered async `2 MiB` write coalescing pipeline under a global `32 MiB` byte-weighted
-//! semaphore (`P1.7-T08`, `P1.8-T07` / `ADR-022`), unbounded non-range stream worker, and
-//! [`SinglePrefixStream`] zero-copy prefix wrapper.
+//! Ordered zero-hole double-buffered async `2 MiB` write coalescing pipeline (`C2-032`),
+//! process-global `32–64 MiB` `WriteSlabPort` / `EngineWriteBudget` (`C2-038`), RAII
+//! `RatePermitGuard` paced chunk reads (`C2-037`), and monotonic `Clock` flush pacing (`C2-038`).
+
+#![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
-use vortex_application::{AppResult, ByteStream, TransportMetrics};
+use vortex_application::{AppResult, ByteStream, WriteSlabMut};
 use vortex_domain::{ByteRange, WorkerId};
 use vortex_error::{ErrorCode, VortexError};
 
 use super::env::{SharedWorkerEnv, WorkerReport};
-use super::tracker::WorkerLiveTracker;
 use super::{
-    LIVE_RTT_POLL_INTERVAL_MS, MAX_INFLIGHT_WRITES_PER_WORKER, PERMIT_QUANTUM_BYTES,
-    SLOW_LINK_FLUSH_MAX_MS, SLOW_LINK_FLUSH_MIN_BYTES, TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES,
+    MAX_INFLIGHT_WRITES_PER_WORKER, PERMIT_QUANTUM_BYTES, SLOW_LINK_FLUSH_MAX_NS,
+    SLOW_LINK_FLUSH_MIN_BYTES, TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES,
 };
 
+const MIN_READ_PERMIT_BYTES: u64 = 16_384;
+const MAX_READ_PERMIT_BYTES: u64 = 65_536;
+
 /// Result returned by an in-flight double-buffered async `write_at` task so the owning worker
-/// commits `SegmentMap::record_written` and `WorkerReport::ChunkWritten` in strict FIFO byte order!
+/// commits `SegmentMap::record_written` and `WorkerReport::ChunkWritten` in strict FIFO byte order.
+///
+/// Implements [`Drop`] (`AbortOnDrop`) so cancelling a worker or aborting `inflight[1]` on
+/// `inflight[0]` failure cancels the underlying write task cleanly (`C2-032`).
 pub(super) struct PendingDiskWrite {
     pub(super) handle: tokio::task::JoinHandle<AppResult<()>>,
     range: ByteRange,
@@ -31,27 +34,144 @@ pub(super) struct PendingDiskWrite {
     update_shared_map: bool,
 }
 
-/// Per-worker coalescing slab + FIFO double-buffered async write queue (`depth = 2`).
+impl Drop for PendingDiskWrite {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+enum StagingBuffer {
+    Empty,
+    Pooled(Box<dyn WriteSlabMut>),
+    Fallback(BytesMut),
+}
+
+impl StagingBuffer {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Pooled(slab) => slab.len(),
+            Self::Fallback(buf) => buf.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Pooled(slab) => slab.capacity(),
+            Self::Empty | Self::Fallback(_) => WORKER_COALESCE_BYTES,
+        }
+    }
+
+    fn remaining_capacity(&self) -> usize {
+        self.capacity().saturating_sub(self.len())
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Empty => {}
+            Self::Pooled(slab) => slab.truncate(new_len),
+            Self::Fallback(buf) => buf.truncate(new_len),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::Pooled(slab) => slab.clear(),
+            Self::Fallback(buf) => buf.clear(),
+        }
+    }
+}
+
+/// Per-worker coalescing staging slab + strict FIFO zero-hole async write queue (`depth = 2`).
 pub(super) struct WorkerWriteQueue {
-    pub(super) coalesced: BytesMut,
+    staging: StagingBuffer,
     pub(super) inflight: VecDeque<PendingDiskWrite>,
+    poisoned: bool,
 }
 
 impl WorkerWriteQueue {
     pub(super) fn new() -> Self {
         Self {
-            coalesced: BytesMut::with_capacity(WORKER_COALESCE_BYTES),
+            staging: StagingBuffer::Empty,
             inflight: VecDeque::with_capacity(MAX_INFLIGHT_WRITES_PER_WORKER),
+            poisoned: false,
         }
     }
 
-    pub(super) fn should_flush(&self, force: bool, last_flush: Instant) -> bool {
-        force
-            || self.coalesced.len() >= WORKER_COALESCE_BYTES
-            || (self.coalesced.len() >= SLOW_LINK_FLUSH_MIN_BYTES
-                && last_flush.elapsed() >= Duration::from_millis(SLOW_LINK_FLUSH_MAX_MS))
+    pub(super) fn staged_len(&self) -> usize {
+        self.staging.len()
     }
 
+    pub(super) fn is_staged_empty(&self) -> bool {
+        self.staging.is_empty()
+    }
+
+    pub(super) fn remaining_slab_capacity(&self) -> usize {
+        self.staging.remaining_capacity()
+    }
+
+    pub(super) fn truncate_staged(&mut self, new_len: usize) {
+        self.staging.truncate(new_len);
+    }
+
+    pub(super) fn clear_staged(&mut self) {
+        self.staging.clear();
+    }
+
+    /// Appends `bytes` into the active `4 KiB`-aligned pooled slab (or global-budget fallback),
+    /// lazily leasing a slab from `env.slab_port` on the first byte written (`C2-038`).
+    pub(super) async fn append_staged(
+        &mut self,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+        env: &SharedWorkerEnv,
+    ) -> AppResult<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.staging, StagingBuffer::Empty) {
+            self.staging = if let Some(port) = &env.slab_port {
+                StagingBuffer::Pooled(port.acquire_slab(cancel, env.trace_id).await?)
+            } else {
+                StagingBuffer::Fallback(BytesMut::with_capacity(
+                    WORKER_COALESCE_BYTES.min(bytes.len().max(65_536)),
+                ))
+            };
+        }
+        match &mut self.staging {
+            StagingBuffer::Pooled(slab) => {
+                if !slab.try_append(bytes) {
+                    return Err(VortexError::coded(
+                        ErrorCode::BugInternalIsolated,
+                        env.trace_id,
+                        "Staged chunk exceeded 4 KiB-aligned slab capacity",
+                    ));
+                }
+            }
+            StagingBuffer::Fallback(buf) => buf.extend_from_slice(bytes),
+            StagingBuffer::Empty => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn should_flush(&self, force: bool, last_flush_ns: u64, now_ns: u64) -> bool {
+        let len = self.staging.len();
+        let cap = self.staging.capacity().min(WORKER_COALESCE_BYTES);
+        force
+            || len >= cap
+            || (len >= SLOW_LINK_FLUSH_MIN_BYTES
+                && now_ns.saturating_sub(last_flush_ns) >= SLOW_LINK_FLUSH_MAX_NS)
+    }
+
+    /// Enqueues the currently staged slab into the double-buffered async write pipeline.
+    ///
+    /// On any front write error, immediately aborts all subsequent `inflight` tasks so zero
+    /// out-of-order byte holes can enter `SegmentMap` (`C2-032` / `W2-T14`).
     pub(super) async fn enqueue(
         &mut self,
         worker_id: WorkerId,
@@ -60,24 +180,126 @@ impl WorkerWriteQueue {
         update_shared_map: bool,
         env: &SharedWorkerEnv,
     ) -> AppResult<()> {
-        enqueue_coalesced_slab(
-            worker_id,
-            slab_offset,
-            &mut self.coalesced,
+        if self.poisoned {
+            self.staging = StagingBuffer::Empty;
+            return Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                env.trace_id,
+                "WorkerWriteQueue poisoned by earlier contiguous slab write failure",
+            ));
+        }
+        if let Err(err) = collect_finished_writes(worker_id, &mut self.inflight, env).await {
+            self.poison_and_abort().await;
+            return Err(err);
+        }
+        if self.staging.is_empty() {
+            return Ok(());
+        }
+        while self.inflight.len() >= MAX_INFLIGHT_WRITES_PER_WORKER {
+            if let Some(oldest) = self.inflight.pop_front()
+                && let Err(err) = commit_completed_write(worker_id, oldest, env).await
+            {
+                self.poison_and_abort().await;
+                return Err(err);
+            }
+        }
+
+        let len = self.staging.len();
+        let Some(end) = slab_offset.checked_add(len as u64) else {
+            self.staging = StagingBuffer::Empty;
+            return Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                env.trace_id,
+                "Slab write offset overflowed u64",
+            ));
+        };
+        let Some(range) = ByteRange::try_new(slab_offset, end) else {
+            self.staging = StagingBuffer::Empty;
+            return Ok(());
+        };
+
+        let staged = std::mem::replace(&mut self.staging, StagingBuffer::Empty);
+        let handle = match staged {
+            StagingBuffer::Pooled(slab) => {
+                // `AlignedSlabOwner` holds its global `EngineWriteBudget` permit inside `Bytes`!
+                let frozen = slab.freeze();
+                let sink = Arc::clone(&env.sink);
+                let trace_id = env.trace_id;
+                tokio::spawn(async move { sink.write_at(slab_offset, frozen, trace_id).await })
+            }
+            StagingBuffer::Fallback(mut buf) => {
+                let frozen = buf.split().freeze();
+                spawn_fallback_budgeted_write(slab_offset, frozen, env).await?
+            }
+            StagingBuffer::Empty => return Ok(()),
+        };
+
+        self.inflight.push_back(PendingDiskWrite {
+            handle,
+            range,
             speed_bps,
             update_shared_map,
-            &mut self.inflight,
-            env,
-        )
-        .await
+        });
+        Ok(())
     }
 
+    /// Drains ALL in-flight async writes in strict FIFO order, aborting remaining slabs
+    /// immediately on the first error with zero out-of-order `SegmentMap` commits (`C2-032`).
     pub(super) async fn drain(
         &mut self,
         worker_id: WorkerId,
         env: &SharedWorkerEnv,
     ) -> AppResult<()> {
-        drain_inflight_writes(worker_id, &mut self.inflight, env).await
+        if self.poisoned {
+            self.poison_and_abort().await;
+            return Ok(());
+        }
+        if let Err(err) = drain_inflight_writes(worker_id, &mut self.inflight, env).await {
+            self.poison_and_abort().await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn poison_and_abort(&mut self) {
+        self.poisoned = true;
+        self.staging = StagingBuffer::Empty;
+        abort_and_reap_inflight(&mut self.inflight).await;
+    }
+}
+
+async fn spawn_fallback_budgeted_write(
+    slab_offset: u64,
+    frozen: Bytes,
+    env: &SharedWorkerEnv,
+) -> AppResult<tokio::task::JoinHandle<AppResult<()>>> {
+    let needed_permits = u32::try_from(frozen.len().div_ceil(PERMIT_QUANTUM_BYTES).max(1))
+        .unwrap_or(1)
+        .min(u32::try_from(TOTAL_WRITE_PERMITS).unwrap_or(512));
+
+    let permit = Arc::clone(&env.write_permits)
+        .acquire_many_owned(needed_permits)
+        .await
+        .map_err(|_| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                env.trace_id,
+                "Write backpressure semaphore closed",
+            )
+        })?;
+
+    let sink = Arc::clone(&env.sink);
+    let trace_id = env.trace_id;
+    Ok(tokio::spawn(async move {
+        let _permit = permit;
+        sink.write_at(slab_offset, frozen, trace_id).await
+    }))
+}
+
+pub(super) async fn abort_and_reap_inflight(inflight: &mut VecDeque<PendingDiskWrite>) {
+    for mut pending in inflight.drain(..) {
+        pending.handle.abort();
+        let _ = (&mut pending.handle).await;
     }
 }
 
@@ -96,10 +318,16 @@ pub(super) async fn commit_resolved_write(
     })??;
 
     if pending.update_shared_map {
-        let mut map = env.shared_map.lock().await;
-        let _ = map.record_written(worker_id, pending.range);
-        if pending.speed_bps.is_finite() && pending.speed_bps > 0.0 {
-            map.update_worker_speed(worker_id, pending.speed_bps);
+        let completed_now = {
+            let mut map = env.shared_map.lock().await;
+            let _ = map.record_written(worker_id, pending.range);
+            if pending.speed_bps.is_finite() && pending.speed_bps > 0.0 {
+                map.update_worker_speed(worker_id, pending.speed_bps);
+            }
+            map.is_complete()
+        };
+        if completed_now {
+            env.work_notify.notify_waiters();
         }
     }
     env.send_chunk_written(WorkerReport::ChunkWritten {
@@ -120,44 +348,42 @@ pub(super) async fn commit_completed_write(
     commit_resolved_write(worker_id, pending, join_res, env).await
 }
 
-/// Opportunistically commits any already-finished front disk writes in strict FIFO order without waiting.
+/// Opportunistically commits finished front writes in strict FIFO order, aborting all trailing
+/// slabs immediately on the first error so zero unwritten gaps enter `SegmentMap` (`C2-032`).
 pub(super) async fn collect_finished_writes(
     worker_id: WorkerId,
     inflight: &mut VecDeque<PendingDiskWrite>,
     env: &SharedWorkerEnv,
 ) -> AppResult<()> {
     while inflight.front().is_some_and(|w| w.handle.is_finished()) {
-        if let Some(front) = inflight.pop_front() {
-            commit_completed_write(worker_id, front, env).await?;
+        if let Some(front) = inflight.pop_front()
+            && let Err(err) = commit_completed_write(worker_id, front, env).await
+        {
+            abort_and_reap_inflight(inflight).await;
+            return Err(err);
         }
     }
     Ok(())
 }
 
-/// Drains ALL in-flight async writes for `worker_id` in strict FIFO order (`Pause` / exit / gap switch).
+/// Drains ALL in-flight writes in strict FIFO order; on the first failure (`inflight[0]`), aborts
+/// every subsequent slab (`inflight[1..]`) immediately WITHOUT committing them (`C2-032` / `W2-T14`).
 pub(super) async fn drain_inflight_writes(
     worker_id: WorkerId,
     inflight: &mut VecDeque<PendingDiskWrite>,
     env: &SharedWorkerEnv,
 ) -> AppResult<()> {
-    let mut first_err: Option<VortexError> = None;
     while let Some(front) = inflight.pop_front() {
-        if let Err(err) = commit_completed_write(worker_id, front, env).await
-            && first_err.is_none()
-        {
-            first_err = Some(err);
+        if let Err(err) = commit_completed_write(worker_id, front, env).await {
+            abort_and_reap_inflight(inflight).await;
+            return Err(err);
         }
     }
-    if let Some(err) = first_err {
-        Err(err)
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
-/// Enqueues a coalesced slab (`<= 2 MiB`) into the worker's double-buffered async write pipeline
-/// (`MAX_INFLIGHT_WRITES_PER_WORKER = 2`, bounded globally by the `32 MiB` byte-weighted `Semaphore`),
-/// returning immediately so the worker resumes `stream.next_chunk()` with `0 ms` disk wait (`P1.8-T07`)!
+/// Enqueues a raw `BytesMut` slab under the process-global fallback `EngineWriteBudget` (used by
+/// `End-Game` hedged races and unit tests).
 pub(super) async fn enqueue_coalesced_slab(
     worker_id: WorkerId,
     slab_offset: u64,
@@ -172,39 +398,30 @@ pub(super) async fn enqueue_coalesced_slab(
         return Ok(());
     }
     while inflight.len() >= MAX_INFLIGHT_WRITES_PER_WORKER {
-        if let Some(oldest) = inflight.pop_front() {
-            commit_completed_write(worker_id, oldest, env).await?;
+        if let Some(oldest) = inflight.pop_front()
+            && let Err(err) = commit_completed_write(worker_id, oldest, env).await
+        {
+            abort_and_reap_inflight(inflight).await;
+            buf.clear();
+            return Err(err);
         }
     }
 
     let len = buf.len();
-    let end = slab_offset.saturating_add(len as u64);
+    let Some(end) = slab_offset.checked_add(len as u64) else {
+        buf.clear();
+        return Err(VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            env.trace_id,
+            "Slab write offset overflowed u64",
+        ));
+    };
     let Some(range) = ByteRange::try_new(slab_offset, end) else {
         buf.clear();
         return Ok(());
     };
     let frozen = buf.split().freeze();
-    let needed_permits = u32::try_from(len.div_ceil(PERMIT_QUANTUM_BYTES).max(1))
-        .unwrap_or(1)
-        .min(u32::try_from(TOTAL_WRITE_PERMITS).unwrap_or(512));
-
-    let permit = Arc::clone(&env.write_permits)
-        .acquire_many_owned(needed_permits)
-        .await
-        .map_err(|_| {
-            VortexError::coded(
-                ErrorCode::BugInternalIsolated,
-                env.trace_id,
-                "Write backpressure semaphore closed",
-            )
-        })?;
-
-    let sink = Arc::clone(&env.sink);
-    let trace_id = env.trace_id;
-    let handle = tokio::spawn(async move {
-        let _permit = permit;
-        sink.write_at(slab_offset, frozen, trace_id).await
-    });
+    let handle = spawn_fallback_budgeted_write(slab_offset, frozen, env).await?;
 
     inflight.push_back(PendingDiskWrite {
         handle,
@@ -215,7 +432,7 @@ pub(super) async fn enqueue_coalesced_slab(
     Ok(())
 }
 
-/// Flushes a contiguous coalesced slab (`<= 2 MiB`) synchronously (used by `End-Game` hedged races).
+/// Flushes a contiguous coalesced slab synchronously (used by `End-Game` hedged races).
 pub(super) async fn flush_coalesced_slab(
     worker_id: WorkerId,
     slab_offset: u64,
@@ -238,12 +455,8 @@ pub(super) async fn flush_coalesced_slab(
     drain_inflight_writes(worker_id, &mut one, env).await
 }
 
-const MIN_READ_PERMIT_BYTES: u64 = 16_384;
-const MAX_READ_PERMIT_BYTES: u64 = 65_536;
-
-/// Acquires a hierarchical bandwidth permit strictly BEFORE `stream.next_chunk()`, concurrently
-/// committing any finishing `WorkerWriteQueue` slabs while waiting on the socket so `SegmentMap`
-/// and `End-Game` tail detection never lag behind completed disk writes (`C2-016`, `P2-T03`).
+/// Acquires an RAII [`crate::RatePermitGuard`] strictly BEFORE `stream.next_chunk()`, concurrently
+/// draining finishing `WorkerWriteQueue` slabs while waiting on the socket (`C2-016`, `C2-032`, `C2-037`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_chunk_paced_draining_writes(
     worker_id: WorkerId,
@@ -257,22 +470,16 @@ pub(super) async fn read_chunk_paced_draining_writes(
     let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
     let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
     let qid = env.current_queue_id();
-    if !env
+    let permit = env
         .rate_limiter
-        .acquire(&qid, env.download_id, permit_bytes, cancel)
-        .await
-    {
-        return None;
-    }
+        .acquire_guarded(&qid, env.download_id, permit_bytes, cancel)
+        .await?;
 
     let next_res = loop {
         let has_inflight = !writes.inflight.is_empty();
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
-                return None;
-            }
+            () = cancel.cancelled() => return None,
             join_res = async {
                 match writes.inflight.front_mut() {
                     Some(front) => (&mut front.handle).await,
@@ -282,7 +489,7 @@ pub(super) async fn read_chunk_paced_draining_writes(
                 if let Some(front) = writes.inflight.pop_front()
                     && let Err(disk_err) = commit_resolved_write(worker_id, front, join_res, env).await
                 {
-                    env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
+                    writes.poison_and_abort().await;
                     return Some(Err(disk_err));
                 }
             }
@@ -290,24 +497,18 @@ pub(super) async fn read_chunk_paced_draining_writes(
         }
     };
 
-    match &next_res {
-        Ok(Some(chunk)) => {
-            let actual = chunk.len() as u64;
-            if actual > 0 {
-                *last_chunk_len = actual;
-            }
-            env.rate_limiter
-                .reconcile(&qid, env.download_id, permit_bytes, actual);
+    if let Ok(Some(chunk)) = &next_res {
+        let actual = chunk.len() as u64;
+        if actual > 0 {
+            *last_chunk_len = actual;
         }
-        Ok(None) | Err(_) => {
-            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
-        }
+        permit.consume(actual);
     }
+    // On `Ok(None)`, `Err(_)`, or external drop, `RatePermitGuard::drop` refunds 100% automatically!
     Some(next_res)
 }
 
-/// Acquires a hierarchical bandwidth permit strictly BEFORE `stream.next_chunk()`, returning `None`
-/// if `cancel` fires, and reconciles/refunds unused bytes immediately after reading (`P2-T03`, `C2-016`).
+/// Acquires an RAII [`crate::RatePermitGuard`] strictly BEFORE `stream.next_chunk()` (`C2-037`).
 pub(super) async fn read_chunk_paced_with_cancel(
     stream: &mut dyn ByteStream,
     last_chunk_len: &mut u64,
@@ -317,40 +518,28 @@ pub(super) async fn read_chunk_paced_with_cancel(
 ) -> Option<AppResult<Option<Bytes>>> {
     let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
     let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
-    // Snapshot live queue ID once per chunk so acquire + reconcile/refund hit the exact same bucket (`C2-019`).
     let qid = env.current_queue_id();
-    if !env
+    let permit = env
         .rate_limiter
-        .acquire(&qid, env.download_id, permit_bytes, cancel)
-        .await
-    {
-        return None;
-    }
+        .acquire_guarded(&qid, env.download_id, permit_bytes, cancel)
+        .await?;
+
     let next_res = tokio::select! {
         biased;
-        () = cancel.cancelled() => {
-            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
-            return None;
-        }
+        () = cancel.cancelled() => return None,
         r = stream.next_chunk() => r,
     };
-    match &next_res {
-        Ok(Some(chunk)) => {
-            let actual = chunk.len() as u64;
-            if actual > 0 {
-                *last_chunk_len = actual;
-            }
-            env.rate_limiter
-                .reconcile(&qid, env.download_id, permit_bytes, actual);
+    if let Ok(Some(chunk)) = &next_res {
+        let actual = chunk.len() as u64;
+        if actual > 0 {
+            *last_chunk_len = actual;
         }
-        Ok(None) | Err(_) => {
-            env.rate_limiter.refund(&qid, env.download_id, permit_bytes);
-        }
+        permit.consume(actual);
     }
     Some(next_res)
 }
 
-/// Acquires a hierarchical bandwidth permit using the session-wide cancel token.
+/// Acquires an RAII bandwidth permit using the session-wide cancel token.
 pub(super) async fn read_chunk_paced(
     stream: &mut dyn ByteStream,
     last_chunk_len: &mut u64,
@@ -358,208 +547,4 @@ pub(super) async fn read_chunk_paced(
     env: &SharedWorkerEnv,
 ) -> Option<AppResult<Option<Bytes>>> {
     read_chunk_paced_with_cancel(stream, last_chunk_len, remaining, env, &env.cancel).await
-}
-
-/// Drains a non-range or unknown-size `initial_stream` sequentially from byte `0` to EOF on Worker #1.
-pub(super) async fn run_unbounded_worker(
-    worker_id: WorkerId,
-    tracker: Arc<WorkerLiveTracker>,
-    env: SharedWorkerEnv,
-) {
-    let Some(mut stream) = take_unbounded_stream(worker_id, &env).await else {
-        return;
-    };
-    let mut writes = WorkerWriteQueue::new();
-    let mut slab_start = 0_u64;
-    let mut last_flush = Instant::now();
-    let mut last_rtt_poll = Instant::now();
-    let mut announced_open = false;
-    let mut last_chunk_len = MIN_READ_PERMIT_BYTES;
-
-    loop {
-        let Some(chunk_res) =
-            read_chunk_paced(stream.as_mut(), &mut last_chunk_len, None, &env).await
-        else {
-            finish_unbounded_exit(worker_id, slab_start, &mut writes, None, &env).await;
-            return;
-        };
-        match chunk_res {
-            Ok(Some(bytes)) => {
-                if bytes.is_empty() {
-                    continue;
-                }
-                poll_unbounded_metrics(
-                    worker_id,
-                    stream.as_ref(),
-                    &tracker,
-                    &env,
-                    &mut announced_open,
-                    &mut last_rtt_poll,
-                );
-                if !append_unbounded_bytes(
-                    worker_id,
-                    &bytes,
-                    &mut writes,
-                    &mut slab_start,
-                    &mut last_flush,
-                    &env,
-                )
-                .await
-                {
-                    return;
-                }
-            }
-            Ok(None) => {
-                finish_unbounded_eof(worker_id, slab_start, &mut writes, &env).await;
-                return;
-            }
-            Err(err) => {
-                finish_unbounded_exit(worker_id, slab_start, &mut writes, Some(err), &env).await;
-                return;
-            }
-        }
-    }
-}
-
-async fn take_unbounded_stream(
-    worker_id: WorkerId,
-    env: &SharedWorkerEnv,
-) -> Option<Box<dyn ByteStream>> {
-    if worker_id.get() == 1
-        && let Some(stream) = env.preopened_holder.lock().await.take()
-    {
-        return Some(stream);
-    }
-    env.send_report(WorkerReport::WorkerExited {
-        worker_id,
-        retired_via_cas: false,
-    })
-    .await;
-    None
-}
-
-async fn finish_unbounded_eof(
-    worker_id: WorkerId,
-    slab_start: u64,
-    writes: &mut WorkerWriteQueue,
-    env: &SharedWorkerEnv,
-) {
-    let res = writes
-        .enqueue(worker_id, slab_start, 0.0, false, env)
-        .await
-        .and(writes.drain(worker_id, env).await);
-    let report = match res {
-        Ok(()) => WorkerReport::WorkerExited {
-            worker_id,
-            retired_via_cas: false,
-        },
-        Err(error) => WorkerReport::WorkerError { worker_id, error },
-    };
-    env.send_report(report).await;
-}
-
-async fn append_unbounded_bytes(
-    worker_id: WorkerId,
-    bytes: &Bytes,
-    writes: &mut WorkerWriteQueue,
-    slab_start: &mut u64,
-    last_flush: &mut Instant,
-    env: &SharedWorkerEnv,
-) -> bool {
-    let len = bytes.len() as u64;
-    env.session_live_bytes.fetch_add(len, Ordering::Relaxed);
-    env.worker_one_live_bytes.fetch_add(len, Ordering::Relaxed);
-    if writes.coalesced.is_empty() {
-        *last_flush = Instant::now();
-    }
-    writes.coalesced.extend_from_slice(bytes);
-    if writes.should_flush(false, *last_flush) {
-        let written_len = writes.coalesced.len() as u64;
-        if let Err(err) = writes
-            .enqueue(worker_id, *slab_start, 0.0, false, env)
-            .await
-        {
-            let _ = writes.drain(worker_id, env).await;
-            env.send_report(WorkerReport::WorkerError {
-                worker_id,
-                error: err,
-            })
-            .await;
-            return false;
-        }
-        *slab_start = slab_start.saturating_add(written_len);
-        *last_flush = Instant::now();
-    }
-    true
-}
-
-fn poll_unbounded_metrics(
-    worker_id: WorkerId,
-    stream: &dyn ByteStream,
-    tracker: &WorkerLiveTracker,
-    env: &SharedWorkerEnv,
-    announced_open: &mut bool,
-    last_rtt_poll: &mut Instant,
-) {
-    if !*announced_open {
-        *announced_open = true;
-        let m = stream.transport_metrics();
-        tracker.record_rtt(m.rtt_us, m.min_rtt_us);
-        let _ = env.report_tx.try_send(WorkerReport::StreamOpened {
-            worker_id,
-            is_http2: m.is_http2,
-            rtt_us: m.rtt_us,
-            min_rtt_us: m.min_rtt_us,
-            remote_ip: m.remote_ip,
-        });
-    } else if last_rtt_poll.elapsed() >= Duration::from_millis(LIVE_RTT_POLL_INTERVAL_MS) {
-        let m = stream.transport_metrics();
-        tracker.record_rtt(m.rtt_us, m.min_rtt_us);
-        *last_rtt_poll = Instant::now();
-    }
-}
-
-async fn finish_unbounded_exit(
-    worker_id: WorkerId,
-    slab_start: u64,
-    writes: &mut WorkerWriteQueue,
-    err_opt: Option<VortexError>,
-    env: &SharedWorkerEnv,
-) {
-    let _ = writes.enqueue(worker_id, slab_start, 0.0, false, env).await;
-    let _ = writes.drain(worker_id, env).await;
-    let report = match err_opt {
-        Some(error) => WorkerReport::WorkerError { worker_id, error },
-        None => WorkerReport::WorkerExited {
-            worker_id,
-            retired_via_cas: false,
-        },
-    };
-    env.send_report(report).await;
-}
-
-/// Prepends one leftover `Bytes` prefix slice ahead of an existing [`ByteStream`] with zero copies.
-pub(super) struct SinglePrefixStream {
-    pub(super) prefix: Option<Bytes>,
-    pub(super) inner: Box<dyn ByteStream>,
-}
-
-impl ByteStream for SinglePrefixStream {
-    fn poll_next_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<AppResult<Option<Bytes>>> {
-        if let Some(chunk) = self.prefix.take() {
-            return Poll::Ready(Ok(Some(chunk)));
-        }
-        Pin::new(&mut *self.inner).poll_next_chunk(cx)
-    }
-
-    fn transport_metrics(&self) -> TransportMetrics {
-        self.inner.transport_metrics()
-    }
-
-    fn set_stop_offset(&self, stop_offset: u64) {
-        self.inner.set_stop_offset(stop_offset);
-    }
 }

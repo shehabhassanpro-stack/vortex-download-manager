@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppResult, ByteSource, ByteStream, ConfigPort, DatabaseHealthPort, DownloadRepository,
@@ -28,7 +28,7 @@ use crate::actors::PersistenceHandle;
 use crate::host_capability::HostCapabilityCache;
 use crate::rate_limiter::HierarchicalRateLimiter;
 use crate::scheduler::MultiQueueScheduler;
-use crate::worker::{EngineContext, MidCheckpointHook, run_download_actor};
+use crate::worker::{EngineContext, TOTAL_WRITE_PERMITS, run_download_actor};
 
 use metered::MeteredNetworkWatcher;
 use reaper::{
@@ -264,7 +264,6 @@ impl EngineSupervisor {
         config_port: Arc<dyn ConfigPort>,
         event_bus: Arc<dyn EventBus>,
         clock: Arc<dyn Clock>,
-        mid_checkpoint_hook: Option<MidCheckpointHook>,
     ) -> Arc<Self> {
         let (persistence, persist_join) = PersistenceHandle::spawn(
             Arc::clone(&download_repo),
@@ -292,7 +291,6 @@ impl EngineSupervisor {
             clock,
             config_rx.clone(),
             Arc::clone(&rate_limiter),
-            mid_checkpoint_hook,
         );
         let root_cancel = CancellationToken::new();
         let hard_kill_cancel = CancellationToken::new();
@@ -505,7 +503,6 @@ fn build_engine_context(
     clock: Arc<dyn Clock>,
     config_rx: watch::Receiver<Arc<vortex_application::AppConfig>>,
     rate_limiter: Arc<HierarchicalRateLimiter>,
-    mid_checkpoint_hook: Option<MidCheckpointHook>,
 ) -> EngineContext {
     let host_capabilities = Arc::new(HostCapabilityCache::new(Arc::clone(&clock)));
     EngineContext {
@@ -519,6 +516,6 @@ fn build_engine_context(
         host_capabilities,
         rate_limiter,
         bbr_saturation_rollbacks: Arc::new(AtomicU64::new(0)),
-        mid_checkpoint_hook,
+        write_budget: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
     }
 }

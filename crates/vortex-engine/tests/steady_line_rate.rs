@@ -177,7 +177,6 @@ async fn setup_harness(
         cfg_mgr,
         bus.clone() as Arc<dyn EventBus>,
         clock,
-        None,
     );
     (sup, repo, bus, dl_dir)
 }
@@ -364,6 +363,9 @@ struct SlowFlushSpySink {
 impl FileSink for SlowFlushSpySink {
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
         self.inner.prepare(total_size, trace_id).await
+    }
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
+        self.inner.truncate_to_zero(trace_id).await
     }
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
         if self.flush_in_progress.load(Ordering::Acquire) {
@@ -566,6 +568,9 @@ struct DelayedWriteSpySink {
 impl FileSink for DelayedWriteSpySink {
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
         self.inner.prepare(total_size, trace_id).await
+    }
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
+        self.inner.truncate_to_zero(trace_id).await
     }
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
         let len = data.len() as u64;
@@ -974,6 +979,9 @@ struct FailingConcurrentFlushSink {
 impl FileSink for FailingConcurrentFlushSink {
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
         self.inner.prepare(total_size, trace_id).await
+    }
+    async fn truncate_to_zero(&self, trace_id: TraceId) -> AppResult<()> {
+        self.inner.truncate_to_zero(trace_id).await
     }
     async fn write_at(&self, offset: u64, data: Bytes, trace_id: TraceId) -> AppResult<()> {
         self.inner.write_at(offset, data, trace_id).await

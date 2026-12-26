@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
@@ -23,8 +23,9 @@ use vortex_domain::{
 use vortex_error::{SafeJsUint, TraceId, VortexError};
 
 use super::adaptation::apply_live_config_update;
-use super::checkpoint::{CheckpointCoordinator, FinalizeContext, finalize_transfer_session};
+use super::checkpoint::CheckpointCoordinator;
 pub(super) use super::env::{LaunchPhase, SharedWorkerEnv, WorkerReport};
+use super::finalize::{FinalizeContext, finalize_transfer_session};
 use super::range_loop::run_worker_loop;
 use super::scaling::{
     ScalingState, WorkerLiveTracker, compute_initial_concurrency, evaluate_bbr_tick,
@@ -36,7 +37,7 @@ use super::session_events::{
 use super::{
     ActorControlMsg, BBR_EVAL_INTERVAL_MS, ENDGAME_POLL_INTERVAL_MS, EngineContext,
     RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS, SLOW_START_WAVE1_MIN_BYTES, SessionExit,
-    TOTAL_WRITE_PERMITS, WORKER_EVENT_CAPACITY,
+    WORKER_EVENT_CAPACITY,
 };
 
 pub(super) struct SessionArgs<'a> {
@@ -97,12 +98,18 @@ impl SessionState {
         let preopened = args.initial_stream_opt.take();
         let initial_stream_opt = needs_offset_zero.then_some(preopened).flatten();
 
+        let effective_prefetch_cap = match plan.hard_cap_active {
+            Some(cap) => cap.min(plan.auto_scale_ceiling).max(1),
+            None => plan.auto_scale_ceiling.saturating_mul(2).clamp(1, 32),
+        };
         let worker_env = SharedWorkerEnv {
             req: args.base_req.clone(),
             byte_source: Arc::clone(&args.ctx.byte_source),
             sink: Arc::clone(sink),
-            write_permits: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+            slab_port: args.ctx.sink_factory.slab_port(),
+            write_permits: Arc::clone(&args.ctx.write_budget),
             shared_map: Arc::new(AsyncMutex::new(args.download.segments().clone())),
+            work_notify: Arc::new(Notify::new()),
             report_tx,
             cancel: args.shutdown_token.child_token(),
             preopened_holder: Arc::new(AsyncMutex::new(initial_stream_opt)),
@@ -112,6 +119,8 @@ impl SessionState {
             worker_one_live_bytes: Arc::new(AtomicU64::new(0)),
             target_workers_atomic: Arc::new(AtomicU16::new(plan.effective_max_workers.max(1))),
             active_worker_count: Arc::new(AtomicU16::new(0)),
+            active_prefetch_count: Arc::new(AtomicU16::new(0)),
+            effective_hard_cap: Arc::new(AtomicU16::new(effective_prefetch_cap)),
             hard_cap_single_stream: Arc::new(AtomicBool::new(plan.hard_cap_active == Some(1))),
             active_hedges: Arc::new(SyncMutex::new(BTreeMap::new())),
             rate_limiter: Arc::clone(&args.ctx.rate_limiter),
@@ -241,6 +250,12 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     let _is_sparse = sink
         .prepare(args.download.total_size(), args.trace_id)
         .await?;
+    // C2-032 (`W2-T14`): Non-range / unknown-size downloads restart from byte 0; truncate any
+    // leftover `.vortex` bytes from prior interrupted attempts before streaming byte 0!
+    if !args.download.supports_range() || args.download.total_size().is_none() {
+        sink.truncate_to_zero(args.trace_id).await?;
+        args.download.reset_missing_partial_progress();
+    }
 
     let (report_tx, mut report_rx) = mpsc::channel::<WorkerReport>(WORKER_EVENT_CAPACITY);
     let ledger = sink_factory.space_ledger();
