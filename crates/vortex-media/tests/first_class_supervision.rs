@@ -68,7 +68,11 @@ const FAKE_FFMPEG_SRC: &str = r#"
 use std::{env, fs};
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let Some(out_path) = args.last() else { std::process::exit(2); };
+    if !args.iter().any(|a| a == "-nostdin") || !args.windows(2).any(|w| w[0] == "-protocol_whitelist" && w[1] == "file") {
+        std::process::exit(2);
+    }
+    let Some(raw_out) = args.last() else { std::process::exit(2); };
+    let out_path = raw_out.strip_prefix("file:").unwrap_or(raw_out);
     let mut payload = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
     payload.extend_from_slice(&[0x55_u8; 256]);
     fs::write(out_path, payload).expect("write muxed mp4");

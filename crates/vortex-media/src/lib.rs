@@ -35,7 +35,14 @@ pub mod lru_map;
 pub mod manifest;
 pub mod models;
 pub mod muxer;
+mod muxer_args;
+mod muxer_process;
+mod muxer_staging;
+mod muxer_subtitles;
 pub mod orchestrator;
+mod orchestrator_space;
+mod orchestrator_staging;
+mod orchestrator_tracks;
 mod playlist_dispatch;
 pub mod port_adapter;
 pub mod port_mapping;
@@ -55,6 +62,7 @@ mod toolchain_install;
 mod toolchain_types;
 mod toolchain_verify;
 mod track_transfer;
+mod track_transfer_ranges;
 pub mod trust_state;
 pub mod ytdlp;
 mod ytdlp_process;
@@ -98,11 +106,14 @@ pub use models::{
 };
 pub use muxer::{
     FFMPEG_DEFAULT_TIMEOUT_SECS, FFMPEG_MAX_STDERR_BYTES, FfmpegMuxer, LocalSubtitleInput,
-    MuxConfig, MuxOutput, MuxRequest, render_ffmetadata_chapters,
+    MuxConfig, MuxOutput, MuxRequest, normalize_segmented_webvtt_chunk, render_ffmetadata_chapters,
+    select_subtitle_codec_for_container,
 };
 pub use orchestrator::{
-    DEFAULT_WORKERS_PER_MEDIA_TRACK, MEDIA_MUX_SAFETY_FLOOR_BYTES, MediaDownloadOrchestrator,
-    MediaDownloadRequest, MediaDownloadResult, MediaOrchestratorConfig, required_media_disk_bytes,
+    DEFAULT_WORKERS_PER_MEDIA_TRACK, DYNAMIC_SPACE_GROWTH_QUANTUM_BYTES,
+    MEDIA_MUX_SAFETY_FLOOR_BYTES, MediaDownloadOrchestrator, MediaDownloadRequest,
+    MediaDownloadResult, MediaOrchestratorConfig, SpaceReservationGuard,
+    UNKNOWN_SIZE_INITIAL_RESERVE_BYTES, required_media_disk_bytes, sanitize_media_title,
 };
 pub use playlist_dispatch::MAX_PLAYLIST_BATCH_ITEMS;
 pub use port_adapter::VortexMediaEngineAdapter;

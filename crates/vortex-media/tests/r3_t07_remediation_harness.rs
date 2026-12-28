@@ -91,29 +91,34 @@ fn main() {
 
 const OPUS_CONTRACT_FFMPEG_SRC: &str = r#"
 use std::{env, fs};
+fn strip_file(raw: &str) -> &str {
+    raw.strip_prefix("file:").unwrap_or(raw)
+}
 fn main() {
     let args: Vec<String> = env::args().collect();
     let is_opus = args.windows(2).any(|w| w[0] == "-f" && w[1] == "opus");
     let has_vn = args.iter().any(|a| a == "-vn");
-    let has_copy = args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy");
+    let has_copy = args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "copy")
+        || args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy");
+    let has_wl = args.windows(2).any(|w| w[0] == "-protocol_whitelist" && w[1] == "file");
     if is_opus {
-        if !has_vn || !has_copy {
-            eprintln!("expected -vn and -c copy for -f opus remux; args={args:?}");
+        if !has_vn || !has_copy || !has_wl {
+            eprintln!("expected -vn, -c:a copy, and -protocol_whitelist file for -f opus remux; args={args:?}");
             std::process::exit(3);
         }
-        let input_path = args.windows(2).find(|w| w[0] == "-i").map(|w| w[1].clone()).unwrap_or_default();
-        let raw_in = fs::read(&input_path).expect("read webm input");
+        let raw_in_arg = args.windows(2).find(|w| w[0] == "-i").map(|w| w[1].clone()).unwrap_or_default();
+        let raw_in = fs::read(strip_file(&raw_in_arg)).expect("read webm input");
         if !raw_in.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
             eprintln!("expected WebM EBML magic input bytes");
             std::process::exit(4);
         }
-        let out_path = args.last().expect("output path");
+        let out_path = strip_file(args.last().expect("output path"));
         let mut ogg = Vec::new();
         ogg.extend_from_slice(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x13OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00");
         fs::write(out_path, ogg).expect("write ogg opus");
         return;
     }
-    let out_path = args.last().expect("output path");
+    let out_path = strip_file(args.last().expect("output path"));
     fs::write(out_path, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41").expect("write mp4");
 }
 "#;

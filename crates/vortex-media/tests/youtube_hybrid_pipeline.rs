@@ -177,22 +177,52 @@ fn percent_decode(s: &str) -> String {
 "##;
 
 const FAKE_FFMPEG_SRC: &str = r#"
+use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+fn strip_file_prefix(raw: &str) -> PathBuf {
+    let stripped = raw.strip_prefix("file:").unwrap_or_else(|| {
+        eprintln!("expected file: prefix on path arg: {raw}");
+        std::process::exit(6);
+    });
+    PathBuf::from(stripped)
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = env::args().skip(1).collect();
     if !args.iter().any(|a| a == "-nostdin") || !args.iter().any(|a| a == "-y") {
         eprintln!("missing mandatory -nostdin / -y flags");
         std::process::exit(2);
     }
+    if env::var_os("CARGO_MANIFEST_DIR").is_some() {
+        eprintln!("leaked parent CARGO_MANIFEST_DIR env var");
+        std::process::exit(2);
+    }
 
-    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+    let mut cur_wl = false;
+    let mut cur_fmt: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "-i" && i + 1 < args.len() {
-            inputs.push(PathBuf::from(&args[i + 1]));
+        if args[i] == "-protocol_whitelist" && i + 1 < args.len() {
+            cur_wl = args[i + 1] == "file";
+            i += 2;
+        } else if args[i] == "-f" && i + 1 < args.len() {
+            cur_fmt = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "-i" && i + 1 < args.len() {
+            if !cur_wl {
+                eprintln!("input missing -protocol_whitelist file");
+                std::process::exit(2);
+            }
+            let fmt = cur_fmt.take().unwrap_or_else(|| {
+                eprintln!("input missing explicit -f <demuxer>");
+                std::process::exit(2);
+            });
+            inputs.push((fmt, strip_file_prefix(&args[i + 1])));
+            cur_wl = false;
             i += 2;
         } else {
             i += 1;
@@ -202,7 +232,7 @@ fn main() {
         eprintln!("no -i inputs provided");
         std::process::exit(3);
     }
-    let output_path = PathBuf::from(args.last().expect("missing output path"));
+    let output_path = strip_file_prefix(args.last().expect("missing output path"));
     if !output_path.to_string_lossy().ends_with(".vortex.muxing") {
         eprintln!("expected atomic .vortex.muxing output staging path, got {}", output_path.display());
         std::process::exit(4);
@@ -215,9 +245,16 @@ fn main() {
     }
 
     let is_mp3 = args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "libmp3lame");
-    let is_copy = args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy");
+    let is_copy = args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy")
+        || (args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "copy")
+            && args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "copy"));
     if !is_mp3 && !is_copy {
-        eprintln!("expected either -c copy or -c:a libmp3lame");
+        eprintln!("expected either stream copy or -c:a libmp3lame");
+        std::process::exit(5);
+    }
+    let has_subs = inputs.iter().any(|(d, _)| matches!(d.as_str(), "webvtt" | "srt" | "ass" | "ttml"));
+    if cur_fmt.as_deref() == Some("mp4") && has_subs && !args.windows(2).any(|w| w[0] == "-c:s" && w[1] == "mov_text") {
+        eprintln!("MP4 output with subtitles MUST pass -c:s mov_text");
         std::process::exit(5);
     }
 
@@ -226,7 +263,7 @@ fn main() {
     writeln!(out, "VORTEX_MUX_OK:{mode}").expect("write header");
     writeln!(out, "ARGS:{}", args.join("|")).expect("write args");
     writeln!(out, "INPUT_COUNT:{}", inputs.len()).expect("write count");
-    for inp in &inputs {
+    for (_fmt, inp) in &inputs {
         let data = fs::read(inp).expect("read mux input");
         let sum: u64 = data.iter().fold(0_u64, |acc, &b| acc.wrapping_add(u64::from(b)));
         writeln!(out, "INPUT_LEN={}:SUM={}", data.len(), sum).expect("write input summary");
@@ -580,7 +617,7 @@ async fn install_signed_fake_toolchains(
 /// Mock [`VolumeSpaceLedger`] with programmable physical free space for upfront `2x` guard tests.
 struct FixedFreeSpaceLedger {
     free_bytes: u64,
-    reserved_total: Mutex<u64>,
+    active: Mutex<BTreeMap<u64, u64>>,
     next_id: AtomicU64,
     last_requested_reserve: Mutex<Option<(u64, u64)>>,
 }
@@ -589,7 +626,7 @@ impl FixedFreeSpaceLedger {
     fn new(free_bytes: u64) -> Self {
         Self {
             free_bytes,
-            reserved_total: Mutex::new(0),
+            active: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
             last_requested_reserve: Mutex::new(None),
         }
@@ -605,8 +642,9 @@ impl VolumeSpaceLedger for FixedFreeSpaceLedger {
         trace_id: TraceId,
     ) -> AppResult<SpaceReservationId> {
         *self.last_requested_reserve.lock().unwrap() = Some((bytes, min_free_reserve));
-        let mut guard = self.reserved_total.lock().unwrap();
-        let needed = (*guard)
+        let mut guard = self.active.lock().unwrap();
+        let current: u64 = guard.values().copied().sum();
+        let needed = current
             .saturating_add(bytes)
             .saturating_add(min_free_reserve);
         if self.free_bytes < needed {
@@ -619,15 +657,20 @@ impl VolumeSpaceLedger for FixedFreeSpaceLedger {
                 ),
             ));
         }
-        *guard = guard.saturating_add(bytes);
-        Ok(SpaceReservationId(
-            self.next_id.fetch_add(1, Ordering::SeqCst),
-        ))
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        guard.insert(id, bytes);
+        Ok(SpaceReservationId(id))
     }
 
-    fn record_written(&self, _id: SpaceReservationId, _written_bytes: u64) {}
+    fn record_written(&self, id: SpaceReservationId, written_bytes: u64) {
+        if let Some(rem) = self.active.lock().unwrap().get_mut(&id.0) {
+            *rem = rem.saturating_sub(written_bytes);
+        }
+    }
 
-    fn release(&self, _id: SpaceReservationId) {}
+    fn release(&self, id: SpaceReservationId) {
+        self.active.lock().unwrap().remove(&id.0);
+    }
 
     fn available_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(self.free_bytes)
@@ -993,7 +1036,7 @@ async fn verify_mp3_failure_cleanup_and_playlist(
         )
         .await
         .expect_err("forced FFmpeg failure must return structured error");
-    assert_eq!(fail_res.code(), ErrorCode::DiskFileLocked);
+    assert_eq!(fail_res.code(), ErrorCode::NetMalformedResponse);
     assert!(!save_dir.join("FORCE_FAIL.mp4").exists());
     assert!(!save_dir.join("FORCE_FAIL.mp4.vortex.muxing").exists());
     assert!(!save_dir.join("FORCE_FAIL.mp4.vortex.ffmeta").exists());
@@ -1122,7 +1165,8 @@ async fn test_2_end_to_end_three_stage_hybrid_orchestrator_playlist_and_mp3() {
     assert_eq!(result.embedded_chapters, 2);
     let muxed_report = fs::read_to_string(&result.final_path).unwrap();
     assert!(muxed_report.contains("VORTEX_MUX_OK:STREAM_COPY"));
-    assert!(muxed_report.contains("-c|copy"));
+    assert!(muxed_report.contains("-c:v|copy|-c:a|copy|-c:s|mov_text"));
+    assert!(muxed_report.contains("-protocol_whitelist|file"));
     assert!(muxed_report.contains("-movflags|+faststart"));
     assert!(muxed_report.contains("INPUT_COUNT:5"));
     assert!(muxed_report.contains(&format!("INPUT_LEN={video_size}:")));

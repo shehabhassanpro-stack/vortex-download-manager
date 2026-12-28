@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as StdCommand;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use aes::Aes128;
 use axum::Router;
@@ -57,41 +57,63 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn compile_fake_ffmpeg_binary(build_dir: &Path) -> Vec<u8> {
-    let src_path = build_dir.join("fake_ffmpeg.rs");
-    let exe_name = if cfg!(windows) {
-        "fake_ffmpeg.exe"
-    } else {
-        "fake_ffmpeg"
-    };
-    let exe_path = build_dir.join(exe_name);
-    let src = r#"
+fn cached_contract_ffmpeg_bytes() -> &'static [u8] {
+    static BIN: OnceLock<Vec<u8>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir for fake ffmpeg");
+        let src_path = dir.path().join("fake_ffmpeg.rs");
+        let exe_path = dir.path().join(format!("fake_ffmpeg{}", std::env::consts::EXE_SUFFIX));
+        let src = r#"
 use std::convert::TryFrom;
 use std::env;
 use std::fs;
 use std::io::Write;
 
+fn strip_file(raw: &str) -> &str {
+    raw.strip_prefix("file:").expect("expected file: prefix on ffmpeg path")
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut inputs: Vec<String> = Vec::new();
+    assert!(args.iter().any(|a| a == "-nostdin"), "missing -nostdin");
+    assert!(env::var_os("CARGO_MANIFEST_DIR").is_none(), "parent env leaked");
+    let mut inputs: Vec<(String, String)> = Vec::new();
+    let mut cur_wl = false;
+    let mut cur_fmt: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "-i" && i + 1 < args.len() {
-            inputs.push(args[i + 1].clone());
+        if args[i] == "-protocol_whitelist" && i + 1 < args.len() {
+            cur_wl = args[i + 1] == "file";
+            i += 2;
+        } else if args[i] == "-f" && i + 1 < args.len() {
+            cur_fmt = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "-i" && i + 1 < args.len() {
+            assert!(cur_wl, "missing -protocol_whitelist file before -i");
+            let fmt = cur_fmt.take().expect("missing explicit -f <demuxer> before -i");
+            inputs.push((fmt, strip_file(&args[i + 1]).to_owned()));
+            cur_wl = false;
             i += 2;
         } else {
             i += 1;
         }
     }
-    assert!(args.iter().any(|a| a == "-c") && args.iter().any(|a| a == "copy"), "expected -c copy");
-    let output_path = args.last().expect("missing output path");
+    let has_copy = args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy")
+        || (args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "copy")
+            && args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "copy"));
+    assert!(has_copy, "expected stream-copy flags");
+    let has_sub = inputs.iter().any(|(d, _)| matches!(d.as_str(), "webvtt" | "srt" | "ass" | "ttml"));
+    if cur_fmt.as_deref() == Some("mp4") && has_sub {
+        assert!(args.windows(2).any(|w| w[0] == "-c:s" && w[1] == "mov_text"), "MP4 subtitles require -c:s mov_text");
+    }
+    let output_path = strip_file(args.last().expect("missing output path"));
     let mut out = fs::File::create(output_path).expect("create output");
     if inputs.len() == 1 {
-        let data = fs::read(&inputs[0]).expect("read single input");
+        let data = fs::read(&inputs[0].1).expect("read single input");
         out.write_all(&data).expect("write single output");
     } else {
         out.write_all(b"VTXMUX2:").expect("write header");
-        for inp in &inputs {
+        for (_fmt, inp) in &inputs {
             let data = fs::read(inp).expect("read multi input");
             let len_u32 = u32::try_from(data.len()).expect("len u32");
             out.write_all(&len_u32.to_be_bytes()).expect("write len");
@@ -101,15 +123,16 @@ fn main() {
     out.flush().expect("flush");
 }
 "#;
-    std::fs::write(&src_path, src).unwrap();
-    let status = StdCommand::new("rustc")
-        .args(["-O", "-o"])
-        .arg(&exe_path)
-        .arg(&src_path)
-        .status()
-        .expect("invoke rustc for fake ffmpeg");
-    assert!(status.success(), "rustc failed compiling fake ffmpeg");
-    std::fs::read(&exe_path).unwrap()
+        std::fs::write(&src_path, src).unwrap();
+        let status = StdCommand::new("rustc")
+            .args(["--edition=2021", "-C", "opt-level=0", "-o"])
+            .arg(&exe_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc for fake ffmpeg");
+        assert!(status.success(), "rustc failed compiling fake ffmpeg");
+        std::fs::read(&exe_path).unwrap()
+    })
 }
 
 struct TestToolchainHarness {
@@ -205,7 +228,7 @@ async fn setup_orchestrator_with_signed_ffmpeg(
     std::fs::create_dir_all(&build_dir).unwrap();
     std::fs::create_dir_all(&save_dir).unwrap();
 
-    let fake_ffmpeg_bytes = Arc::new(compile_fake_ffmpeg_binary(&build_dir));
+    let fake_ffmpeg_bytes = Arc::new(cached_contract_ffmpeg_bytes().to_vec());
     let fake_ytdlp_bytes = Arc::new(b"FAKE-YTDLP-PLACEHOLDER".to_vec());
     let tool_source: Arc<dyn ByteSource> = Arc::new(HttpsToolFixtureSource {
         ffmpeg: Arc::clone(&fake_ffmpeg_bytes),
@@ -252,13 +275,14 @@ async fn setup_orchestrator_with_signed_ffmpeg(
 }
 
 fn build_signed_manifest(ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u8> {
+    let suffix = std::env::consts::EXE_SUFFIX;
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
         current_target_triple().to_owned(),
         TargetToolchains {
             yt_dlp: ArtifactSpec {
                 version: "2026.12.06".to_owned(),
-                filename: "yt-dlp.exe".to_owned(),
+                filename: format!("yt-dlp{suffix}"),
                 url: "https://toolchains.test/tools/yt-dlp.exe".to_owned(),
                 sha256: sha256_hex(ytdlp),
                 size_bytes: u64::try_from(ytdlp.len()).unwrap(),
@@ -266,7 +290,7 @@ fn build_signed_manifest(ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u8> {
             },
             ffmpeg_min: ArtifactSpec {
                 version: "7.1.0".to_owned(),
-                filename: "ffmpeg.exe".to_owned(),
+                filename: format!("ffmpeg{suffix}"),
                 url: "https://toolchains.test/tools/ffmpeg.exe".to_owned(),
                 sha256: sha256_hex(ffmpeg),
                 size_bytes: u64::try_from(ffmpeg.len()).unwrap(),
@@ -493,9 +517,14 @@ fn build_hls_router(state: HlsServerState) -> Router {
             "/hls/seg/{idx}",
             get(
                 |State(st): State<HlsServerState>, AxumPath(name): AxumPath<String>| async move {
-                    let idx: usize = name.trim_end_matches(".m4s").parse().unwrap();
+                    let Ok(idx) = name.trim_end_matches(".m4s").parse::<usize>() else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let Some(seg) = st.enc_segments.get(idx) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
                     st.segment_fetches.fetch_add(1, Ordering::SeqCst);
-                    st.enc_segments[idx].clone()
+                    seg.clone().into_response()
                 },
             ),
         )

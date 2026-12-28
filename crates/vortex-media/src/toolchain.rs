@@ -11,7 +11,7 @@ use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::fs_guard::open_verified_regular_file_if_exists;
 pub(crate) use crate::fs_guard::{
-    ensure_no_reparse_components, ensure_safe_directory, is_reparse_or_symlink, map_io_error,
+    ensure_no_reparse_components, ensure_safe_directory, map_io_error,
 };
 use crate::manifest::{
     ArtifactSpec, MAX_ARTIFACT_SIZE_BYTES, validate_allowed_license, validate_sha256_lower_hex,

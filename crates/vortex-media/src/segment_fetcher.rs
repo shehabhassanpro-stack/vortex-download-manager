@@ -18,6 +18,8 @@ use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::hls_crypto::decrypt_aes128_cbc_in_place;
 use crate::models::MediaAuthContext;
+use crate::muxer_subtitles::normalize_segmented_webvtt_chunk;
+use crate::orchestrator_space::SpaceReservationGuard;
 use crate::segment_checkpoint::{
     SegmentCheckpoint, ckpt_path_for, compute_plan_fingerprint, load_verified_checkpoint,
     save_checkpoint_atomic,
@@ -74,6 +76,14 @@ pub struct SegmentTrackJob {
     pub trace_id: TraceId,
 }
 
+/// Optional orchestrator-internal hooks for dynamic `2x` space reservation and `WebVTT`
+/// segment header normalization (`C3-051`, `C3-052`).
+#[derive(Default)]
+pub(crate) struct SegmentTransferHooks {
+    pub(crate) space_guard: Option<Arc<SpaceReservationGuard>>,
+    pub(crate) normalize_webvtt: bool,
+}
+
 /// Downloads all segments in `job.plan` under a strict `32 MiB` byte-semaphore window, decrypts
 /// `AES-128-CBC` segments in-place on `spawn_blocking`, retries transient segment errors up to
 /// `3` attempts, persists `.ckpt` bitset checkpoints for pause/resume, and writes contiguously
@@ -84,6 +94,13 @@ pub struct SegmentTrackJob {
 /// Purges partial files on permanent failure or pre-progress cancel; retains `.vortex` + `.ckpt`
 /// on mid-track cancellation after durable flush so subsequent calls resume cleanly.
 pub async fn download_segmented_track(job: SegmentTrackJob) -> AppResult<u64> {
+    download_segmented_track_with_hooks(job, SegmentTransferHooks::default()).await
+}
+
+pub(crate) async fn download_segmented_track_with_hooks(
+    job: SegmentTrackJob,
+    hooks: SegmentTransferHooks,
+) -> AppResult<u64> {
     let trace_id = job.trace_id;
     ensure_no_reparse_components(&job.dest_path, trace_id)?;
     let total = job.plan.total_item_count();
@@ -112,7 +129,7 @@ pub async fn download_segmented_track(job: SegmentTrackJob) -> AppResult<u64> {
 
     let assemble_res = async {
         sink.prepare(None, trace_id).await?;
-        assemble_segments_windowed(&job, &sink, &mut ckpt).await
+        assemble_segments_windowed(&job, &sink, &mut ckpt, &hooks).await
     }
     .await;
 
@@ -271,6 +288,7 @@ async fn assemble_segments_windowed(
     job: &SegmentTrackJob,
     sink: &Arc<dyn FileSink>,
     ckpt: &mut SegmentCheckpoint,
+    hooks: &SegmentTransferHooks,
 ) -> AppResult<()> {
     let track_cancel = job.cancel.child_token();
     let mut coord = WindowCoordinator::new(job, ckpt);
@@ -297,34 +315,10 @@ async fn assemble_segments_windowed(
             }
             item = coord.in_flight.join_next() => item,
         };
-        match outcome {
-            Some(Ok(Ok((idx, seg)))) => {
-                if idx > coord.next_write && coord.budget.is_head_waiting() {
-                    // Drop out-of-order segment immediately when head is starved for memory permits.
-                    drop(seg);
-                    coord.retry_queue.push(Reverse(idx));
-                } else {
-                    coord.ready.insert(idx, seg);
-                }
-                if let Err(err) =
-                    flush_ready_segments(sink, &mut coord, ckpt, &job.dest_path, job.trace_id).await
-                {
-                    first_err = Some(err);
-                }
-                if coord.budget.is_head_waiting() && !coord.ready.contains_key(&coord.next_write) {
-                    coord.evict_furthest_ready_for_head();
-                }
-            }
-            Some(Ok(Err(err))) => first_err = Some(err),
-            Some(Err(join_err)) => {
-                first_err = Some(VortexError::coded(
-                    ErrorCode::BugInternalIsolated,
-                    job.trace_id,
-                    format!("Segment worker panicked: {join_err}"),
-                ));
-            }
-            None => break,
-        }
+        let Some(joined) = outcome else {
+            break;
+        };
+        first_err = handle_segment_join_outcome(joined, sink, &mut coord, ckpt, job, hooks).await;
     }
 
     if let Some(err) = first_err {
@@ -336,19 +330,72 @@ async fn assemble_segments_windowed(
     Ok(())
 }
 
+async fn handle_segment_join_outcome(
+    joined: Result<AppResult<(usize, BufferedSegment)>, tokio::task::JoinError>,
+    sink: &Arc<dyn FileSink>,
+    coord: &mut WindowCoordinator,
+    ckpt: &mut SegmentCheckpoint,
+    job: &SegmentTrackJob,
+    hooks: &SegmentTransferHooks,
+) -> Option<VortexError> {
+    match joined {
+        Ok(Ok((idx, seg))) => {
+            if idx > coord.next_write && coord.budget.is_head_waiting() {
+                drop(seg);
+                coord.retry_queue.push(Reverse(idx));
+            } else {
+                coord.ready.insert(idx, seg);
+            }
+            if let Err(err) =
+                flush_ready_segments(sink, coord, ckpt, &job.dest_path, hooks, job.trace_id).await
+            {
+                return Some(err);
+            }
+            if coord.budget.is_head_waiting() && !coord.ready.contains_key(&coord.next_write) {
+                coord.evict_furthest_ready_for_head();
+            }
+            None
+        }
+        Ok(Err(err)) => Some(err),
+        Err(join_err) => Some(VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            job.trace_id,
+            format!("Segment worker panicked: {join_err}"),
+        )),
+    }
+}
+
 async fn flush_ready_segments(
     sink: &Arc<dyn FileSink>,
     coord: &mut WindowCoordinator,
     ckpt: &mut SegmentCheckpoint,
     dest_path: &Path,
+    hooks: &SegmentTransferHooks,
     trace_id: TraceId,
 ) -> AppResult<()> {
     let mut flushed_any = false;
     while let Some(seg) = coord.ready.remove(&coord.next_write) {
-        if !seg.bytes.is_empty() {
-            let len = u64::try_from(seg.bytes.len()).unwrap_or(u64::MAX);
-            sink.write_at(coord.write_offset, seg.bytes, trace_id)
-                .await?;
+        let seg_idx = coord.next_write;
+        let payload = if hooks.normalize_webvtt {
+            let mut normalized = Vec::with_capacity(seg.bytes.len().saturating_add(16));
+            normalize_segmented_webvtt_chunk(seg_idx, &seg.bytes, &mut normalized);
+            if seg_idx > 0 && !normalized.is_empty() && !normalized.starts_with(b"\n") {
+                let mut separated = Vec::with_capacity(normalized.len() + 1);
+                separated.push(b'\n');
+                separated.extend_from_slice(&normalized);
+                Bytes::from(separated)
+            } else {
+                Bytes::from(normalized)
+            }
+        } else {
+            seg.bytes
+        };
+        if !payload.is_empty() {
+            let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            if let Some(space) = &hooks.space_guard {
+                space.record_written_and_grow_async(len, trace_id).await?;
+            }
+            sink.write_at(coord.write_offset, payload, trace_id).await?;
             coord.write_offset = coord.write_offset.saturating_add(len);
         }
         // `seg._permits` drop right here, releasing budget for subsequent workers immediately!
