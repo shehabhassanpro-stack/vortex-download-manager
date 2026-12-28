@@ -771,7 +771,7 @@ flowchart LR
 
 ### Wave 4 — `L4` Desktop Tauri Shell, Design Tokens, React 19 UI & Dual-Browser MV3 Extension (`44` Defects | `6` Shifts)
 
-- [ ] **`R4-T01`** **Level 4 `apps/desktop/src-tauri` WebView2 Origin Lock, Split Capabilities/CSP, `WindowAuthorizationGuard`, Lag-Safe Events & Exit Flush** *(Tier: `Neon extra high`)*
+- [x] **`R4-T01`** **Level 4 `apps/desktop/src-tauri` WebView2 Origin Lock, Split Capabilities/CSP, `WindowAuthorizationGuard`, Lag-Safe Events & Exit Flush** *(Tier: `Neon extra high`)*
   - **Scope:** `apps/desktop/src-tauri/src/{main,bootstrap,commands,queue_commands,link_refresh_commands,authz,events}.rs`, `apps/desktop/src-tauri/tauri.conf.json`, replace `capabilities/default.json` with `capabilities/{main,confirm}.json`, `apps/desktop/src-tauri/tests/capabilities_and_csp_audit.rs`.
   - **Defects (`8`):** `C4-001`, `C4-002`, `C4-003`, `C4-004`, `C4-005`, `C4-006`, `C4-007`, `C4-008`
   - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP02 §2.7.2` (`W4-T01`, `W4-T02`); `BP04 §2.2.3, §2.2.4, §2.2.6` (`W4-R4-02`, `W4-R4-03`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 36 | 0 | 22 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 37 | 0 | 21 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **172** | **3** | **54** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **173** | **3** | **53** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

@@ -74,9 +74,11 @@ pub use native_hosts::{
     read_hkcu_default_sz, write_hkcu_default_expand_sz,
 };
 pub use power_network::{
-    MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker, ScopedShutdownPrivilegeGuard,
-    is_nlm_cost_metered, is_shutdown_privilege_enabled, query_windows_metered_connection,
-    request_windows_shutdown, request_windows_sleep,
+    MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker, NLM_CONNECTIVITY_IPV4_INTERNET,
+    NLM_CONNECTIVITY_IPV4_LOCALNETWORK, NLM_CONNECTIVITY_IPV6_INTERNET,
+    NLM_CONNECTIVITY_IPV6_LOCALNETWORK, ScopedShutdownPrivilegeGuard, is_nlm_connectivity_online,
+    is_nlm_cost_metered, is_shutdown_privilege_enabled, query_windows_connectivity_flags,
+    query_windows_metered_connection, request_windows_shutdown, request_windows_sleep,
 };
 pub use power_worker::{
     ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG, PowerExecutionWorker, WindowsSleepGuard,

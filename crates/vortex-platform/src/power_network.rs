@@ -28,6 +28,15 @@ pub const NLM_COST_OVER_DATA_LIMIT: u32 = 0x0001_0000;
 /// `NLM_CONNECTION_COST_ROAMING` (roaming connection).
 pub const NLM_COST_ROAMING: u32 = 0x0004_0000;
 
+/// `NLM_CONNECTIVITY_IPV4_LOCALNETWORK` (`0x0020`).
+pub const NLM_CONNECTIVITY_IPV4_LOCALNETWORK: u32 = 0x0020;
+/// `NLM_CONNECTIVITY_IPV4_INTERNET` (`0x0040`).
+pub const NLM_CONNECTIVITY_IPV4_INTERNET: u32 = 0x0040;
+/// `NLM_CONNECTIVITY_IPV6_LOCALNETWORK` (`0x0200`).
+pub const NLM_CONNECTIVITY_IPV6_LOCALNETWORK: u32 = 0x0200;
+/// `NLM_CONNECTIVITY_IPV6_INTERNET` (`0x0400`).
+pub const NLM_CONNECTIVITY_IPV6_INTERNET: u32 = 0x0400;
+
 /// Default polling cadence on the dedicated `vortex-win32-mta` watcher thread (`3s`).
 pub const MTA_METERED_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -38,6 +47,18 @@ const NLM_METERED_MASK: u32 =
 #[must_use]
 pub const fn is_nlm_cost_metered(cost_flags: u32) -> bool {
     (cost_flags & NLM_METERED_MASK) != 0
+}
+
+/// Pure bitmask predicate classifying a Windows `NLM_CONNECTIVITY` bitfield as online (`C4-005`).
+#[must_use]
+pub const fn is_nlm_connectivity_online(flags: u32, allow_private_network: bool) -> bool {
+    let internet = NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET;
+    let local = NLM_CONNECTIVITY_IPV4_LOCALNETWORK | NLM_CONNECTIVITY_IPV6_LOCALNETWORK;
+    if allow_private_network {
+        (flags & (internet | local)) != 0
+    } else {
+        (flags & internet) != 0
+    }
 }
 
 #[cfg(windows)]
@@ -72,6 +93,37 @@ mod win_impl {
         data3: 0x4A9B,
         data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
     };
+
+    static IID_INETWORK_LIST_MANAGER: GUID = GUID {
+        data1: 0xDCB0_0000,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+
+    /// `INetworkListManager` inherits from `IDispatch` (`netlistmgr.h`), so `GetConnectivity` is slot 13.
+    #[repr(C)]
+    struct INetworkListManagerVtbl {
+        query_interface: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: extern "system" fn(*mut c_void) -> u32,
+        release: extern "system" fn(*mut c_void) -> u32,
+        get_type_info_count: *const c_void,
+        get_type_info: *const c_void,
+        get_ids_of_names: *const c_void,
+        invoke: *const c_void,
+        get_networks: *const c_void,
+        get_network: *const c_void,
+        get_network_connections: *const c_void,
+        get_network_connection: *const c_void,
+        is_connected_to_internet: *const c_void,
+        is_connected: *const c_void,
+        get_connectivity: extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct INetworkListManagerRaw {
+        lp_vtbl: *const INetworkListManagerVtbl,
+    }
 
     /// `INetworkCostManager` inherits directly from `IUnknown` (`netlistmgr.h`), so `GetCost` is vtable slot 3.
     #[repr(C)]
@@ -176,6 +228,62 @@ mod win_impl {
         }
     }
 
+    /// RAII COM wrapper for `INetworkListManager` guaranteeing `Release()` on drop (`C4-005`).
+    pub(super) struct NetworkListManagerComPtr {
+        ptr: *mut c_void,
+    }
+
+    impl NetworkListManagerComPtr {
+        #[allow(unsafe_code)]
+        pub(super) fn create_local() -> Option<Self> {
+            let mut mgr_ptr: *mut c_void = ptr::null_mut();
+            // SAFETY: Static CLSID/IID pointers are valid; `LOCAL_COM_CLSCTX` forbids remote DCOM.
+            let hr = unsafe {
+                CoCreateInstance(
+                    &raw const CLSID_NETWORK_LIST_MANAGER,
+                    ptr::null_mut(),
+                    LOCAL_COM_CLSCTX,
+                    &raw const IID_INETWORK_LIST_MANAGER,
+                    &raw mut mgr_ptr,
+                )
+            };
+            if hr >= 0 && !mgr_ptr.is_null() {
+                Some(Self { ptr: mgr_ptr })
+            } else {
+                None
+            }
+        }
+
+        #[allow(unsafe_code, clippy::cast_sign_loss)]
+        pub(super) fn connectivity_flags(&self) -> Option<u32> {
+            let mut raw_flags: i32 = 0;
+            // SAFETY: `self.ptr` is a live `INetworkListManager` COM interface owned until `Drop`.
+            let hr = unsafe {
+                let vtbl = &*(*self.ptr.cast::<INetworkListManagerRaw>()).lp_vtbl;
+                (vtbl.get_connectivity)(self.ptr, &raw mut raw_flags)
+            };
+            if hr >= 0 {
+                Some(raw_flags as u32)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for NetworkListManagerComPtr {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: Releases the live `INetworkListManager` COM interface exactly once.
+                unsafe {
+                    let vtbl = &*(*self.ptr.cast::<INetworkListManagerRaw>()).lp_vtbl;
+                    let _ = (vtbl.release)(self.ptr);
+                }
+                self.ptr = ptr::null_mut();
+            }
+        }
+    }
+
     pub(super) fn query_metered_once() -> bool {
         let Some(_apt) = ComApartmentGuard::enter_mta() else {
             return false;
@@ -184,6 +292,17 @@ mod win_impl {
             return false;
         };
         mgr.is_metered().unwrap_or(false)
+    }
+
+    pub(super) fn query_connectivity_once() -> u32 {
+        let Some(_apt) = ComApartmentGuard::enter_mta() else {
+            return super::NLM_CONNECTIVITY_IPV4_INTERNET;
+        };
+        let Some(mgr) = NetworkListManagerComPtr::create_local() else {
+            return super::NLM_CONNECTIVITY_IPV4_INTERNET;
+        };
+        mgr.connectivity_flags()
+            .unwrap_or(super::NLM_CONNECTIVITY_IPV4_INTERNET)
     }
 }
 
@@ -194,6 +313,7 @@ struct MtaControlState {
 
 struct MtaWorkerInner {
     rx: watch::Receiver<bool>,
+    connectivity_rx: watch::Receiver<u32>,
     control: Arc<(Mutex<MtaControlState>, Condvar)>,
     worker_tid: ThreadId,
     join_handle: Mutex<Option<JoinHandle<()>>>,
@@ -242,6 +362,7 @@ impl MtaNetworkCostWorker {
     pub fn spawn(poll_interval: Duration, trace_id: TraceId) -> AppResult<Self> {
         let interval = poll_interval.max(Duration::from_millis(50));
         let (tx, rx) = watch::channel(false);
+        let (conn_tx, connectivity_rx) = watch::channel(NLM_CONNECTIVITY_IPV4_INTERNET);
         let control = Arc::new((
             Mutex::new(MtaControlState {
                 shutdown: false,
@@ -254,7 +375,9 @@ impl MtaNetworkCostWorker {
 
         let handle = thread::Builder::new()
             .name("vortex-win32-mta".to_owned())
-            .spawn(move || run_mta_watcher_loop(&tx, &control_bg, interval, &ready_tx))
+            .spawn(move || {
+                run_mta_watcher_loop(&tx, &conn_tx, &control_bg, interval, &ready_tx);
+            })
             .map_err(|e| {
                 VortexError::coded(
                     ErrorCode::BugInternalIsolated,
@@ -274,6 +397,7 @@ impl MtaNetworkCostWorker {
         Ok(Self {
             inner: Arc::new(MtaWorkerInner {
                 rx,
+                connectivity_rx,
                 control,
                 worker_tid,
                 join_handle: Mutex::new(Some(handle)),
@@ -287,10 +411,22 @@ impl MtaNetworkCostWorker {
         *self.inner.rx.borrow()
     }
 
+    /// Lock-free `O(1)` read of the latest `NLM_CONNECTIVITY` bitmask (`0` COM calls on caller threads).
+    #[must_use]
+    pub fn connectivity_flags(&self) -> u32 {
+        *self.inner.connectivity_rx.borrow()
+    }
+
     /// Clones a `tokio::sync::watch::Receiver<bool>` updated by `vortex-win32-mta`.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.inner.rx.clone()
+    }
+
+    /// Clones a `tokio::sync::watch::Receiver<u32>` carrying `NLM_CONNECTIVITY` flags (`C4-005`).
+    #[must_use]
+    pub fn subscribe_connectivity(&self) -> watch::Receiver<u32> {
+        self.inner.connectivity_rx.clone()
     }
 
     /// OS [`ThreadId`] of the dedicated `vortex-win32-mta` worker thread.
@@ -310,8 +446,48 @@ impl MtaNetworkCostWorker {
     }
 }
 
+fn publish_if_changed<T: Copy + PartialEq>(tx: &watch::Sender<T>, next: T) {
+    tx.send_if_modified(|cur| {
+        if *cur == next {
+            false
+        } else {
+            *cur = next;
+            true
+        }
+    });
+}
+
+#[cfg(windows)]
+fn sample_mta_state(
+    cached_cost_mgr: &mut Option<win_impl::NetworkCostManagerComPtr>,
+    cached_list_mgr: &mut Option<win_impl::NetworkListManagerComPtr>,
+) -> (bool, u32) {
+    if cached_cost_mgr.is_none() {
+        *cached_cost_mgr = win_impl::NetworkCostManagerComPtr::create_local();
+    }
+    let metered = cached_cost_mgr
+        .as_ref()
+        .and_then(win_impl::NetworkCostManagerComPtr::is_metered)
+        .unwrap_or_else(|| {
+            *cached_cost_mgr = None;
+            false
+        });
+    if cached_list_mgr.is_none() {
+        *cached_list_mgr = win_impl::NetworkListManagerComPtr::create_local();
+    }
+    let conn = cached_list_mgr
+        .as_ref()
+        .and_then(win_impl::NetworkListManagerComPtr::connectivity_flags)
+        .unwrap_or_else(|| {
+            *cached_list_mgr = None;
+            NLM_CONNECTIVITY_IPV4_INTERNET
+        });
+    (metered, conn)
+}
+
 fn run_mta_watcher_loop(
     tx: &watch::Sender<bool>,
+    conn_tx: &watch::Sender<u32>,
     control: &(Mutex<MtaControlState>, Condvar),
     interval: Duration,
     ready_tx: &std::sync::mpsc::SyncSender<ThreadId>,
@@ -319,37 +495,24 @@ fn run_mta_watcher_loop(
     #[cfg(windows)]
     let _apt = win_impl::ComApartmentGuard::enter_mta();
     #[cfg(windows)]
-    let mut cached_mgr = win_impl::NetworkCostManagerComPtr::create_local();
+    let mut cached_cost_mgr = win_impl::NetworkCostManagerComPtr::create_local();
+    #[cfg(windows)]
+    let mut cached_list_mgr = win_impl::NetworkListManagerComPtr::create_local();
 
-    let mut sample_once = || -> bool {
+    let mut sample_once = || -> (bool, u32) {
         #[cfg(windows)]
         {
-            if cached_mgr.is_none() {
-                cached_mgr = win_impl::NetworkCostManagerComPtr::create_local();
-            }
-            if let Some(ref mgr) = cached_mgr
-                && let Some(val) = mgr.is_metered()
-            {
-                return val;
-            }
-            cached_mgr = None;
-            false
+            sample_mta_state(&mut cached_cost_mgr, &mut cached_list_mgr)
         }
         #[cfg(not(windows))]
         {
-            false
+            (false, NLM_CONNECTIVITY_IPV4_INTERNET)
         }
     };
 
-    let initial = sample_once();
-    tx.send_if_modified(|cur| {
-        if *cur == initial {
-            false
-        } else {
-            *cur = initial;
-            true
-        }
-    });
+    let (init_metered, init_conn) = sample_once();
+    publish_if_changed(tx, init_metered);
+    publish_if_changed(conn_tx, init_conn);
     let _ = ready_tx.send(thread::current().id());
 
     let (lock, cv) = control;
@@ -370,15 +533,22 @@ fn run_mta_watcher_loop(
         if should_exit {
             break;
         }
-        let next = sample_once();
-        tx.send_if_modified(|cur| {
-            if *cur == next {
-                false
-            } else {
-                *cur = next;
-                true
-            }
-        });
+        let (next_metered, next_conn) = sample_once();
+        publish_if_changed(tx, next_metered);
+        publish_if_changed(conn_tx, next_conn);
+    }
+}
+
+/// Queries `INetworkListManager::GetConnectivity` once on local-only MTA COM (`C4-005`).
+#[must_use]
+pub fn query_windows_connectivity_flags() -> u32 {
+    #[cfg(windows)]
+    {
+        win_impl::query_connectivity_once()
+    }
+    #[cfg(not(windows))]
+    {
+        NLM_CONNECTIVITY_IPV4_INTERNET
     }
 }
 
@@ -409,6 +579,28 @@ mod tests {
         assert!(is_nlm_cost_metered(NLM_COST_VARIABLE));
         assert!(is_nlm_cost_metered(0x0001 | NLM_COST_OVER_DATA_LIMIT));
         assert!(is_nlm_cost_metered(0x0001 | NLM_COST_ROAMING));
+    }
+
+    #[test]
+    fn nlm_connectivity_bitmask_classifies_internet_local_and_offline() {
+        assert!(!is_nlm_connectivity_online(0x0000, false));
+        assert!(!is_nlm_connectivity_online(0x0000, true));
+        assert!(!is_nlm_connectivity_online(
+            NLM_CONNECTIVITY_IPV4_LOCALNETWORK,
+            false
+        ));
+        assert!(is_nlm_connectivity_online(
+            NLM_CONNECTIVITY_IPV4_LOCALNETWORK,
+            true
+        ));
+        assert!(is_nlm_connectivity_online(
+            NLM_CONNECTIVITY_IPV4_INTERNET,
+            false
+        ));
+        assert!(is_nlm_connectivity_online(
+            NLM_CONNECTIVITY_IPV6_INTERNET,
+            false
+        ));
     }
 
     #[cfg(windows)]

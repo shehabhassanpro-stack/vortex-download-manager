@@ -31,7 +31,9 @@ pub use crate::native_hosts::{
     OFFICIAL_FIREFOX_EXTENSION_ID,
 };
 use crate::native_hosts::{check_native_hosts_impl, register_native_hosts_impl};
-use crate::power_network::{MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker};
+use crate::power_network::{
+    MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker, is_nlm_connectivity_online,
+};
 use crate::power_worker::PowerExecutionWorker;
 pub use crate::win32_security::{
     SingleInstanceGuard, SingleInstanceOutcome, ValidatedSid, WindowsSleepGuard,
@@ -132,6 +134,24 @@ impl WindowsPlatform {
                 .get_or_spawn_mta_worker()
                 .map_or_else(|| watch::channel(false).1, MtaNetworkCostWorker::subscribe),
         }
+    }
+
+    /// Returns a lock-free OS connectivity probe backed by `vortex-win32-mta`'s live
+    /// `INetworkListManager::GetConnectivity` watcher (`C4-005`, `0` COM calls on Tokio threads).
+    #[must_use]
+    pub fn connectivity_probe(
+        &self,
+        allow_private_network: Arc<AtomicBool>,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let conn_rx = self
+            .get_or_spawn_mta_worker()
+            .map(MtaNetworkCostWorker::subscribe_connectivity);
+        Arc::new(move || {
+            let allow_local = allow_private_network.load(Ordering::Relaxed);
+            conn_rx
+                .as_ref()
+                .is_none_or(|rx| is_nlm_connectivity_online(*rx.borrow(), allow_local))
+        })
     }
 
     /// Executes the registered pre-power flush hook strictly BEFORE invoking `power_action` (`C3-075`, `W3-T10`).

@@ -52,6 +52,12 @@ pub const DIAGNOSTIC_PREVIEW_TTL_NS: u64 = 60_000_000_000;
 pub struct DiagnosticPreviewToken(String);
 
 impl DiagnosticPreviewToken {
+    /// Constructs a [`DiagnosticPreviewToken`] from a wire/IPC token string (`C4-006`).
+    #[must_use]
+    pub const fn from_raw(token: String) -> Self {
+        Self(token)
+    }
+
     /// Returns the opaque preview token identifier string.
     #[must_use]
     pub fn as_str(&self) -> &str {

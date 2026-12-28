@@ -1,42 +1,44 @@
-//! Composition Root for Vortex Desktop (`apps/desktop/src-tauri/src/bootstrap.rs` — `P1-T30`).
+//! Composition Root for Vortex Desktop (`apps/desktop/src-tauri/src/bootstrap.rs` — `P1-T30`, `R4-T01`).
 //!
 //! Wires all Hexagonal Level 3 adapters (`vortex-net`, `vortex-proto-ftp`, `vortex-storage`,
-//! `vortex-io`, `vortex-platform`, `vortex-ipc`, `vortex-engine`) into `ApplicationService` and
-//! executes the full 7-step Startup & Self-Healing Sequence (`Vortex-Architecture-Design.md` §24.2).
+//! `vortex-io`, `vortex-platform`, `vortex-ipc`, `vortex-engine`, `vortex-media`) into
+//! [`ApplicationService`] and executes the hardened Startup, Self-Healing, Live Hot-Reload, and
+//! 6-Stage Graceful Shutdown wiring (`C4-002`, `C4-004`, `C4-005`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ApplicationService, ByteSource, ConfigPort, EventBus, FileSinkFactory,
-    PlatformIntegration, ProtocolRouterByteSource, spawn_clipboard_monitor,
+    AppConfig, AppResult, ApplicationService, ByteSource, ConfigPort, EventBus, FileSinkFactory,
+    MediaEnginePort, PlatformIntegration, spawn_clipboard_monitor,
 };
 use vortex_domain::SystemClock;
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
-use vortex_error::TraceId;
-use vortex_io::{SparseFileSinkFactory, spawn_disk_space_monitor};
+use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_io::SparseFileSinkFactory;
 use vortex_ipc::{PipeServerInstanceFactory, spawn_ipc_server};
-use vortex_media::{
-    ED25519_PUBLIC_KEY_LEN, MediaDownloadOrchestrator, MediaOrchestratorConfig,
-    MediaToolchainConfig, MediaToolchainManager, VortexMediaEngineAdapter,
-};
-use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::{
     FlightRecorder, LocalMetrics, ObservabilityConfig, ObservabilityHandle, init_observability,
 };
 use vortex_platform::{
-    DiagnosticBundleBuilder, GracefulShutdownCoordinator, OFFICIAL_EXTENSION_ID, WindowsPlatform,
-    create_owner_only_pipe_server, install_os_shutdown_listeners, query_current_user_sid,
-    run_startup_self_healing, spawn_connectivity_monitor, user_named_pipe_path,
+    DiagnosticBundleBuilder, GracefulShutdownCoordinator, OFFICIAL_EXTENSION_ID, ValidatedSid,
+    WindowsPlatform, create_owner_only_pipe_server, enforce_owner_only_directory_acl,
+    install_os_shutdown_listeners, query_current_user_validated_sid, run_startup_self_healing,
+    spawn_connectivity_monitor, user_named_pipe_path,
 };
-use vortex_proto_ftp::{FtpByteSource, FtpClientConfig};
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteCategoryRepository, SqliteDatabase,
     SqliteDownloadRepository, SqliteEventLogRepository, SqliteQueueRepository,
+};
+
+use crate::runtime_adapters::{
+    BootDiagnosticsNotice, HotReloadByteSource, HotReloadMediaEngine, prepare_hardened_data_dir,
+    resolve_runtime_env_overrides, spawn_config_aware_disk_space_monitor,
 };
 
 struct OwnerSidPipeFactory {
@@ -58,32 +60,43 @@ impl PipeServerInstanceFactory for OwnerSidPipeFactory {
 pub struct BootstrappedCore {
     /// Application CQRS-lite use case facade.
     pub app: Arc<ApplicationService>,
-    /// Broadcast event bus (`<= 10Hz` progress deltas + domain events + `BringToFront`).
+    /// Live engine supervisor (exposed for per-download speed limit commands).
+    pub engine: Arc<EngineSupervisor>,
+    /// Diagnostics builder supporting preview-token-verified exports.
+    pub diagnostics: Arc<DiagnosticBundleBuilder>,
+    /// Windows OS platform adapter (for `request_app_exit` & pre-power hooks).
+    pub platform: Arc<WindowsPlatform>,
+    /// Dual-plane event bus (`<= 10Hz` coalesced progress + lossless lifecycle events).
     pub event_bus: Arc<BroadcastEventBus>,
-    /// Graceful shutdown coordinator (`<= 5s` flush + `PRAGMA wal_checkpoint(TRUNCATE)`).
+    /// Graceful 6-stage shutdown coordinator (`<= 5s` flush + `PRAGMA wal_checkpoint(TRUNCATE)`).
     pub shutdown: Arc<GracefulShutdownCoordinator>,
-    /// Observability handle kept alive until exit so `core.jsonl` flushes cleanly.
+    /// Observability handle kept alive until `RunEvent::Exit` flushes `core.jsonl` cleanly.
     pub observability: Option<Arc<ObservabilityHandle>>,
-    /// Process-wide cache-line-padded local metrics registry shared with observability (`C1-019`).
+    /// Process-wide cache-line-padded local metrics registry (`C1-019`).
     pub metrics: Arc<LocalMetrics>,
+    /// Hardened `%LOCALAPPDATA%\Vortex` root directory.
+    pub data_dir: PathBuf,
     /// Active Named Pipe path (`\\.\pipe\vortex-core-<SID>`).
     pub pipe_path: String,
+    /// Explicit startup recovery & diagnostics notice (`C4-005`).
+    pub boot_notice: BootDiagnosticsNotice,
 }
 
 impl std::fmt::Debug for BootstrappedCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BootstrappedCore")
             .field("pipe_path", &self.pipe_path)
+            .field("boot_notice", &self.boot_notice)
             .field("metrics", &self.metrics.snapshot())
             .finish_non_exhaustive()
     }
 }
 
-/// Resolves `%LOCALAPPDATA%\Vortex` (or `VORTEX_DATA_DIR` override for isolated E2E/perf tests!).
+/// Resolves `%LOCALAPPDATA%\Vortex` (honoring `VORTEX_DATA_DIR` strictly in debug/test builds — `C4-002`).
 #[must_use]
 pub fn resolve_data_dir() -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("VORTEX_DATA_DIR") {
-        return PathBuf::from(override_dir);
+    if let Some(override_dir) = resolve_runtime_env_overrides().data_dir {
+        return override_dir;
     }
     std::env::var_os("LOCALAPPDATA").map_or_else(
         || PathBuf::from(".vortex-data"),
@@ -91,28 +104,296 @@ pub fn resolve_data_dir() -> PathBuf {
     )
 }
 
-/// Boots the complete Vortex Core runtime following `Vortex-Architecture-Design.md` §24.2.
+/// Boots the complete Vortex Core runtime following `Vortex-Architecture-Design.md` §24.2 & `R4-T01`.
 ///
 /// # Errors
-/// Returns an error if SQLite, HTTP TLS verifier, or Owner-SID Named Pipe initialization fails.
+/// Fails closed if Owner-Only DACL hardening, SQLite, TLS, or Owner-SID Named Pipe init fails.
 pub async fn boot_vortex_core(data_dir: &Path) -> AppResult<BootstrappedCore> {
-    let env_sid = std::env::var("VORTEX_PIPE_SID_OVERRIDE")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    boot_vortex_core_with_sid(data_dir, env_sid.as_deref()).await
+    let env_overrides = resolve_runtime_env_overrides();
+    boot_vortex_core_with_sid(
+        data_dir,
+        env_overrides.pipe_sid_override.as_deref(),
+        env_overrides.allow_private_network,
+    )
+    .await
 }
 
-#[allow(clippy::too_many_lines)]
+struct OpenedCoreStorage {
+    cfg_mgr: Arc<ConfigManager>,
+    db: SqliteDatabase,
+    dl_repo: Arc<SqliteDownloadRepository>,
+    cat_repo: Arc<SqliteCategoryRepository>,
+    queue_repo: Arc<SqliteQueueRepository>,
+    ev_repo: Arc<SqliteEventLogRepository>,
+    secrets: Arc<DpapiSecretStore>,
+    recovered_cfg: bool,
+    db_recovered: bool,
+    healed_downloads: usize,
+}
+
+async fn open_core_storage_and_heal(
+    data_dir: &Path,
+    clock: &Arc<SystemClock>,
+    boot_trace: TraceId,
+) -> AppResult<OpenedCoreStorage> {
+    let dir_clone = data_dir.to_path_buf();
+    let clock_clone = Arc::clone(clock);
+    let (cfg_mgr, recovered_cfg, db, db_report) = tokio::task::spawn_blocking(move || {
+        let (cfg_mgr_raw, recovered_cfg) =
+            ConfigManager::load_or_init(&dir_clone.join("config.toml"), boot_trace)?;
+        let cfg_mgr = Arc::new(cfg_mgr_raw);
+        let initial_cfg = cfg_mgr.current();
+        let _ = std::fs::create_dir_all(&initial_cfg.default_download_dir);
+        let (db, db_report) = SqliteDatabase::open_with_self_healing(
+            &dir_clone.join("vortex.db"),
+            std::slice::from_ref(&initial_cfg.default_download_dir),
+            &initial_cfg.default_download_dir,
+            clock_clone,
+            boot_trace,
+        )?;
+        Ok::<_, VortexError>((cfg_mgr, recovered_cfg, db, db_report))
+    })
+    .await
+    .map_err(|_| {
+        VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            boot_trace,
+            "Storage initialization task failed",
+        )
+    })??;
+
+    let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
+    let cat_repo = Arc::new(SqliteCategoryRepository::new(db.clone()));
+    let queue_repo = Arc::new(SqliteQueueRepository::new(db.clone()));
+    let ev_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
+    let secrets = Arc::new(DpapiSecretStore::new(db.clone(), clock.clone()));
+
+    let download_dir = cfg_mgr.current().default_download_dir.clone();
+    let heal = run_startup_self_healing(
+        dl_repo.as_ref(),
+        std::slice::from_ref(&download_dir),
+        clock.as_ref(),
+        boot_trace,
+    )
+    .await?;
+
+    Ok(OpenedCoreStorage {
+        cfg_mgr,
+        db,
+        dl_repo,
+        cat_repo,
+        queue_repo,
+        ev_repo,
+        secrets,
+        recovered_cfg,
+        db_recovered: db_report.recovered_from_corruption,
+        healed_downloads: heal.reconciled_dirty_ids.len() + heal.imported_sidecar_ids.len(),
+    })
+}
+
+struct AssembledCore {
+    app: Arc<ApplicationService>,
+    engine: Arc<EngineSupervisor>,
+    diagnostics: Arc<DiagnosticBundleBuilder>,
+    event_bus: Arc<BroadcastEventBus>,
+    sink_factory: Arc<SparseFileSinkFactory>,
+    shutdown: Arc<GracefulShutdownCoordinator>,
+}
+
+struct CoreObsInit {
+    observability: Option<Arc<ObservabilityHandle>>,
+    metrics: Arc<LocalMetrics>,
+    flight_recorder: FlightRecorder,
+    log_dir: PathBuf,
+    obs_ok: bool,
+    pipe_active: Arc<AtomicBool>,
+}
+
+async fn harden_data_dir_sync(data_dir: &Path, boot_trace: TraceId) -> AppResult<()> {
+    let hardened_dir = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        prepare_hardened_data_dir(&hardened_dir, enforce_owner_only_directory_acl, boot_trace)
+    })
+    .await
+    .map_err(|_| {
+        VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            boot_trace,
+            "Synchronous data_dir ACL hardening task failed",
+        )
+    })?
+}
+
+fn build_diagnostics_builder(
+    st: &OpenedCoreStorage,
+    sink_factory: &SparseFileSinkFactory,
+    platform: &Arc<WindowsPlatform>,
+    obs: &CoreObsInit,
+    clock: &Arc<SystemClock>,
+) -> Arc<DiagnosticBundleBuilder> {
+    Arc::new(DiagnosticBundleBuilder::new(
+        st.cfg_mgr.clone(),
+        st.dl_repo.clone(),
+        Arc::new(st.db.clone()),
+        sink_factory.space_ledger(),
+        platform.clone(),
+        obs.flight_recorder.clone(),
+        obs.observability.clone(),
+        obs.log_dir.clone(),
+        Arc::clone(&obs.pipe_active),
+        clock.clone(),
+    ))
+}
+
+async fn assemble_core_services(
+    data_dir: &Path,
+    st: OpenedCoreStorage,
+    platform: &Arc<WindowsPlatform>,
+    clock: &Arc<SystemClock>,
+    obs: &CoreObsInit,
+    dev_allow_private: bool,
+    boot_trace: TraceId,
+) -> AppResult<AssembledCore> {
+    let sink_factory = Arc::new(SparseFileSinkFactory::default());
+    let byte_source: Arc<dyn ByteSource> = Arc::new(HotReloadByteSource::new(
+        clock.clone(),
+        st.cfg_mgr.subscribe(),
+        dev_allow_private,
+    )?);
+    let event_bus = Arc::new(BroadcastEventBus::default());
+    let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
+    let engine = EngineSupervisor::start(
+        Arc::clone(&byte_source),
+        sink_factory.clone(),
+        st.dl_repo.clone(),
+        st.ev_repo.clone(),
+        st.secrets.clone(),
+        platform.clone(),
+        st.cfg_mgr.clone(),
+        Arc::clone(&bus_dyn),
+        clock.clone(),
+    );
+    let diagnostics = build_diagnostics_builder(&st, &sink_factory, platform, obs, clock);
+    let root_cancel = CancellationToken::new();
+    let media_engine: Arc<dyn MediaEnginePort> = Arc::new(HotReloadMediaEngine::new(
+        data_dir.join("toolchains"),
+        Arc::clone(&byte_source),
+        sink_factory.clone(),
+        platform.clone(),
+        root_cancel.child_token(),
+        st.cfg_mgr.subscribe(),
+        dev_allow_private,
+    ));
+    let app = Arc::new(
+        ApplicationService::new(
+            byte_source,
+            engine.clone(),
+            st.dl_repo,
+            st.cat_repo,
+            st.ev_repo,
+            st.secrets,
+            st.cfg_mgr,
+            platform.clone(),
+            diagnostics.clone(),
+            bus_dyn,
+            clock.clone(),
+        )
+        .with_queue_repo(st.queue_repo)
+        .with_media_engine(media_engine)
+        .with_sink_factory(sink_factory.clone()),
+    );
+    app.sync_queues_to_engine(boot_trace).await?;
+    let shutdown = GracefulShutdownCoordinator::new(engine.clone(), Arc::new(st.db), root_cancel);
+    wire_shutdown_hooks(&shutdown, &app, platform, obs.observability.as_ref());
+    install_os_shutdown_listeners(Arc::clone(&shutdown));
+    Ok(AssembledCore {
+        app,
+        engine,
+        diagnostics,
+        event_bus,
+        sink_factory,
+        shutdown,
+    })
+}
+
 async fn boot_vortex_core_with_sid(
     data_dir: &Path,
     pipe_sid_override: Option<&str>,
+    dev_allow_private: bool,
 ) -> AppResult<BootstrappedCore> {
     let boot_trace = TraceId::new();
-    std::fs::create_dir_all(data_dir).ok();
+    // Synchronous fail-closed Owner-Only NTFS DACL BEFORE creating logs/config/SQLite/IPC (`C4-002`).
+    harden_data_dir_sync(data_dir, boot_trace).await?;
 
+    let obs = init_core_observability(data_dir);
+    let clock = Arc::new(SystemClock::new());
+    let st = open_core_storage_and_heal(data_dir, &clock, boot_trace).await?;
+    let (cfg_mgr, recovered_cfg, db_recovered, healed_downloads) = (
+        Arc::clone(&st.cfg_mgr),
+        st.recovered_cfg,
+        st.db_recovered,
+        st.healed_downloads,
+    );
+    let platform = Arc::new(WindowsPlatform::new(data_dir.join("manifests")));
+    let plat_reg = Arc::clone(&platform);
+    let native_host_error_code = tokio::task::spawn_blocking(move || {
+        register_sibling_bridge_best_effort(&plat_reg, boot_trace)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let assembled = assemble_core_services(
+        data_dir,
+        st,
+        &platform,
+        &clock,
+        &obs,
+        dev_allow_private,
+        boot_trace,
+    )
+    .await?;
+    let bus_dyn: Arc<dyn EventBus> = assembled.event_bus.clone();
+    let pipe_path = spawn_supervised_monitors_and_ipc(
+        &assembled.shutdown,
+        &assembled.app,
+        &cfg_mgr,
+        &platform,
+        &assembled.sink_factory,
+        &bus_dyn,
+        &clock,
+        Arc::clone(&obs.pipe_active),
+        pipe_sid_override,
+        dev_allow_private,
+        boot_trace,
+    )?;
+
+    Ok(BootstrappedCore {
+        app: assembled.app,
+        engine: assembled.engine,
+        diagnostics: assembled.diagnostics,
+        platform,
+        event_bus: assembled.event_bus,
+        shutdown: assembled.shutdown,
+        observability: obs.observability,
+        metrics: obs.metrics,
+        data_dir: data_dir.to_path_buf(),
+        pipe_path,
+        boot_notice: BootDiagnosticsNotice {
+            observability_ok: obs.obs_ok,
+            config_recovered: recovered_cfg,
+            db_recovered,
+            healed_downloads,
+            native_host_error_code,
+        },
+    })
+}
+
+fn init_core_observability(data_dir: &Path) -> CoreObsInit {
     let log_dir = data_dir.join("logs");
     let obs_cfg = ObservabilityConfig::production(log_dir.clone(), "core");
     let observability = init_observability(&obs_cfg).ok().map(Arc::new);
+    let obs_ok = observability.is_some();
     let metrics = observability.as_ref().map_or_else(
         || Arc::new(LocalMetrics::default()),
         |o| Arc::clone(o.metrics()),
@@ -121,242 +402,179 @@ async fn boot_vortex_core_with_sid(
         || FlightRecorder::new(2_000, None),
         |o| o.flight_recorder().clone(),
     );
+    CoreObsInit {
+        observability,
+        metrics,
+        flight_recorder,
+        log_dir,
+        obs_ok,
+        pipe_active: Arc::new(AtomicBool::new(false)),
+    }
+}
 
-    let clock = Arc::new(SystemClock::new());
-    let (cfg_mgr_raw, _recovered_cfg) =
-        ConfigManager::load_or_init(&data_dir.join("config.toml"), boot_trace)?;
-    let cfg_mgr = Arc::new(cfg_mgr_raw);
-    let initial_cfg = cfg_mgr.current();
-    let _ = std::fs::create_dir_all(&initial_cfg.default_download_dir);
+fn register_sibling_bridge_best_effort(
+    platform: &WindowsPlatform,
+    trace_id: TraceId,
+) -> Option<String> {
+    let self_exe = std::env::current_exe().ok()?;
+    let bridge_exe = self_exe.parent()?.join("vortex-bridge.exe");
+    if !bridge_exe.exists() {
+        return None;
+    }
+    let ext_ids = vec![OFFICIAL_EXTENSION_ID.to_owned()];
+    platform
+        .register_native_hosts(&bridge_exe, &ext_ids, trace_id)
+        .err()
+        .map(|e| e.code().to_string())
+}
 
-    let (db, _db_recovered) = SqliteDatabase::open_with_self_healing(
-        &data_dir.join("vortex.db"),
-        std::slice::from_ref(&initial_cfg.default_download_dir),
-        &initial_cfg.default_download_dir,
-        clock.clone(),
-        boot_trace,
-    )?;
+fn wire_shutdown_hooks(
+    shutdown: &Arc<GracefulShutdownCoordinator>,
+    app: &Arc<ApplicationService>,
+    platform: &Arc<WindowsPlatform>,
+    observability: Option<&Arc<ObservabilityHandle>>,
+) {
+    // Stage-4 Pre-WAL hook: permanently purge all pending deletions before WAL truncation (`C4-004`).
+    let purge_app = Arc::clone(app);
+    shutdown.register_pre_wal_hook(Arc::new(move |tid| {
+        let svc = Arc::clone(&purge_app);
+        Box::pin(async move {
+            let _ = svc.purge_deletions(true, tid).await;
+        })
+    }));
 
-    let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
-    let cat_repo = Arc::new(SqliteCategoryRepository::new(db.clone()));
-    let queue_repo = Arc::new(SqliteQueueRepository::new(db.clone()));
-    let ev_repo = Arc::new(SqliteEventLogRepository::new(db.clone()));
-    let secrets = Arc::new(DpapiSecretStore::new(db.clone(), clock.clone()));
-
-    // Reconcile dirty states from any prior crash + import orphan `.vortex.meta` sidecars
-    let _heal = run_startup_self_healing(
-        dl_repo.as_ref(),
-        std::slice::from_ref(&initial_cfg.default_download_dir),
-        clock.as_ref(),
-        boot_trace,
-    )
-    .await?;
-
-    let platform = Arc::new(WindowsPlatform::new(data_dir.join("manifests")));
-    // Best-effort auto-registration of sibling `vortex-bridge.exe` in `HKCU` (Brave + Chrome + Edge, zero Admin!)
-    if let Ok(self_exe) = std::env::current_exe()
-        && let Some(bin_dir) = self_exe.parent()
-    {
-        let bridge_exe = bin_dir.join("vortex-bridge.exe");
-        if bridge_exe.exists() {
-            let ext_ids = vec![OFFICIAL_EXTENSION_ID.to_owned()];
-            let _ = platform.register_native_hosts(&bridge_exe, &ext_ids, boot_trace);
-        }
+    // Stage-6 Post-WAL hook: flush ObservabilityHandle logs cleanly (`C4-004`).
+    if let Some(obs) = observability {
+        let obs_flush = Arc::clone(obs);
+        shutdown.register_post_wal_hook(Arc::new(move || {
+            obs_flush.flush();
+        }));
     }
 
-    let sink_factory = Arc::new(SparseFileSinkFactory::default());
-    let allow_private_network = initial_cfg.allow_private_network
-        || std::env::var("VORTEX_ALLOW_PRIVATE_NETWORK").is_ok_and(|v| v == "1");
-    let http_source: Arc<dyn ByteSource> = Arc::new(HttpByteSource::new(
-        clock.clone(),
-        HttpClientConfig {
-            allow_private_network,
-            enable_http2: initial_cfg.enable_http2,
-            ..HttpClientConfig::default()
-        },
-    )?);
-    let ftp_source: Arc<dyn ByteSource> = Arc::new(FtpByteSource::new(FtpClientConfig {
-        allow_private_network,
-        ..FtpClientConfig::default()
-    })?);
-    let byte_source: Arc<dyn ByteSource> =
-        Arc::new(ProtocolRouterByteSource::new(http_source, ftp_source));
-    let event_bus = Arc::new(BroadcastEventBus::default());
-    let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
+    // R3-T11 Pre-Power Flush Hook: flush checkpoints strictly BEFORE OS Sleep / Shutdown syscalls!
+    let power_shutdown = Arc::clone(shutdown);
+    let rt_handle = tokio::runtime::Handle::current();
+    platform.register_pre_power_flush_hook(Arc::new(move |tid| {
+        rt_handle.block_on(power_shutdown.execute(tid))
+    }));
+}
 
-    let supervisor = EngineSupervisor::start(
-        byte_source.clone(),
-        sink_factory.clone(),
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg_mgr.clone(),
-        bus_dyn.clone(),
-        clock.clone(),
-    );
+#[allow(clippy::too_many_arguments)]
+fn spawn_supervised_monitors_and_ipc(
+    shutdown: &Arc<GracefulShutdownCoordinator>,
+    app: &Arc<ApplicationService>,
+    cfg_mgr: &Arc<ConfigManager>,
+    platform: &Arc<WindowsPlatform>,
+    sink_factory: &Arc<SparseFileSinkFactory>,
+    bus_dyn: &Arc<dyn EventBus>,
+    clock: &Arc<SystemClock>,
+    pipe_active: Arc<AtomicBool>,
+    pipe_sid_override: Option<&str>,
+    dev_allow_private: bool,
+    boot_trace: TraceId,
+) -> AppResult<String> {
+    let root_cancel = shutdown.token();
 
-    let pipe_active = Arc::new(AtomicBool::new(false));
-    let diagnostics = Arc::new(DiagnosticBundleBuilder::new(
-        cfg_mgr.clone(),
-        dl_repo.clone(),
-        Arc::new(db.clone()),
+    // 1. Live config-aware 3-second disk space watchdog (`C4-005`)
+    let disk_mon = spawn_config_aware_disk_space_monitor(
         sink_factory.space_ledger(),
-        platform.clone(),
-        flight_recorder,
-        observability.clone(),
-        log_dir,
-        pipe_active.clone(),
-        clock.clone(),
-    ));
-
-    let root_cancel = CancellationToken::new();
-
-    let mut media_toolchain_cfg = MediaToolchainConfig::new(
-        data_dir.join("toolchains"),
-        [0_u8; ED25519_PUBLIC_KEY_LEN],
-        1,
-    );
-    media_toolchain_cfg.allow_private_redirect = allow_private_network;
-    let media_toolchains = Arc::new(MediaToolchainManager::new(
-        media_toolchain_cfg,
-        Arc::clone(&byte_source),
-        Some(platform.clone()),
-    ));
-    let media_orchestrator = Arc::new(MediaDownloadOrchestrator::new(
-        Arc::clone(&media_toolchains),
-        Arc::clone(&byte_source),
-        sink_factory.clone(),
-        MediaOrchestratorConfig::default(),
-    ));
-    let media_engine = Arc::new(VortexMediaEngineAdapter::new(
-        media_toolchains,
-        media_orchestrator,
+        cfg_mgr.subscribe(),
+        Duration::from_secs(3),
+        Arc::clone(bus_dyn),
         root_cancel.child_token(),
-        allow_private_network,
+    );
+    shutdown.register_background_task(disk_mon);
+
+    // 2. Real Win32 MTA `INetworkListManager::GetConnectivity` monitor (`C4-005`)
+    let allow_priv_flag = Arc::new(AtomicBool::new(
+        cfg_mgr.current().allow_private_network || dev_allow_private,
     ));
-
-    let app = Arc::new(
-        ApplicationService::new(
-            byte_source,
-            supervisor.clone(),
-            dl_repo,
-            cat_repo,
-            ev_repo,
-            secrets,
-            cfg_mgr.clone(),
-            platform.clone(),
-            diagnostics,
-            bus_dyn.clone(),
-            clock.clone(),
-        )
-        .with_queue_repo(queue_repo)
-        .with_media_engine(media_engine)
-        .with_sink_factory(sink_factory.clone()),
-    );
-    app.sync_queues_to_engine(boot_trace).await?;
-
-    let shutdown = GracefulShutdownCoordinator::new(supervisor, Arc::new(db), root_cancel.clone());
-    install_os_shutdown_listeners(Arc::clone(&shutdown));
-
-    // Spawn 3-second live disk space monitor (`< 256 MiB` reserve protection)
-    let (disk_stop_tx, disk_stop_rx) = tokio::sync::watch::channel(false);
-    let disk_cancel = root_cancel.child_token();
-    tokio::spawn(async move {
-        disk_cancel.cancelled().await;
-        let _ = disk_stop_tx.send(true);
-    });
-    let _disk_mon = spawn_disk_space_monitor(
-        sink_factory.space_ledger(),
-        initial_cfg.default_download_dir.clone(),
-        initial_cfg.min_free_disk_bytes.get(),
-        bus_dyn.clone(),
-        disk_stop_rx,
-    );
-
-    // Spawn connectivity monitor
-    let _conn_mon = spawn_connectivity_monitor(
+    let conn_probe = platform.connectivity_probe(Arc::clone(&allow_priv_flag));
+    let conn_mon = spawn_connectivity_monitor(
         platform.online_flag(),
-        Arc::new(|| true),
-        bus_dyn.clone(),
+        conn_probe,
+        Arc::clone(bus_dyn),
         Duration::from_secs(10),
         root_cancel.child_token(),
     );
+    shutdown.register_background_task(conn_mon);
 
-    // Spawn ADR-019 privacy-first clipboard monitor (`750ms` sequence-gated polling, hot-reloadable)
-    let _clipboard_mon = spawn_clipboard_monitor(
+    // 3. ADR-019 privacy-first clipboard monitor
+    let clipboard_mon = spawn_clipboard_monitor(
         platform.clone(),
         cfg_mgr.clone(),
-        bus_dyn.clone(),
-        clock,
+        Arc::clone(bus_dyn),
+        clock.clone(),
         app.clone(),
         root_cancel.child_token(),
     );
+    shutdown.register_background_task(clipboard_mon);
 
-    // Active 15-second staged-probe TTL eviction reaper (`TH-31`: zeroize idle RAM secrets & close idle sockets)
-    let reaper_app = Arc::clone(&app);
-    let reaper_cancel = root_cancel.child_token();
+    // 4. 15-second reaper: purge expired deletions + evict expired staged probes & link refresh (`C4-005`)
+    let reaper_join = spawn_periodic_reaper(
+        Arc::clone(app),
+        cfg_mgr.subscribe(),
+        allow_priv_flag,
+        dev_allow_private,
+        root_cancel.child_token(),
+    );
+    shutdown.register_background_task(reaper_join);
+
+    // 5. Owner-SID Named Pipe IPC Server (`C4-002`, `C4-004`)
+    let real_os_sid: ValidatedSid = query_current_user_validated_sid(boot_trace)?;
+    let user_sid = pipe_sid_override.map_or_else(|| real_os_sid.as_str().to_owned(), str::to_owned);
+    let pipe_path = user_named_pipe_path(&user_sid);
+    let pipe_factory = Arc::new(OwnerSidPipeFactory {
+        pipe_name: pipe_path.clone(),
+        user_sid: real_os_sid.as_str().to_owned(),
+    });
+    let ipc_join = spawn_ipc_server(
+        pipe_factory,
+        Arc::clone(app),
+        Arc::clone(bus_dyn),
+        pipe_active,
+        root_cancel.child_token(),
+        boot_trace,
+    )?;
+    shutdown.register_background_task(ipc_join);
+
+    Ok(pipe_path)
+}
+
+fn spawn_periodic_reaper(
+    reaper_app: Arc<ApplicationService>,
+    mut cfg_rx: watch::Receiver<Arc<AppConfig>>,
+    allow_priv_flag: Arc<AtomicBool>,
+    dev_allow_private: bool,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
-                () = reaper_cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
+                changed = cfg_rx.changed() => {
+                    if changed.is_ok() {
+                        let next = cfg_rx.borrow_and_update().allow_private_network || dev_allow_private;
+                        allow_priv_flag.store(next, Ordering::Relaxed);
+                    }
+                }
                 _ = ticker.tick() => {
+                    let purged = reaper_app.purge_expired_deletions(TraceId::new()).await;
                     let evicted = reaper_app.evict_expired_staged_probes().await;
                     let _ = reaper_app.evict_expired_link_refresh_sessions().await;
-                    if evicted > 0 {
+                    if evicted > 0 || purged > 0 {
                         tracing::info!(
                             evicted,
-                            "Evicted expired staged probes and zeroized RAM secrets (TH-31)"
+                            purged,
+                            "Periodic reaper evicted expired probes and purged expired deletions"
                         );
                     }
                 }
             }
         }
-    });
-
-    // Resolve `<USER_SID>` (or explicit override in isolated E2E/unit tests) and start Named Pipe IPC Server!
-    let real_os_sid = query_current_user_sid(boot_trace)?;
-    let user_sid = pipe_sid_override.map_or_else(|| real_os_sid.clone(), str::to_owned);
-    let pipe_path = user_named_pipe_path(&user_sid);
-
-    let pipe_factory = Arc::new(OwnerSidPipeFactory {
-        pipe_name: pipe_path.clone(),
-        user_sid: real_os_sid,
-    });
-    let _ipc_join = spawn_ipc_server(
-        pipe_factory,
-        Arc::clone(&app),
-        bus_dyn,
-        pipe_active,
-        root_cancel.child_token(),
-        boot_trace,
-    )?;
-
-    // Enforce Owner-Only Protected NTFS DACL on `%LOCALAPPDATA%\Vortex` asynchronously off the
-    // `< 300ms` Cold Start critical path (`TH-31`).
-    let acl_platform = Arc::clone(&platform);
-    let acl_dir = data_dir.to_path_buf();
-    let acl_metrics = Arc::clone(&metrics);
-    tokio::task::spawn_blocking(move || {
-        if let Err(err) = acl_platform.enforce_owner_only_dir_acl(&acl_dir, boot_trace) {
-            acl_metrics.record_error(err.code());
-            tracing::warn!(
-                error_code = %err.code(),
-                dir = %acl_dir.display(),
-                "Could not enforce Owner-Only NTFS DACL on data_dir"
-            );
-        }
-    });
-
-    Ok(BootstrappedCore {
-        app,
-        event_bus,
-        shutdown,
-        observability,
-        metrics,
-        pipe_path,
     })
 }
 
@@ -404,7 +622,7 @@ mod tests {
         let data_dir = root_dir.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let unique_sid = format!("S-1-5-21-FLOOD-{}", TraceId::new());
-        let core = boot_vortex_core_with_sid(&data_dir, Some(&unique_sid))
+        let core = boot_vortex_core_with_sid(&data_dir, Some(&unique_sid), true)
             .await
             .unwrap();
 
@@ -489,6 +707,30 @@ mod tests {
         );
         cancel.cancel();
         core.shutdown.execute(TraceId::new()).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn w4_t02_boot_registers_all_background_tasks_and_drains_cleanly_on_shutdown() {
+        let root_dir =
+            std::env::temp_dir().join(format!("vortex-shutdown-test-{}", TraceId::new()));
+        let data_dir = root_dir.join("data");
+        let unique_sid = format!("S-1-5-21-SHUTDOWN-{}", TraceId::new());
+
+        let core = boot_vortex_core_with_sid(&data_dir, Some(&unique_sid), true)
+            .await
+            .unwrap();
+
+        // Hardened subdirs must already exist synchronously on boot (`C4-002`)
+        assert!(data_dir.join("logs").is_dir());
+        assert!(data_dir.join("webview2").is_dir());
+
+        // Shutdown drains all 5 registered background tasks, purges deletions, truncates WAL, flushes obs
+        core.shutdown.execute(TraceId::new()).await.unwrap();
+        assert!(core.shutdown.is_completed());
+        if let Some(handle) = core.shutdown.take_shutdown_window() {
+            handle.shutdown_and_join();
+        }
         let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

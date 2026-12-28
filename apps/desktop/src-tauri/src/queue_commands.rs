@@ -1,5 +1,5 @@
 //! Typed Tauri v2 Specta commands for Multi-Queue Scheduler CRUD, queue/priority assignment,
-//! queue start/stop, and `30-second` post-action cancellation (`P2-T13` / `SADD §8.10`).
+//! queue start/stop, and `30-second` post-action cancellation (`P2-T13`, `C4-006`, `C4-007`).
 
 #![allow(
     clippy::result_large_err,
@@ -7,30 +7,26 @@
     clippy::missing_errors_doc
 )]
 
-use tauri::State;
+use tauri::{State, WebviewWindow};
 use vortex_application::{DownloadSummaryDto, QueueDto, UpsertQueueCommand};
-use vortex_domain::{DownloadId, Priority, QueueId};
-use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
+use vortex_domain::Priority;
+use vortex_error::{ApiError, TraceId, VortexError};
 
+use crate::authz::{WindowRole, authorize_window};
+use crate::command_helpers::{parse_download_id, parse_queue_id};
 use crate::commands::CoreState;
-
-fn parse_download_id(raw: &str, trace_id: TraceId) -> Result<DownloadId, ApiError> {
-    DownloadId::parse(raw).map_err(|_| {
-        ApiError::new(ErrorCode::ResNotFound, trace_id)
-            .with_technical_detail(format!("Invalid DownloadId UUID: {raw}"))
-    })
-}
-
-fn parse_queue_id(raw: &str) -> Result<QueueId, ApiError> {
-    QueueId::new(raw).map_err(VortexError::into_api_error)
-}
 
 #[tauri::command]
 #[specta::specta]
-pub async fn cmd_list_queues(state: State<'_, CoreState>) -> Result<Vec<QueueDto>, ApiError> {
+pub async fn cmd_list_queues(
+    window: WebviewWindow,
+    state: State<'_, CoreState>,
+) -> Result<Vec<QueueDto>, ApiError> {
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
     state
-        .0
-        .list_queues(TraceId::new())
+        .app
+        .list_queues(tid)
         .await
         .map_err(VortexError::into_api_error)
 }
@@ -38,23 +34,32 @@ pub async fn cmd_list_queues(state: State<'_, CoreState>) -> Result<Vec<QueueDto
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_upsert_queue(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     req: UpsertQueueCommand,
 ) -> Result<QueueDto, ApiError> {
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
     state
-        .0
-        .upsert_queue(req, TraceId::new())
+        .app
+        .upsert_queue(req, tid)
         .await
         .map_err(VortexError::into_api_error)
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn cmd_delete_queue(state: State<'_, CoreState>, id: String) -> Result<bool, ApiError> {
-    let qid = parse_queue_id(&id)?;
+pub async fn cmd_delete_queue(
+    window: WebviewWindow,
+    state: State<'_, CoreState>,
+    id: String,
+) -> Result<bool, ApiError> {
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
+    let qid = parse_queue_id(&id, tid)?;
     state
-        .0
-        .delete_queue(&qid, TraceId::new())
+        .app
+        .delete_queue(&qid, tid)
         .await
         .map_err(VortexError::into_api_error)
 }
@@ -62,15 +67,17 @@ pub async fn cmd_delete_queue(state: State<'_, CoreState>, id: String) -> Result
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_assign_download_queue(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     id: String,
     queue_id: String,
 ) -> Result<DownloadSummaryDto, ApiError> {
     let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
     let did = parse_download_id(&id, tid)?;
-    let qid = parse_queue_id(&queue_id)?;
+    let qid = parse_queue_id(&queue_id, tid)?;
     state
-        .0
+        .app
         .assign_download_queue(did, qid, tid)
         .await
         .map_err(VortexError::into_api_error)
@@ -79,14 +86,16 @@ pub async fn cmd_assign_download_queue(
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_set_download_priority(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     id: String,
     priority: Priority,
 ) -> Result<DownloadSummaryDto, ApiError> {
     let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
     let did = parse_download_id(&id, tid)?;
     state
-        .0
+        .app
         .set_download_priority(did, priority, tid)
         .await
         .map_err(VortexError::into_api_error)
@@ -95,13 +104,16 @@ pub async fn cmd_set_download_priority(
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_start_queue(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     queue_id: String,
 ) -> Result<u32, ApiError> {
-    let qid = parse_queue_id(&queue_id)?;
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
+    let qid = parse_queue_id(&queue_id, tid)?;
     state
-        .0
-        .start_queue(qid, TraceId::new())
+        .app
+        .start_queue(qid, tid)
         .await
         .map_err(VortexError::into_api_error)
 }
@@ -109,13 +121,16 @@ pub async fn cmd_start_queue(
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_stop_queue(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     queue_id: String,
 ) -> Result<u32, ApiError> {
-    let qid = parse_queue_id(&queue_id)?;
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
+    let qid = parse_queue_id(&queue_id, tid)?;
     state
-        .0
-        .stop_queue(qid, TraceId::new())
+        .app
+        .stop_queue(qid, tid)
         .await
         .map_err(VortexError::into_api_error)
 }
@@ -123,13 +138,16 @@ pub async fn cmd_stop_queue(
 #[tauri::command]
 #[specta::specta]
 pub async fn cmd_cancel_post_action(
+    window: WebviewWindow,
     state: State<'_, CoreState>,
     queue_id: String,
 ) -> Result<bool, ApiError> {
-    let qid = parse_queue_id(&queue_id)?;
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOnly, tid)?;
+    let qid = parse_queue_id(&queue_id, tid)?;
     state
-        .0
-        .cancel_post_action(qid, TraceId::new())
+        .app
+        .cancel_post_action(qid, tid)
         .await
         .map_err(VortexError::into_api_error)
 }
