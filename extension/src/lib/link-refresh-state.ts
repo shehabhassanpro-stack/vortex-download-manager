@@ -1,10 +1,13 @@
 /**
- * Session-Persisted Pending Link-Refresh Registry & Candidate Matcher (`P2-T11` / `SADD §8.7`).
+ * Session-Persisted Pending Link-Refresh Registry & Anti-Hijack Candidate Matcher (`P2-T11` / `C4-050` / `SADD §8.7`).
  *
  * Security invariants:
  * - Persists ONLY secret-free metadata (`downloadId`, `referrerUrl`, `expectedName`, `expectedMime`,
- *   `expectedSizeBytes`, timestamps) in `chrome.storage.session` — NEVER cookies (`TH-08` / `TH-28`).
+ *   `expectedSizeBytes`, `incognito`, timestamps) in `chrome.storage.session` — NEVER cookies (`TH-08` / `TH-28`).
  * - Strictly allowlists `http:` / `https:` for `referrerUrl` tab open/focus (`TH-03`).
+ * - Scopes entries by `incognito`, rejects `application/octet-stream` / empty wildcard MIME matches,
+ *   requires non-empty matching extensions + filename stem on same-origin refresh, and requires exact
+ *   `expectedSizeBytes > 0` + matching basename + non-HTML compatible type on cross-origin refresh (`C4-050`).
  * - Enforces `10-minute` TTL and `MAX_PENDING_LINK_REFRESHES = 16` bounded capacity.
  */
 
@@ -23,6 +26,7 @@ export interface PendingLinkRefreshEntry {
   readonly expectedName: string;
   readonly expectedMime: string;
   readonly expectedSizeBytes?: number;
+  readonly incognito?: boolean;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
 }
@@ -35,6 +39,7 @@ export interface LinkRefreshMatchInput {
   readonly mime?: string;
   readonly fileSize?: number;
   readonly totalBytes?: number;
+  readonly incognito?: boolean;
 }
 
 export interface TabsApiLike {
@@ -57,6 +62,14 @@ function normalizeMime(rawMime?: string): string {
     return "";
   }
   return (rawMime.split(";")[0] ?? "").trim().toLowerCase().slice(0, 128);
+}
+
+function isHtmlMime(mime: string): boolean {
+  return mime === "text/html" || mime === "application/xhtml+xml";
+}
+
+function isSpecificNonWildcardMime(mime: string): boolean {
+  return mime.length > 0 && mime !== "application/octet-stream" && !isHtmlMime(mime);
 }
 
 function extractHttpOrigin(rawUrl?: string): string {
@@ -117,15 +130,14 @@ export function sanitizeMatchBasename(rawName?: string): SanitizedNameParts {
 }
 
 function isMimeCompatibleWithExtension(mime: string, ext: string): boolean {
-  if (mime === "application/octet-stream") {
-    return true;
-  }
-  if (mime === "text/html" || mime === "application/xhtml+xml") {
+  if (!isSpecificNonWildcardMime(mime) || ext.length === 0) {
     return false;
   }
   if (ext === "zip") return mime.includes("zip");
   if (ext === "pdf") return mime === "application/pdf";
-  if (ext === "iso") return mime.includes("iso") || mime.includes("octet-stream");
+  if (ext === "iso") return mime.includes("iso");
+  if (ext === "gz" || ext === "tgz") return mime.includes("gzip");
+  if (ext === "tar") return mime.includes("tar");
   if (ext === "mp4") return mime === "video/mp4";
   if (ext === "mkv") return mime === "video/x-matroska";
   if (ext === "mp3") return mime === "audio/mpeg";
@@ -134,43 +146,59 @@ function isMimeCompatibleWithExtension(mime: string, ext: string): boolean {
   if (ext === "exe" || ext === "msi") {
     return mime.includes("msdownload") || mime.includes("msi") || mime.includes("executable");
   }
-  return true;
+  return false;
 }
 
+/**
+ * Hardened `C4-050` MIME/extension compatibility check:
+ * - Unconditionally rejects HTML/XHTML responses.
+ * - Rejects `application/octet-stream` and empty strings as wildcard MIME matches.
+ * - Accepts explicit matching non-empty extensions or explicit non-wildcard MIME compatibility.
+ */
 function isExtensionOrMimeCompatible(
   expParts: SanitizedNameParts,
   expMime: string,
   candParts: SanitizedNameParts,
   candMime: string,
 ): boolean {
+  if (isHtmlMime(candMime)) {
+    return false;
+  }
   if (expParts.ext.length > 0 && candParts.ext.length > 0) {
     return expParts.ext === candParts.ext;
   }
-  if (expMime.length > 0 && candMime.length > 0) {
-    if (expMime === candMime) {
-      return true;
-    }
-    return expMime === "application/octet-stream" || candMime === "application/octet-stream";
+  if (isSpecificNonWildcardMime(expMime) && isSpecificNonWildcardMime(candMime)) {
+    return expMime === candMime;
   }
-  if (expParts.ext.length > 0 && candMime.length > 0) {
+  if (expParts.ext.length > 0 && isSpecificNonWildcardMime(candMime)) {
     return isMimeCompatibleWithExtension(candMime, expParts.ext);
   }
-  if (candParts.ext.length > 0 && expMime.length > 0) {
+  if (candParts.ext.length > 0 && isSpecificNonWildcardMime(expMime)) {
     return isMimeCompatibleWithExtension(expMime, candParts.ext);
   }
-  return true;
+  return false;
 }
 
+/**
+ * Hardened `C4-050` filename match:
+ * When `expectedName` carries an extension, `candidate` MUST carry the exact same non-empty extension
+ * (blocking extensionless hijack URLs such as `https://evil.example/ubuntu-26.04`).
+ */
 function isNameMatch(expParts: SanitizedNameParts, candParts: SanitizedNameParts): boolean {
   if (expParts.base.length === 0 || candParts.base.length === 0) {
     return false;
   }
+  if (expParts.ext.length > 0) {
+    if (candParts.ext.length === 0 || expParts.ext !== candParts.ext) {
+      return false;
+    }
+  }
   if (expParts.base === candParts.base) {
     return true;
   }
-  const extsCompatible =
-    expParts.ext.length === 0 || candParts.ext.length === 0 || expParts.ext === candParts.ext;
-  return expParts.stem.length >= 3 && expParts.stem === candParts.stem && extsCompatible;
+  return (
+    expParts.stem.length >= 3 && expParts.stem === candParts.stem && expParts.ext === candParts.ext
+  );
 }
 
 function resolveCandidateSizeBytes(candidate: LinkRefreshMatchInput): number {
@@ -197,14 +225,18 @@ export class LinkRefreshRegistry {
     maxEntries: number = MAX_PENDING_LINK_REFRESHES,
     clock: () => number = () => Date.now(),
   ) {
-    this.ttlMs = ttlMs;
-    this.maxEntries = maxEntries;
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : LINK_REFRESH_TTL_MS;
+    this.maxEntries =
+      Number.isFinite(maxEntries) && maxEntries > 0
+        ? Math.min(Math.floor(maxEntries), MAX_PENDING_LINK_REFRESHES)
+        : MAX_PENDING_LINK_REFRESHES;
     this.clock = clock;
   }
 
   public begin(
     req: LinkRefreshBegin,
     nowMs: number = this.clock(),
+    incognito = false,
   ): PendingLinkRefreshEntry | null {
     this.pruneExpired(nowMs);
     const downloadId = req.downloadId.trim().slice(0, 128);
@@ -229,6 +261,7 @@ export class LinkRefreshRegistry {
       expectedName,
       expectedMime,
       ...(size !== undefined ? { expectedSizeBytes: size } : {}),
+      incognito,
       createdAtMs: nowMs,
       expiresAtMs: nowMs + this.ttlMs,
     };
@@ -284,10 +317,12 @@ export class LinkRefreshRegistry {
   }
 
   /**
-   * Matches an incoming `onDeterminingFilename` item against active unexpired refresh entries:
-   * 1. Hard-rejects size mismatch when both `expectedSizeBytes > 0` and `item.fileSize > 0` differ.
-   * 2. Matches when `(referrer origin === referrerUrl origin AND extension/MIME compatible)`
-   *    OR `(sanitized basename/stem matches expectedName)`.
+   * Hardened anti-hijack matching (`C4-050`):
+   * 1. Enforces `incognito` scope isolation.
+   * 2. Hard-rejects size mismatch when both `expectedSizeBytes > 0` and candidate size `> 0` differ.
+   * 3. Same-origin refresh requires compatible non-wildcard MIME/ext AND `isNameMatch`.
+   * 4. Cross-origin mirror refresh requires `isNameMatch` AND exact `expectedSizeBytes > 0` match
+   *    AND explicit non-HTML compatible extension/MIME.
    */
   public findMatchingEntry(
     candidate: LinkRefreshMatchInput,
@@ -298,6 +333,7 @@ export class LinkRefreshRegistry {
       return null;
     }
 
+    const candIncognito = candidate.incognito === true;
     const candSize = resolveCandidateSizeBytes(candidate);
     const candRefOrigin = extractHttpOrigin(candidate.referrer);
     const candMime = normalizeMime(candidate.mime);
@@ -310,6 +346,10 @@ export class LinkRefreshRegistry {
     const primaryCandParts = candFileParts.base.length > 0 ? candFileParts : candUrlParts;
 
     for (const entry of active) {
+      if ((entry.incognito === true) !== candIncognito) {
+        continue;
+      }
+
       if (
         entry.expectedSizeBytes !== undefined &&
         entry.expectedSizeBytes > 0 &&
@@ -321,15 +361,28 @@ export class LinkRefreshRegistry {
 
       const expParts = sanitizeMatchBasename(entry.expectedName);
       const entryOrigin = extractHttpOrigin(entry.referrerUrl);
-
-      const originAndTypeMatch =
-        entryOrigin.length > 0 &&
-        candRefOrigin === entryOrigin &&
-        isExtensionOrMimeCompatible(expParts, entry.expectedMime, primaryCandParts, candMime);
-
       const nameMatch = isNameMatch(expParts, candFileParts) || isNameMatch(expParts, candUrlParts);
+      const typeCompatible = isExtensionOrMimeCompatible(
+        expParts,
+        entry.expectedMime,
+        primaryCandParts,
+        candMime,
+      );
 
-      if (originAndTypeMatch || nameMatch) {
+      if (!nameMatch || !typeCompatible) {
+        continue;
+      }
+
+      const sameOrigin = entryOrigin.length > 0 && candRefOrigin === entryOrigin;
+      if (sameOrigin) {
+        return entry;
+      }
+
+      const exactKnownSizeMatch =
+        entry.expectedSizeBytes !== undefined &&
+        entry.expectedSizeBytes > 0 &&
+        candSize === entry.expectedSizeBytes;
+      if (exactKnownSizeMatch) {
         return entry;
       }
     }
@@ -350,6 +403,7 @@ export class LinkRefreshRegistry {
         expectedName: e.expectedName,
         expectedMime: e.expectedMime,
         ...(e.expectedSizeBytes !== undefined ? { expectedSizeBytes: e.expectedSizeBytes } : {}),
+        ...(e.incognito === true ? { incognito: true } : {}),
         createdAtMs: e.createdAtMs,
         expiresAtMs: e.expiresAtMs,
       });
@@ -392,6 +446,7 @@ export class LinkRefreshRegistry {
         expectedName,
         expectedMime,
         ...(size !== undefined ? { expectedSizeBytes: size } : {}),
+        incognito: rec["incognito"] === true,
         createdAtMs,
         expiresAtMs,
       });

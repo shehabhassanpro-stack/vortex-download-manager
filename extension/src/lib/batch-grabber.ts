@@ -1,21 +1,31 @@
 /**
- * Zero-Dependency Aho-Corasick Multi-Pattern Matcher & Single-Pass Batch Link Scanner (`P2-T11`).
+ * Zero-Dependency Aho-Corasick Multi-Pattern Matcher & Single-Pass Batch Link Scanner (`P2-T11` / `C4-047`).
  *
  * Implements:
- * - Compact typed-array (`Int32Array` + `Uint8Array`) Aho-Corasick DFA with failure & dictionary
- *   suffix links: zero heap allocations inside the `scan()` hot loop, strict `O(n + matches)` time.
- * - Single-pass matching of `http://` / `https://` prefixes AND `CaptureRules.extensions` (`.zip`,
- *   `.rar`, `.7z`, `.iso`, `.mp4`, `.pdf`, etc.) across DOM link/media elements and `Selection` text.
+ * - Compact bounded typed-array Aho-Corasick DFA (`<= 256` patterns / `<= 4,096` states).
+ * - Single-pass matching of `http://` / `https://` prefixes AND `CaptureRules.extensions`.
  * - Strict `TH-03` `http:`/`https:` scheme allowlist (blocking `file:`, `javascript:`, `data:`,
- *   `blob:`, `mailto:`, and UNC paths), `ReversedLabelRadixTrie` host exclusion, order-preserving
- *   deduplication, and `MAX_BATCH_LINKS = 500` anti-DoS cap (`TH-14`).
+ *   `blob:`, `mailto:`, and UNC `\\` paths while preserving RFC 3986 protocol-relative `//` links),
+ *   UTF-8-safe `<= 512`-byte filename truncation with NUL/CTL stripping, `ReversedLabelRadixTrie`
+ *   host exclusion, deduplication before `MAX_BATCH_LINKS = 500` capping (`TH-14`).
  */
 
-import { MAX_URL_BYTES, isAllowedTransferUrl } from "@vortex/protocol";
-import { AhoCorasickMatcher, type AhoCorasickMatch } from "./aho-corasick";
+import {
+  MAX_SUGGESTED_NAME_BYTES,
+  MAX_URL_BYTES,
+  isAllowedTransferUrl,
+  truncateUtf8Safe,
+  utf8ByteLength,
+} from "@vortex/protocol";
+import {
+  AhoCorasickMatcher,
+  MAX_AHO_PATTERNS,
+  MAX_AHO_STATES,
+  type AhoCorasickMatch,
+} from "./aho-corasick";
 import { DEFAULT_CAPTURE_RULES, ReversedLabelRadixTrie } from "./capture-engine";
 
-export { AhoCorasickMatcher, type AhoCorasickMatch };
+export { AhoCorasickMatcher, MAX_AHO_PATTERNS, MAX_AHO_STATES, type AhoCorasickMatch };
 
 export const MAX_BATCH_LINKS = 500;
 export const MAX_BATCH_ENVELOPE_BYTES = 900 * 1024; // 900 KiB (< 1 MiB Native Messaging ceiling)
@@ -73,6 +83,17 @@ const HTTP_PREFIX_PAT_ID = 0;
 const HTTPS_PREFIX_PAT_ID = 1;
 const LINK_SELECTOR = "a[href], area[href], video[src], audio[src], source[src]";
 
+export function sanitizeBatchFilename(raw: string): string {
+  let clean = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      clean += raw[i] ?? "";
+    }
+  }
+  return truncateUtf8Safe(clean.trim(), MAX_SUGGESTED_NAME_BYTES);
+}
+
 /**
  * Compiles one unified Aho-Corasick automaton containing `http://` (id `0`), `https://` (id `1`),
  * and all normalized dot-prefixed downloadable extensions (ids `2..n`) from `CaptureRules`.
@@ -123,7 +144,6 @@ function isWordBoundaryBeforeUrl(text: string, idx: number): boolean {
 }
 
 function isUrlStopChar(code: number): boolean {
-  // Whitespace, control chars, quotes, angle/square/curly brackets
   return (
     code <= 32 ||
     code === 34 || // "
@@ -150,7 +170,7 @@ function isTrailingPunctuation(code: number): boolean {
 }
 
 /**
- * Extracts plain-text `http(s)://...` downloadable URLs in ONE linear Aho-Corasick pass (`O(n + matches)`).
+ * Extracts unique plain-text `http(s)://...` downloadable URLs in ONE linear Aho-Corasick pass (`O(n + matches)`).
  */
 export function extractPlainTextDownloadUrls(
   text: string,
@@ -163,6 +183,7 @@ export function extractPlainTextDownloadUrls(
   const boundedText =
     text.length > MAX_PLAIN_TEXT_SCAN_CHARS ? text.slice(0, MAX_PLAIN_TEXT_SCAN_CHARS) : text;
 
+  const seen = new Set<string>();
   const found: string[] = [];
   let activeUrlStart = -1;
   let activeUrlEnd = -1;
@@ -175,7 +196,6 @@ export function extractPlainTextDownloadUrls(
       if (start < activeUrlEnd || !isWordBoundaryBeforeUrl(boundedText, start)) {
         return;
       }
-      // Scan forward once to the end of this URL token (amortized O(n) overall)
       let cursor = end;
       let openParens = 0;
       let closeParens = 0;
@@ -197,7 +217,8 @@ export function extractPlainTextDownloadUrls(
       while (cursor > end && isTrailingPunctuation(boundedText.charCodeAt(cursor - 1))) {
         cursor -= 1;
       }
-      if (cursor - start > MAX_URL_BYTES || cursor <= end) {
+      const candidateSlice = boundedText.slice(start, cursor);
+      if (cursor <= end || utf8ByteLength(candidateSlice) > MAX_URL_BYTES) {
         return;
       }
 
@@ -221,7 +242,6 @@ export function extractPlainTextDownloadUrls(
       return;
     }
 
-    // Extension pattern match inside the currently tracked plain-text URL path
     if (
       activeUrlStart !== -1 &&
       !activeMatched &&
@@ -231,9 +251,13 @@ export function extractPlainTextDownloadUrls(
       boundedText.charCodeAt(start - 1) !== 47
     ) {
       activeMatched = true;
-      found.push(boundedText.slice(activeUrlStart, activeUrlEnd));
-      if (found.length >= maxUrls) {
-        return false;
+      const url = boundedText.slice(activeUrlStart, activeUrlEnd);
+      if (!seen.has(url)) {
+        seen.add(url);
+        found.push(url);
+        if (found.length >= maxUrls) {
+          return false;
+        }
       }
     }
   });
@@ -242,12 +266,17 @@ export function extractPlainTextDownloadUrls(
 }
 
 /**
- * Checks whether a raw attribute URL declares a forbidden scheme or UNC prefix BEFORE `new URL()`
- * resolution (`TH-03`), preventing `new URL("\\\\server\\share", base)` from turning into HTTPS.
+ * Checks whether a raw attribute URL declares a forbidden scheme or UNC `\\` prefix BEFORE
+ * `new URL()` resolution (`TH-03`), while permitting RFC 3986 protocol-relative `//host/path`
+ * URLs resolved safely against an `http:`/`https:` `baseUri` (`C4-047`).
  */
 function hasForbiddenRawPrefix(raw: string): boolean {
-  if (raw.startsWith("\\\\") || raw.startsWith("//")) {
+  if (raw.startsWith("\\\\")) {
     return true;
+  }
+  if (raw.startsWith("//")) {
+    // Allow protocol-relative `//host/path` (reject triple-slash `///` or `//\`)
+    return raw.length < 3 || raw[2] === "/" || raw[2] === "\\";
   }
   for (let i = 0; i < raw.length; i += 1) {
     const c = raw.charCodeAt(i);
@@ -271,9 +300,9 @@ export function deriveFilenameFromUrl(urlStr: string): string {
       return "";
     }
     try {
-      return decodeURIComponent(last).slice(0, 255);
+      return sanitizeBatchFilename(decodeURIComponent(last));
     } catch {
-      return last.slice(0, 255);
+      return sanitizeBatchFilename(last);
     }
   } catch {
     return "";
@@ -289,23 +318,23 @@ function rangeIntersectsElement(
     try {
       return range.intersectsNode(el);
     } catch {
-      // Fallback below
+      return false;
     }
   }
   if (typeof selection.containsNode === "function") {
     try {
       return selection.containsNode(el, true);
     } catch {
-      // Fallback below
+      return false;
     }
   }
-  return true;
+  return false;
 }
 
 /**
  * Extracts downloadable `http(s):` links from the whole document (`"page"`) or current selection
- * (`"selection"`), resolving relative URLs against `doc.baseURI`, deduplicating in discovery order,
- * rejecting non-http(s)/UNC/excluded hosts (`TH-03`), and enforcing `MAX_BATCH_LINKS = 500` (`TH-14`).
+ * (`"selection"`), resolving relative and protocol-relative `//` URLs against `doc.baseURI`,
+ * deduplicating & filtering excluded hosts BEFORE enforcing `MAX_BATCH_LINKS = 500` (`TH-14` / `C4-047`).
  */
 export function scanLinksInScope(
   doc: BatchDocumentLike,
@@ -334,7 +363,14 @@ export function scanLinksInScope(
       return;
     }
     const trimmed = rawUrl.trim();
-    if (trimmed.length === 0 || trimmed.length > MAX_URL_BYTES || hasForbiddenRawPrefix(trimmed)) {
+    if (
+      trimmed.length === 0 ||
+      utf8ByteLength(trimmed) > MAX_URL_BYTES ||
+      hasForbiddenRawPrefix(trimmed)
+    ) {
+      return;
+    }
+    if (trimmed.startsWith("//") && !isAllowedTransferUrl(baseUri)) {
       return;
     }
 
@@ -347,13 +383,14 @@ export function scanLinksInScope(
 
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      utf8ByteLength(parsed.href) > MAX_URL_BYTES ||
       !isAllowedTransferUrl(parsed.href) ||
       excludedTrie.isExcluded(parsed.hostname)
     ) {
       return;
     }
 
-    const dlName = explicitDownloadName.trim();
+    const dlName = sanitizeBatchFilename(explicitDownloadName);
     const matched =
       matchesPathnameExtension(matcher, parsed.pathname) ||
       (dlName.length > 0 && matchesSuffixExtension(matcher, dlName, 1));
@@ -364,7 +401,7 @@ export function scanLinksInScope(
     seen.add(parsed.href);
     results.push({
       url: parsed.href,
-      suggestedName: dlName.length > 0 ? dlName.slice(0, 255) : deriveFilenameFromUrl(parsed.href),
+      suggestedName: dlName.length > 0 ? dlName : deriveFilenameFromUrl(parsed.href),
     });
   };
 
@@ -397,7 +434,6 @@ export function scanLinksInScope(
     return results;
   }
 
-  // Selection scope: DOM elements intersecting ranges + plain-text URLs via single-pass Aho-Corasick
   const globalWin = globalThis as unknown as Partial<BatchWindowLike>;
   const fallbackWin =
     typeof globalWin.getSelection === "function" ? (globalWin as BatchWindowLike) : null;
@@ -438,7 +474,7 @@ export function scanLinksInScope(
   if (results.length < limit) {
     const selectedText = selection.toString();
     if (selectedText.length > 0) {
-      const plainUrls = extractPlainTextDownloadUrls(selectedText, matcher, limit);
+      const plainUrls = extractPlainTextDownloadUrls(selectedText, matcher, limit * 2);
       for (const plainUrl of plainUrls) {
         tryAccept(plainUrl);
         if (results.length >= limit) {

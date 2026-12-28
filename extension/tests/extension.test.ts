@@ -103,7 +103,7 @@ describe("ReversedLabelRadixTrie & CaptureDecisionEngine (P1-T27)", () => {
 describe("SafeSuggestGuard, CHIPS Cookies & Live-Stream Hold without downloads.pause() (P1-T28)", () => {
   it("merges unpartitioned and CHIPS partitioned cookies cleanly", async () => {
     expect(deriveTopLevelSite("https://portal.example.com/downloads?id=9")).toBe(
-      "https://portal.example.com",
+      "https://example.com",
     );
 
     const mockCookiesApi = {

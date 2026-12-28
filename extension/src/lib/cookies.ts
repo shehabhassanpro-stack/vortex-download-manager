@@ -1,51 +1,58 @@
 /**
- * Standard + CHIPS (`Cookies Having Independent Partitioned State`) Cookie Merger (`P1-T28`).
+ * Standard + CHIPS (`Cookies Having Independent Partitioned State`) Cookie Merger (`P1-T28` / `C4-043`).
  *
- * Queries both unpartitioned cookies (`chrome.cookies.getAll({ url })`) and CHIPS partitioned
- * cookies (`chrome.cookies.getAll({ url, partitionKey: { topLevelSite } })`), deduplicating
- * safely within the `64 KiB` protocol budget and NEVER logging cookie values (`TH-08`).
+ * Queries both unpartitioned cookies (`chrome.cookies.getAll({ url, storeId })`) and CHIPS
+ * partitioned cookies (`chrome.cookies.getAll({ url, storeId, partitionKey: { topLevelSite } })`),
+ * preserving RFC 6265 longest-path precedence, stripping `\0`/`\r`/`\n`, enforcing strict
+ * `storeId` isolation across Incognito & Firefox Containers, and NEVER logging cookie values (`TH-08`).
  */
 
-import { MAX_COOKIES_BYTES } from "@vortex/protocol";
+import { MAX_COOKIES_BYTES, type CaptureRules } from "@vortex/protocol";
+import {
+  deriveRegistrableTopLevelSite,
+  resolveIsolatedCookieStoreId,
+  type CookieIsolationContext,
+  type CookiesApiLike,
+  type CookiesApiWithStores,
+} from "./cookie-isolation";
 
-export interface CookiesApiLike {
-  getAll(details: chrome.cookies.GetAllDetails): Promise<chrome.cookies.Cookie[]>;
+export {
+  computeRegistrableDomain,
+  resolveIsolatedCookieStoreId,
+  type CookieIsolationContext,
+  type CookieStoreLike,
+  type CookiesApiLike,
+  type CookiesApiWithStores,
+} from "./cookie-isolation";
+
+/**
+ * Derives the canonical CHIPS `topLevelSite` (`scheme://eTLD+1`) from a referrer or fallback URL.
+ */
+export function deriveTopLevelSite(referrerOrTabUrl?: string, fallbackUrl?: string): string {
+  return deriveRegistrableTopLevelSite(referrerOrTabUrl, fallbackUrl);
+}
+
+function isSafeCookieField(value: string): boolean {
+  return !value.includes("\r") && !value.includes("\n") && !value.includes("\0");
 }
 
 /**
- * Derives the canonical CHIPS `topLevelSite` (`scheme://registrable-host`) from a referrer or tab URL.
+ * Appends safe cookies while preserving RFC 6265 longest-path precedence (`C4-043`):
+ * more specific paths take precedence over shorter paths, and NUL/CRLF values are dropped.
  */
-export function deriveTopLevelSite(referrerOrTabUrl?: string): string {
-  if (referrerOrTabUrl === undefined || referrerOrTabUrl.trim().length === 0) {
-    return "";
-  }
-  try {
-    const parsed = new URL(referrerOrTabUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "";
-    }
-    return `${parsed.protocol}//${parsed.hostname}`;
-  } catch {
-    return "";
-  }
-}
-
 function appendSafeCookies(
   target: Map<string, string>,
   cookies: readonly chrome.cookies.Cookie[] | undefined,
 ): void {
-  if (!Array.isArray(cookies)) {
+  if (!Array.isArray(cookies) || cookies.length === 0) {
     return;
   }
-  for (const c of cookies) {
-    if (
-      c.name.length > 0 &&
-      !c.name.includes("\r") &&
-      !c.name.includes("\n") &&
-      !c.value.includes("\r") &&
-      !c.value.includes("\n")
-    ) {
-      target.set(c.name, c.value);
+  const ordered = [...cookies].sort((a, b) => (b.path?.length ?? 0) - (a.path?.length ?? 0));
+  for (const c of ordered) {
+    if (c.name.length > 0 && isSafeCookieField(c.name) && isSafeCookieField(c.value)) {
+      if (!target.has(c.name)) {
+        target.set(c.name, c.value);
+      }
     }
   }
 }
@@ -63,7 +70,8 @@ export async function collectMergedCookies(
   topLevelSite: string,
   storeId?: string,
 ): Promise<string> {
-  const byName = new Map<string, string>();
+  const normalByName = new Map<string, string>();
+  const partitionedByName = new Map<string, string>();
   const baseQuery: chrome.cookies.GetAllDetails =
     storeId !== undefined && storeId.length > 0
       ? { url: downloadUrl, storeId }
@@ -71,7 +79,7 @@ export async function collectMergedCookies(
 
   try {
     const normal = await cookiesApi.getAll(baseQuery);
-    appendSafeCookies(byName, normal);
+    appendSafeCookies(normalByName, normal);
   } catch {
     // Host permission or incognito cookie store unavailable — continue gracefully
   }
@@ -82,11 +90,17 @@ export async function collectMergedCookies(
         ...baseQuery,
         partitionKey: { topLevelSite },
       });
-      // Partitioned CHIPS cookies take precedence for embedded CDN frames!
-      appendSafeCookies(byName, partitioned);
+      // Partitioned CHIPS cookies take precedence for embedded CDN frames while
+      // preserving RFC 6265 longest-path precedence within each jar!
+      appendSafeCookies(partitionedByName, partitioned);
     } catch {
       // Strict/older Firefox or Chromium builds without `partitionKey` keep standard cookies intact
     }
+  }
+
+  const byName = new Map<string, string>(normalByName);
+  for (const [name, value] of partitionedByName.entries()) {
+    byName.set(name, value);
   }
 
   if (byName.size === 0) {
@@ -108,4 +122,28 @@ export async function collectMergedCookies(
   }
 
   return pairs.join("; ");
+}
+
+/**
+ * Store-isolated cookie collection wrapper (`C4-043`):
+ * Resolves explicit verified `storeId` via `resolveIsolatedCookieStoreId` and fails closed
+ * (returns `""` with ZERO `chrome.cookies.getAll` calls) whenever isolation cannot be proven.
+ */
+export async function collectIsolatedMergedCookies(
+  cookiesApi: CookiesApiWithStores,
+  rules: CaptureRules,
+  downloadUrl: string,
+  topLevelSite: string,
+  ctx: CookieIsolationContext,
+): Promise<string> {
+  const storeId = await resolveIsolatedCookieStoreId(cookiesApi, rules, ctx);
+  if (storeId === null) {
+    return "";
+  }
+  return collectMergedCookies(
+    cookiesApi,
+    downloadUrl,
+    topLevelSite,
+    storeId.length > 0 ? storeId : undefined,
+  );
 }

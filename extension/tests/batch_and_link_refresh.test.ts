@@ -127,7 +127,7 @@ describe("Aho-Corasick Automaton & Single-Pass Link Scanner (P2-T11)", () => {
       el("a", { href: "data:application/zip;base64,AAAA" }),
       el("a", { href: "mailto:admin@example.com?file=a.pdf" }),
       el("a", { href: "\\\\fileserver\\share\\secret.zip" }),
-      el("a", { href: "//fileserver/share/secret2.zip" }),
+      el("a", { href: "//cdn.example.net/proto-rel.zip" }),
       el("a", { href: "https://secret.internal.corp/dump.iso" }),
     ];
 
@@ -146,6 +146,7 @@ describe("Aho-Corasick Automaton & Single-Pass Link Scanner (P2-T11)", () => {
       "https://media.example.net/demo.mp4",
       "https://releases.example.com/audio/track.mp3",
       "https://media.example.net/alt.mkv",
+      "https://cdn.example.net/proto-rel.zip",
     ]);
 
     const selDoc = makeDoc(base, els, {
@@ -299,7 +300,11 @@ describe("Origin-Safe download.batch & Bilingual MV3 Context Menus (P2-T11)", ()
     registerVortexContextMenus(api, "en");
     expect(removeAll).toHaveBeenCalledTimes(1);
     expect(created).toEqual([
-      { id: CONTEXT_MENU_LINK_ID, title: "Download with Vortex", contexts: ["link"] },
+      {
+        id: CONTEXT_MENU_LINK_ID,
+        title: "Download with Vortex",
+        contexts: ["link", "video", "audio"],
+      },
       { id: CONTEXT_MENU_GRAB_ALL_ID, title: "Download all links with Vortex", contexts: ["page"] },
       {
         id: CONTEXT_MENU_GRAB_SELECTED_ID,
@@ -474,7 +479,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     }
     expect(registry.countActive()).toBe(1);
 
-    // 2. Size mismatch rejected; origin+compatible ext matches renamed mirror; mismatched ext rejected
+    // 2. Size mismatch rejected; unrelated renamed file rejected (`C4-050`); matching stem+ext+origin accepted
     expect(
       registry.findMatchingEntry({
         url: "https://cdn-new.example.net/dl?tok=fresh",
@@ -489,6 +494,15 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
         url: "https://cdn-new.example.net/blob/998877",
         referrer: "https://drive.example.com/other-path",
         filename: "renamed-mirror.iso",
+        mime: "application/octet-stream",
+        fileSize: 250_000_000,
+      }),
+    ).toBeNull();
+    expect(
+      registry.findMatchingEntry({
+        url: "https://cdn-new.example.net/blob/998877",
+        referrer: "https://drive.example.com/other-path",
+        filename: "ubuntu-26.04 (2).iso",
         mime: "application/octet-stream",
         fileSize: 250_000_000,
       })?.downloadId,

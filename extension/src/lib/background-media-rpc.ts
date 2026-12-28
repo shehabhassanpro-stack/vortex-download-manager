@@ -1,0 +1,307 @@
+/**
+ * Content-Script Video Pill & Store-Isolated Media RPC Handlers (`C4-043` / `C4-046`).
+ *
+ * Extracted cleanly from `background-router.ts` to keep every MV3 file modular (`<= 450` LOC)
+ * while enforcing strict confused-deputy SOP authorization and `storeId`-isolated cookies.
+ */
+
+import { isMediaKind, type MediaDownloadAck, type MediaInspectResp } from "@vortex/protocol";
+import type { BackgroundRouterDeps, ExtensionUiMessage } from "./background-router";
+import {
+  collectIsolatedMergedCookies,
+  deriveTopLevelSite,
+  type CookieIsolationContext,
+} from "./cookies";
+import {
+  extractLowerHostname,
+  isTabEligibleForRules,
+  resolveSameOriginPageUrl,
+  sanitizeFormatId,
+  sanitizeSubtitleLangs,
+  selectBestTabMediaTarget,
+  type ResolvedMediaTarget,
+} from "./media-target-selector";
+import { generateUuidV7 } from "./ring-buffer";
+import {
+  authorizeContentScriptMediaTarget,
+  extractHardenedContentScriptTabContext,
+  type BackgroundSenderLike,
+} from "./sender-guard";
+
+export async function resolvePopupTabContext(
+  deps: BackgroundRouterDeps,
+  tabId: number | undefined,
+): Promise<CookieIsolationContext> {
+  if (typeof tabId === "number" && tabId >= 0 && deps.getTabIsolationContext !== undefined) {
+    try {
+      const ctx = await deps.getTabIsolationContext(tabId);
+      if (ctx !== null) {
+        return ctx;
+      }
+    } catch {
+      // Fall through to safe default
+    }
+  }
+  return {
+    incognito: false,
+    ...(typeof tabId === "number" && tabId >= 0 ? { tabId } : {}),
+  };
+}
+
+export function handleContentPillMessage(
+  deps: BackgroundRouterDeps,
+  msg: ExtensionUiMessage,
+  sender: BackgroundSenderLike,
+  sendResponse: (response: unknown) => void,
+): boolean {
+  const ctx = extractHardenedContentScriptTabContext(sender);
+  if (ctx === null) {
+    return false;
+  }
+
+  if (msg.kind === "vortex.pillGetState") {
+    const rules = deps.engine.currentRules();
+    const siteExcluded = deps.engine.isHostExcluded(ctx.pageUrl);
+    // `C4-046`: NEVER expose global `excludedHosts` to webpage content scripts!
+    sendResponse({
+      ok: true,
+      enabled: rules.enabled,
+      siteExcluded,
+      tabExcluded: siteExcluded,
+      language: deps.getLanguage(),
+      items: deps.catalog.getTabItems(ctx.tabId),
+    });
+    return false;
+  }
+
+  if (msg.kind === "vortex.pillExcludeSite") {
+    const excludedHost = extractLowerHostname(ctx.pageUrl);
+    if (excludedHost === null) {
+      sendResponse({ ok: false, error: "VTX-SEC-001: Invalid page host" });
+      return false;
+    }
+    const cur = deps.engine.currentRules();
+    const alreadyExcluded = cur.excludedHosts.some(
+      (host) => host.trim().toLowerCase() === excludedHost,
+    );
+    if (!alreadyExcluded) {
+      deps.engine.updateRules({
+        ...cur,
+        excludedHosts: [...cur.excludedHosts, excludedHost],
+      });
+      deps.persistSessionState();
+      deps.broadcastSettings?.();
+    }
+    sendResponse({
+      ok: true,
+      excludedHost,
+      enabled: deps.engine.currentRules().enabled,
+      siteExcluded: true,
+      tabExcluded: true,
+    });
+    return false;
+  }
+
+  const rules = deps.engine.currentRules();
+  // `C4-043`: Enforce `captureInIncognito` on content-script media inspect & download
+  if (ctx.incognito && !rules.captureInIncognito) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    return false;
+  }
+
+  const effectivePageUrl = resolveSameOriginPageUrl(ctx.pageUrl, msg.pageUrl);
+  if (!isTabEligibleForRules(rules, effectivePageUrl)) {
+    sendResponse({ ok: false, error: "Site excluded or capture disabled" });
+    return false;
+  }
+  const effectiveTitle =
+    typeof msg.title === "string" && msg.title.trim().length > 0
+      ? msg.title.trim().slice(0, 200)
+      : ctx.tabTitle;
+
+  const cookieCtx: CookieIsolationContext = {
+    incognito: ctx.incognito,
+    explicitStoreId: ctx.cookieStoreId,
+    tabId: ctx.tabId,
+  };
+
+  if (msg.kind === "vortex.pillInspect") {
+    const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
+    if (
+      rawVideoSrc.length > 0 &&
+      !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
+    ) {
+      sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+      return false;
+    }
+    const target = selectBestTabMediaTarget(
+      ctx.tabId,
+      effectivePageUrl,
+      effectiveTitle,
+      deps.catalog,
+      rawVideoSrc.length > 0 ? rawVideoSrc : undefined,
+    );
+    if (
+      target === null ||
+      !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, target.mediaUrl, deps.catalog)
+    ) {
+      sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media URL" });
+      return false;
+    }
+    executeMediaInspect(deps, target, cookieCtx, sendResponse);
+    return true;
+  }
+
+  // `vortex.pillDownload`
+  if (msg.mediaKind !== undefined && !isMediaKind(msg.mediaKind)) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media kind" });
+    return false;
+  }
+  const formatId = sanitizeFormatId(msg.formatId);
+  if (formatId === null) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media format" });
+    return false;
+  }
+  const subtitleLangs = sanitizeSubtitleLangs(msg.subtitleLangs);
+  const explicitMediaUrl = typeof msg.mediaUrl === "string" ? msg.mediaUrl.trim() : "";
+  if (
+    explicitMediaUrl.length > 0 &&
+    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, explicitMediaUrl, deps.catalog)
+  ) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+    return false;
+  }
+  const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
+  if (
+    rawVideoSrc.length > 0 &&
+    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
+  ) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+    return false;
+  }
+
+  const target: ResolvedMediaTarget | null =
+    explicitMediaUrl.length > 0
+      ? {
+          pageUrl: effectivePageUrl,
+          mediaUrl: explicitMediaUrl,
+          isPlaylist: msg.isPlaylist === true,
+          ...(msg.mediaKind !== undefined ? { mediaKind: msg.mediaKind } : {}),
+          ...(effectiveTitle !== undefined ? { title: effectiveTitle } : {}),
+        }
+      : selectBestTabMediaTarget(
+          ctx.tabId,
+          effectivePageUrl,
+          effectiveTitle,
+          deps.catalog,
+          rawVideoSrc.length > 0 ? rawVideoSrc : undefined,
+        );
+  if (
+    target === null ||
+    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, target.mediaUrl, deps.catalog)
+  ) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media download request" });
+    return false;
+  }
+  executeMediaDownload(deps, target, formatId, subtitleLangs, cookieCtx, sendResponse);
+  return true;
+}
+
+export function executeMediaInspect(
+  deps: BackgroundRouterDeps,
+  resolved: ResolvedMediaTarget,
+  cookieCtx: CookieIsolationContext,
+  sendResponse: (response: unknown) => void,
+): void {
+  const rules = deps.engine.currentRules();
+  if (cookieCtx.incognito && !rules.captureInIncognito) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    return;
+  }
+  const tid = generateUuidV7();
+  void (async (): Promise<void> => {
+    try {
+      const topLevelSite = deriveTopLevelSite(resolved.pageUrl, resolved.mediaUrl);
+      const cookies = await collectIsolatedMergedCookies(
+        deps.cookiesApi,
+        rules,
+        resolved.mediaUrl,
+        topLevelSite,
+        cookieCtx,
+      );
+      const resp: MediaInspectResp = await deps.bridge.sendMediaInspect(
+        {
+          pageUrl: resolved.pageUrl,
+          mediaUrl: resolved.mediaUrl,
+          referrer: resolved.pageUrl,
+          userAgent: deps.userAgent,
+          cookies,
+          topLevelSite,
+          isPlaylist: resolved.isPlaylist,
+          ...(resolved.mediaKind !== undefined ? { mediaKind: resolved.mediaKind } : {}),
+        },
+        tid,
+      );
+      deps.ring.push("INFO", tid, "media.inspect.ok", resolved.mediaUrl);
+      deps.persistSessionState();
+      sendResponse({ ok: true, result: resp });
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.ring.push("WARN", tid, "media.inspect.err", `${detail} ${resolved.mediaUrl}`);
+      deps.persistSessionState();
+      sendResponse({ ok: false, error: detail });
+    }
+  })();
+}
+
+export function executeMediaDownload(
+  deps: BackgroundRouterDeps,
+  resolved: ResolvedMediaTarget,
+  formatId: string,
+  subtitleLangs: readonly string[],
+  cookieCtx: CookieIsolationContext,
+  sendResponse: (response: unknown) => void,
+): void {
+  const rules = deps.engine.currentRules();
+  if (cookieCtx.incognito && !rules.captureInIncognito) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    return;
+  }
+  const tid = generateUuidV7();
+  void (async (): Promise<void> => {
+    try {
+      const topLevelSite = deriveTopLevelSite(resolved.pageUrl, resolved.mediaUrl);
+      const cookies = await collectIsolatedMergedCookies(
+        deps.cookiesApi,
+        rules,
+        resolved.mediaUrl,
+        topLevelSite,
+        cookieCtx,
+      );
+      const ack: MediaDownloadAck = await deps.bridge.sendMediaDownload(
+        {
+          pageUrl: resolved.pageUrl,
+          mediaUrl: resolved.mediaUrl,
+          formatId,
+          subtitleLangs,
+          userAgent: deps.userAgent,
+          cookies,
+          topLevelSite,
+          isPlaylist: resolved.isPlaylist,
+          referrer: resolved.pageUrl,
+          ...(resolved.title !== undefined ? { title: resolved.title } : {}),
+          ...(resolved.mediaKind !== undefined ? { mediaKind: resolved.mediaKind } : {}),
+        },
+        tid,
+      );
+      deps.ring.push("INFO", tid, "media.download.ok", `${formatId} ${resolved.mediaUrl}`);
+      deps.persistSessionState();
+      sendResponse({ ok: ack.accepted, ack });
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.ring.push("WARN", tid, "media.download.err", `${detail} ${resolved.mediaUrl}`);
+      deps.persistSessionState();
+      sendResponse({ ok: false, error: detail });
+    }
+  })();
+}

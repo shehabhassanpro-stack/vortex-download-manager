@@ -1,17 +1,15 @@
-import { isAllowedTransferUrl, type CaptureRules } from "@vortex/protocol";
+import { isValidCaptureRules } from "@vortex/protocol";
 import { defineBackground } from "wxt/utils/define-background";
-import { createBackgroundMessageHandler, type ExtensionUiMessage } from "../lib/background-router";
-import { dispatchOriginSafeBatch } from "../lib/batch-dispatch";
-import type { BatchScanScope, ScannedBatchLink } from "../lib/batch-grabber";
-import { CaptureDecisionEngine, DEFAULT_CAPTURE_RULES } from "../lib/capture-engine";
 import {
-  CONTEXT_MENU_GRAB_ALL_ID,
-  CONTEXT_MENU_GRAB_SELECTED_ID,
-  CONTEXT_MENU_LINK_ID,
-  registerVortexContextMenus,
-  updateVortexContextMenuTitles,
-} from "../lib/context-menus";
-import { collectMergedCookies, deriveTopLevelSite } from "../lib/cookies";
+  createContextMenuClickHandler,
+  createPassiveWebRequestObserver,
+  createTabLinkGrabber,
+  type ExtendedTab,
+} from "../lib/background-observers";
+import { createBackgroundMessageHandler, type ExtensionUiMessage } from "../lib/background-router";
+import { CaptureDecisionEngine, DEFAULT_CAPTURE_RULES } from "../lib/capture-engine";
+import { registerVortexContextMenus, updateVortexContextMenuTitles } from "../lib/context-menus";
+import type { CookiesApiWithStores } from "../lib/cookies";
 import { registerFirefoxBlockingCapture } from "../lib/firefox-capture";
 import { DEFAULT_LOCALE, normalizeLocale, type ExtensionLocale } from "../lib/i18n";
 import {
@@ -25,61 +23,53 @@ import { NATIVE_HOST_ID, NativeBridgeClient, handleDeterminingFilename } from ".
 import {
   SESSION_MEDIA_CATALOG_KEY,
   TabMediaCatalog,
-  classifyWebRequestMedia,
   formatMediaBadgeText,
 } from "../lib/media-detector";
+import { hasRequiredHostPermissions, syncHostPermissionBadge } from "../lib/permissions";
 import {
   ExtensionRingBuffer,
   MAX_RING_BUFFER_EVENTS,
-  generateUuidV7,
   type ExtensionLogEvent,
 } from "../lib/ring-buffer";
+import {
+  AltBypassTracker,
+  BrowserFallbackBypass,
+  CoalescingSessionGate,
+  mergeHydratedRingLogs,
+} from "../lib/session-hydration";
 
 export type { ExtensionUiMessage };
 
 const SESSION_RULES_KEY = "vortexCaptureRules";
 const SESSION_LOGS_KEY = "vortexRingLogs";
 const SESSION_LANGUAGE_KEY = "vortexUiLanguage";
-const ALT_BYPASS_WINDOW_MS = 3_000;
+const SESSION_ALT_BYPASS_KEY = "vortexAltBypassTabs";
 const MEDIA_BADGE_BG = "#6366f1";
 
 export default defineBackground(() => {
+  const isFirefox = import.meta.env.BROWSER === "firefox";
   const engine = new CaptureDecisionEngine(DEFAULT_CAPTURE_RULES);
   const ring = new ExtensionRingBuffer(MAX_RING_BUFFER_EVENTS);
   const catalog = new TabMediaCatalog();
   const linkRefresh = new LinkRefreshRegistry();
+  const altBypass = new AltBypassTracker();
+  const fallbackBypass = new BrowserFallbackBypass();
+  const tabIncognitoMap = new Map<number, boolean>();
+  const cookiesApi = chrome.cookies as unknown as CookiesApiWithStores;
+
   let currentLanguage: ExtensionLocale = DEFAULT_LOCALE;
-  let altBypassUntilMs = 0;
+  let hostPermissionsGranted = true;
 
   const updateContextMenuTitle = (): void => {
-    updateVortexContextMenuTitles(chrome.contextMenus, currentLanguage);
+    void updateVortexContextMenuTitles(chrome.contextMenus, currentLanguage);
   };
 
-  const syncRefreshBadge = (): void => {
-    if (typeof chrome.action === "undefined") {
-      return;
+  const refreshHostPermissionStatus = async (): Promise<boolean> => {
+    hostPermissionsGranted = await hasRequiredHostPermissions();
+    if (linkRefresh.countActive() === 0) {
+      syncHostPermissionBadge(hostPermissionsGranted, chrome.action, isFirefox);
     }
-    const active = linkRefresh.countActive() > 0;
-    void chrome.action
-      .setBadgeText({ text: active ? LINK_REFRESH_BADGE_TEXT : "" })
-      .catch(() => undefined);
-    if (active) {
-      void chrome.action
-        .setBadgeBackgroundColor({ color: LINK_REFRESH_BADGE_BG })
-        .catch(() => undefined);
-    }
-    if (typeof chrome.tabs !== "undefined" && typeof chrome.tabs.query === "function") {
-      void chrome.tabs
-        .query({})
-        .then((tabs) => {
-          for (const tab of tabs) {
-            if (tab.id !== undefined && tab.id >= 0) {
-              updateTabBadge(tab.id);
-            }
-          }
-        })
-        .catch(() => undefined);
-    }
+    return hostPermissionsGranted;
   };
 
   const updateTabBadge = (tabId: number): void => {
@@ -95,6 +85,10 @@ export default defineBackground(() => {
         .catch(() => undefined);
       return;
     }
+    if (isFirefox && !hostPermissionsGranted) {
+      syncHostPermissionBadge(false, chrome.action, true);
+      return;
+    }
     const text = formatMediaBadgeText(catalog.getTabCount(tabId));
     void chrome.action.setBadgeText({ tabId, text }).catch(() => undefined);
     if (text.length > 0) {
@@ -104,86 +98,109 @@ export default defineBackground(() => {
     }
   };
 
-  const broadcastSettingsToTabs = (): void => {
-    if (typeof chrome.tabs === "undefined" || typeof chrome.tabs.query !== "function") {
+  const syncRefreshBadge = (): void => {
+    if (typeof chrome.action === "undefined") {
       return;
     }
-    const payload = {
-      kind: "vortex.settingsChanged" as const,
-      captureRules: engine.currentRules(),
-      language: currentLanguage,
-    };
+    if (linkRefresh.countActive() > 0) {
+      void chrome.action.setBadgeText({ text: LINK_REFRESH_BADGE_TEXT }).catch(() => undefined);
+      void chrome.action
+        .setBadgeBackgroundColor({ color: LINK_REFRESH_BADGE_BG })
+        .catch(() => undefined);
+    } else if (isFirefox && !hostPermissionsGranted) {
+      syncHostPermissionBadge(false, chrome.action, true);
+    } else {
+      void chrome.action.setBadgeText({ text: "" }).catch(() => undefined);
+    }
+    if (typeof chrome.tabs?.query === "function") {
+      void chrome.tabs
+        .query({})
+        .then((tabs) => {
+          for (const tab of tabs) {
+            if (tab.id !== undefined && tab.id >= 0) {
+              updateTabBadge(tab.id);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  const broadcastSettingsToTabs = (): void => {
+    if (typeof chrome.tabs?.query !== "function") {
+      return;
+    }
+    const rules = engine.currentRules();
     void chrome.tabs
       .query({})
       .then((tabs) => {
         for (const tab of tabs) {
-          if (tab.id !== undefined && tab.id >= 0) {
-            void chrome.tabs.sendMessage(tab.id, payload).catch(() => {
-              // Tab has no content script (e.g., internal browser page or discarded tab)
-            });
+          if (tab.id === undefined || tab.id < 0) {
+            continue;
           }
+          // `C4-046`: Compute strictly tab-scoped `siteExcluded` boolean — NEVER broadcast `excludedHosts`
+          const siteExcluded = tab.url !== undefined ? engine.isHostExcluded(tab.url) : false;
+          void chrome.tabs
+            .sendMessage(tab.id, {
+              kind: "vortex.settingsChanged" as const,
+              enabled: rules.enabled,
+              siteExcluded,
+              tabExcluded: siteExcluded,
+              language: currentLanguage,
+            })
+            .catch(() => undefined);
         }
       })
       .catch(() => undefined);
   };
 
-  const persistSessionState = (): void => {
-    // Strictly persists ONLY non-secret metadata (`rules`, redacted `ring`, `language`, secret-free
-    // `catalog` & `linkRefresh` snapshots — NEVER cookies or credentials, `TH-08` / `TH-28`).
-    void chrome.storage.session
-      .set({
-        [SESSION_RULES_KEY]: engine.currentRules(),
-        [SESSION_LOGS_KEY]: ring.snapshot(),
-        [SESSION_LANGUAGE_KEY]: currentLanguage,
-        [SESSION_MEDIA_CATALOG_KEY]: catalog.toSessionSnapshot(),
-        [SESSION_LINK_REFRESH_KEY]: linkRefresh.toSessionSnapshot(),
-      })
-      .catch(() => {
-        // Ignore transient session quota errors
-      });
-  };
-
-  // Hydrate cached rules, language, media catalog, link-refresh entries & ring logs across SW restarts
-  void chrome.storage.session
-    .get([
+  // Single-flight MV3 cold-wake hydration barrier & coalescing session write queue (`C4-039`)
+  const sessionGate = new CoalescingSessionGate(async () => {
+    const stored = await chrome.storage.session.get([
       SESSION_RULES_KEY,
       SESSION_LOGS_KEY,
       SESSION_LANGUAGE_KEY,
       SESSION_MEDIA_CATALOG_KEY,
       SESSION_LINK_REFRESH_KEY,
-    ])
-    .then((stored) => {
-      const savedRules = stored[SESSION_RULES_KEY] as CaptureRules | undefined;
-      if (savedRules !== undefined) {
-        engine.updateRules(savedRules);
-      }
-      if (stored[SESSION_LANGUAGE_KEY] !== undefined) {
-        currentLanguage = normalizeLocale(stored[SESSION_LANGUAGE_KEY]);
-        updateContextMenuTitle();
-      }
-      const savedLogs = stored[SESSION_LOGS_KEY] as readonly ExtensionLogEvent[] | undefined;
-      if (Array.isArray(savedLogs)) {
-        for (const ev of savedLogs) {
-          ring.push(ev.level, ev.traceId, ev.event, ev.detail, ev.tsMs);
-        }
-      }
-      if (stored[SESSION_MEDIA_CATALOG_KEY] !== undefined) {
-        catalog.hydrateFromSession(stored[SESSION_MEDIA_CATALOG_KEY]);
-      }
-      if (stored[SESSION_LINK_REFRESH_KEY] !== undefined) {
-        linkRefresh.hydrateFromSession(stored[SESSION_LINK_REFRESH_KEY]);
-        syncRefreshBadge();
-      }
-      broadcastSettingsToTabs();
-    })
-    .catch(() => {
-      // Fresh session
-    });
+      SESSION_ALT_BYPASS_KEY,
+    ]);
+    if (isValidCaptureRules(stored[SESSION_RULES_KEY])) {
+      engine.updateRules(stored[SESSION_RULES_KEY]);
+    }
+    if (stored[SESSION_LANGUAGE_KEY] !== undefined) {
+      currentLanguage = normalizeLocale(stored[SESSION_LANGUAGE_KEY]);
+      updateContextMenuTitle();
+    }
+    const savedLogs = stored[SESSION_LOGS_KEY] as readonly ExtensionLogEvent[] | undefined;
+    if (Array.isArray(savedLogs)) {
+      mergeHydratedRingLogs(ring, savedLogs);
+    }
+    if (stored[SESSION_MEDIA_CATALOG_KEY] !== undefined) {
+      catalog.hydrateFromSession(stored[SESSION_MEDIA_CATALOG_KEY]);
+    }
+    if (stored[SESSION_LINK_REFRESH_KEY] !== undefined) {
+      linkRefresh.hydrateFromSession(stored[SESSION_LINK_REFRESH_KEY]);
+      syncRefreshBadge();
+    }
+    if (stored[SESSION_ALT_BYPASS_KEY] !== undefined) {
+      altBypass.hydrateFromSession(stored[SESSION_ALT_BYPASS_KEY]);
+    }
+    broadcastSettingsToTabs();
+  }, chrome.storage.session);
+
+  const persistSessionState = (): void => {
+    void sessionGate.schedulePersist(() => ({
+      [SESSION_RULES_KEY]: engine.currentRules(),
+      [SESSION_LOGS_KEY]: ring.snapshot(),
+      [SESSION_LANGUAGE_KEY]: currentLanguage,
+      [SESSION_MEDIA_CATALOG_KEY]: catalog.toSessionSnapshot(),
+      [SESSION_LINK_REFRESH_KEY]: linkRefresh.toSessionSnapshot(),
+      [SESSION_ALT_BYPASS_KEY]: altBypass.toSessionSnapshot(),
+    }));
+  };
 
   const bridge = new NativeBridgeClient(
-    {
-      connect: () => chrome.runtime.connectNative(NATIVE_HOST_ID),
-    },
+    { connect: () => chrome.runtime.connectNative(NATIVE_HOST_ID) },
     engine,
     ring,
     () => {
@@ -197,88 +214,46 @@ export default defineBackground(() => {
       broadcastSettingsToTabs();
     },
     (req, traceId) => {
-      const entry = linkRefresh.begin(req);
-      if (entry === null) {
-        return;
-      }
-      syncRefreshBadge();
-      persistSessionState();
-      if (entry.referrerUrl.length > 0 && typeof chrome.tabs !== "undefined") {
-        void openOrFocusReferrerTab(chrome.tabs, entry.referrerUrl).catch(() => undefined);
-      }
-      ring.push("INFO", traceId, "linkRefresh.armed", `downloadId=${entry.downloadId}`);
+      void sessionGate.whenHydrated().then(() => {
+        const entry = linkRefresh.begin(req);
+        if (entry === null) return;
+        syncRefreshBadge();
+        persistSessionState();
+        if (entry.referrerUrl.length > 0 && typeof chrome.tabs !== "undefined") {
+          void openOrFocusReferrerTab(chrome.tabs, entry.referrerUrl).catch(() => undefined);
+        }
+        ring.push("INFO", traceId, "linkRefresh.armed", `downloadId=${entry.downloadId}`);
+      });
     },
   );
 
-  const grabTabLinks = async (
-    tabId: number,
-    scope: BatchScanScope,
-  ): Promise<{
-    readonly ok: boolean;
-    readonly sent: number;
-    readonly truncatedByCount?: boolean;
-    readonly truncatedBySize?: boolean;
-    readonly error?: string;
-  }> => {
-    const traceId = generateUuidV7();
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      const tabUrl = tab.url ?? "";
-      if (!isAllowedTransferUrl(tabUrl)) {
-        return { ok: false, sent: 0, error: "Active tab is not an HTTP(S) page" };
-      }
-      const rules = engine.currentRules();
-      const scanResp = (await chrome.tabs.sendMessage(tabId, {
-        kind: "vortex.scanLinks",
-        scope,
-        extensions: rules.extensions,
-        excludedHosts: rules.excludedHosts,
-      })) as { readonly ok?: boolean; readonly links?: readonly ScannedBatchLink[] } | undefined;
-
-      const links = Array.isArray(scanResp?.links) ? scanResp.links : [];
-      if (links.length === 0) {
-        return { ok: true, sent: 0 };
-      }
-      const res = await dispatchOriginSafeBatch(
-        links,
-        {
-          tabUrl,
-          incognito: tab.incognito ?? false,
-          userAgent: navigator.userAgent,
-          cookiesApi: chrome.cookies,
-          excludedHosts: rules.excludedHosts,
-        },
-        bridge,
-        traceId,
-      );
-      ring.push("INFO", traceId, "batch.sent", `scope=${scope} count=${res.sent}`);
-      persistSessionState();
-      return {
-        ok: true,
-        sent: res.sent,
-        truncatedByCount: res.truncatedByCount,
-        truncatedBySize: res.truncatedBySize,
-      };
-    } catch (err: unknown) {
-      const detail = err instanceof Error ? err.message : String(err);
-      ring.push("WARN", traceId, "batch.err", `scope=${scope} ${detail}`);
-      persistSessionState();
-      return { ok: false, sent: 0, error: detail };
-    }
+  const observerDeps = {
+    engine,
+    bridge,
+    catalog,
+    ring,
+    cookiesApi,
+    sessionGate,
+    fallbackBypass,
+    tabIncognitoMap,
+    updateTabBadge,
+    persistSessionState,
   };
+  const grabTabLinks = createTabLinkGrabber(observerDeps);
 
-  // 1. Live-Stream Hold WITHOUT `downloads.pause()` (`P1-T28` + `P2-T11` + `P2-T12`)
-  // Compile-time `import.meta.env.BROWSER` guard ensures Firefox blocking capture is tree-shaken
-  // completely out of `chrome-mv3` (and Chromium `onDeterminingFilename` out of `firefox-mv3`).
+  // 1. Live-Stream Hold WITHOUT `downloads.pause()` — compile-time guard tree-shakes Firefox capture out of `chrome-mv3`
   if (import.meta.env.BROWSER === "firefox") {
     registerFirefoxBlockingCapture({
       engine,
       bridge,
-      cookiesApi: chrome.cookies,
+      cookiesApi,
       ring,
       userAgent: navigator.userAgent,
-      isAltBypassActive: () => Date.now() < altBypassUntilMs,
+      isAltBypassActive: (tabId, ref) => altBypass.isActive(tabId, ref),
       linkRefreshRegistry: linkRefresh,
+      browserFallbackBypass: fallbackBypass,
+      isHydrated: () => sessionGate.isHydrated(),
+      waitForHydration: () => sessionGate.whenHydrated(),
       onLinkRefreshChanged: () => {
         syncRefreshBadge();
         persistSessionState();
@@ -286,129 +261,79 @@ export default defineBackground(() => {
       onStateChanged: persistSessionState,
       getTabUrl: (tabId) => catalog.getTabPageUrl(tabId),
     });
-  } else if (
-    typeof chrome.downloads !== "undefined" &&
-    typeof chrome.downloads.onDeterminingFilename !== "undefined"
-  ) {
+
+    void refreshHostPermissionStatus();
+    chrome.permissions?.onAdded?.addListener(() => {
+      void refreshHostPermissionStatus();
+    });
+    chrome.permissions?.onRemoved?.addListener(() => {
+      void refreshHostPermissionStatus();
+    });
+  } else if (typeof chrome.downloads?.onDeterminingFilename !== "undefined") {
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-      const held = handleDeterminingFilename(item, suggest, {
+      const deps = {
         engine,
         bridge,
-        cookiesApi: chrome.cookies,
+        cookiesApi,
         downloadsApi: chrome.downloads,
         ring,
         userAgent: navigator.userAgent,
-        isAltBypassActive: () => Date.now() < altBypassUntilMs,
+        isAltBypassActive: (tabId?: number, ref?: string) => altBypass.isActive(tabId, ref),
         linkRefreshRegistry: linkRefresh,
+        browserFallbackBypass: fallbackBypass,
         onLinkRefreshChanged: () => {
           syncRefreshBadge();
           persistSessionState();
         },
-      });
+      };
+
+      if (!sessionGate.isHydrated()) {
+        let suggested = false;
+        const onceSuggest = (suggestion?: chrome.downloads.DownloadFilenameSuggestion): void => {
+          if (suggested) return;
+          suggested = true;
+          clearTimeout(hydrationGuardTimer);
+          suggest(suggestion);
+        };
+        const hydrationGuardTimer = setTimeout(() => {
+          onceSuggest();
+        }, 1_900);
+        void sessionGate
+          .whenHydrated()
+          .then(() => {
+            clearTimeout(hydrationGuardTimer);
+            if (suggested) return;
+            handleDeterminingFilename(item, onceSuggest, deps);
+            persistSessionState();
+          })
+          .catch(() => {
+            onceSuggest();
+          });
+        return true;
+      }
+
+      const held = handleDeterminingFilename(item, suggest, deps);
       persistSessionState();
       return held;
     });
   }
 
-  // 2. MV3-Safe Context Menus (bilingual `en` default / `ar` synced with Core) (`P1-T29` / `P2-T11`)
-  chrome.runtime.onInstalled.addListener(() => {
-    registerVortexContextMenus(chrome.contextMenus, currentLanguage);
-  });
+  // 2. MV3-Safe Serialized Context Menus on BOTH `onInstalled` and `onStartup` (`C4-040`)
+  const initMenus = (): void => {
+    void sessionGate.whenHydrated().then(() => {
+      void registerVortexContextMenus(chrome.contextMenus, currentLanguage);
+    });
+  };
+  chrome.runtime.onInstalled.addListener(initMenus);
+  chrome.runtime.onStartup?.addListener(initMenus);
+  chrome.contextMenus.onClicked.addListener(
+    createContextMenuClickHandler(observerDeps, grabTabLinks),
+  );
 
-  chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (
-      info.menuItemId === CONTEXT_MENU_GRAB_ALL_ID ||
-      info.menuItemId === CONTEXT_MENU_GRAB_SELECTED_ID
-    ) {
-      if (tab?.id !== undefined && tab.id >= 0) {
-        const scope: BatchScanScope =
-          info.menuItemId === CONTEXT_MENU_GRAB_SELECTED_ID ? "selection" : "page";
-        void grabTabLinks(tab.id, scope);
-      }
-      return;
-    }
-
-    if (info.menuItemId !== CONTEXT_MENU_LINK_ID) {
-      return;
-    }
-    const targetUrl = info.linkUrl ?? info.srcUrl ?? "";
-    if (!isAllowedTransferUrl(targetUrl)) {
-      return;
-    }
-    const pageUrl = tab?.url ?? info.pageUrl ?? "";
-    const traceId = generateUuidV7();
-    void (async (): Promise<void> => {
-      try {
-        const topLevelSite = deriveTopLevelSite(pageUrl);
-        const cookies = await collectMergedCookies(chrome.cookies, targetUrl, topLevelSite);
-        await bridge.sendDownloadHandoff(
-          {
-            url: targetUrl,
-            finalUrl: targetUrl,
-            referrer: pageUrl,
-            suggestedName: "",
-            mimeType: "",
-            userAgent: navigator.userAgent,
-            cookies,
-            headers: {},
-            incognito: tab?.incognito ?? false,
-            source: "context-menu",
-            autoStart: false,
-            topLevelSite,
-          },
-          traceId,
-        );
-        ring.push("INFO", traceId, "contextMenu.sent", targetUrl);
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        ring.push("WARN", traceId, "contextMenu.fallback_browser", `${detail} ${targetUrl}`);
-        await chrome.downloads.download({ url: targetUrl });
-      } finally {
-        persistSessionState();
-      }
-    })();
-  });
-
-  // 3. Passive non-blocking HLS / DASH / large stream network observer (`P2-T09`)
-  if (typeof chrome.webRequest !== "undefined" && chrome.webRequest.onHeadersReceived) {
+  // 3. Passive non-blocking HLS / DASH / large stream network observer gated by `C4-039` + `C4-050`
+  if (typeof chrome.webRequest?.onHeadersReceived !== "undefined") {
     chrome.webRequest.onHeadersReceived.addListener(
-      (details) => {
-        const knownPageUrl = catalog.getTabPageUrl(details.tabId);
-        const detected = classifyWebRequestMedia(
-          {
-            tabId: details.tabId,
-            url: details.url,
-            method: details.method,
-            statusCode: details.statusCode,
-            ...(details.initiator !== undefined ? { initiator: details.initiator } : {}),
-            ...(details.responseHeaders !== undefined
-              ? { responseHeaders: details.responseHeaders }
-              : {}),
-          },
-          knownPageUrl !== undefined ? { pageUrl: knownPageUrl } : undefined,
-        );
-        if (detected === null) {
-          return;
-        }
-        const { addedOrUpdated } = catalog.addDetected(detected);
-        if (addedOrUpdated) {
-          updateTabBadge(details.tabId);
-          persistSessionState();
-          bridge.notifyMediaDetectedIfConnected(
-            {
-              pageUrl: detected.pageUrl,
-              mediaUrl: detected.mediaUrl,
-              title: detected.title,
-              mimeType: detected.mimeType,
-              options: [],
-              mediaKind: detected.kind,
-              ...(detected.sizeBytes !== undefined ? { sizeBytes: detected.sizeBytes } : {}),
-              tabId: detected.tabId,
-            },
-            generateUuidV7(),
-          );
-        }
-      },
+      createPassiveWebRequestObserver(observerDeps),
       {
         urls: ["http://*/*", "https://*/*"],
         types: ["main_frame", "sub_frame", "xmlhttprequest", "media", "other"],
@@ -417,32 +342,47 @@ export default defineBackground(() => {
     );
   }
 
-  // 4. Tab navigation & cleanup listeners (YouTube watch/shorts/playlist + cross-page reset)
+  // 4. Tab navigation & cleanup listeners gated by `C4-039` + `C4-050`
   if (typeof chrome.tabs !== "undefined") {
-    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, rawTab) => {
+      const tab = rawTab as ExtendedTab;
+      const isIncognito = tab.incognito === true || tab.cookieStoreId === "firefox-private";
+      tabIncognitoMap.set(tabId, isIncognito);
+
       const nextUrl = changeInfo.url ?? (changeInfo.status === "complete" ? tab.url : undefined);
-      if (nextUrl === undefined && changeInfo.title === undefined) {
-        return;
-      }
+      if (nextUrl === undefined && changeInfo.title === undefined) return;
       const effectiveUrl = nextUrl ?? tab.url;
-      if (effectiveUrl === undefined) {
-        return;
-      }
-      const result = catalog.handleNavigation(tabId, effectiveUrl, changeInfo.title ?? tab.title);
-      if (result.changed) {
-        updateTabBadge(tabId);
-        persistSessionState();
-      }
+      if (effectiveUrl === undefined) return;
+
+      sessionGate.enqueueOrRun(() => {
+        const rules = engine.currentRules();
+        if (
+          !rules.enabled ||
+          (isIncognito && !rules.captureInIncognito) ||
+          engine.isUrlExcluded(effectiveUrl)
+        ) {
+          return;
+        }
+        const result = catalog.handleNavigation(tabId, effectiveUrl, changeInfo.title ?? tab.title);
+        if (result.changed) {
+          updateTabBadge(tabId);
+          persistSessionState();
+        }
+      });
     });
 
     chrome.tabs.onRemoved.addListener((tabId) => {
-      if (catalog.clearTab(tabId)) {
-        persistSessionState();
-      }
+      tabIncognitoMap.delete(tabId);
+      const bypassRemoved = altBypass.clearTab(tabId);
+      sessionGate.enqueueOrRun(() => {
+        if (catalog.clearTab(tabId) || bypassRemoved) {
+          persistSessionState();
+        }
+      });
     });
   }
 
-  // 5. Strict `TH-33` validated runtime message router (`Alt+Click`, SPA nav, Popup & Options)
+  // 5. Strict `TH-33` + `C4-039` + `C4-046` validated runtime message router
   let runtimeExtensionOrigin: string | undefined;
   try {
     if (typeof chrome.runtime.getURL === "function") {
@@ -459,15 +399,16 @@ export default defineBackground(() => {
     bridge,
     catalog,
     ring,
-    cookiesApi: chrome.cookies,
+    cookiesApi,
     userAgent: navigator.userAgent,
     getLanguage: () => currentLanguage,
     setLanguage: (lang) => {
       currentLanguage = lang;
       updateContextMenuTitle();
     },
-    markAltBypass: () => {
-      altBypassUntilMs = Date.now() + ALT_BYPASS_WINDOW_MS;
+    markAltBypass: (tabId, pageUrl) => {
+      altBypass.mark(tabId, pageUrl);
+      persistSessionState();
     },
     persistSessionState,
     updateTabBadge,
@@ -475,9 +416,31 @@ export default defineBackground(() => {
     linkRefresh,
     onLinkRefreshChanged: syncRefreshBadge,
     grabTabLinks,
+    hasHostPermissions: () => refreshHostPermissionStatus(),
+    onPermissionsUpdated: () => {
+      void refreshHostPermissionStatus();
+    },
+    getTabIsolationContext: async (tabId) => {
+      if (typeof chrome.tabs?.get !== "function") return null;
+      const tab = (await chrome.tabs.get(tabId)) as ExtendedTab;
+      return {
+        incognito: tab.incognito === true || tab.cookieStoreId === "firefox-private",
+        ...(tab.cookieStoreId !== undefined ? { explicitStoreId: tab.cookieStoreId } : {}),
+        tabId,
+      };
+    },
   });
 
-  chrome.runtime.onMessage.addListener((rawMsg: unknown, sender, sendResponse) =>
-    messageHandler(rawMsg, sender, sendResponse),
-  );
+  chrome.runtime.onMessage.addListener((rawMsg: unknown, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || chrome.runtime.id.length === 0) {
+      return false;
+    }
+    if (!sessionGate.isHydrated()) {
+      void sessionGate.whenHydrated().then(() => {
+        messageHandler(rawMsg, sender, sendResponse);
+      });
+      return true;
+    }
+    return messageHandler(rawMsg, sender, sendResponse);
+  });
 });

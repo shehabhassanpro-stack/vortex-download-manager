@@ -1,17 +1,81 @@
 /**
- * Zero-Dependency Compact Aho-Corasick Multi-Pattern DFA (`P2-T11` / `SADD §9`).
+ * Zero-Dependency Compact Bounded Aho-Corasick Multi-Pattern DFA (`P2-T11` / `C4-047` / `SADD §9`).
  *
  * Compiles ASCII case-insensitive patterns into contiguous `Int32Array` / `Uint8Array` tables
  * with full DFA transitions, failure links, and compressed dictionary-suffix links:
  * - Zero heap allocations inside the `scan()` hot loop (no `toLowerCase()` or temporary objects).
  * - Worst-case linear `O(n + matches)` complexity immune to regex backtracking (`TH-14`).
+ * - Strictly capped at `MAX_AHO_PATTERNS = 256`, `MAX_AHO_PATTERN_LEN = 64`, and
+ *   `MAX_AHO_STATES = 4,096` (`<= 1 MiB` worst-case DFA footprint).
  */
+
+export const MAX_AHO_PATTERNS = 256;
+export const MAX_AHO_PATTERN_LEN = 64;
+export const MAX_AHO_STATES = 4_096;
 
 export interface AhoCorasickMatch {
   readonly patternId: number;
   readonly pattern: string;
   readonly start: number;
   readonly end: number;
+}
+
+interface CompiledAlphabet {
+  readonly unique: readonly string[];
+  readonly charMap: Uint8Array;
+  readonly stride: number;
+  readonly estimatedStates: number;
+}
+
+function collectBoundedPatterns(rawPatterns: readonly string[]): CompiledAlphabet {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  const charMap = new Uint8Array(128);
+  let nextSym = 1; // Symbol 0 is reserved for chars outside the pattern alphabet
+  let estimatedStates = 1;
+
+  for (const raw of rawPatterns) {
+    if (unique.length >= MAX_AHO_PATTERNS) {
+      break;
+    }
+    const norm = raw.trim().toLowerCase();
+    if (norm.length === 0 || norm.length > MAX_AHO_PATTERN_LEN || seen.has(norm)) {
+      continue;
+    }
+    if (estimatedStates + norm.length > MAX_AHO_STATES) {
+      continue;
+    }
+
+    let asciiOnly = true;
+    for (let i = 0; i < norm.length; i += 1) {
+      if (norm.charCodeAt(i) >= 128) {
+        asciiOnly = false;
+        break;
+      }
+    }
+    if (!asciiOnly) {
+      continue;
+    }
+
+    seen.add(norm);
+    unique.push(norm);
+    estimatedStates += norm.length;
+
+    for (let i = 0; i < norm.length; i += 1) {
+      const code = norm.charCodeAt(i);
+      if (charMap[code] === 0) {
+        const sym = nextSym;
+        nextSym += 1;
+        charMap[code] = sym;
+        // Fold ASCII a-z <-> A-Z in lookup table so `scan()` stays allocation-free
+        if (code >= 97 && code <= 122) {
+          charMap[code - 32] = sym;
+        }
+      }
+    }
+  }
+
+  return { unique, charMap, stride: nextSym, estimatedStates };
 }
 
 export class AhoCorasickMatcher {
@@ -29,47 +93,8 @@ export class AhoCorasickMatcher {
   public readonly patternCount: number;
 
   public constructor(rawPatterns: readonly string[]) {
-    const unique: string[] = [];
-    const seen = new Set<string>();
-    const charMap = new Uint8Array(128);
-    let nextSym = 1; // Symbol 0 is reserved for chars outside the pattern alphabet
-    let totalChars = 0;
-
-    for (const raw of rawPatterns) {
-      const norm = raw.trim().toLowerCase();
-      if (norm.length === 0 || seen.has(norm)) {
-        continue;
-      }
-      let asciiOnly = true;
-      for (let i = 0; i < norm.length; i += 1) {
-        if (norm.charCodeAt(i) >= 128) {
-          asciiOnly = false;
-          break;
-        }
-      }
-      if (!asciiOnly) {
-        continue;
-      }
-      seen.add(norm);
-      unique.push(norm);
-      totalChars += norm.length;
-
-      for (let i = 0; i < norm.length; i += 1) {
-        const code = norm.charCodeAt(i);
-        if (charMap[code] === 0) {
-          const sym = nextSym;
-          nextSym += 1;
-          charMap[code] = sym;
-          // Fold ASCII a-z <-> A-Z in lookup table so `scan()` stays allocation-free
-          if (code >= 97 && code <= 122) {
-            charMap[code - 32] = sym;
-          }
-        }
-      }
-    }
-
-    const stride = nextSym;
-    const maxStates = totalChars + 1;
+    const { unique, charMap, stride, estimatedStates } = collectBoundedPatterns(rawPatterns);
+    const maxStates = Math.min(estimatedStates, MAX_AHO_STATES);
     const rawNext = new Int32Array(maxStates * stride).fill(-1);
     const rawOutHead = new Int32Array(maxStates).fill(-1);
     const outPat = new Int32Array(unique.length);
@@ -77,28 +102,38 @@ export class AhoCorasickMatcher {
     const patternLens = new Int32Array(unique.length);
 
     let stateCount = 1;
+    let acceptedPatterns = 0;
     for (let patId = 0; patId < unique.length; patId += 1) {
       const pat = unique[patId] ?? "";
       patternLens[patId] = pat.length;
       let cursor = 0;
+      let exceededCap = false;
       for (let i = 0; i < pat.length; i += 1) {
         const sym = charMap[pat.charCodeAt(i)] ?? 0;
         const edgeIdx = cursor * stride + sym;
         let child = rawNext[edgeIdx] ?? -1;
         if (child === -1) {
+          if (stateCount >= MAX_AHO_STATES) {
+            exceededCap = true;
+            break;
+          }
           child = stateCount;
           stateCount += 1;
           rawNext[edgeIdx] = child;
         }
         cursor = child;
       }
+      if (exceededCap) {
+        break;
+      }
       outPat[patId] = patId;
       outNext[patId] = rawOutHead[cursor] ?? -1;
       rawOutHead[cursor] = patId;
+      acceptedPatterns += 1;
     }
 
-    const next = rawNext.slice(0, stateCount * stride);
-    const outHead = rawOutHead.slice(0, stateCount);
+    const next = rawNext.subarray(0, stateCount * stride);
+    const outHead = rawOutHead.subarray(0, stateCount);
     const fail = new Int32Array(stateCount);
     const dictLink = new Int32Array(stateCount);
     const firstOut = new Int32Array(stateCount);
@@ -148,9 +183,9 @@ export class AhoCorasickMatcher {
     this.outPat = outPat;
     this.outNext = outNext;
     this.patternLens = patternLens;
-    this.patterns = unique;
+    this.patterns = unique.slice(0, acceptedPatterns);
     this.stateCount = stateCount;
-    this.patternCount = unique.length;
+    this.patternCount = acceptedPatterns;
   }
 
   public getPattern(patternId: number): string {

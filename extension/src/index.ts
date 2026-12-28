@@ -17,12 +17,15 @@ export {
 } from "./lib/batch-dispatch";
 export {
   AhoCorasickMatcher,
+  MAX_AHO_PATTERNS,
+  MAX_AHO_STATES,
   MAX_BATCH_ENVELOPE_BYTES,
   MAX_BATCH_LINKS,
   MAX_PLAIN_TEXT_SCAN_CHARS,
   createBatchLinkMatcher,
   deriveFilenameFromUrl,
   extractPlainTextDownloadUrls,
+  sanitizeBatchFilename,
   scanLinksInScope,
   type AhoCorasickMatch,
   type BatchScanScope,
@@ -37,6 +40,11 @@ export {
   type DownloadCandidateInput,
 } from "./lib/capture-engine";
 export {
+  parseContentDisposition,
+  type DispositionType,
+  type ParsedContentDisposition,
+} from "./lib/content-disposition";
+export {
   CONTEXT_MENU_GRAB_ALL_ID,
   CONTEXT_MENU_GRAB_SELECTED_ID,
   CONTEXT_MENU_LINK_ID,
@@ -46,14 +54,23 @@ export {
   type ContextMenuCreateSpec,
   type ContextMenusApiLike,
 } from "./lib/context-menus";
-export { collectMergedCookies, deriveTopLevelSite } from "./lib/cookies";
+export {
+  collectIsolatedMergedCookies,
+  collectMergedCookies,
+  computeRegistrableDomain,
+  deriveTopLevelSite,
+  resolveIsolatedCookieStoreId,
+  type CookieIsolationContext,
+  type CookieStoreLike,
+  type CookiesApiLike,
+  type CookiesApiWithStores,
+} from "./lib/cookies";
 export {
   FIREFOX_CAPTURE_EXTRA_INFO,
   FIREFOX_CAPTURE_TYPES,
   FIREFOX_CAPTURE_URLS,
   handleFirefoxHeadersReceived,
   isMediaManifestResponse,
-  parseContentDisposition,
   parseContentLength,
   registerFirefoxBlockingCapture,
   resolveFirefoxWebRequestApi,
@@ -62,7 +79,6 @@ export {
   type FirefoxHeadersReceivedDetails,
   type FirefoxWebRequestApiLike,
   type HttpHeaderLike,
-  type ParsedContentDisposition,
 } from "./lib/firefox-capture";
 export {
   DEFAULT_LOCALE,
@@ -89,6 +105,7 @@ export {
   type TabsApiLike,
 } from "./lib/link-refresh-state";
 export {
+  HANDOFF_SHARED_DEADLINE_MS,
   NATIVE_HOST_ID,
   NEARLY_DONE_RATIO,
   NativeBridgeClient,
@@ -112,13 +129,43 @@ export {
   type WebRequestHeadersInput,
 } from "./lib/media-detector";
 export {
+  HOST_PERMISSION_BADGE_BG,
+  HOST_PERMISSION_BADGE_TEXT,
+  REQUIRED_HOST_ORIGINS,
+  hasRequiredHostPermissions,
+  requestRequiredHostPermissions,
+  syncHostPermissionBadge,
+  type ActionBadgeApiLike,
+  type PermissionsApiLike,
+} from "./lib/permissions";
+export {
   ExtensionRingBuffer,
   MAX_RING_BUFFER_EVENTS,
+  MAX_RING_DETAIL_BYTES,
+  MAX_RING_JSONL_ENTRY_BYTES,
   generateUuidV7,
   redactForExtensionLog,
   type ExtensionLogEvent,
 } from "./lib/ring-buffer";
 export { SafeSuggestGuard } from "./lib/safe-suggest-guard";
+export {
+  authorizeContentScriptMediaTarget,
+  extractHardenedContentScriptTabContext,
+  isStrictSameOriginUrl,
+  isYouTubeHostname,
+  type BackgroundSenderTabLike,
+  type ContentScriptTabContext,
+} from "./lib/sender-guard";
+export {
+  ALT_BYPASS_WINDOW_MS,
+  AltBypassTracker,
+  BrowserFallbackBypass,
+  CoalescingSessionGate,
+  FALLBACK_BYPASS_TTL_MS,
+  mergeHydratedRingLogs,
+  type SerializedAltBypassEntry,
+  type SessionStorageWriteApiLike,
+} from "./lib/session-hydration";
 export {
   CONFIRM_COLLAPSE_MS,
   ClosedShadowPillUi,

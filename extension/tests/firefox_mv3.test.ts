@@ -204,7 +204,7 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
     expect(payload.suggestedName).toBe("ubuntu 26.04.iso");
     expect(payload.sizeBytes).toBe(104_857_600);
     expect(payload.cookies).toBe("session=fx_sess; chips_tok=p99");
-    expect(payload.topLevelSite).toBe("https://releases.example.com");
+    expect(payload.topLevelSite).toBe("https://example.com");
     expect(payload.autoStart).toBe(false);
     expect(ring.toJsonl()).not.toContain("once123");
     expect(ring.toJsonl()).not.toContain("fx_sess");
@@ -363,6 +363,7 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
 
     // Verify path-traversal stripping in Content-Disposition parser
     expect(parseContentDisposition('attachment; filename="../../evil\\archive.7z"')).toEqual({
+      dispositionType: "attachment",
       isAttachment: true,
       filename: "archive.7z",
     });

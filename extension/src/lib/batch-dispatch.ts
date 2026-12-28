@@ -1,16 +1,18 @@
 /**
- * Origin-Safe `download.batch` Builder & Dispatcher (`P2-T11` / `TH-04` / `TH-28` / `TH-14`).
+ * Origin-Safe `download.batch` Builder & Dispatcher (`P2-T11` / `C4-043` / `C4-047` / `TH-04` / `TH-28` / `TH-14`).
  *
  * Service-worker-only module (never bundled into content scripts):
  * - Re-validates every candidate URL against `isAllowedTransferUrl` (`TH-03`) & `excludedHosts`.
- * - Fetches `normal + CHIPS` cookies strictly per target URL origin (`collectMergedCookies(api, targetUrl, tabOrigin)`),
- *   so Tab A's cookies are NEVER attached to cross-origin links on Domain B (`TH-04` / `TH-28`).
- * - Enforces `MAX_BATCH_LINKS = 500` AND caps serialized `Envelope<"download.batch">` strictly
- *   below `MAX_BATCH_ENVELOPE_BYTES` (`900 KiB < 1 MiB` Native Messaging ceiling).
+ * - Enforces `captureInIncognito` + `resolveIsolatedCookieStoreId` (`C4-043`), caching merged
+ *   `normal + CHIPS` cookies per `(origin, topLevelSite, storeId)` (`O(unique_origins)` IPCs!).
+ * - Sanitizes `suggestedName` with `truncateUtf8Safe` (`<= 512` UTF-8 bytes, zero NUL/CTLs).
+ * - Enforces `MAX_BATCH_LINKS = 500` AND skips oversized items (`continue` instead of `break`)
+ *   so subsequent smaller items fit cleanly beneath `MAX_BATCH_ENVELOPE_BYTES` (`900 KiB`).
  */
 
 import {
   isAllowedTransferUrl,
+  type CaptureRules,
   type DownloadHandoff,
   type DownloadHandoffAck,
 } from "@vortex/protocol";
@@ -18,10 +20,16 @@ import {
   MAX_BATCH_ENVELOPE_BYTES,
   MAX_BATCH_LINKS,
   deriveFilenameFromUrl,
+  sanitizeBatchFilename,
   type ScannedBatchLink,
 } from "./batch-grabber";
-import { ReversedLabelRadixTrie } from "./capture-engine";
-import { collectMergedCookies, deriveTopLevelSite, type CookiesApiLike } from "./cookies";
+import { DEFAULT_CAPTURE_RULES, ReversedLabelRadixTrie } from "./capture-engine";
+import {
+  collectMergedCookies,
+  deriveTopLevelSite,
+  resolveIsolatedCookieStoreId,
+  type CookiesApiWithStores,
+} from "./cookies";
 
 const ENVELOPE_WRAPPER_OVERHEAD_BYTES = 512;
 
@@ -29,10 +37,13 @@ export interface BuildBatchOptions {
   readonly tabUrl: string;
   readonly incognito: boolean;
   readonly userAgent: string;
-  readonly cookiesApi: CookiesApiLike;
+  readonly cookiesApi: CookiesApiWithStores;
   readonly excludedHosts?: readonly string[];
   readonly maxLinks?: number;
   readonly maxEnvelopeBytes?: number;
+  readonly cookieStoreId?: string;
+  readonly tabId?: number;
+  readonly rules?: CaptureRules;
 }
 
 export interface BuiltOriginSafeBatch {
@@ -40,6 +51,7 @@ export interface BuiltOriginSafeBatch {
   readonly estimatedEnvelopeBytes: number;
   readonly truncatedByCount: boolean;
   readonly truncatedBySize: boolean;
+  readonly skippedOversized: number;
 }
 
 export interface BatchBridgeLike {
@@ -54,17 +66,29 @@ export interface BatchDispatchResult {
   readonly sent: number;
   readonly truncatedByCount: boolean;
   readonly truncatedBySize: boolean;
+  readonly skippedOversized?: number;
   readonly ack?: DownloadHandoffAck;
 }
 
 /**
  * Builds an origin-safe `DownloadHandoff[]` array bounded by `MAX_BATCH_LINKS` (`500`) and
- * `MAX_BATCH_ENVELOPE_BYTES` (`900 KiB`) with strictly per-target-URL cookie isolation.
+ * `MAX_BATCH_ENVELOPE_BYTES` (`900 KiB`) with store-isolated, per-origin cached cookies.
  */
 export async function buildOriginSafeBatchItems(
   rawLinks: readonly (ScannedBatchLink | string)[],
   options: BuildBatchOptions,
 ): Promise<BuiltOriginSafeBatch> {
+  const effectiveRules = options.rules ?? DEFAULT_CAPTURE_RULES;
+  if (options.incognito && !effectiveRules.captureInIncognito) {
+    return {
+      items: [],
+      estimatedEnvelopeBytes: ENVELOPE_WRAPPER_OVERHEAD_BYTES,
+      truncatedByCount: false,
+      truncatedBySize: false,
+      skippedOversized: 0,
+    };
+  }
+
   const maxLinks = Math.max(0, Math.min(options.maxLinks ?? MAX_BATCH_LINKS, MAX_BATCH_LINKS));
   const maxBytes = Math.max(
     1024,
@@ -75,11 +99,19 @@ export async function buildOriginSafeBatchItems(
   const excludedTrie = new ReversedLabelRadixTrie(options.excludedHosts ?? []);
   const encoder = new TextEncoder();
 
+  const resolvedStoreId = await resolveIsolatedCookieStoreId(options.cookiesApi, effectiveRules, {
+    incognito: options.incognito,
+    explicitStoreId: options.cookieStoreId,
+    tabId: options.tabId,
+  });
+
+  const cookieCacheByOrigin = new Map<string, string>();
   const seen = new Set<string>();
   const items: DownloadHandoff[] = [];
   let runningBytes = ENVELOPE_WRAPPER_OVERHEAD_BYTES;
   let truncatedByCount = false;
   let truncatedBySize = false;
+  let skippedOversized = 0;
 
   for (const entry of rawLinks) {
     const rawUrl = typeof entry === "string" ? entry : entry.url;
@@ -109,13 +141,26 @@ export async function buildOriginSafeBatchItems(
 
     seen.add(url);
 
-    // Fetch normal + CHIPS cookies strictly for THIS target URL's origin (never reuse Tab A's cookies!)
-    const cookies = options.incognito
-      ? ""
-      : await collectMergedCookies(options.cookiesApi, url, topLevelSite);
+    // Fetch isolated normal + CHIPS cookies cached per target origin (`C4-043` / `C4-047`)
+    let cookies = "";
+    if (resolvedStoreId !== null) {
+      const originKey = `${parsed.origin}|${topLevelSite}|${resolvedStoreId}`;
+      const cached = cookieCacheByOrigin.get(originKey);
+      if (cached !== undefined) {
+        cookies = cached;
+      } else {
+        cookies = await collectMergedCookies(
+          options.cookiesApi,
+          url,
+          topLevelSite,
+          resolvedStoreId.length > 0 ? resolvedStoreId : undefined,
+        );
+        cookieCacheByOrigin.set(originKey, cookies);
+      }
+    }
 
-    const suggestedName =
-      rawName.trim().length > 0 ? rawName.trim().slice(0, 255) : deriveFilenameFromUrl(url);
+    const cleanName = sanitizeBatchFilename(rawName);
+    const suggestedName = cleanName.length > 0 ? cleanName : deriveFilenameFromUrl(url);
 
     const handoff: DownloadHandoff = {
       url,
@@ -135,7 +180,8 @@ export async function buildOriginSafeBatchItems(
     const itemBytes = encoder.encode(JSON.stringify(handoff)).byteLength + 1;
     if (runningBytes + itemBytes > maxBytes) {
       truncatedBySize = true;
-      break;
+      skippedOversized += 1;
+      continue;
     }
 
     items.push(handoff);
@@ -147,6 +193,7 @@ export async function buildOriginSafeBatchItems(
     estimatedEnvelopeBytes: runningBytes,
     truncatedByCount,
     truncatedBySize,
+    skippedOversized,
   };
 }
 
@@ -162,6 +209,7 @@ export async function dispatchOriginSafeBatch(
       sent: 0,
       truncatedByCount: built.truncatedByCount,
       truncatedBySize: built.truncatedBySize,
+      skippedOversized: built.skippedOversized,
     };
   }
   const ack = await bridge.sendDownloadBatch(built.items, traceId);
@@ -169,6 +217,7 @@ export async function dispatchOriginSafeBatch(
     sent: built.items.length,
     truncatedByCount: built.truncatedByCount,
     truncatedBySize: built.truncatedBySize,
+    skippedOversized: built.skippedOversized,
     ack,
   };
 }

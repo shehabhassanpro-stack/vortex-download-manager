@@ -2,11 +2,26 @@ import type { CaptureRules, UiLanguage } from "@vortex/protocol";
 import { defineContentScript } from "wxt/utils/define-content-script";
 import { scanLinksInScope, type BatchScanScope } from "../lib/batch-grabber";
 import { DEFAULT_CAPTURE_RULES } from "../lib/capture-engine";
-import { VideoPillController, type PillStateReply } from "../lib/video-pill";
+import { isYouTubeHostname } from "../lib/sender-guard";
+import { VideoPillController } from "../lib/video-pill";
+
+const SPA_NAV_THROTTLE_MS = 250;
 
 interface SettingsChangedPush {
   readonly kind: "vortex.settingsChanged";
+  readonly enabled?: boolean;
+  readonly siteExcluded?: boolean;
+  readonly tabExcluded?: boolean;
   readonly captureRules?: CaptureRules;
+  readonly language?: UiLanguage;
+}
+
+interface PillScopedStateReply {
+  readonly ok: boolean;
+  readonly enabled?: boolean;
+  readonly siteExcluded?: boolean;
+  readonly tabExcluded?: boolean;
+  readonly rules?: CaptureRules;
   readonly language?: UiLanguage;
 }
 
@@ -17,28 +32,58 @@ interface ScanLinksRequest {
   readonly excludedHosts?: readonly string[];
 }
 
+function buildTabScopedRules(
+  enabled: boolean,
+  siteExcluded: boolean,
+  pageUrl: string,
+): CaptureRules {
+  let host: string;
+  try {
+    host = new URL(pageUrl).hostname.toLowerCase();
+  } catch {
+    host = "";
+  }
+  return {
+    ...DEFAULT_CAPTURE_RULES,
+    enabled,
+    excludedHosts: siteExcluded && host.length > 0 ? [host] : [],
+  };
+}
+
 /**
- * Trusted-event content script (`P1-T27` / `P2-T09` / `P2-T10` / `TH-05` / `TH-13`).
+ * Trusted-event content script (`P1-T27` / `P2-T09` / `P2-T10` / `C4-040` / `C4-046` / `TH-05` / `TH-13`).
  *
  * Responsibilities:
- * 1. Tracks trusted `Alt+Click` bypass (`!event.isTrusted` ignored).
- * 2. Reports SPA route transitions (`yt-navigate-finish`, `popstate`, `hashchange`, Navigation API)
- *    to the MV3 background service worker and resets inspected Floating Video Pill state cleanly.
- * 3. Manages the Closed Shadow DOM Floating Video Pill (`P2-T10`) with zero external asset URLs,
- *    strict `event.isTrusted` action guards, `2.5s` idle auto-hide, fullscreen/PiP hide, and
- *    live bilingual `en` (LTR) / `ar` (RTL) sync on `settings.changed`.
+ * 1. Tracks trusted `Alt+Click` and `Alt+Enter` bypass (`!event.isTrusted` ignored).
+ * 2. Reports throttled (`>= 250ms`), YouTube-host-gated SPA route transitions to the MV3 SW.
+ * 3. Consumes strictly tab-scoped `{ enabled, siteExcluded }` settings (zero global `excludedHosts`).
+ * 4. Manages the Closed Shadow DOM Floating Video Pill & on-demand Aho-Corasick link scan.
  */
 export default defineContentScript({
   matches: ["http://*/*", "https://*/*"],
   runAt: "document_start",
   main() {
+    const sendAltBypass = (): void => {
+      void chrome.runtime.sendMessage({ kind: "vortex.altKey" }).catch(() => {
+        // Extension context reloaded
+      });
+    };
+
     window.addEventListener(
       "mousedown",
       (event: MouseEvent) => {
         if (event.isTrusted && event.altKey) {
-          void chrome.runtime.sendMessage({ kind: "vortex.altKey" }).catch(() => {
-            // Extension context reloaded
-          });
+          sendAltBypass();
+        }
+      },
+      { capture: true, passive: true },
+    );
+
+    window.addEventListener(
+      "keydown",
+      (event: KeyboardEvent) => {
+        if (event.isTrusted && event.altKey && event.key === "Enter") {
+          sendAltBypass();
         }
       },
       { capture: true, passive: true },
@@ -46,6 +91,28 @@ export default defineContentScript({
 
     const pill = new VideoPillController();
     let currentRules: CaptureRules = DEFAULT_CAPTURE_RULES;
+
+    const applyScopedOrFullSettings = (msg: {
+      readonly enabled?: boolean;
+      readonly siteExcluded?: boolean;
+      readonly tabExcluded?: boolean;
+      readonly rules?: CaptureRules;
+      readonly captureRules?: CaptureRules;
+      readonly language?: UiLanguage;
+    }): void => {
+      const fullRules = msg.captureRules ?? msg.rules;
+      if (fullRules !== undefined) {
+        currentRules = fullRules;
+        pill.applySettings(fullRules, msg.language);
+        return;
+      }
+      if (typeof msg.enabled === "boolean") {
+        const excluded = msg.siteExcluded === true || msg.tabExcluded === true;
+        const scoped = buildTabScopedRules(msg.enabled, excluded, window.location.href);
+        currentRules = scoped;
+        pill.applySettings(scoped, msg.language);
+      }
+    };
 
     const startPillWhenReady = (): void => {
       if (document.documentElement !== null) {
@@ -64,15 +131,14 @@ export default defineContentScript({
     };
     startPillWhenReady();
 
-    // Hydrate current `CaptureRules` (including `excludedHosts`) & UI locale (`en` / `ar`)
+    // Hydrate strictly tab-scoped `{ enabled, siteExcluded }` & UI locale (`C4-046`)
     void chrome.runtime
       .sendMessage({ kind: "vortex.pillGetState" })
       .then((resp: unknown) => {
         if (typeof resp === "object" && resp !== null && "ok" in resp) {
-          const state = resp as PillStateReply;
-          if (state.ok && state.rules !== undefined) {
-            currentRules = state.rules;
-            pill.applySettings(state.rules, state.language);
+          const state = resp as PillScopedStateReply;
+          if (state.ok) {
+            applyScopedOrFullSettings(state);
           }
         }
       })
@@ -90,9 +156,8 @@ export default defineContentScript({
           return false;
         }
         const msg = rawMsg as SettingsChangedPush | ScanLinksRequest;
-        if (msg.kind === "vortex.settingsChanged" && msg.captureRules !== undefined) {
-          currentRules = msg.captureRules;
-          pill.applySettings(msg.captureRules, msg.language);
+        if (msg.kind === "vortex.settingsChanged") {
+          applyScopedOrFullSettings(msg);
           return false;
         }
         if (msg.kind === "vortex.scanLinks") {
@@ -100,9 +165,7 @@ export default defineContentScript({
           const extensions = Array.isArray(msg.extensions)
             ? msg.extensions
             : currentRules.extensions;
-          const excludedHosts = Array.isArray(msg.excludedHosts)
-            ? msg.excludedHosts
-            : currentRules.excludedHosts;
+          const excludedHosts = Array.isArray(msg.excludedHosts) ? msg.excludedHosts : [];
           const links = scanLinksInScope(document, scope, extensions, {
             excludedHosts,
             win: window,
@@ -116,17 +179,41 @@ export default defineContentScript({
 
     let lastUrl = window.location.href;
     let lastTitle = document.title;
+    let lastSpaNotifyMs = 0;
 
-    const notifyNavigation = (force = false): void => {
+    const notifyNavigation = (requireYouTubeHost = false): void => {
       const currentUrl = window.location.href;
       const currentTitle = document.title;
-      if (!force && currentUrl === lastUrl && currentTitle === lastTitle) {
+      if (requireYouTubeHost) {
+        let hostname: string;
+        try {
+          hostname = new URL(currentUrl).hostname;
+        } catch {
+          hostname = window.location.hostname ?? "";
+        }
+        if (!isYouTubeHostname(hostname)) {
+          return;
+        }
+      }
+
+      const urlChanged = currentUrl !== lastUrl;
+      const titleChanged = currentTitle !== lastTitle;
+      if (!urlChanged && !titleChanged) {
         return;
       }
-      const urlChanged = currentUrl !== lastUrl;
+
+      const now = Date.now();
+      if (!urlChanged && now - lastSpaNotifyMs < SPA_NAV_THROTTLE_MS) {
+        return;
+      }
+      if (requireYouTubeHost && now - lastSpaNotifyMs < SPA_NAV_THROTTLE_MS && !urlChanged) {
+        return;
+      }
+
       lastUrl = currentUrl;
       lastTitle = currentTitle;
-      if (urlChanged || force) {
+      lastSpaNotifyMs = now;
+      if (urlChanged) {
         pill.handleUrlChange(currentUrl);
       }
       void chrome.runtime
@@ -140,10 +227,13 @@ export default defineContentScript({
         });
     };
 
-    window.addEventListener("popstate", () => notifyNavigation(), { passive: true });
-    window.addEventListener("hashchange", () => notifyNavigation(), { passive: true });
+    window.addEventListener("popstate", () => notifyNavigation(false), { passive: true });
+    window.addEventListener("hashchange", () => notifyNavigation(false), { passive: true });
+    // `C4-040`: Gate YouTube custom events strictly behind YouTube hostname + throttle!
     window.addEventListener("yt-navigate-finish", () => notifyNavigation(true), { passive: true });
-    window.addEventListener("yt-page-data-updated", () => notifyNavigation(), { passive: true });
+    window.addEventListener("yt-page-data-updated", () => notifyNavigation(true), {
+      passive: true,
+    });
 
     const navApi = (
       window as unknown as {
@@ -152,6 +242,6 @@ export default defineContentScript({
         };
       }
     ).navigation;
-    navApi?.addEventListener?.("navigatesuccess", () => notifyNavigation());
+    navApi?.addEventListener?.("navigatesuccess", () => notifyNavigation(false));
   },
 });

@@ -1,18 +1,23 @@
 /**
- * `SafeSuggestGuard` (`P1-T28` / `Protocol-Spec.md` §4 — Zero-Lost-Download Guarantee).
+ * `SafeSuggestGuard` (`P1-T28` / `C4-044` / `Protocol-Spec.md` §4 — Zero-Lost-Download Guarantee).
  *
  * Holds Chromium's `onDeterminingFilename` `suggest()` callback WITHOUT EVER calling
  * `chrome.downloads.pause()`, so the browser's live TCP socket and single-use tokens remain
- * 100% open. Guarantees `suggest()` is invoked at most once and ALWAYS fires on timeout (`2.0s`)
- * or unexpected error unless Vortex explicitly took ownership and cancelled the browser item.
+ * 100% open. Guarantees:
+ * - `suggest()` fires at most once and ALWAYS executes strictly BEFORE `onTimeoutFallback`
+ *   (so callback errors can never swallow `suggest()`).
+ * - Takeover remains reversible while `chrome.downloads.cancel()` is in flight (`beginTakeover()` ->
+ *   `commitTakeover()`), so a `cancel()` exception cleanly releases via `suggest()`.
  */
 
 import { SAFE_SUGGEST_GUARD_TIMEOUT_MS } from "@vortex/protocol";
 
 export type SuggestFn = (suggestion?: chrome.downloads.DownloadFilenameSuggestion) => void;
 
+type GuardState = "pending" | "taking_over" | "taken_over" | "released";
+
 export class SafeSuggestGuard {
-  private settled = false;
+  private state: GuardState = "pending";
   private timerId: ReturnType<typeof setTimeout> | undefined;
   private readonly suggestFn: SuggestFn;
   private readonly onTimeoutFallback: (() => void) | undefined;
@@ -25,15 +30,20 @@ export class SafeSuggestGuard {
     this.suggestFn = suggestFn;
     this.onTimeoutFallback = onTimeoutFallback;
     this.timerId = setTimeout(() => {
-      if (!this.settled) {
-        this.onTimeoutFallback?.();
+      if (this.state === "pending") {
+        // Release the browser's open socket FIRST so an error in `onTimeoutFallback` never hangs `suggest()`!
         this.releaseToBrowser();
+        try {
+          this.onTimeoutFallback?.();
+        } catch {
+          // Swallow telemetry/callback errors after `suggest()` has safely fired
+        }
       }
     }, timeoutMs);
   }
 
   public isSettled(): boolean {
-    return this.settled;
+    return this.state === "taken_over" || this.state === "released";
   }
 
   /**
@@ -41,10 +51,10 @@ export class SafeSuggestGuard {
    * downloading on its **original open TCP connection** (`0` extra HTTP requests!).
    */
   public releaseToBrowser(): boolean {
-    if (this.settled) {
+    if (this.state === "taken_over" || this.state === "released") {
       return false;
     }
-    this.settled = true;
+    this.state = "released";
     this.clearTimer();
     try {
       this.suggestFn();
@@ -55,16 +65,36 @@ export class SafeSuggestGuard {
   }
 
   /**
-   * Marks that Vortex Core accepted the transfer (`probe_and_stream` succeeded) and the extension
-   * is cancelling + erasing the browser's duplicate item.
+   * Enters the reversible takeover window prior to `await downloadsApi.cancel(id)`:
+   * pauses the fallback timeout while keeping `releaseToBrowser()` armed if `cancel()` throws (`C4-044`).
    */
-  public markTakenOverByVortex(): boolean {
-    if (this.settled) {
+  public beginTakeover(): boolean {
+    if (this.state !== "pending") {
       return false;
     }
-    this.settled = true;
+    this.state = "taking_over";
     this.clearTimer();
     return true;
+  }
+
+  /**
+   * Finalizes Vortex takeover after `downloadsApi.cancel(id)` succeeds.
+   */
+  public commitTakeover(): boolean {
+    if (this.state !== "pending" && this.state !== "taking_over") {
+      return false;
+    }
+    this.state = "taken_over";
+    this.clearTimer();
+    return true;
+  }
+
+  /**
+   * Marks that Vortex Core accepted the transfer (`probe_and_stream` succeeded) and the extension
+   * has taken ownership of the download.
+   */
+  public markTakenOverByVortex(): boolean {
+    return this.commitTakeover();
   }
 
   private clearTimer(): void {
