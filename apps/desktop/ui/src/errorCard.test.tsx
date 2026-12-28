@@ -1,13 +1,17 @@
+import { ERROR_CODES, SUGGESTED_ACTIONS } from "@vortex/protocol";
 import axe from "axe-core";
 import { JSDOM } from "jsdom";
-import { createElement } from "react";
+import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDomHarness } from "./__tests__/domHarness.js";
 import {
   normalizeApiError,
+  vortexApi,
   type DownloadSummaryDto,
   type StagedDownloadDto,
 } from "./bindings/client.js";
+import { resetDevMockState } from "./bindings/devMock.js";
 import { SmartConfirmModal } from "./features/capture/SmartConfirmModal.js";
 import { VirtualizedDownloadsTable } from "./features/downloads/VirtualizedDownloadsTable.js";
 import { LiveInspectorDrawer } from "./features/progress/LiveInspectorDrawer.js";
@@ -18,6 +22,11 @@ import { VtxErrorCard } from "./shared/ui/VtxErrorCard.js";
 ensureI18n();
 
 describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetDevMockState();
+    await ensureI18n().changeLanguage("en");
+  });
   it("normalizes canonical camelCase, legacy snake_case SQLite rows, and malformed errors without crashing", () => {
     const legacySnake = {
       code: "VTX-RES-002",
@@ -84,7 +93,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
         supports_range: true,
         category_id: "compressed",
         queue_id: "main",
-        priority: "Normal",
+        priority: "normal",
         created_at_ms: 1_764_000_000_000,
         completed_at_ms: null,
         error: {
@@ -121,14 +130,13 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
 
   it("formats large file sizes with dual IEC GiB and SI GB clarity (UX-M09)", () => {
     expect(formatBytesDual(1_120_000_000)).toBe("1.04 GiB (1.12 GB)");
-    expect(formatBytesDual(5_242_880)).toBe("5.00 MB");
+    expect(formatBytesDual(5_242_880)).toBe("5.00 MiB");
     expect(formatBytesDual(null)).toBe("—");
   });
 
   it("renders TH-30 RTLO/Bidi, weaponized script, and mountable ISO warnings with 0 axe-core violations", async () => {
     const rtloStaged: StagedDownloadDto = {
       staged_id: "0192f3a4-0000-7000-8000-000000000901",
-      url: "https://untrusted.example/report.exe",
       display_url: "https://untrusted.example/report.exe",
       suggested_file_name: "report_fdp.exe",
       category_id: "programs",
@@ -157,6 +165,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
       burst_quarantined: false,
       created_at_ms: 1_764_000_000_000,
       expires_at_ms: 1_764_000_120_000,
+      server_checksum: null,
     };
 
     const markup = renderToStaticMarkup(
@@ -201,7 +210,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
       supports_range: true,
       category_id: "compressed",
       queue_id: "main",
-      priority: "Normal",
+      priority: "normal",
       created_at_ms: 1_764_000_000_000,
       completed_at_ms: 1_764_000_010_000,
       error: null,
@@ -222,7 +231,6 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
 
     const stagedWithDigest: StagedDownloadDto = {
       staged_id: "0192f3a4-0000-7000-8000-000000000601",
-      url: "https://releases.ubuntu.com/ubuntu-26.04.iso",
       display_url: "https://releases.ubuntu.com/ubuntu-26.04.iso",
       suggested_file_name: "ubuntu-26.04.iso",
       category_id: "compressed",
@@ -290,7 +298,7 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
       supports_range: true,
       category_id: "compressed",
       queue_id: "main",
-      priority: "Normal",
+      priority: "normal",
       created_at_ms: 1_764_000_000_000,
       completed_at_ms: null,
       error: {
@@ -351,5 +359,230 @@ describe("Phase 1.6 Error Contract, LiveInspectorDrawer & Misuse Prevention", ()
       expect(results.violations).toEqual([]);
     }
     await i18n.changeLanguage("en");
+  });
+
+  it("live inspector dispatches all 16 SuggestedAction variants with zero no-ops (C1-004 / W4-R4-01)", async () => {
+    expect(SUGGESTED_ACTIONS.length).toBe(16);
+    await ensureI18n().changeLanguage("en");
+
+    const resumeSpy = vi.spyOn(vortexApi, "resumeDownload").mockResolvedValue(undefined);
+    const beginRefreshSpy = vi.spyOn(vortexApi, "beginLinkRefresh").mockResolvedValue({
+      download_id: "0192f3a4-0000-7000-8000-000000000777",
+      mode: "armed_manual",
+      referrer_url: null,
+      expires_at_ms: Date.now() + 600_000,
+    });
+    vi.spyOn(vortexApi, "cancelLinkRefresh").mockResolvedValue(true);
+    const pickFolderSpy = vi.spyOn(vortexApi, "pickFolder").mockResolvedValue("E:/Relocated");
+    const addSpy = vi.spyOn(vortexApi, "addDownload").mockResolvedValue({
+      id: "0192f3a4-0000-7000-8000-000000000778",
+      file_name: "archive.zip",
+      save_dir: "E:/Relocated",
+      display_url: "https://cdn.example.com/archive.zip",
+      total_size: 1024,
+      downloaded_bytes: 0,
+      state_slug: "downloading",
+      speed_bps: 0,
+      eta_secs: null,
+      active_workers: 1,
+      supports_range: true,
+      category_id: "compressed",
+      queue_id: "main",
+      priority: "normal",
+      created_at_ms: 1_764_000_000_000,
+      completed_at_ms: null,
+      error: null,
+    });
+    const freeDiskSpy = vi.spyOn(vortexApi, "getFreeDiskBytes").mockResolvedValue(50_000_000_000);
+    const cancelSpy = vi.spyOn(vortexApi, "cancelDownload").mockResolvedValue(undefined);
+    const openExtSpy = vi.spyOn(vortexApi, "openExternalUrl").mockResolvedValue(undefined);
+    const openRefSpy = vi.spyOn(vortexApi, "openDownloadReferrer").mockResolvedValue(undefined);
+    const previewDiagSpy = vi.spyOn(vortexApi, "previewDiagnosticBundle").mockResolvedValue({
+      bundle_path: "diag.zip",
+      total_zip_bytes: 128,
+      files: [],
+    });
+    const healthSpy = vi.spyOn(vortexApi, "getHealthStatus").mockResolvedValue({
+      core_ok: true,
+      db_ok: true,
+      pipe_ok: true,
+      free_disk_bytes: 50_000_000_000,
+      quarantined_records: 0,
+      debug_mode_active: false,
+      browsers: [],
+    });
+    const repairSpy = vi.spyOn(vortexApi, "repairBrowserBridge").mockResolvedValue([]);
+    vi.spyOn(vortexApi, "getDownloadDetails").mockResolvedValue({
+      summary: {
+        id: "0192f3a4-0000-7000-8000-000000000777",
+        file_name: "archive.zip",
+        save_dir: "D:/Downloads",
+        display_url: "https://cdn.example.com/archive.zip",
+        total_size: 1024,
+        downloaded_bytes: 512,
+        state_slug: "needs_attention",
+        speed_bps: 0,
+        eta_secs: null,
+        active_workers: 0,
+        supports_range: true,
+        category_id: "compressed",
+        queue_id: "main",
+        priority: "normal",
+        created_at_ms: 1_764_000_000_000,
+        completed_at_ms: null,
+        error: null,
+      },
+      referrer: "https://cdn.example.com/",
+      mime_type: "application/zip",
+      checksum: null,
+      checksum_verified: false,
+      bins: Array.from({ length: 512 }, () => 0),
+    });
+
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    const harness = createDomHarness();
+    Object.defineProperty(harness.dom.window.navigator, "clipboard", {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    try {
+      for (const action of SUGGESTED_ACTIONS) {
+        const item: DownloadSummaryDto = {
+          id: "0192f3a4-0000-7000-8000-000000000777",
+          file_name: "archive.zip",
+          save_dir: "D:/Downloads",
+          display_url: "https://cdn.example.com/archive.zip",
+          total_size: 1024,
+          downloaded_bytes: 512,
+          state_slug: "needs_attention",
+          speed_bps: 0,
+          eta_secs: null,
+          active_workers: 0,
+          supports_range: true,
+          category_id: "compressed",
+          queue_id: "main",
+          priority: "normal",
+          created_at_ms: 1_764_000_000_000,
+          completed_at_ms: null,
+          error: {
+            code: "VTX-NET-001",
+            category: "Network",
+            recoverability: { kind: "UserActionRequired" },
+            userMessageKey: "errors.VTX-NET-001",
+            messageParams: {},
+            suggestedActions: [action],
+            technicalDetail: `Testing ${action}`,
+            traceId: "0192f3a4-0000-7000-8000-000000000799",
+          },
+        };
+
+        await harness.render(
+          createElement(LiveInspectorDrawer, {
+            item,
+            theme: "dark",
+            onTogglePauseResume: () => undefined,
+            onRevealInFolder: () => undefined,
+            onOpenFile: () => undefined,
+            onClose: () => undefined,
+          }),
+        );
+
+        const btn = harness.container.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+        expect(btn, `Missing action button for ${action}`).not.toBeNull();
+        await act(async () => {
+          btn?.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        switch (action) {
+          case "Retry":
+            expect(resumeSpy).toHaveBeenCalledWith(item.id);
+            break;
+          case "RefreshLink":
+            expect(beginRefreshSpy).toHaveBeenCalledWith(item.id);
+            break;
+          case "ChangeFolder":
+            expect(pickFolderSpy).toHaveBeenCalledWith(item.save_dir);
+            break;
+          case "FreeDiskSpace":
+            expect(openExtSpy).toHaveBeenCalledWith("ms-settings:storagesense");
+            break;
+          case "EnterCredentials":
+            expect(
+              harness.container.querySelector('[data-testid="inspector-credentials-form"]'),
+              "EnterCredentials must open inline credentials prompt",
+            ).not.toBeNull();
+            break;
+          case "ReconnectDrive":
+            expect(freeDiskSpy).toHaveBeenCalledWith(item.save_dir);
+            break;
+          case "RestartFromBeginning":
+            expect(cancelSpy).toHaveBeenCalledWith(item.id, true);
+            expect(addSpy).toHaveBeenCalledWith(
+              expect.objectContaining({ overwriteExisting: true, autoStart: true }),
+            );
+            break;
+          case "UpdateVortex":
+            expect(openExtSpy).toHaveBeenCalledWith(
+              expect.stringContaining("vortex-download-manager/releases"),
+            );
+            break;
+          case "ExportDiagnostics":
+            expect(previewDiagSpy).toHaveBeenCalled();
+            break;
+          case "CopyDiagnostics":
+            expect(writeTextSpy).toHaveBeenCalled();
+            break;
+          case "CheckConnection":
+            expect(healthSpy).toHaveBeenCalled();
+            break;
+          case "InspectUrl":
+            expect(openExtSpy).toHaveBeenCalledWith(item.display_url);
+            break;
+          case "RepairBrowserBridge":
+            expect(repairSpy).toHaveBeenCalled();
+            break;
+          case "OpenReferrerInBrowser":
+            expect(openRefSpy).toHaveBeenCalledWith(item.id);
+            break;
+          case "SyncSystemClock":
+            expect(openExtSpy).toHaveBeenCalledWith("ms-settings:dateandtime");
+            break;
+          case "OpenWindowsSecurity":
+            expect(openExtSpy).toHaveBeenCalledWith("windowsdefender://threat");
+            break;
+        }
+      }
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("renders all 29 ErrorCodes in VtxErrorCard with non-fallback EN and AR text (C4-032)", async () => {
+    const i18n = ensureI18n();
+    for (const lng of ["en", "ar"] as const) {
+      await i18n.changeLanguage(lng);
+      const fallback = i18n.t("errors.fallback");
+      for (const code of ERROR_CODES) {
+        const html = renderToStaticMarkup(
+          createElement(VtxErrorCard, {
+            error: {
+              code,
+              category: "Network",
+              recoverability: { kind: "UserActionRequired" },
+              userMessageKey: `errors.${code}`,
+              messageParams: { host: "cdn.test", drive: "D:", filesystem: "FAT32" },
+              suggestedActions: ["CopyDiagnostics"],
+              technicalDetail: `Detail ${code}`,
+              traceId: "0192f3a4-0000-7000-8000-000000000711",
+            },
+          }),
+        );
+        expect(html, `${lng}: ${code} rendered generic fallback`).not.toContain(fallback);
+        expect(html).toContain(code);
+      }
+    }
   });
 });

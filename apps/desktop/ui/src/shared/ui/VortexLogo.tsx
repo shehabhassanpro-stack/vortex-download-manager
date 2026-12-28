@@ -1,8 +1,9 @@
 /**
- * Bespoke Kinetic Vortex Turbine Brand Mark (`P1.5-T07`).
+ * Bespoke Kinetic Vortex Turbine Brand Mark (`P1.5-T07`, `C4-031`).
  *
- * Uses `useId()` for collision-free SVG gradient IDs and animates smoothly only
- * when `spinning` is true (automatically halted under `prefers-reduced-motion`).
+ * Uses `useId()` for collision-free SVG gradient IDs, binds colors to `@vortex/design-tokens`
+ * CSS custom properties (with `forced-colors` support via `.vtx-logo-svg`), and animates smoothly
+ * only when `spinning` is true (automatically halted under `prefers-reduced-motion`).
  */
 
 import { useId } from "react";
@@ -29,13 +30,14 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
       height={size}
       fill="none"
       aria-hidden="true"
+      focusable="false"
       className={`vtx-logo-svg ${className}`.trim()}
     >
       <defs>
         <linearGradient id={bgId} x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1E2438" />
-          <stop offset="52%" stopColor="#121624" />
-          <stop offset="100%" stopColor="#0B0E18" />
+          <stop offset="0%" stopColor="var(--vtx-logo-bg-start, #1e2438)" />
+          <stop offset="52%" stopColor="var(--vtx-logo-bg-mid, #121624)" />
+          <stop offset="100%" stopColor="var(--vtx-logo-bg-end, #0b0e18)" />
         </linearGradient>
         <linearGradient
           id={rimId}
@@ -45,9 +47,9 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
           y2="496"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#A5B4FC" stopOpacity="0.48" />
-          <stop offset="50%" stopColor="#6366F1" stopOpacity="0.18" />
-          <stop offset="100%" stopColor="#22D3EE" stopOpacity="0.32" />
+          <stop offset="0%" stopColor="var(--vtx-logo-rim-start, #a5b4fc)" stopOpacity="0.48" />
+          <stop offset="50%" stopColor="var(--vtx-logo-rim-mid, #6366f1)" stopOpacity="0.18" />
+          <stop offset="100%" stopColor="var(--vtx-logo-rim-end, #22d3ee)" stopOpacity="0.32" />
         </linearGradient>
         <linearGradient
           id={bladeAId}
@@ -57,10 +59,10 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
           y2="0%"
           gradientUnits="objectBoundingBox"
         >
-          <stop offset="0%" stopColor="#4338CA" />
-          <stop offset="42%" stopColor="#6366F1" />
-          <stop offset="78%" stopColor="#22D3EE" />
-          <stop offset="100%" stopColor="#CFFAFE" />
+          <stop offset="0%" stopColor="var(--vtx-logo-blade-start, #4338ca)" />
+          <stop offset="42%" stopColor="var(--vtx-logo-blade-mid, #6366f1)" />
+          <stop offset="78%" stopColor="var(--vtx-logo-blade-cyan, #22d3ee)" />
+          <stop offset="100%" stopColor="var(--vtx-logo-blade-tip, #cffafe)" />
         </linearGradient>
         <linearGradient
           id={bladeBId}
@@ -70,10 +72,10 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
           y2="0%"
           gradientUnits="objectBoundingBox"
         >
-          <stop offset="0%" stopColor="#4F46E5" />
-          <stop offset="44%" stopColor="#818CF8" />
-          <stop offset="80%" stopColor="#38BDF8" />
-          <stop offset="100%" stopColor="#A5F3FC" />
+          <stop offset="0%" stopColor="var(--vtx-logo-blade-b-start, #4f46e5)" />
+          <stop offset="44%" stopColor="var(--vtx-logo-blade-b-mid, #818cf8)" />
+          <stop offset="80%" stopColor="var(--vtx-logo-blade-b-cyan, #38bdf8)" />
+          <stop offset="100%" stopColor="var(--vtx-logo-blade-b-tip, #a5f3fc)" />
         </linearGradient>
         <linearGradient
           id={coreId}
@@ -83,9 +85,9 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
           y2="100%"
           gradientUnits="objectBoundingBox"
         >
-          <stop offset="0%" stopColor="#CFFAFE" />
-          <stop offset="48%" stopColor="#22D3EE" />
-          <stop offset="100%" stopColor="#6366F1" />
+          <stop offset="0%" stopColor="var(--vtx-logo-blade-tip, #cffafe)" />
+          <stop offset="48%" stopColor="var(--vtx-logo-blade-cyan, #22d3ee)" />
+          <stop offset="100%" stopColor="var(--vtx-logo-blade-mid, #6366f1)" />
         </linearGradient>
       </defs>
 
@@ -117,10 +119,17 @@ export function VortexLogo({ size = 32, spinning = false, className = "" }: Vort
             fill={`url(#${bladeAId})`}
           />
         </g>
-        <circle cx="0" cy="0" r="54" fill="#0E1320" stroke={`url(#${coreId})`} strokeWidth="10" />
+        <circle
+          cx="0"
+          cy="0"
+          r="54"
+          fill="var(--vtx-logo-core-fill, #0e1320)"
+          stroke={`url(#${coreId})`}
+          strokeWidth="10"
+        />
         <path
           d="M 0 -24 L 0 18 M -18 2 L 0 21 L 18 2"
-          stroke="#E0F2FE"
+          stroke="var(--vtx-logo-arrow, #e0f2fe)"
           strokeWidth="12"
           strokeLinecap="round"
           strokeLinejoin="round"

@@ -1,17 +1,20 @@
-/* Vortex Download Manager — OKLCH Calm Design Tokens (P0-T17 & P1.5-T08)
+/* Vortex Download Manager — OKLCH Calm Design Tokens (P0-T17, P1.5-T08, C4-016, C4-033)
  * Anti-halation Light & Dark themes (no pure #000000 OLED backgrounds),
- * layered glass & elevation depth, semantic file-type tints,
- * 100% CSS Logical Properties (first-class Arabic RTL), tabular numerals, and reduced-motion support.
+ * WCAG 2.2 AA verified >= 4.5:1 surface/tint pairings, layered glass & elevation depth,
+ * semantic file-type tints, 100% CSS Logical Properties (first-class Arabic RTL),
+ * tabular numerals, color-scheme hygiene, and reduced-motion support.
  */
 
 :root,
 [data-theme="light"] {
+  color-scheme: light;
+
   --vtx-brand-primary: #4f46e5;
   --vtx-brand-hover: #4338ca;
-  --vtx-brand-cyan: #0891b2;
+  --vtx-brand-cyan: #0e7490;
   --vtx-brand-subtle: rgba(79, 70, 229, 0.1);
   --vtx-brand-on-primary: #ffffff;
-  --vtx-brand-gradient: linear-gradient(135deg, #4f46e5 0%, #0891b2 100%);
+  --vtx-brand-gradient: linear-gradient(135deg, #4f46e5 0%, #0e7490 100%);
   --vtx-glow-brand: 0 4px 18px rgba(79, 70, 229, 0.24);
 
   --vtx-bg-canvas: #f5f6f8;
@@ -31,13 +34,17 @@
 
   --vtx-text-primary: #111827;
   --vtx-text-secondary: #475569;
-  --vtx-text-muted: #5e6d82;
+  --vtx-text-muted: #4e5b6e;
 
-  --vtx-status-active: #2563eb;
-  --vtx-status-success: #15803d;
-  --vtx-status-warning: #b45309;
+  --vtx-status-active: #1d4ed8;
+  --vtx-status-success: #146c35;
+  --vtx-status-warning: #9a4408;
   --vtx-status-danger: #c81e1e;
+  --vtx-status-on-danger: #ffffff;
   --vtx-status-queued: #7c3aed;
+
+  --vtx-cat-video: #6d28d9;
+  --vtx-cat-audio: #be185d;
 
   /* Semantic soft tints for file badges and security shields */
   --vtx-tint-video: rgba(139, 92, 246, 0.12);
@@ -46,10 +53,28 @@
   --vtx-tint-program: rgba(14, 165, 233, 0.13);
   --vtx-tint-document: rgba(16, 185, 129, 0.12);
   --vtx-tint-image: rgba(99, 102, 241, 0.12);
-  --vtx-tint-success: rgba(21, 128, 61, 0.11);
-  --vtx-tint-warning: rgba(180, 83, 9, 0.12);
+  --vtx-tint-success: rgba(20, 108, 53, 0.11);
+  --vtx-tint-warning: rgba(154, 68, 8, 0.12);
   --vtx-tint-danger: rgba(200, 30, 30, 0.11);
-  --vtx-tint-active: rgba(37, 99, 235, 0.11);
+  --vtx-tint-active: rgba(29, 78, 216, 0.11);
+
+  /* Brand mark gradient stops (overridden cleanly under forced-colors) */
+  --vtx-logo-bg-start: #1e2438;
+  --vtx-logo-bg-mid: #121624;
+  --vtx-logo-bg-end: #0b0e18;
+  --vtx-logo-rim-start: #a5b4fc;
+  --vtx-logo-rim-mid: #6366f1;
+  --vtx-logo-rim-end: #22d3ee;
+  --vtx-logo-blade-start: #4338ca;
+  --vtx-logo-blade-mid: #6366f1;
+  --vtx-logo-blade-cyan: #22d3ee;
+  --vtx-logo-blade-tip: #cffafe;
+  --vtx-logo-blade-b-start: #4f46e5;
+  --vtx-logo-blade-b-mid: #818cf8;
+  --vtx-logo-blade-b-cyan: #38bdf8;
+  --vtx-logo-blade-b-tip: #a5f3fc;
+  --vtx-logo-core-fill: #0e1320;
+  --vtx-logo-arrow: #e0f2fe;
 
   /* Typography */
   --vtx-font-latin: "Segoe UI Variable", "Inter", system-ui, -apple-system, sans-serif;
@@ -70,7 +95,7 @@
   --vtx-radius-card: 10px;
   --vtx-radius-modal: 14px;
   --vtx-radius-pill: 9999px;
-  --vtx-row-height: 58px;
+  --vtx-row-height: 56px;
 
   /* Motion Curves */
   --vtx-ease-standard: cubic-bezier(0.2, 0, 0, 1);
@@ -79,7 +104,7 @@
   --vtx-duration-modal: 220ms;
 }
 
-@supports (color: oklch(0.5 0.1 277)) {
+@supports (color: oklch(0.51 0.23 277)) {
   :root,
   [data-theme="light"] {
     --vtx-brand-primary: oklch(0.51 0.23 277);
@@ -88,10 +113,12 @@
 }
 
 [data-theme="dark"] {
-  --vtx-brand-primary: #7c7bff;
-  --vtx-brand-hover: #9190ff;
+  color-scheme: dark;
+
+  --vtx-brand-primary: #8d8cff;
+  --vtx-brand-hover: #a09fff;
   --vtx-brand-cyan: #22d3ee;
-  --vtx-brand-subtle: rgba(124, 123, 255, 0.15);
+  --vtx-brand-subtle: rgba(141, 140, 255, 0.15);
   --vtx-brand-on-primary: #0f1117;
   --vtx-brand-gradient: linear-gradient(135deg, #6366f1 0%, #22d3ee 100%);
   --vtx-glow-brand: 0 4px 22px rgba(99, 102, 241, 0.34);
@@ -119,7 +146,11 @@
   --vtx-status-success: #4ade80;
   --vtx-status-warning: #fbbf24;
   --vtx-status-danger: #f87171;
+  --vtx-status-on-danger: #0f1117;
   --vtx-status-queued: #c084fc;
+
+  --vtx-cat-video: #c4b5fd;
+  --vtx-cat-audio: #f472b6;
 
   --vtx-tint-video: rgba(167, 139, 250, 0.16);
   --vtx-tint-audio: rgba(244, 114, 182, 0.16);
@@ -133,10 +164,36 @@
   --vtx-tint-active: rgba(96, 165, 250, 0.15);
 }
 
-@supports (color: oklch(0.66 0.19 277)) {
+@supports (color: oklch(0.68 0.18 277)) {
   [data-theme="dark"] {
-    --vtx-brand-primary: oklch(0.66 0.19 277);
-    --vtx-brand-hover: oklch(0.71 0.17 277);
+    --vtx-brand-primary: oklch(0.68 0.18 277);
+    --vtx-brand-hover: oklch(0.73 0.16 277);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --vtx-brand-primary: #8d8cff;
+    --vtx-brand-hover: #a09fff;
+    --vtx-brand-cyan: #22d3ee;
+    --vtx-brand-subtle: rgba(141, 140, 255, 0.15);
+    --vtx-brand-on-primary: #0f1117;
+    --vtx-bg-canvas: #13151a;
+    --vtx-bg-rail: #161922;
+    --vtx-bg-surface: #1b1e26;
+    --vtx-bg-elevated: #232732;
+    --vtx-text-primary: #eceff4;
+    --vtx-text-secondary: #a3acb9;
+    --vtx-text-muted: #8b95a5;
+    --vtx-status-active: #60a5fa;
+    --vtx-status-success: #4ade80;
+    --vtx-status-warning: #fbbf24;
+    --vtx-status-danger: #f87171;
+    --vtx-status-on-danger: #0f1117;
+    --vtx-status-queued: #c084fc;
+    --vtx-cat-video: #c4b5fd;
+    --vtx-cat-audio: #f472b6;
   }
 }
 

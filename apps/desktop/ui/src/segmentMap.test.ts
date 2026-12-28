@@ -15,4 +15,21 @@ describe("512-bin Canvas segment map state", () => {
       expect(val).toBeLessThanOrEqual(33);
     }
   });
+
+  it("clamps NaN, non-finite, and fractional worker counts safely inside 512 bins", () => {
+    for (const [raw, expectedActive] of [
+      [Number.NaN, 1],
+      [Number.POSITIVE_INFINITY, 1],
+      [0, 1],
+      [1.1, 1],
+      [4.8, 4],
+      [64, 32],
+    ] as const) {
+      const bins = generateDemoSegmentMap(raw);
+      expect(bins.length).toBe(SEGMENT_MAP_BINS);
+      const summary = summarizeSegmentBins(bins);
+      expect(summary.active).toBe(expectedActive);
+      expect(summary.completed + summary.active + summary.remaining).toBe(SEGMENT_MAP_BINS);
+    }
+  });
 });

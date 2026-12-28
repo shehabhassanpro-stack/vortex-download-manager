@@ -1,12 +1,13 @@
 /**
- * Inline Link Refresh control (`SADD §8.7` / `P2-T14`).
+ * Inline Link Refresh Control (`SADD §8.7`, `P2-T14`, `C4-024` / `W4-R4-13`).
  *
- * Arms browser-extension capture (`linkRefresh.begin`) + opens `TH-03`-validated referrer tab,
- * and offers a compact inline manual-URL paste fallback enforcing the mandatory `64 KiB`
- * byte-prefix sanity check before mutating URL/validators or resuming.
+ * - Disarms Core + Extension via `cancelLinkRefresh` on `downloadId` switch or unmount.
+ * - Deduplicates `triggerNonce` across React 19 `<StrictMode>` double-effect mounts (`1` begin call).
+ * - Forwards sanitized `ApiError.messageParams` into localized error strings.
+ * - Strictly zero JSX `style={{...}}` attributes (`style-src 'self'` CSP compliance).
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, RefreshCw, X } from "lucide-react";
 import {
@@ -31,41 +32,80 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
+  const activeSessionIdRef = useRef<string | null>(null);
+  const currentDownloadIdRef = useRef(downloadId);
+  const mountedRef = useRef(true);
+  const lastHandledTriggerKeyRef = useRef<string>("");
+
+  currentDownloadIdRef.current = downloadId;
+
+  // Track mount lifecycle and disarm any active LinkRefresh session cleanly on unmount or switch
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const activeId = activeSessionIdRef.current;
+      if (activeId !== null) {
+        activeSessionIdRef.current = null;
+        void vortexApi.cancelLinkRefresh(activeId).catch(() => false);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const prevActive = activeSessionIdRef.current;
+    if (prevActive !== null && prevActive !== downloadId) {
+      activeSessionIdRef.current = null;
+      void vortexApi.cancelLinkRefresh(prevActive).catch(() => false);
+    }
     setSession(null);
     setManualUrl("");
     setStatusMessage("");
     setErrorMessage("");
   }, [downloadId]);
 
-  const handleBeginRefresh = async (): Promise<void> => {
-    if (starting) return;
+  const handleBeginRefresh = useCallback(async (): Promise<void> => {
+    const targetId = downloadId;
     setStarting(true);
     setErrorMessage("");
     setStatusMessage("");
     try {
-      const next = await vortexApi.beginLinkRefresh(downloadId);
+      const next = await vortexApi.beginLinkRefresh(targetId);
+      if (!mountedRef.current || currentDownloadIdRef.current !== targetId) {
+        void vortexApi.cancelLinkRefresh(targetId).catch(() => false);
+        return;
+      }
+      activeSessionIdRef.current = targetId;
       setSession(next);
     } catch (err) {
+      if (!mountedRef.current || currentDownloadIdRef.current !== targetId) return;
       const apiErr = normalizeApiError(err);
       setErrorMessage(
-        t(`errors.${apiErr.code}`, {
+        t(apiErr.userMessageKey, {
+          replace: apiErr.messageParams,
           defaultValue: apiErr.technicalDetail || t("linkRefresh.failedError"),
         }),
       );
     } finally {
-      setStarting(false);
+      if (mountedRef.current && currentDownloadIdRef.current === targetId) {
+        setStarting(false);
+      }
     }
-  };
+  }, [downloadId, t]);
 
+  // Deduplicate triggerNonce across React 19 <StrictMode> double-invocation (`C4-024`)
   useEffect(() => {
-    if (triggerNonce > 0) {
-      void handleBeginRefresh();
-    }
-  }, [triggerNonce]);
+    if (triggerNonce <= 0) return;
+    const key = `${downloadId}:${triggerNonce}`;
+    if (lastHandledTriggerKeyRef.current === key) return;
+    lastHandledTriggerKeyRef.current = key;
+    void handleBeginRefresh();
+  }, [downloadId, handleBeginRefresh, triggerNonce]);
 
   const handleCancel = async (): Promise<void> => {
+    activeSessionIdRef.current = null;
     await vortexApi.cancelLinkRefresh(downloadId).catch(() => false);
+    if (!mountedRef.current) return;
     setSession(null);
     setErrorMessage("");
   };
@@ -78,20 +118,26 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
     setStatusMessage("");
     try {
       const updated = await vortexApi.applyManualLinkRefresh(downloadId, trimmed);
+      if (!mountedRef.current) return;
+      activeSessionIdRef.current = null;
       setSession(null);
       setManualUrl("");
       setStatusMessage(t("linkRefresh.successNotice"));
       onApplied?.(updated);
     } catch (err) {
+      if (!mountedRef.current) return;
       const apiErr = normalizeApiError(err);
-      const localized = t(`errors.${apiErr.code}`, {
+      const localized = t(apiErr.userMessageKey, {
+        replace: apiErr.messageParams,
         defaultValue: t("linkRefresh.failedError"),
       });
       setErrorMessage(
         apiErr.technicalDetail.length > 0 ? `${localized} (${apiErr.code})` : localized,
       );
     } finally {
-      setApplying(false);
+      if (mountedRef.current) {
+        setApplying(false);
+      }
     }
   };
 
@@ -104,7 +150,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
     >
       <div className="vtx-inspector-integrity-head">
         <span className="vtx-metric-label">{t("linkRefresh.title")}</span>
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <div className="vtx-inline-gap-sm">
           <button
             type="button"
             className="vtx-btn vtx-btn-primary"
@@ -112,7 +158,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
             data-testid="btn-begin-link-refresh"
             onClick={() => void handleBeginRefresh()}
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={14} aria-hidden="true" />
             <span>{t("linkRefresh.openBrowserBtn")}</span>
           </button>
 
@@ -123,7 +169,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
               data-testid="btn-cancel-link-refresh"
               onClick={() => void handleCancel()}
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
               <span>{t("linkRefresh.cancelBtn")}</span>
             </button>
           )}
@@ -132,7 +178,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
 
       {session !== null && (
         <div role="status" className="vtx-pill vtx-pill-cyan" data-testid="link-refresh-armed-hint">
-          <RefreshCw size={12} />
+          <RefreshCw size={12} aria-hidden="true" />
           <span>
             {session.mode === "referrer_opened"
               ? t("linkRefresh.referrerOpenedHint")
@@ -151,6 +197,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
         <input
           type="url"
           className="vtx-input vtx-ltr-isolate"
+          dir="ltr"
           aria-label={t("linkRefresh.manualInputLabel")}
           placeholder={t("linkRefresh.manualInputPlaceholder")}
           value={manualUrl}
@@ -163,14 +210,14 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
           disabled={applying || manualUrl.trim().length === 0}
           data-testid="btn-apply-manual-refresh"
         >
-          <RefreshCw size={14} />
+          <RefreshCw size={14} aria-hidden="true" />
           <span>{applying ? t("linkRefresh.verifyingBtn") : t("linkRefresh.applyBtn")}</span>
         </button>
       </form>
 
       {statusMessage.length > 0 && (
         <div role="status" className="vtx-pill vtx-pill-success">
-          <CheckCircle2 size={12} />
+          <CheckCircle2 size={12} aria-hidden="true" />
           <span>{statusMessage}</span>
         </div>
       )}

@@ -4,91 +4,78 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	cmdPrepareAddDownload: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<AddDownloadPreviewDto_Serialize>("cmd_prepare_add_download", { url }, options),
-	cmdAddDownload: (req: AddDownloadRequestDto_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_add_download", { req }, options),
-	cmdListDownloads: (filter: DownloadFilterDto_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize[]>("cmd_list_downloads", { filter }, options),
-	cmdSearchDownloads: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize[]>("cmd_search_downloads", { query }, options),
-	cmdGetDownloadDetails: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadDetailsDto_Serialize>("cmd_get_download_details", { id }, options),
+	cmdPrepareAddDownload: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<AddDownloadPreviewDto>("cmd_prepare_add_download", { url }, options),
+	cmdAddDownload: (req: AddDownloadRequestDto, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_add_download", { req }, options),
+	cmdListDownloads: (filter: DownloadFilterDto | null, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto[]>("cmd_list_downloads", { filter }, options),
+	cmdSearchDownloads: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto[]>("cmd_search_downloads", { query }, options),
+	cmdGetDownloadDetails: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadDetailsDto>("cmd_get_download_details", { id }, options),
 	cmdPauseDownload: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_pause_download", { id }, options),
 	cmdPauseAll: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_pause_all", undefined, options),
 	cmdResumeDownload: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_resume_download", { id }, options),
 	cmdCancelDownload: (id: string, deletePartialFiles: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_cancel_download", { id, deletePartialFiles }, options),
 	cmdRemoveDownload: (id: string, deleteCompletedFile: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_remove_download", { id, deleteCompletedFile }, options),
-	cmdUndoRemoveDownload: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_undo_remove_download", { id }, options),
+	cmdUndoRemoveDownload: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_undo_remove_download", { id }, options),
 	cmdCheckDuplicate: (url: string, fileName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DuplicateMatchDto | null>("cmd_check_duplicate", { url, fileName }, options),
-	cmdGetSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("cmd_get_settings", undefined, options),
-	cmdUpdateSettings: (newConfig: AppConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("cmd_update_settings", { newConfig }, options),
+	cmdGetSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig>("cmd_get_settings", undefined, options),
+	cmdUpdateSettings: (newConfig: AppConfig, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig>("cmd_update_settings", { newConfig }, options),
 	cmdGetHealthStatus: (options?: InvokeOptions) => __TAURI_INVOKE<HealthStatusDto>("cmd_get_health_status", undefined, options),
 	cmdPreviewDiagnosticBundle: (options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticBundleReportDto>("cmd_preview_diagnostic_bundle", undefined, options),
-	cmdExportDiagnosticBundle: (destZipPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticBundleReportDto>("cmd_export_diagnostic_bundle", { destZipPath }, options),
-	cmdGetRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntryDto_Serialize[]>("cmd_get_recent_logs", { limit }, options),
+	cmdExportDiagnosticBundle: (destZipPath: string | null, previewToken: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticBundleReportDto>("cmd_export_diagnostic_bundle", { destZipPath, previewToken }, options),
+	cmdGetRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntryDto[]>("cmd_get_recent_logs", { limit }, options),
 	cmdSetDebugMode: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_set_debug_mode", { enabled }, options),
 	cmdRepairBrowserBridge: (options?: InvokeOptions) => __TAURI_INVOKE<BrowserIntegrationStatusDto[]>("cmd_repair_browser_bridge", undefined, options),
 	cmdLogFrontendError: (component: string, message: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("cmd_log_frontend_error", { component, message }, options),
-	cmdListStagedDownloads: (options?: InvokeOptions) => __TAURI_INVOKE<StagedDownloadDto_Serialize[]>("cmd_list_staged_downloads", undefined, options),
+	cmdListStagedDownloads: (options?: InvokeOptions) => __TAURI_INVOKE<StagedDownloadDto[]>("cmd_list_staged_downloads", undefined, options),
 	cmdDiscardStagedDownload: (stagedId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_discard_staged_download", { stagedId }, options),
 	cmdDiscardAllStagedDownloads: (options?: InvokeOptions) => __TAURI_INVOKE<number>("cmd_discard_all_staged_downloads", undefined, options),
-	cmdBlockCaptureHost: (stagedId: string, host: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("cmd_block_capture_host", { stagedId, host }, options),
+	cmdBlockCaptureHost: (stagedId: string, host: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig>("cmd_block_capture_host", { stagedId, host }, options),
 	cmdFreeDiskBytes: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("cmd_free_disk_bytes", { dir }, options),
 	cmdPickFolder: (initialDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("cmd_pick_folder", { initialDir }, options),
 	cmdRevealInFolder: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_reveal_in_folder", { id }, options),
-	cmdOpenDownloadedFile: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_downloaded_file", { id }, options),
+	cmdOpenDownloadedFile: (id: string, confirmHighRisk: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_downloaded_file", { id, confirmHighRisk }, options),
 	cmdOpenMainWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_main_window", undefined, options),
 	cmdOpenDownloadReferrer: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_download_referrer", { id }, options),
 	cmdOpenExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_open_external_url", { url }, options),
 	cmdVerifyDownloadChecksum: (id: string, expectedChecksum: string, options?: InvokeOptions) => __TAURI_INVOKE<ChecksumVerificationDto>("cmd_verify_download_checksum", { id, expectedChecksum }, options),
-	cmdListQueues: (options?: InvokeOptions) => __TAURI_INVOKE<QueueDto_Serialize[]>("cmd_list_queues", undefined, options),
-	cmdUpsertQueue: (req: UpsertQueueCommand_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<QueueDto_Serialize>("cmd_upsert_queue", { req }, options),
+	cmdTakePendingOpenUrls: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("cmd_take_pending_open_urls", undefined, options),
+	cmdSetDownloadSpeedLimit: (id: string, limitBps: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cmd_set_download_speed_limit", { id, limitBps }, options),
+	cmdListQueues: (options?: InvokeOptions) => __TAURI_INVOKE<QueueDto[]>("cmd_list_queues", undefined, options),
+	cmdUpsertQueue: (req: UpsertQueueCommand, options?: InvokeOptions) => __TAURI_INVOKE<QueueDto>("cmd_upsert_queue", { req }, options),
 	cmdDeleteQueue: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_delete_queue", { id }, options),
-	cmdAssignDownloadQueue: (id: string, queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_assign_download_queue", { id, queueId }, options),
-	cmdSetDownloadPriority: (id: string, priority: Priority, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_set_download_priority", { id, priority }, options),
+	cmdAssignDownloadQueue: (id: string, queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_assign_download_queue", { id, queueId }, options),
+	cmdSetDownloadPriority: (id: string, priority: Priority, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_set_download_priority", { id, priority }, options),
 	cmdStartQueue: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("cmd_start_queue", { queueId }, options),
 	cmdStopQueue: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("cmd_stop_queue", { queueId }, options),
 	cmdCancelPostAction: (queueId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_cancel_post_action", { queueId }, options),
-	cmdBeginLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<LinkRefreshSessionDto_Serialize>("cmd_begin_link_refresh", { downloadId }, options),
-	cmdApplyManualLinkRefresh: (downloadId: string, newUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto_Serialize>("cmd_apply_manual_link_refresh", { downloadId, newUrl }, options),
+	cmdBeginLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<LinkRefreshSessionDto>("cmd_begin_link_refresh", { downloadId }, options),
+	cmdApplyManualLinkRefresh: (downloadId: string, newUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_apply_manual_link_refresh", { downloadId, newUrl }, options),
 	cmdCancelLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_cancel_link_refresh", { downloadId }, options),
+};
+
+/** Events */
+export const events = {
+	clipboardUrlDetectedEvent: makeEvent<ClipboardUrlDetectedEvent, ClipboardUrlDetectedEvent>("clipboard-url-detected-event"),
+	configChangedEvent: makeEvent<ConfigChangedEvent, ConfigChangedEvent>("config-changed-event"),
+	connectivityChangedEvent: makeEvent<ConnectivityChangedEvent, ConnectivityChangedEvent>("connectivity-changed-event"),
+	domainChangedEvent: makeEvent<DomainChangedEvent, DomainChangedEvent>("domain-changed-event"),
+	lowDiskSpaceEvent: makeEvent<LowDiskSpaceEvent, LowDiskSpaceEvent>("low-disk-space-event"),
+	mediaDetectedEvent: makeEvent<MediaDetectedEvent, MediaDetectedEvent>("media-detected-event"),
+	meteredNetworkChangedEvent: makeEvent<MeteredNetworkChangedEvent, MeteredNetworkChangedEvent>("metered-network-changed-event"),
+	openUrlEvent: makeEvent<OpenUrlEvent, OpenUrlEvent>("open-url-event"),
+	postActionCancelledEvent: makeEvent<PostActionCancelledEvent, PostActionCancelledEvent>("post-action-cancelled-event"),
+	postActionCountdownEvent: makeEvent<PostActionCountdownEvent, PostActionCountdownEvent>("post-action-countdown-event"),
+	progressBatchEvent: makeEvent<ProgressBatchEvent, ProgressBatchEvent>("progress-batch-event"),
+	stagedChangedEvent: makeEvent<StagedChangedEvent, StagedChangedEvent>("staged-changed-event"),
+	stateResyncRequiredEvent: makeEvent<StateResyncRequiredEvent, StateResyncRequiredEvent>("state-resync-required-event"),
 };
 
 /* Types */
 /**  Pre-probed metadata returned to the "Add Download" dialog while the `16 MiB` stream stays warm (`0ms` start — `§15.4` & `P1-T33`). */
-export type AddDownloadPreviewDto = AddDownloadPreviewDto_Serialize | AddDownloadPreviewDto_Deserialize;
-
-/**  Pre-probed metadata returned to the "Add Download" dialog while the `16 MiB` stream stays warm (`0ms` start — `§15.4` & `P1-T33`). */
-export type AddDownloadPreviewDto_Deserialize = {
-	/**  Staged `DownloadId` holding the pre-opened `ByteStream` in RAM. */
-	staged_id: string,
-	/**  Redacted origin/CDN URL. */
-	display_url: string,
-	/**  Suggested sanitized filename. */
-	suggested_file_name: string,
-	/**  Suggested category ID. */
-	category_id: CategoryId,
-	/**  Suggested save directory. */
-	suggested_save_dir: string,
-	/**  Discovered file size in bytes. */
-	total_size?: number | null,
-	/**  Whether `206 Partial Content` is supported. */
-	supports_range: boolean,
-	/**  Free bytes available on `suggested_save_dir` volume (`None` if unknown). */
-	free_disk_bytes?: number | null,
-	/**  Magic-byte, HTML-trap, double-extension, and cross-origin assessment (`P1.5-T02`). */
-	security: ContentSecurityAssessment_Deserialize,
-	/**  Optional duplicate warning (`Replace` / `Auto-Rename` / `Open Existing`). */
-	duplicate?: DuplicateMatchDto | null,
-	/**  `true` if `UrlCanonicalizer` rewrote a public viewer page URL into a direct download link (`UX-M01`). */
-	canonical_url_transformed: boolean,
-	/**  Optional provider hint (`"pixeldrain"`, `"github_blob"`, `"dropbox"`, `"interactive_viewer"`). */
-	url_provider_hint?: string | null,
-	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
-	server_checksum?: Checksum | null,
-};
-
-/**  Pre-probed metadata returned to the "Add Download" dialog while the `16 MiB` stream stays warm (`0ms` start — `§15.4` & `P1-T33`). */
-export type AddDownloadPreviewDto_Serialize = {
+export type AddDownloadPreviewDto = {
 	/**  Staged `DownloadId` holding the pre-opened `ByteStream` in RAM. */
 	staged_id: string,
 	/**  Redacted origin/CDN URL. */
@@ -106,7 +93,7 @@ export type AddDownloadPreviewDto_Serialize = {
 	/**  Free bytes available on `suggested_save_dir` volume (`None` if unknown). */
 	free_disk_bytes: number | null,
 	/**  Magic-byte, HTML-trap, double-extension, and cross-origin assessment (`P1.5-T02`). */
-	security: ContentSecurityAssessment_Serialize,
+	security: ContentSecurityAssessment,
 	/**  Optional duplicate warning (`Replace` / `Auto-Rename` / `Open Existing`). */
 	duplicate: DuplicateMatchDto | null,
 	/**  `true` if `UrlCanonicalizer` rewrote a public viewer page URL into a direct download link (`UX-M01`). */
@@ -117,31 +104,8 @@ export type AddDownloadPreviewDto_Serialize = {
 	server_checksum: Checksum | null,
 };
 
-/**  Typed input DTO for `cmd_add_download` (`tauri-specta`). */
-export type AddDownloadRequestDto = AddDownloadRequestDto_Serialize | AddDownloadRequestDto_Deserialize;
-
-/**  Typed input DTO for `cmd_add_download` (`tauri-specta`). */
-export type AddDownloadRequestDto_Deserialize = {
-	/**  Optional staged warm stream ID from `cmd_prepare_add_download` (`0ms` start!). */
-	stagedId?: string | null,
-	/**  Target URL. */
-	url: string,
-	/**  Optional explicit filename. */
-	fileName?: string | null,
-	/**  Optional explicit save directory. */
-	saveDir?: string | null,
-	/**  Optional category slug. */
-	categoryId?: string | null,
-	/**  Optional checksum (`"sha256:..."` / `"blake3:..."`). */
-	expectedChecksum?: string | null,
-	/**  Start immediately (`true`) or add to queue paused (`false`). */
-	autoStart: boolean,
-	/**  Overwrite existing file instead of auto-numbering. */
-	overwriteExisting: boolean,
-};
-
-/**  Typed input DTO for `cmd_add_download` (`tauri-specta`). */
-export type AddDownloadRequestDto_Serialize = {
+/**  Typed input DTO for `cmd_add_download` (`tauri-specta`, `C4-007`). */
+export type AddDownloadRequestDto = {
 	/**  Optional staged warm stream ID from `cmd_prepare_add_download` (`0ms` start!). */
 	stagedId: string | null,
 	/**  Target URL. */
@@ -152,7 +116,11 @@ export type AddDownloadRequestDto_Serialize = {
 	saveDir: string | null,
 	/**  Optional category slug. */
 	categoryId: string | null,
-	/**  Optional checksum (`"sha256:..."` / `"blake3:..."`). */
+	/**  Optional target scheduling queue slug (defaults to `"main"` — `C4-007`). */
+	queueId: string | null,
+	/**  Optional download scheduling priority (defaults to `Priority::Normal` — `C4-007`). */
+	priority: Priority | null,
+	/**  Optional checksum (`"sha256:..."` / `"blake3:..."` or checksum manifest text). */
 	expectedChecksum: string | null,
 	/**  Start immediately (`true`) or add to queue paused (`false`). */
 	autoStart: boolean,
@@ -161,72 +129,25 @@ export type AddDownloadRequestDto_Serialize = {
 };
 
 /**
- *  Unified, serializable error contract crossing IPC, Tauri, and UI boundaries (`ADR-015` / `P1.6-T01`).
+ *  Unified, serializable error contract crossing IPC, Tauri, and UI boundaries (`ADR-015`).
  * 
- *  Serializes canonically in `camelCase` so Channel A (Native Messaging) and Channel C (Tauri IPC)
- *  share identical field names, while accepting legacy `snake_case` aliases when loading persisted SQLite rows.
- */
-export type ApiError = ApiError_Serialize | ApiError_Deserialize;
-
-/**
- *  Unified, serializable error contract crossing IPC, Tauri, and UI boundaries (`ADR-015` / `P1.6-T01`).
+ *  All fields are private and invariant-validated on both builder mutation and deserialization:
+ *  - `category == code.category()`
+ *  - `trace_id` is strictly non-nil
+ *  - `user_message_key` is non-empty and control-char free
+ *  - `suggested_actions.len() <= MAX_API_ERROR_ACTIONS`
+ *  - `message_params` and `technical_detail` are Level 0 scrubbed and UTF-8 byte-capped.
  * 
- *  Serializes canonically in `camelCase` so Channel A (Native Messaging) and Channel C (Tauri IPC)
- *  share identical field names, while accepting legacy `snake_case` aliases when loading persisted SQLite rows.
+ *  Serializes and deserializes strictly in canonical `camelCase` (`C1-009`).
  */
-export type ApiError_Deserialize = {
+export type ApiError = {
 	/**  Permanent error code (e.g. `VTX-DISK-001`). */
 	code: ErrorCode,
 	/**  Domain category matching `code`. */
 	category: ErrorCategory,
 	/**  Recovery classification guiding retries vs. user prompts. */
-	recoverability: Recoverability_Deserialize,
-} & ((({
-	/**  Localization lookup key (e.g. `"errors.disk.insufficient_space"`). */
-	userMessageKey: string,
-} & {
-	/**  Localization lookup key (e.g. `"errors.disk.insufficient_space"`). */
-	user_message_key: string,
-}) extends infer T extends object ? { [K in keyof T]: { [P in keyof T as P extends K ? P : never]: T[P] } & { [P in keyof T as P extends K ? never : P]?: never } }[keyof T] & object : never)) & ({
-	/**  Safe interpolation parameters for i18n formatting (never secrets). */
-	messageParams?: { [key in string]: string },
-} & {
-	/**  Safe interpolation parameters for i18n formatting (never secrets). */
-	message_params?: { [key in string]: string },
-}) & ({
-	/**  Actionable remediation buttons shown to the user. */
-	suggestedActions?: SuggestedAction[],
-} & {
-	/**  Actionable remediation buttons shown to the user. */
-	suggested_actions?: SuggestedAction[],
-}) & ({
-	/**  Sanitized technical details revealed inside the expandable "Details" section. */
-	technicalDetail?: string,
-} & {
-	/**  Sanitized technical details revealed inside the expandable "Details" section. */
-	technical_detail?: string,
-}) & ((({
-	/**  End-to-end trace identifier correlating logs across all 4 processes. */
-	traceId: TraceId,
-} & {
-	/**  End-to-end trace identifier correlating logs across all 4 processes. */
-	trace_id: TraceId,
-}) extends infer T extends object ? { [K in keyof T]: { [P in keyof T as P extends K ? P : never]: T[P] } & { [P in keyof T as P extends K ? never : P]?: never } }[keyof T] & object : never));
-
-/**
- *  Unified, serializable error contract crossing IPC, Tauri, and UI boundaries (`ADR-015` / `P1.6-T01`).
- * 
- *  Serializes canonically in `camelCase` so Channel A (Native Messaging) and Channel C (Tauri IPC)
- *  share identical field names, while accepting legacy `snake_case` aliases when loading persisted SQLite rows.
- */
-export type ApiError_Serialize = {
-	/**  Permanent error code (e.g. `VTX-DISK-001`). */
-	code: ErrorCode,
-	/**  Domain category matching `code`. */
-	category: ErrorCategory,
-	/**  Recovery classification guiding retries vs. user prompts. */
-	recoverability: Recoverability_Serialize,
-	/**  Localization lookup key (e.g. `"errors.disk.insufficient_space"`). */
+	recoverability: Recoverability,
+	/**  Localization lookup key (e.g. `"errors.VTX-DISK-001"`). */
 	userMessageKey: string,
 	/**  Safe interpolation parameters for i18n formatting (never secrets). */
 	messageParams: { [key in string]: string },
@@ -239,59 +160,7 @@ export type ApiError_Serialize = {
 };
 
 /**  Root strongly-typed configuration persisted atomically in `config.toml` (`§24.4` & `§30.2`). */
-export type AppConfig = AppConfig_Serialize | AppConfig_Deserialize;
-
-/**  Root strongly-typed configuration persisted atomically in `config.toml` (`§24.4` & `§30.2`). */
-export type AppConfig_Deserialize = {
-	/**  Schema version (`1`). */
-	schema_version?: number,
-	/**  Maximum concurrent connections per download (`1..=32`, default `8`; auto-scales up to `32` when enabled). */
-	max_connections_per_download?: number,
-	/**  Enable BBR/Gradient2 dynamic connection auto-scaling up to `32` on uncapped hosts (`P1.7-T07`). */
-	auto_scale_connections?: boolean,
-	/**  Enable High-BDP `HTTP/2` (`ALPN: ["h2", "http/1.1"]`) with automatic `HTTP/1.1` fallback (`P1.7-T04`). */
-	enable_http2?: boolean,
-	/**  Maximum simultaneous downloads in the main queue (`1..=16`, default `3`). */
-	max_concurrent_downloads?: number,
-	/**  Durable disk checkpoint interval in seconds (`15..=30`, default `20`). */
-	checkpoint_interval_secs?: number | null,
-	/**  Stall watchdog idle socket timeout in seconds (`5..=300`, default `30`). */
-	idle_timeout_secs?: number | null,
-	/**  Maximum transient retry attempts (`0..=50`, default `10`). */
-	max_retries?: number,
-	/**  Minimum free disk space reserve before auto-pausing (`>= 64 MiB`, default `256 MiB`). */
-	min_free_disk_bytes?: number | null,
-	/**  Root destination directory for categorized downloads. */
-	default_download_dir?: string,
-	/**  Start browser-handed-off downloads immediately without showing the Add Dialog. */
-	auto_start_handoff?: boolean,
-	/**  Keep a warm hidden `WebView2` instance on high-RAM machines (`false` by default so Idle < 45 MB). */
-	warm_instant_webview?: boolean,
-	/**  Call `SetThreadExecutionState` while active downloads are running. */
-	prevent_sleep_while_active?: boolean,
-	/**  Enable password-manager-safe clipboard URL detection. */
-	clipboard_monitor_enabled?: boolean,
-	/**  Active UI theme. */
-	theme?: ThemePreference,
-	/**  UI language (`"en"` or `"ar"`, default `"en"`). */
-	language?: string,
-	/**  Optional global bandwidth cap in bytes/sec (`None` = unlimited). */
-	global_speed_limit_bps?: number | null,
-	/**
-	 *  Allow direct downloads from private/loopback networks (`false` by default for `TH-26` SSRF defense;
-	 *  advanced users downloading from a local NAS or test harness may explicitly enable it).
-	 */
-	allow_private_network?: boolean,
-	/**  Automatically pause active/scheduled downloads on Windows Metered Connections and resume when unmetered (`SADD §8.10`). */
-	pause_on_metered_network?: boolean,
-	/**  Browser extension capture rules. */
-	capture_rules?: CaptureRulesConfig_Deserialize,
-	/**  Local feature flags. */
-	feature_flags?: FeatureFlags_Deserialize,
-};
-
-/**  Root strongly-typed configuration persisted atomically in `config.toml` (`§24.4` & `§30.2`). */
-export type AppConfig_Serialize = {
+export type AppConfig = {
 	/**  Schema version (`1`). */
 	schema_version: number,
 	/**  Maximum concurrent connections per download (`1..=32`, default `8`; auto-scales up to `32` when enabled). */
@@ -302,15 +171,15 @@ export type AppConfig_Serialize = {
 	enable_http2: boolean,
 	/**  Maximum simultaneous downloads in the main queue (`1..=16`, default `3`). */
 	max_concurrent_downloads: number,
-	/**  Durable disk checkpoint interval in seconds (`15..=30`, default `20`). */
-	checkpoint_interval_secs: number | null,
+	/**  Durable disk checkpoint interval in seconds (`5..=120`, default `20`). */
+	checkpoint_interval_secs: number,
 	/**  Stall watchdog idle socket timeout in seconds (`5..=300`, default `30`). */
-	idle_timeout_secs: number | null,
+	idle_timeout_secs: number,
 	/**  Maximum transient retry attempts (`0..=50`, default `10`). */
 	max_retries: number,
 	/**  Minimum free disk space reserve before auto-pausing (`>= 64 MiB`, default `256 MiB`). */
-	min_free_disk_bytes: number | null,
-	/**  Root destination directory for categorized downloads. */
+	min_free_disk_bytes: number,
+	/**  Root destination directory for categorized downloads (strictly absolute, non-UNC, no `..`). */
 	default_download_dir: string,
 	/**  Start browser-handed-off downloads immediately without showing the Add Dialog. */
 	auto_start_handoff: boolean,
@@ -324,7 +193,7 @@ export type AppConfig_Serialize = {
 	theme: ThemePreference,
 	/**  UI language (`"en"` or `"ar"`, default `"en"`). */
 	language: string,
-	/**  Optional global bandwidth cap in bytes/sec (`None` = unlimited). */
+	/**  Optional global bandwidth cap in bytes/sec (`None` = unlimited; `Some(0)` forbidden). */
 	global_speed_limit_bps: number | null,
 	/**
 	 *  Allow direct downloads from private/loopback networks (`false` by default for `TH-26` SSRF defense;
@@ -334,9 +203,9 @@ export type AppConfig_Serialize = {
 	/**  Automatically pause active/scheduled downloads on Windows Metered Connections and resume when unmetered (`SADD §8.10`). */
 	pause_on_metered_network: boolean,
 	/**  Browser extension capture rules. */
-	capture_rules: CaptureRulesConfig_Serialize,
+	capture_rules: CaptureRulesConfig,
 	/**  Local feature flags. */
-	feature_flags: FeatureFlags_Serialize,
+	feature_flags: FeatureFlags,
 };
 
 /**  Native Messaging host registration status for a specific browser. */
@@ -350,35 +219,16 @@ export type BrowserIntegrationStatusDto = {
 };
 
 /**  Browser extension capture rules pushed via `HelloAck` and `SettingsChanged` (`Protocol-Spec.md` §2.2). */
-export type CaptureRulesConfig = CaptureRulesConfig_Serialize | CaptureRulesConfig_Deserialize;
-
-/**  Browser extension capture rules pushed via `HelloAck` and `SettingsChanged` (`Protocol-Spec.md` §2.2). */
-export type CaptureRulesConfig_Deserialize = {
-	/**  Master toggle for automatic browser download interception. */
-	enabled?: boolean,
-	/**  Minimum file size in bytes before capturing (`1 MiB` default). */
-	min_file_size_bytes?: number | null,
-	/**  Lowercase file extensions automatically captured. */
-	extensions?: string[],
-	/**  MIME types automatically captured. */
-	mime_types?: string[],
-	/**  Excluded host patterns (e.g., `"localhost"`, `"*.internal.corp"`). */
-	excluded_hosts?: string[],
-	/**  Capture downloads started in Incognito/Private windows (`false` by default for privacy). */
-	capture_in_incognito?: boolean,
-};
-
-/**  Browser extension capture rules pushed via `HelloAck` and `SettingsChanged` (`Protocol-Spec.md` §2.2). */
-export type CaptureRulesConfig_Serialize = {
+export type CaptureRulesConfig = {
 	/**  Master toggle for automatic browser download interception. */
 	enabled: boolean,
-	/**  Minimum file size in bytes before capturing (`1 MiB` default). */
-	min_file_size_bytes: number | null,
-	/**  Lowercase file extensions automatically captured. */
+	/**  Minimum file size in bytes before capturing (`1..=10 GiB`, `1 MiB` default). */
+	min_file_size_bytes: number,
+	/**  Lowercase file extensions automatically captured (`<= 256` entries). */
 	extensions: string[],
-	/**  MIME types automatically captured. */
+	/**  MIME types automatically captured (`<= 256` entries). */
 	mime_types: string[],
-	/**  Excluded host patterns (e.g., `"localhost"`, `"*.internal.corp"`). */
+	/**  Excluded host patterns (`<= 512` entries, e.g., `"localhost"`, `"*.internal.corp"`). */
 	excluded_hosts: string[],
 	/**  Capture downloads started in Incognito/Private windows (`false` by default for privacy). */
 	capture_in_incognito: boolean,
@@ -416,7 +266,7 @@ export type ClipboardDetectedKind =
 
 /**  Media platform or streaming manifest kind matched by the clipboard classifier (`P2-T15`). */
 export type ClipboardMediaKind = 
-/**  Standard `YouTube` video page (`youtube.com/watch?v=...` or `youtu.be/<id>`). */
+/**  Standard `YouTube` video page (`youtube.com/watch?v=...`, `/embed/<id>`, `/live/<id>`, or `youtu.be/<id>`). */
 "youtube_video" | 
 /**  `YouTube` Shorts URL (`youtube.com/shorts/<id>`). */
 "youtube_shorts" | 
@@ -430,85 +280,43 @@ export type ClipboardMediaKind =
 "dash_manifest";
 
 /**
- *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
+ *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`, `C1-073`, `C1-074`).
  * 
- *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
+ *  - Uses canonical `snake_case` matching all other IPC DTOs (`C1-073`).
+ *  - Serializes ONLY redacted `display_url` (zero raw secret leakage on wire).
+ *  - `auto_start` is strictly [`AlwaysFalse`] (deserializing `true` fails closed).
  */
-export type ClipboardUrlDetectedDto = ClipboardUrlDetectedDto_Serialize | ClipboardUrlDetectedDto_Deserialize;
-
-/**
- *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
- * 
- *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
- */
-export type ClipboardUrlDetectedDto_Deserialize = {
-	/**  Validated target URL prefilled into the Add-Download modal when user clicks `[Add Download]`. */
-	url: string,
+export type ClipboardUrlDetectedDto = {
 	/**  Redacted URL safe for display in the calm banner (`RedactedUrl`). */
-	displayUrl: string,
+	display_url: string,
 	/**  Match classification (`"direct_file"` or `"media_url"`). */
 	kind: ClipboardDetectedKind,
 	/**  Sanitized suggested filename for direct file URLs (`None` for media URLs). */
-	suggestedFilename?: string | null,
-	/**  Lowercase matched file extension without dot, if present in the URL path. */
-	extension?: string | null,
-	/**  Specific `YouTube`/HLS/DASH media kind for media URLs (`None` for direct files). */
-	mediaKind?: ClipboardMediaKind | null,
-	/**  Strictly `false` (`P1.5-T01` / `P2-T15` invariant — explicit user confirmation required). */
-	autoStart: boolean,
-	/**  Unix timestamp (ms) when detected. */
-	detectedAtMs: number | null,
-};
-
-/**
- *  Privacy-safe clipboard URL detection payload (`P2-T15`, `ADR-019`).
- * 
- *  `auto_start` is strictly invariant `false`: clipboard detections NEVER start downloading silently.
- */
-export type ClipboardUrlDetectedDto_Serialize = {
-	/**  Validated target URL prefilled into the Add-Download modal when user clicks `[Add Download]`. */
-	url: string,
-	/**  Redacted URL safe for display in the calm banner (`RedactedUrl`). */
-	displayUrl: string,
-	/**  Match classification (`"direct_file"` or `"media_url"`). */
-	kind: ClipboardDetectedKind,
-	/**  Sanitized suggested filename for direct file URLs (`None` for media URLs). */
-	suggestedFilename: string | null,
+	suggested_filename: string | null,
 	/**  Lowercase matched file extension without dot, if present in the URL path. */
 	extension: string | null,
 	/**  Specific `YouTube`/HLS/DASH media kind for media URLs (`None` for direct files). */
-	mediaKind: ClipboardMediaKind | null,
-	/**  Strictly `false` (`P1.5-T01` / `P2-T15` invariant — explicit user confirmation required). */
-	autoStart: boolean,
+	media_kind: ClipboardMediaKind | null,
+	/**  Strictly `false` (`P1.5-T01` / `P2-T15` / `C1-074` invariant — explicit confirmation required). */
+	auto_start: boolean,
 	/**  Unix timestamp (ms) when detected. */
-	detectedAtMs: number | null,
+	detected_at_ms: number,
+};
+
+/**  Typed clipboard URL detection notice (`vortex://clipboard-url-detected`). */
+export type ClipboardUrlDetectedEvent = ClipboardUrlDetectedDto;
+
+/**  Typed live configuration hot-reload event (`vortex://config-changed`). */
+export type ConfigChangedEvent = AppConfig;
+
+/**  Typed internet connectivity transition (`vortex://connectivity-changed`). */
+export type ConnectivityChangedEvent = {
+	/**  `true` when OS connectivity is online. */
+	online: boolean,
 };
 
 /**  Complete pre-download security assessment computed before writing a single byte to disk. */
-export type ContentSecurityAssessment = ContentSecurityAssessment_Serialize | ContentSecurityAssessment_Deserialize;
-
-/**  Complete pre-download security assessment computed before writing a single byte to disk. */
-export type ContentSecurityAssessment_Deserialize = {
-	/**  Overall visual risk level (`verified_match` / `safe` / `caution` / `danger`). */
-	risk_level: RiskLevel,
-	/**  Ordered list of specific warnings triggered. */
-	warnings: SecurityWarningKind[],
-	/**  Human-readable detected magic signature (`"ZIP"`, `"MP4"`, `"PE_EXE"`, `"HTML"`, etc.). */
-	detected_signature?: string | null,
-	/**  Ironclad rule (`P1.5-T01`): `true` forbids silent auto-start even if user enabled global auto-start! */
-	block_auto_start: boolean,
-	/**  `true` disables quick `Enter` confirmation on `Danger` masquerades so users cannot approve by accident! */
-	block_enter_shortcut: boolean,
-	/**  Hostname serving the actual download bytes (`final_url` host). */
-	origin_host: string,
-	/**  Hostname of the web page where the user clicked (`referrer` or `top_level_site` host). */
-	referrer_host?: string | null,
-	/**  `true` when `referrer_host` and `origin_host` belong to different registrable sites. */
-	cross_origin_redirected: boolean,
-};
-
-/**  Complete pre-download security assessment computed before writing a single byte to disk. */
-export type ContentSecurityAssessment_Serialize = {
+export type ContentSecurityAssessment = {
 	/**  Overall visual risk level (`verified_match` / `safe` / `caution` / `danger`). */
 	risk_level: RiskLevel,
 	/**  Ordered list of specific warnings triggered. */
@@ -517,7 +325,7 @@ export type ContentSecurityAssessment_Serialize = {
 	detected_signature: string | null,
 	/**  Ironclad rule (`P1.5-T01`): `true` forbids silent auto-start even if user enabled global auto-start! */
 	block_auto_start: boolean,
-	/**  `true` disables quick `Enter` confirmation on `Danger` masquerades so users cannot approve by accident! */
+	/**  `true` disables quick `Enter` confirmation on `Danger`, `WeaponizedScriptOrShortcut`, and `HtmlTrap`! */
 	block_enter_shortcut: boolean,
 	/**  Hostname serving the actual download bytes (`final_url` host). */
 	origin_host: string,
@@ -534,7 +342,7 @@ export type DiagnosticBundleReportDto = {
 	/**  Included redacted files. */
 	files: DiagnosticFilePreviewDto[],
 	/**  Total `.zip` size in bytes. */
-	total_zip_bytes: number | null,
+	total_zip_bytes: number,
 };
 
 /**  Single file entry shown in the Diagnostic Bundle Preview Modal (`§22.4` & `P1-T23`). */
@@ -542,34 +350,23 @@ export type DiagnosticFilePreviewDto = {
 	/**  Archive entry name (e.g., `"logs/core.jsonl"`, `"system_info.json"`). */
 	name: string,
 	/**  Uncompressed redacted byte length. */
-	size_bytes: number | null,
+	size_bytes: number,
 	/**  First sanitized preview lines so user sees exactly what is inside before saving. */
 	preview_excerpt: string,
 };
 
-/**  Detailed view model for the Progress Dialog & Properties Drawer. */
-export type DownloadDetailsDto = DownloadDetailsDto_Serialize | DownloadDetailsDto_Deserialize;
-
-/**  Detailed view model for the Progress Dialog & Properties Drawer. */
-export type DownloadDetailsDto_Deserialize = {
-	/**  Summary fields. */
-	summary: DownloadSummaryDto_Deserialize,
-	/**  Redacted referrer URL. */
-	referrer?: string | null,
-	/**  MIME type. */
-	mime_type?: string | null,
-	/**  Expected or verified checksum. */
-	checksum?: Checksum | null,
-	/**  `true` iff `checksum` has been cryptographically verified against disk bytes (`P2-T04`). */
-	checksum_verified?: boolean,
-	/**  512-bin `<canvas>` array. */
-	bins: number[],
+/**  Typed domain state transition event (`vortex://domain-event`). */
+export type DomainChangedEvent = {
+	/**  Hyphenated `DownloadId`. */
+	downloadId: string,
+	/**  Canonical transition slug. */
+	stateSlug: string,
 };
 
 /**  Detailed view model for the Progress Dialog & Properties Drawer. */
-export type DownloadDetailsDto_Serialize = {
+export type DownloadDetailsDto = {
 	/**  Summary fields. */
-	summary: DownloadSummaryDto_Serialize,
+	summary: DownloadSummaryDto,
 	/**  Redacted referrer URL. */
 	referrer: string | null,
 	/**  MIME type. */
@@ -583,20 +380,7 @@ export type DownloadDetailsDto_Serialize = {
 };
 
 /**  Optional list query filter (`P1-T21` & `P1-T32`). */
-export type DownloadFilterDto = DownloadFilterDto_Serialize | DownloadFilterDto_Deserialize;
-
-/**  Optional list query filter (`P1-T21` & `P1-T32`). */
-export type DownloadFilterDto_Deserialize = {
-	/**  Optional state slug (`"downloading"`, `"completed"`, `"paused"`, `"failed"`, ...). */
-	state_slug?: string | null,
-	/**  Optional category ID string. */
-	category_id?: string | null,
-	/**  Optional queue ID string. */
-	queue_id?: string | null,
-};
-
-/**  Optional list query filter (`P1-T21` & `P1-T32`). */
-export type DownloadFilterDto_Serialize = {
+export type DownloadFilterDto = {
 	/**  Optional state slug (`"downloading"`, `"completed"`, `"paused"`, `"failed"`, ...). */
 	state_slug: string | null,
 	/**  Optional category ID string. */
@@ -606,48 +390,7 @@ export type DownloadFilterDto_Serialize = {
 };
 
 /**  Compact read-model row rendered in the virtualized main downloads table (`60 FPS` at `10,000+` rows). */
-export type DownloadSummaryDto = DownloadSummaryDto_Serialize | DownloadSummaryDto_Deserialize;
-
-/**  Compact read-model row rendered in the virtualized main downloads table (`60 FPS` at `10,000+` rows). */
-export type DownloadSummaryDto_Deserialize = {
-	/**  Hyphenated `UUIDv7` string. */
-	id: string,
-	/**  Sanitized file basename. */
-	file_name: string,
-	/**  Save directory path string. */
-	save_dir: string,
-	/**  Redacted origin/CDN domain or URL safe for UI & logs. */
-	display_url: string,
-	/**  Total file size in bytes (`None` if unknown). */
-	total_size?: number | null,
-	/**  Downloaded bytes so far. */
-	downloaded_bytes: number | null,
-	/**  Canonical state slug (`"downloading"`, `"paused"`, `"completed"`, `"needs_attention"`, ...). */
-	state_slug: string,
-	/**  Live fast-horizon speed (`bytes/sec`). */
-	speed_bps: number | null,
-	/**  Stabilized ETA in seconds. */
-	eta_secs?: number | null,
-	/**  Active worker count (`0` when not downloading). */
-	active_workers: number,
-	/**  Server range support flag. */
-	supports_range: boolean,
-	/**  Category slug. */
-	category_id: CategoryId,
-	/**  Queue slug. */
-	queue_id: QueueId,
-	/**  Scheduling priority. */
-	priority: Priority,
-	/**  Created Unix timestamp (ms). */
-	created_at_ms: number | null,
-	/**  Completed Unix timestamp (ms). */
-	completed_at_ms?: number | null,
-	/**  Structured error or attention reason when `failed` or `needs_attention`. */
-	error?: ApiError_Deserialize | null,
-};
-
-/**  Compact read-model row rendered in the virtualized main downloads table (`60 FPS` at `10,000+` rows). */
-export type DownloadSummaryDto_Serialize = {
+export type DownloadSummaryDto = {
 	/**  Hyphenated `UUIDv7` string. */
 	id: string,
 	/**  Sanitized file basename. */
@@ -659,10 +402,10 @@ export type DownloadSummaryDto_Serialize = {
 	/**  Total file size in bytes (`None` if unknown). */
 	total_size: number | null,
 	/**  Downloaded bytes so far. */
-	downloaded_bytes: number | null,
+	downloaded_bytes: number,
 	/**  Canonical state slug (`"downloading"`, `"paused"`, `"completed"`, `"needs_attention"`, ...). */
 	state_slug: string,
-	/**  Live fast-horizon speed (`bytes/sec`). */
+	/**  Live fast-horizon speed (`bytes/sec`, guaranteed finite `>= 0.0`). */
 	speed_bps: number | null,
 	/**  Stabilized ETA in seconds. */
 	eta_secs: number | null,
@@ -677,11 +420,11 @@ export type DownloadSummaryDto_Serialize = {
 	/**  Scheduling priority. */
 	priority: Priority,
 	/**  Created Unix timestamp (ms). */
-	created_at_ms: number | null,
+	created_at_ms: number,
 	/**  Completed Unix timestamp (ms). */
 	completed_at_ms: number | null,
 	/**  Structured error or attention reason when `failed` or `needs_attention`. */
-	error: ApiError_Serialize | null,
+	error: ApiError | null,
 };
 
 /**  Duplicate detection match returned by `AHashMap` O(1) lookup (`P1-T21` & `P1-T33`). */
@@ -700,115 +443,42 @@ export type DuplicateMatchDto = {
 
 /**  High-level error category matching `Vortex-Architecture-Design.md` §23.1 & `Protocol-Spec.md`. */
 export type ErrorCategory = 
-/**  Network transport, DNS, TLS, and rate-limiting errors (`VTX-NET-*`). */
+/** Network transport, DNS, TLS, and rate-limiting errors (`VTX-NET-*`). */
 "Network" | 
-/**  Remote HTTP/FTP resource or validator errors (`VTX-RES-*`). */
+/** Remote HTTP/FTP resource or validator errors (`VTX-RES-*`). */
 "Resource" | 
-/**  Authentication or proxy authorization errors (`VTX-AUTH-*`). */
+/** Authentication or proxy authorization errors (`VTX-AUTH-*`). */
 "Auth" | 
-/**  Local filesystem, permissions, disk space, and AV locking errors (`VTX-DISK-*`). */
+/** Local filesystem, permissions, disk space, and AV locking errors (`VTX-DISK-*`). */
 "Disk" | 
-/**  Cryptographic checksum or length verification errors (`VTX-INTG-*`). */
+/** Cryptographic checksum or length verification errors (`VTX-INTG-*`). */
 "Integrity" | 
-/**  SQLite database, migration, or config persistence errors (`VTX-DB-*`). */
+/** SQLite database, migration, or config persistence errors (`VTX-DB-*`). */
 "Database" | 
-/**  Native Messaging, Named Pipe, or IPC framing/version errors (`VTX-IPC-*`). */
+/** Native Messaging, Named Pipe, or IPC framing/version errors (`VTX-IPC-*`). */
 "Ipc" | 
-/**  Security policy rejections (Path Traversal, UNC, SSRF, DRM) (`VTX-SEC-*`). */
+/** Security policy rejections (Path Traversal, UNC, SSRF, DRM) (`VTX-SEC-*`). */
 "Security" | 
-/**  Isolated internal invariants or caught actor panics (`VTX-BUG-*`). */
+/** Isolated internal invariants or caught actor panics (`VTX-BUG-*`). */
 "Internal";
 
 /**
  *  Stable, permanent error code registry (`Vortex-Architecture-Design.md` §30.3).
  * 
- *  Uses explicit `#[serde(rename = "VTX-...")]` on every variant so both `serde` and
- *  `specta::Type` (`tauri-specta`) emit the exact identical `"VTX-<CAT>-<NNN>"` wire union.
+ *  Generated from a single declarative table so `serde`, `specta`, `ALL`, `COUNT`,
+ *  `ordinal()`, `default_message_key()`, and `default_actions()` cannot drift (`C1-005`).
  */
-export type ErrorCode = 
-/**  `VTX-NET-001`: DNS resolution failed. */
-"VTX-NET-001" | 
-/**  `VTX-NET-002`: Connection dropped or timed out. */
-"VTX-NET-002" | 
-/**  `VTX-NET-003`: TLS certificate verification failed (never silently bypassed). */
-"VTX-NET-003" | 
-/**  `VTX-NET-004`: Server rate-limited requests (`429 Too Many Requests`). */
-"VTX-NET-004" | 
-/**  `VTX-NET-005`: Malformed HTTP response or invalid `Content-Length`/`Content-Range`. */
-"VTX-NET-005" | 
-/**  `VTX-RES-001`: Remote resource not found (`404 Not Found`). */
-"VTX-RES-001" | 
-/**  `VTX-RES-002`: Download link expired (`403` / `410`). */
-"VTX-RES-002" | 
-/**  `VTX-RES-003`: Remote file changed during resume (validator mismatch). */
-"VTX-RES-003" | 
-/**  `VTX-RES-004`: Server does not support byte ranges (`200` instead of `206`). */
-"VTX-RES-004" | 
-/**  `VTX-RES-005`: Server enforces per-IP concurrency cap; engine stepped down seamlessly (`SelfHealed`). */
-"VTX-RES-005" | 
-/**  `VTX-RES-006`: Host requires human CAPTCHA verification or free-tier quota was exceeded (`ADR-011`). */
-"VTX-RES-006" | 
-/**  `VTX-AUTH-001`: Authentication (`401`) or proxy authentication (`407`) required. */
-"VTX-AUTH-001" | 
-/**  `VTX-AUTH-002`: Local system clock skew invalidated signed URL (`RequestTimeTooSkewed` / `Date` delta). */
-"VTX-AUTH-002" | 
-/**  `VTX-DISK-001`: Insufficient disk space (`ENOSPC` or < 256 MB safety reserve). */
-"VTX-DISK-001" | 
-/**  `VTX-DISK-002`: Write permission denied on target folder (`EACCES`). */
-"VTX-DISK-002" | 
-/**  `VTX-DISK-003`: File temporarily locked by AV or another process (`ERROR_SHARING_VIOLATION`). */
-"VTX-DISK-003" | 
-/**  `VTX-DISK-004`: External storage volume disconnected during transfer. */
-"VTX-DISK-004" | 
-/**  `VTX-DISK-005`: File exceeds destination filesystem max size (e.g. `> 4 GiB - 1` on `FAT32`). */
-"VTX-DISK-005" | 
-/**  `VTX-DISK-006`: Partial `.vortex` file was removed externally before resuming (`UX-M03`). */
-"VTX-DISK-006" | 
-/**  `VTX-INTG-001`: File cryptographic hash or final size verification mismatch. */
-"VTX-INTG-001" | 
-/**  `VTX-DB-001`: SQLite corruption, migration failure, or newer schema incompatibility. */
-"VTX-DB-001" | 
-/**  `VTX-IPC-001`: Browser extension / CLI could not reach Vortex Core. */
-"VTX-IPC-001" | 
-/**  `VTX-IPC-002`: Incompatible IPC protocol version between client and Core. */
-"VTX-IPC-002" | 
-/**  `VTX-IPC-003`: Invalid IPC frame length (`0` or exceeds `MAX_FRAME_BYTES`). */
-"VTX-IPC-003" | 
-/**  `VTX-IPC-004`: IPC client exceeded message rate limit (`> 100 msg/s`). */
-"VTX-IPC-004" | 
-/**  `VTX-SEC-001`: Security policy violation (Path Traversal, Symlink TOCTOU, UNC, SSRF, header/URL limits). */
-"VTX-SEC-001" | 
-/**  `VTX-SEC-002`: Unsupported DRM protection detected (`ADR-011`). */
-"VTX-SEC-002" | 
-/**  `VTX-SEC-003`: File quarantined or removed by OS Antivirus / Windows Defender (`UX-M06`). */
-"VTX-SEC-003" | 
-/**  `VTX-BUG-001`: Unexpected internal error or isolated Actor panic. */
-"VTX-BUG-001";
+export type ErrorCode = "VTX-NET-001" | "VTX-NET-002" | "VTX-NET-003" | "VTX-NET-004" | "VTX-NET-005" | "VTX-RES-001" | "VTX-RES-002" | "VTX-RES-003" | "VTX-RES-004" | "VTX-RES-005" | "VTX-RES-006" | "VTX-AUTH-001" | "VTX-AUTH-002" | "VTX-DISK-001" | "VTX-DISK-002" | "VTX-DISK-003" | "VTX-DISK-004" | "VTX-DISK-005" | "VTX-DISK-006" | "VTX-INTG-001" | "VTX-DB-001" | "VTX-IPC-001" | "VTX-IPC-002" | "VTX-IPC-003" | "VTX-IPC-004" | "VTX-SEC-001" | "VTX-SEC-002" | "VTX-SEC-003" | "VTX-BUG-001";
 
 /**  Local feature flags for Trunk-Based Development & kill-switches (`§24.4`). */
-export type FeatureFlags = FeatureFlags_Serialize | FeatureFlags_Deserialize;
-
-/**  Local feature flags for Trunk-Based Development & kill-switches (`§24.4`). */
-export type FeatureFlags_Deserialize = {
-	/**  Enable experimental HTTP/3 QUIC transport (Phase 3). */
-	enable_http3?: boolean,
-	/**  Enable polite gaming/call mode (`LEDBAT++` — Phase 4). */
-	enable_ledbat?: boolean,
-	/**  Enable WASM plugin sandbox (Phase 3). */
-	enable_wasm_plugins?: boolean,
-	/**  Enable YouTube/HLS/DASH hybrid pipeline (Phase 2). */
-	enable_youtube_hybrid?: boolean,
-};
-
-/**  Local feature flags for Trunk-Based Development & kill-switches (`§24.4`). */
-export type FeatureFlags_Serialize = {
-	/**  Enable experimental HTTP/3 QUIC transport (Phase 3). */
+export type FeatureFlags = {
+	/**  Reserved kill-switch; read by `feature_enabled()` (experimental HTTP/3 QUIC — Phase 3). */
 	enable_http3: boolean,
-	/**  Enable polite gaming/call mode (`LEDBAT++` — Phase 4). */
+	/**  Reserved kill-switch; read by `feature_enabled()` (polite `LEDBAT++` mode — Phase 4). */
 	enable_ledbat: boolean,
-	/**  Enable WASM plugin sandbox (Phase 3). */
+	/**  Reserved kill-switch; read by `feature_enabled()` (WASM plugin sandbox — Phase 3). */
 	enable_wasm_plugins: boolean,
-	/**  Enable YouTube/HLS/DASH hybrid pipeline (Phase 2). */
+	/**  Kill-switch enabling the YouTube/HLS/DASH hybrid media pipeline (default `true`). */
 	enable_youtube_hybrid: boolean,
 };
 
@@ -832,9 +502,9 @@ export type HealthStatusDto = {
 	/**  Named Pipe listener active. */
 	pipe_ok: boolean,
 	/**  Free bytes on default download volume. */
-	free_disk_bytes: number | null,
+	free_disk_bytes: number,
 	/**  Quarantined poison-pill records count. */
-	quarantined_records: number | null,
+	quarantined_records: number,
 	/**  Whether runtime `DEBUG` mode is currently active. */
 	debug_mode_active: boolean,
 	/**  Per-browser Native Messaging registration status. */
@@ -849,22 +519,7 @@ export type LinkRefreshLaunchMode =
 "armed_manual";
 
 /**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
-export type LinkRefreshSessionDto = LinkRefreshSessionDto_Serialize | LinkRefreshSessionDto_Deserialize;
-
-/**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
-export type LinkRefreshSessionDto_Deserialize = {
-	/**  Target `DownloadId` UUID string. */
-	download_id: string,
-	/**  Whether a validated referrer page was opened in the browser or manual URL paste should be emphasized. */
-	mode: LinkRefreshLaunchMode,
-	/**  Redacted `http(s)://` referrer URL, if available and safe. */
-	referrer_url?: string | null,
-	/**  Session expiry Unix timestamp in milliseconds (`now + 10 min`). */
-	expires_at_ms: number | null,
-};
-
-/**  Active Link Refresh session metadata returned to the Desktop UI (`P2-T14`). */
-export type LinkRefreshSessionDto_Serialize = {
+export type LinkRefreshSessionDto = {
 	/**  Target `DownloadId` UUID string. */
 	download_id: string,
 	/**  Whether a validated referrer page was opened in the browser or manual URL paste should be emphasized. */
@@ -872,28 +527,11 @@ export type LinkRefreshSessionDto_Serialize = {
 	/**  Redacted `http(s)://` referrer URL, if available and safe. */
 	referrer_url: string | null,
 	/**  Session expiry Unix timestamp in milliseconds (`now + 10 min`). */
-	expires_at_ms: number | null,
+	expires_at_ms: number,
 };
 
 /**  Redacted live log line surfaced in the Diagnostics Drawer (`P1-T34`). */
-export type LogEntryDto = LogEntryDto_Serialize | LogEntryDto_Deserialize;
-
-/**  Redacted live log line surfaced in the Diagnostics Drawer (`P1-T34`). */
-export type LogEntryDto_Deserialize = {
-	/**  RFC-3339 timestamp. */
-	timestamp: string,
-	/**  Severity (`"INFO"`, `"WARN"`, `"ERROR"`, `"DEBUG"`). */
-	level: string,
-	/**  Module target. */
-	target: string,
-	/**  Redacted message text. */
-	message: string,
-	/**  Optional correlation `trace_id`. */
-	trace_id?: string | null,
-};
-
-/**  Redacted live log line surfaced in the Diagnostics Drawer (`P1-T34`). */
-export type LogEntryDto_Serialize = {
+export type LogEntryDto = {
 	/**  RFC-3339 timestamp. */
 	timestamp: string,
 	/**  Severity (`"INFO"`, `"WARN"`, `"ERROR"`, `"DEBUG"`). */
@@ -905,6 +543,81 @@ export type LogEntryDto_Serialize = {
 	/**  Optional correlation `trace_id`. */
 	trace_id: string | null,
 };
+
+/**  Typed low-disk-space alert (`vortex://low-disk-space`, sanitized path — zero `%USERPROFILE%`). */
+export type LowDiskSpaceEvent = {
+	/**  Sanitized volume/directory path (`<USERPROFILE>` scrubbed). */
+	volume: string,
+	/**  Remaining free bytes. */
+	freeBytes: number,
+	/**  Configured minimum reserve bytes. */
+	requiredBytes: number,
+};
+
+/**  Typed passive media detection notice (`vortex://media-detected`, URLs scrubbed of secrets). */
+export type MediaDetectedEvent = MediaDetectedNoticeDto;
+
+/**  Passive media-detected notice forwarded from the browser extension (`media.detected`). */
+export type MediaDetectedNoticeDto = {
+	/**  Browser tab page URL. */
+	page_url: string,
+	/**  Detected media/manifest URL. */
+	media_url: string,
+	/**  Sanitized media or tab title. */
+	title: string,
+	/**  Observed MIME type, if available. */
+	mime_type: string,
+	/**  Detected media classification, if available. */
+	media_kind: MediaSourceKind | null,
+	/**  Observed direct stream byte length, if known. */
+	size_bytes: number | null,
+	/**  Originating browser tab identifier, if provided. */
+	tab_id: number | null,
+};
+
+/**  Classification of a detected or resolved media stream/page source. */
+export type MediaSourceKind = 
+/**  Native `HLS` playlist (`.m3u8`). */
+"hls" | 
+/**  Native `MPEG-DASH` manifest (`.mpd`). */
+"dash" | 
+/**  `YouTube` watch/shorts or general supported video webpage. */
+"youtube" | 
+/**  Multi-item playlist webpage. */
+"playlist" | 
+/**  Direct progressive `video/*` or `audio/*` HTTP(S) stream. */
+"direct";
+
+/**  Typed OS metered-network transition (`vortex://metered-network-changed`). */
+export type MeteredNetworkChangedEvent = {
+	/**  `true` when the active network is metered. */
+	metered: boolean,
+};
+
+/**  Typed single-instance URL open event (`vortex://open-url`). */
+export type OpenUrlEvent = {
+	/**  Validated `http://` or `https://` URL to prefill in the Add Download dialog. */
+	url: string,
+};
+
+/**  Typed post-completion countdown cancellation (`vortex://post-action-cancelled`). */
+export type PostActionCancelledEvent = {
+	/**  Queue whose post-action countdown was cancelled. */
+	queueId: string,
+};
+
+/**  Live state of an active 30-second cancellable post-completion countdown (`P2-T13`). */
+export type PostActionCountdownDto = {
+	/**  Queue whose completed run triggered this countdown. */
+	queue_id: QueueId,
+	/**  Safe post-completion action pending execution. */
+	action: PostCompleteAction,
+	/**  Seconds remaining before execution (`0..=30`). */
+	seconds_remaining: number,
+};
+
+/**  Typed 30-second post-completion countdown tick (`vortex://post-action-countdown`). */
+export type PostActionCountdownEvent = PostActionCountdownDto;
 
 /**
  *  Strictly enumerated safe post-completion actions executed only after a cancellable `30s`
@@ -931,39 +644,37 @@ export type Priority =
 /**  Immediate top-of-queue priority. */
 "critical";
 
-/**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
-export type QueueDto = QueueDto_Serialize | QueueDto_Deserialize;
+/**  Typed `<= 10 Hz` active transfer progress batch event (`vortex://progress-batch`). */
+export type ProgressBatchEvent = ProgressSnapshotDto[];
 
-/**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
-export type QueueDto_Deserialize = {
-	/**  Unique queue identifier (`"main"`, `"night"`, ...). */
-	id: QueueId,
-	/**  Human-readable display name. */
-	name: string,
-	/**  Maximum simultaneous active downloads in this queue (`1..=32`). */
-	max_parallel: number,
-	/**  Optional per-queue bandwidth limit in bytes/sec (`None` = unlimited). */
-	speed_limit_bps?: number | null,
-	/**  Whether this queue is enabled for scheduling. */
-	enabled: boolean,
-	/**  Optional daily/weekly time window (supports overnight midnight-spanning windows). */
-	schedule?: QueueSchedule_Deserialize | null,
-	/**  Safe post-completion action triggered after a cancellable `30s` countdown. */
-	post_action: PostCompleteAction,
-	/**  `true` for the protected built-in Main Queue (`"main"`). */
-	is_main: boolean,
-	/**  `true` if the queue's time window is currently open. */
-	window_open: boolean,
-	/**  Number of active downloads currently running in this queue. */
-	active_count: number,
-	/**  Number of downloads currently queued/waiting in this queue. */
-	queued_count: number,
-	/**  Active post-action countdown seconds remaining (`1..=30`), if any. */
-	pending_post_action_secs?: number | null,
+/**  Throttled (`<= 10Hz`) live progress delta pushed to the UI & Progress Dialog (`§10.2.5`). */
+export type ProgressSnapshotDto = {
+	/**  Hyphenated `DownloadId`. */
+	download_id: string,
+	/**  Canonical state slug. */
+	state_slug: string,
+	/**  Completed bytes. */
+	downloaded_bytes: number,
+	/**  Total expected bytes. */
+	total_size: number | null,
+	/**  Fast EWMA speed (`tau = 1.5s`, bytes/sec, finite `>= 0.0`). */
+	speed_fast_bps: number | null,
+	/**  Slow EWMA speed (`tau = 8.0s`, bytes/sec, finite `>= 0.0`). */
+	speed_slow_bps: number | null,
+	/**  Stabilized ETA in seconds. */
+	eta_secs: number | null,
+	/**  Active parallel workers. */
+	active_workers: number,
+	/**  Active transport protocol (`"HTTP/2"` or `"HTTP/1.1"` — `P1.7-T09`). */
+	protocol: string | null,
+	/**  Live concurrency mode (`"auto"`, `"capped"`, or `"fixed"` — `P1.7-T09`). */
+	concurrency_mode: string | null,
+	/**  512-bin visual segment bar state (`0 = rem`, `1 = done`, `2..=33 = worker k`). */
+	bins: number[],
 };
 
 /**  Live per-queue scheduling state and configuration projected for UI & Tauri Specta (`P2-T13`). */
-export type QueueDto_Serialize = {
+export type QueueDto = {
 	/**  Unique queue identifier (`"main"`, `"night"`, ...). */
 	id: QueueId,
 	/**  Human-readable display name. */
@@ -975,7 +686,7 @@ export type QueueDto_Serialize = {
 	/**  Whether this queue is enabled for scheduling. */
 	enabled: boolean,
 	/**  Optional daily/weekly time window (supports overnight midnight-spanning windows). */
-	schedule: QueueSchedule_Serialize | null,
+	schedule: QueueSchedule | null,
 	/**  Safe post-completion action triggered after a cancellable `30s` countdown. */
 	post_action: PostCompleteAction,
 	/**  `true` for the protected built-in Main Queue (`"main"`). */
@@ -994,89 +705,32 @@ export type QueueDto_Serialize = {
 export type QueueId = string;
 
 /**
- *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
+ *  Daily/weekly active time window for a scheduling queue (`SADD §8.10` / `C1-057`).
  * 
- *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
- *    on enabled days for `[start, end)`.
+ *  - When `start_minute_of_day < end_minute_of_day` (including `end_minute_of_day == 1440` for
+ *    `24:00`), the window is open on enabled days for `[start, end)`.
  *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
  *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
  *    `D.next()` from `[00:00, end)`.
- *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
+ *  - Full-day windows on enabled days are expressed explicitly as `start = 0, end = 1440`.
  */
-export type QueueSchedule = QueueSchedule_Serialize | QueueSchedule_Deserialize;
-
-/**
- *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
- * 
- *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
- *    on enabled days for `[start, end)`.
- *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
- *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
- *    `D.next()` from `[00:00, end)`.
- *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
- */
-export type QueueSchedule_Deserialize = {
-	/**  Active days bitmask (`bit 0 = Mon`, ..., `bit 6 = Sun`; `0b0111_1111` = daily). */
+export type QueueSchedule = {
+	/**  Active days bitmask (`1..=0b0111_1111`; `bit 0 = Mon`, ..., `bit 6 = Sun`). */
 	days_mask: number,
 	/**  Window start minute of day (`0..1440`, e.g., `22:00` = `1320`). */
 	start_minute_of_day: number,
-	/**  Window end minute of day (`0..1440`, e.g., `06:00` = `360`). */
+	/**  Window end minute of day (`1..=1440`, e.g., `06:00` = `360` or `24:00` = `1440`). */
 	end_minute_of_day: number,
-	/**  Optional fixed UTC offset in minutes (`-720..=840`, default `0` = UTC). */
-	utc_offset_minutes?: number,
-};
-
-/**
- *  Daily/weekly active time window for a scheduling queue (`SADD §8.10`).
- * 
- *  - When `start_minute_of_day < end_minute_of_day` (e.g., `08:00..18:00`), the window is open
- *    on enabled days for `[start, end)`.
- *  - When `start_minute_of_day > end_minute_of_day` (e.g., `22:00..06:00` overnight), the window
- *    is open on an enabled day `D` from `[start, 24:00)` and continues across midnight onto
- *    `D.next()` from `[00:00, end)`.
- *  - When `start_minute_of_day == end_minute_of_day`, enabled days are open for the full 24 hours.
- */
-export type QueueSchedule_Serialize = {
-	/**  Active days bitmask (`bit 0 = Mon`, ..., `bit 6 = Sun`; `0b0111_1111` = daily). */
-	days_mask: number,
-	/**  Window start minute of day (`0..1440`, e.g., `22:00` = `1320`). */
-	start_minute_of_day: number,
-	/**  Window end minute of day (`0..1440`, e.g., `06:00` = `360`). */
-	end_minute_of_day: number,
-	/**  Optional fixed UTC offset in minutes (`-720..=840`, default `0` = UTC). */
+	/**  Optional fixed UTC offset in minutes (`-720..=840`, `0` = evaluate in local clock timezone). */
 	utc_offset_minutes: number,
 };
 
-/**  Recoverability classification guiding automated retries vs. user intervention (`P0-T09`). */
-export type Recoverability = Recoverability_Serialize | Recoverability_Deserialize;
-
-/**  Recoverability classification guiding automated retries vs. user intervention (`P0-T09`). */
-export type Recoverability_Deserialize = 
-/**  Transient failure eligible for backoff/jitter retries (optionally respecting `Retry-After`). */
-{
-	kind: "Transient",
-} & ({
-	/**  Suggested retry delay in milliseconds when supplied by server or policy. */
-	retryAfterMs?: number | null,
-} & {
-	/**  Suggested retry delay in milliseconds when supplied by server or policy. */
-	retry_after_ms?: number | null,
-}) | 
-/**  Cannot proceed automatically; UI surfaces an actionable control (e.g. Refresh Link). */
-{ kind: "UserActionRequired" } | 
-/**  Terminal failure for the current attempt (e.g. 404, policy rejection, hash mismatch). */
-{ kind: "Permanent" } | 
-/**  Automatically mitigated by fallback or self-healing (e.g. single-stream fallback, DB backup restore). */
-{ kind: "SelfHealed" } | 
-/**  Unexpected internal fault or caught Actor panic isolated from sibling downloads. */
-{ kind: "IsolatedBug" };
-
-/**  Recoverability classification guiding automated retries vs. user intervention (`P0-T09`). */
-export type Recoverability_Serialize = 
+/**  Recoverability classification guiding automated retries vs. user intervention (`P0-T09` / `C1-006`). */
+export type Recoverability = 
 /**  Transient failure eligible for backoff/jitter retries (optionally respecting `Retry-After`). */
 { kind: "Transient"; 
 /**  Suggested retry delay in milliseconds when supplied by server or policy. */
-retryAfterMs: number | null } | 
+retryAfterMs?: number | null } | 
 /**  Cannot proceed automatically; UI surfaces an actionable control (e.g. Refresh Link). */
 { kind: "UserActionRequired" } | 
 /**  Terminal failure for the current attempt (e.g. 404, policy rejection, hash mismatch). */
@@ -1101,7 +755,7 @@ export type RiskLevel =
 export type SecurityWarningKind = 
 /**  Server returned an HTML web/ad/countdown page (`<!DOCTYPE html>` / `text/html`) for a non-HTML file. */
 "html_trap" | 
-/**  Executable binary (`MZ`/`MSCF`/`ELF`) or double-extension (`*.mp4.exe`) masquerading as media/docs. */
+/**  Executable binary (`MZ`/`MSCF`/`MSI`/`ELF`/`Mach-O`/shebang) or double-extension (`*.mp4.exe`) masquerading as media/docs. */
 "executable_masquerade" | 
 /**  Declared file extension is directly executable or scriptable on Windows (`.exe`, `.msi`, `.bat`, ...). */
 "high_risk_executable" | 
@@ -1114,63 +768,28 @@ export type SecurityWarningKind =
 /**  Mountable Windows virtual disk container (`.iso`, `.img`, `.vhd`, `.vhdx`) requiring extra caution (`TH-30`). */
 "mountable_disk_image";
 
-/**
- *  Pending staged browser/manual download awaiting explicit user confirmation (`P1.5-T03`).
- * 
- *  Pulled via `cmd_list_staged_downloads` so waking `WebView2` from Tray NEVER loses a confirmation dialog!
- */
-export type StagedDownloadDto = StagedDownloadDto_Serialize | StagedDownloadDto_Deserialize;
+/**  Typed staged-confirmation queue change event (`vortex://staged-changed`). */
+export type StagedChangedEvent = StagedChangedEventPayload;
 
-/**
- *  Pending staged browser/manual download awaiting explicit user confirmation (`P1.5-T03`).
- * 
- *  Pulled via `cmd_list_staged_downloads` so waking `WebView2` from Tray NEVER loses a confirmation dialog!
- */
-export type StagedDownloadDto_Deserialize = {
-	/**  Staged `DownloadId` holding the live `16 MiB` RAM stream. */
-	staged_id: string,
-	/**  Effective target URL (used when confirming via `cmd_add_download`). */
-	url: string,
-	/**  Redacted URL safe for display in the confirmation UI. */
-	display_url: string,
-	/**  Suggested sanitized filename. */
-	suggested_file_name: string,
-	/**  Auto-detected category ID. */
-	category_id: CategoryId,
-	/**  Auto-resolved save directory. */
-	suggested_save_dir: string,
-	/**  Discovered file size in bytes. */
-	total_size?: number | null,
-	/**  Whether `206 Partial Content` is supported. */
-	supports_range: boolean,
-	/**  Free disk bytes on `suggested_save_dir`'s volume. */
-	free_disk_bytes?: number | null,
-	/**  Magic-byte & anti-deception assessment (`P1.5-T02`). */
-	security: ContentSecurityAssessment_Deserialize,
-	/**  Optional duplicate match warning. */
-	duplicate?: DuplicateMatchDto | null,
-	/**  Trigger origin (`"determining-filename"`, `"context-menu"`, `"manual"`). */
-	source: string,
-	/**  `true` if queued during a rapid burst (`> 1` unsolicited handoffs within `4s` — `TH-20`). */
-	burst_quarantined: boolean,
-	/**  Unix timestamp (ms) when staged. */
-	created_at_ms: number | null,
-	/**  Unix timestamp (ms) when the warm stream expires if untouched. */
-	expires_at_ms: number | null,
-	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
-	server_checksum?: Checksum | null,
+/**  Payload emitted when the staged browser-capture confirmation queue changes. */
+export type StagedChangedEventPayload = {
+	/**  Current pending browser-captured staged count. */
+	pendingCount: number,
+	/**  Most recently staged `DownloadId` UUID, if any. */
+	latestStagedId: string | null,
+	/**  `true` when rapid multi-handoff burst storm (`TH-20`) was detected. */
+	burstDetected: boolean,
 };
 
 /**
- *  Pending staged browser/manual download awaiting explicit user confirmation (`P1.5-T03`).
+ *  Pending staged browser/manual download awaiting explicit user confirmation (`P1.5-T03`, `C1-074`).
  * 
- *  Pulled via `cmd_list_staged_downloads` so waking `WebView2` from Tray NEVER loses a confirmation dialog!
+ *  Omits raw unredacted URLs (zero secret leakage to UI); confirmation resolves the target URL
+ *  server-side via `staged_id`.
  */
-export type StagedDownloadDto_Serialize = {
+export type StagedDownloadDto = {
 	/**  Staged `DownloadId` holding the live `16 MiB` RAM stream. */
 	staged_id: string,
-	/**  Effective target URL (used when confirming via `cmd_add_download`). */
-	url: string,
 	/**  Redacted URL safe for display in the confirmation UI. */
 	display_url: string,
 	/**  Suggested sanitized filename. */
@@ -1186,7 +805,7 @@ export type StagedDownloadDto_Serialize = {
 	/**  Free disk bytes on `suggested_save_dir`'s volume. */
 	free_disk_bytes: number | null,
 	/**  Magic-byte & anti-deception assessment (`P1.5-T02`). */
-	security: ContentSecurityAssessment_Serialize,
+	security: ContentSecurityAssessment,
 	/**  Optional duplicate match warning. */
 	duplicate: DuplicateMatchDto | null,
 	/**  Trigger origin (`"determining-filename"`, `"context-menu"`, `"manual"`). */
@@ -1194,46 +813,52 @@ export type StagedDownloadDto_Serialize = {
 	/**  `true` if queued during a rapid burst (`> 1` unsolicited handoffs within `4s` — `TH-20`). */
 	burst_quarantined: boolean,
 	/**  Unix timestamp (ms) when staged. */
-	created_at_ms: number | null,
+	created_at_ms: number,
 	/**  Unix timestamp (ms) when the warm stream expires if untouched. */
-	expires_at_ms: number | null,
+	expires_at_ms: number,
 	/**  Optional server-advertised digest captured from `Repr-Digest` / `Digest` / `Content-MD5` (`P2-T04`). */
 	server_checksum: Checksum | null,
 };
 
+/**  Typed lag-recovery resync signal emitted after `DualPlaneEventBus` lag (`C4-003`). */
+export type StateResyncRequiredEvent = {
+	/**  Count of skipped discrete lifecycle events. */
+	skipped: number,
+};
+
 /**  Concrete remediation actions rendered as buttons in the 3-tier Error UX (`Design-System.md` §4.3). */
 export type SuggestedAction = 
-/**  Retry the failed operation. */
+/** Retry the failed operation. */
 "Retry" | 
-/**  Launch browser Link Refresh flow for expired signed URLs. */
+/** Launch browser Link Refresh flow for expired signed URLs. */
 "RefreshLink" | 
-/**  Choose a different destination folder. */
+/** Choose a different destination folder. */
 "ChangeFolder" | 
-/**  Prompt the user to free space on the target drive. */
+/** Prompt the user to free space on the target drive. */
 "FreeDiskSpace" | 
-/**  Open credentials / proxy authentication prompt. */
+/** Open credentials / proxy authentication prompt. */
 "EnterCredentials" | 
-/**  Reconnect external drive (USB/NAS) and resume. */
+/** Reconnect external drive (USB/NAS) and resume. */
 "ReconnectDrive" | 
-/**  Restart the download from byte 0. */
+/** Restart the download from byte 0. */
 "RestartFromBeginning" | 
-/**  Update Vortex Desktop / Extension to match protocol versions. */
+/** Update Vortex Desktop / Extension to match protocol versions. */
 "UpdateVortex" | 
-/**  Open diagnostics drawer to export a sanitized diagnostic bundle. */
+/** Open diagnostics drawer to export a sanitized diagnostic bundle. */
 "ExportDiagnostics" | 
-/**  Copy `code + trace_id` to clipboard. */
+/** Copy `code + trace_id` to clipboard. */
 "CopyDiagnostics" | 
-/**  Check network connectivity or DNS settings. */
+/** Check network connectivity or DNS settings. */
 "CheckConnection" | 
-/**  Inspect or verify the download URL. */
+/** Inspect or verify the download URL. */
 "InspectUrl" | 
-/**  Re-register browser Native Messaging host manifests. */
+/** Re-register browser Native Messaging host manifests. */
 "RepairBrowserBridge" | 
-/**  Open the original source/referrer webpage in the browser (e.g. CAPTCHA/quota or interactive page). */
+/** Open the original source/referrer webpage in the browser. */
 "OpenReferrerInBrowser" | 
-/**  Guide the user to synchronize their Windows system clock (`VTX-AUTH-002`). */
+/** Guide the user to synchronize their Windows system clock (`VTX-AUTH-002`). */
 "SyncSystemClock" | 
-/**  Guide the user to inspect Windows Security / Defender quarantine history (`VTX-SEC-003`). */
+/** Guide the user to inspect Windows Security / Defender quarantine history (`VTX-SEC-003`). */
 "OpenWindowsSecurity";
 
 /**  UI color theme preference. */
@@ -1245,32 +870,15 @@ export type ThemePreference =
 /**  Calm OKLCH Dark mode. */
 "dark";
 
-/**  Distributed trace identifier propagated across Extension, Bridge, Core, and UI. */
+/**
+ *  Distributed trace identifier propagated across Extension, Bridge, Core, and UI.
+ * 
+ *  Guaranteed non-nil on construction, parsing, and deserialization.
+ */
 export type TraceId = string;
 
 /**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
-export type UpsertQueueCommand = UpsertQueueCommand_Serialize | UpsertQueueCommand_Deserialize;
-
-/**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
-export type UpsertQueueCommand_Deserialize = {
-	/**  Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`). */
-	id: QueueId,
-	/**  Display name (`1..=64` chars). */
-	name: string,
-	/**  Max parallel active downloads (`1..=32`). */
-	max_parallel: number,
-	/**  Optional per-queue speed cap in bytes/sec (`None` or `Some(0)` = unlimited). */
-	speed_limit_bps?: number | null,
-	/**  Whether scheduling is enabled for this queue. */
-	enabled: boolean,
-	/**  Optional time-window schedule. */
-	schedule?: QueueSchedule_Deserialize | null,
-	/**  Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`). */
-	post_action: PostCompleteAction,
-};
-
-/**  Typed command payload for creating or updating a scheduling queue (`P2-T13`). */
-export type UpsertQueueCommand_Serialize = {
+export type UpsertQueueCommand = {
 	/**  Queue identifier (`1..=64` chars, e.g., `"night"` or `"main"`). */
 	id: QueueId,
 	/**  Display name (`1..=64` chars). */
@@ -1282,7 +890,33 @@ export type UpsertQueueCommand_Serialize = {
 	/**  Whether scheduling is enabled for this queue. */
 	enabled: boolean,
 	/**  Optional time-window schedule. */
-	schedule: QueueSchedule_Serialize | null,
+	schedule: QueueSchedule | null,
 	/**  Safe post-completion action (`None`, `ExitVortex`, `SleepSystem`, `ShutdownSystem`). */
 	post_action: PostCompleteAction,
 };
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

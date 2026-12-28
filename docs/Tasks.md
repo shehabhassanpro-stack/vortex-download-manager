@@ -777,19 +777,19 @@ flowchart LR
   - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP02 §2.7.2` (`W4-T01`, `W4-T02`); `BP04 §2.2.3, §2.2.4, §2.2.6` (`W4-R4-02`, `W4-R4-03`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-desktop --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `commands.rs` (`619` LOC) & `bootstrap`/`main` finish modular split in Wave 5 (`C4-014`, `C4-015`).
-- [ ] **`R4-T02`** **`tauri-specta` Non-Split Generated Bindings, Typed Events, Failing `AssertExact` Gate & `DEV`-Only Mock Tree-Shake** *(Tier: `Neon high`)*
+- [x] **`R4-T02`** **`tauri-specta` Non-Split Generated Bindings, Typed Events, Failing `AssertExact` Gate & `DEV`-Only Mock Tree-Shake** *(Tier: `Neon high`)*
   - **Scope:** `apps/desktop/ui/src/bindings/{generated,client,errors,events,devMock,contracts.test,errorNormalizer.test}.ts`, `apps/desktop/ui/src/segmentMap.ts`, `apps/desktop/ui/vite.config.ts`, `apps/desktop/src-tauri/src/{commands,queue_commands,main}.rs` (Specta registration & read-only drift test).
   - **Defects (`4`):** `C4-010`, `C4-011`, `C4-012`, `C4-013`
   - **Blueprints & Gates:** `BP04 §2.2.5, §2.2.6` (`W4-R4-04`..`W4-R4-07`, `BP04 §5.4`)
   - **Verify (PS 5.1):** `cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test`
   - **Cross-Wave Note:** Split `1,197`-LOC `bindings/client.ts` into `bindings/{client,errors,events,devMock}.ts` (`<= 280` LOC each) here per `BP04 §2.2.6`; Wave 5 (`C4-014`) verifies final LOC & unit coverage.
-- [ ] **`R4-T03`** **`@vortex/design-tokens` WCAG 2.2 AA Contrast, `29/29` Bilingual `i18n`, Honest `UX-M09` Formatters, Shared UI & `56`-Ext `TH-23` Launch Guard** *(Tier: `Neon high`)*
+- [x] **`R4-T03`** **`@vortex/design-tokens` WCAG 2.2 AA Contrast, `29/29` Bilingual `i18n`, Honest `UX-M09` Formatters, Shared UI & `56`-Ext `TH-23` Launch Guard** *(Tier: `Neon high`)*
   - **Scope:** `packages/design-tokens/{tokens.css,src/{index,contrast.test}.ts}`, `apps/desktop/ui/{index.html,src/styles.css}`, `apps/desktop/ui/src/shared/{i18n/index.ts,lib/format.ts,security/{executable-policy.ts,ExecutableLaunchDialog.tsx},ui/{ErrorBoundaries,VtxErrorCard,FileTypeBadge,SpeedChartCanvas,SpeedSparkline,VortexLogo}.tsx}`.
   - **Defects (`7`):** `C4-016`, `C4-018`, `C4-028`, `C4-029`, `C4-030`, `C4-031`, `C4-033`
   - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP04 §2.3.5, §2.3.6` (`W4-R4-08`, `W4-R4-15`..`W4-R4-18`, `W4-R4-20`)
   - **Verify (PS 5.1):** `pnpm --filter @vortex/design-tokens test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test`
   - **Cross-Wave Note:** `styles.css` (`1,510` LOC `#3` God-File) & `shared/i18n/index.ts` (`638` LOC) undergo final modular split in Wave 5 (`C4-017`, `C4-036`, `C4-037`); avoid adding inline styles.
-- [ ] **`R4-T04`** **Level 4 `apps/desktop/ui` React 19 Lifecycle, `10 Hz` Zustand Isolation, WAI-ARIA `role="grid"`, `SmartConfirmModal` `TH-20`, `16/16` Actions & Mounted `axe-core` Suites** *(Tier: `Neon high`)*
+- [x] **`R4-T04`** **Level 4 `apps/desktop/ui` React 19 Lifecycle, `10 Hz` Zustand Isolation, WAI-ARIA `role="grid"`, `SmartConfirmModal` `TH-20`, `16/16` Actions & Mounted `axe-core` Suites** *(Tier: `Neon high`)*
   - **Scope:** `apps/desktop/ui/src/{main,App,SegmentBarCanvas}.tsx`, `apps/desktop/ui/src/features/{downloads/{store.ts,VirtualizedDownloadsTable.tsx},capture/{SmartConfirmModal.tsx,useGraceLock.ts,ClipboardBanner.tsx},progress/{LiveInspectorDrawer.tsx,LinkRefreshPanel.tsx},settings/SettingsModal.tsx,diagnostics/DiagnosticsPanel.tsx}`, `apps/desktop/ui/src/{a11y,clipboardBanner,errorCard,virtualization}.test.tsx`.
   - **Defects (`9`):** `C1-004`, `C4-019`, `C4-020`, `C4-021`, `C4-022`, `C4-023`, `C4-024`, `C4-025`, `C4-032`
   - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP04 §2.3.3..§2.3.6` (`W4-R4-01`, `W4-R4-09`..`W4-R4-14`, `W4-R4-19`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 37 | 0 | 21 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 40 | 0 | 18 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **173** | **3** | **53** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **176** | **3** | **50** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

@@ -1,67 +1,57 @@
 /**
- * Smart Capture Confirmation & New Download Modal (`P1.5-T04`, `P1.5-T06`).
+ * Smart Capture Confirmation & New Download Modal (`BP01 §2.7`, `C4-022`, `C4-023`).
  *
- * Dual-purpose flagship confirmation shield:
- * 1. **Browser Capture Mode** (renders the front of `stagedQueue`, FIFO clickjack-safe):
- *    - `350ms` Input Grace Lock preventing accidental clicks on rapid ad popups (`TH-20`)
- *    - Stacked Ad-Burst Quarantine counter + 1-click `[رفض الكل]`
- *    - Magic-Byte Security Shield (`VerifiedMatch` / `Safe` / `Caution` / `Danger` masquerade locking `Enter`!)
- *    - Cross-Origin Redirect Trail (`referrer -> origin`) + 1-click `[حظر هذا الموقع]`
- *    - Native Windows `IFileOpenDialog` `[استعراض...]` + live drive free space check
- *    - Instant `[رفض]` closing the socket & freeing RAM in `0ms`
- * 2. **Manual URL Mode**: Clean URL entry with warm `prepareAddDownload` pre-stream + security check!
- * 3. **Standalone Compact Tray Popup Mode** (`standaloneWindow === true`): Full-bleed inside `?mode=confirm`.
+ * - Render-synchronous monotonic `350ms` `TH-20` grace lock (`useSynchronousGraceLock`).
+ * - Locks `Enter` & auto-focuses prominent `[Discard]` on `Danger`, `WeaponizedScriptOrShortcut`,
+ *   and `HtmlTrap`, demoting `[Download Anyway]` to secondary non-submit ghost button.
+ * - Synchronously clears `manualPreview` on URL edits & discards superseded/late `16 MiB` probes.
+ * - Routes `media_url` clipboard notices cleanly without HTTP `HtmlTrap` false positives.
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  AlertOctagon,
   AlertTriangle,
-  Ban,
   ChevronDown,
   ChevronUp,
-  Clock,
-  Download,
   ExternalLink,
+  Film,
   FolderOpen,
   HardDrive,
-  ShieldAlert,
-  ShieldCheck,
   Trash2,
-  X,
-  Zap,
 } from "lucide-react";
 import {
+  normalizeApiError,
   vortexApi,
   type AddDownloadPreviewDto,
+  type ClipboardUrlDetectedDto,
   type ContentSecurityAssessment,
+  type Priority,
+  type QueueDto,
   type StagedDownloadDto,
 } from "../../bindings/client.js";
-import { formatBytes, formatBytesDual } from "../../shared/lib/format.js";
-import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
-import { VortexLogo } from "../../shared/ui/VortexLogo.js";
+import { formatBytes } from "../../shared/lib/format.js";
+import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
+import {
+  ConfirmModalFooter,
+  ConfirmModalHeader,
+  ConfirmQueuePriorityRow,
+} from "./ConfirmModalSections.js";
+import {
+  SecurityShieldBanner,
+  extractExtension,
+  replaceExtension,
+} from "./SecurityShieldBanner.js";
+import { DEFAULT_GRACE_LOCK_MS, useSynchronousGraceLock } from "./useGraceLock.js";
 
-/** Extracts file extension (supporting compound `.tar.gz`/`.tar.zst`/`.tar.xz`) for `UX-M04` protection. */
-function extractExtension(name: string): string {
-  const lower = name.toLowerCase();
-  for (const compound of [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"]) {
-    if (lower.endsWith(compound) && name.length > compound.length) {
-      return name.slice(name.length - compound.length);
-    }
-  }
-  const lastDot = name.lastIndexOf(".");
-  if (lastDot <= 0 || lastDot === name.length - 1) {
-    return "";
-  }
-  const ext = name.slice(lastDot);
-  return ext.length <= 12 && !ext.includes(" ") ? ext : "";
-}
+const HTTP_URL_RE = /^https?:\/\//i;
+const PROBEABLE_URL_RE = /^(?:https?|ftps?):\/\//i;
 
 interface SmartConfirmModalProps {
   readonly stagedQueue: readonly StagedDownloadDto[];
   readonly manualMode: boolean;
   readonly initialUrl?: string;
+  readonly mediaNotice?: ClipboardUrlDetectedDto | null;
   readonly defaultSaveDir?: string;
   readonly standaloneWindow?: boolean;
   readonly onConfirmed: () => void;
@@ -72,88 +62,11 @@ interface SmartConfirmModalProps {
   readonly onCloseManual: () => void;
 }
 
-function SecurityShieldBanner({ security }: { readonly security: ContentSecurityAssessment }) {
-  const { t } = useTranslation();
-  const isBidi = security.warnings.includes("bidi_filename_spoofing");
-  const isWeaponized = security.warnings.includes("weaponized_script_or_shortcut");
-  const isDiskImage = security.warnings.includes("mountable_disk_image");
-  const isDanger = security.risk_level === "danger";
-  const isHtmlTrap = security.warnings.includes("html_trap");
-  const isExec = security.warnings.includes("high_risk_executable");
-  const isVerified = security.risk_level === "verified_match";
-
-  let toneClass = "vtx-shield-safe";
-  let title = t("confirm.safeTitle");
-  let desc = t("confirm.safeDesc");
-  let Icon = ShieldCheck;
-
-  if (isBidi) {
-    toneClass = "vtx-shield-danger";
-    title = t("confirm.bidiTitle");
-    desc = t("confirm.bidiDesc");
-    Icon = AlertOctagon;
-  } else if (isWeaponized) {
-    toneClass = "vtx-shield-danger";
-    title = t("confirm.weaponizedTitle", { sig: security.detected_signature ?? "SCRIPT" });
-    desc = t("confirm.weaponizedDesc");
-    Icon = AlertOctagon;
-  } else if (isDanger) {
-    toneClass = "vtx-shield-danger";
-    title = t("confirm.masqueradeTitle");
-    desc = t("confirm.masqueradeDesc", { sig: security.detected_signature ?? "EXE" });
-    Icon = AlertOctagon;
-  } else if (isHtmlTrap) {
-    toneClass = "vtx-shield-caution";
-    title = t("confirm.htmlTrapTitle");
-    desc = t("confirm.htmlTrapDesc");
-    Icon = AlertTriangle;
-  } else if (isDiskImage) {
-    toneClass = "vtx-shield-caution";
-    title = t("confirm.diskImageTitle");
-    desc = t("confirm.diskImageDesc");
-    Icon = ShieldAlert;
-  } else if (isExec) {
-    toneClass = "vtx-shield-caution";
-    title = t("confirm.executableTitle");
-    desc = t("confirm.executableDesc");
-    Icon = ShieldAlert;
-  } else if (isVerified) {
-    toneClass = "vtx-shield-verified";
-    title = t("confirm.verifiedTitle", { sig: security.detected_signature ?? "OK" });
-    desc = t("confirm.verifiedDesc");
-    Icon = ShieldCheck;
-  }
-
-  return (
-    <div
-      role={isDanger || isHtmlTrap ? "alert" : "status"}
-      className={`vtx-shield-banner ${toneClass}`}
-    >
-      <div className="vtx-shield-icon">
-        <Icon size={20} strokeWidth={2} />
-      </div>
-      <div className="vtx-shield-body">
-        <div className="vtx-shield-title">{title}</div>
-        <div className="vtx-shield-desc">{desc}</div>
-        {security.origin_host.length > 0 && (
-          <div className="vtx-shield-origin vtx-ltr-isolate">
-            {security.referrer_host !== null && security.cross_origin_redirected
-              ? t("confirm.originTrail", {
-                  referrer: security.referrer_host,
-                  origin: security.origin_host,
-                })
-              : t("confirm.originOnly", { origin: security.origin_host })}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 export function SmartConfirmModal({
   stagedQueue,
   manualMode,
   initialUrl = "",
+  mediaNotice = null,
   defaultSaveDir = "",
   standaloneWindow = false,
   onConfirmed,
@@ -166,86 +79,143 @@ export function SmartConfirmModal({
   const { t } = useTranslation();
   const activeStaged: StagedDownloadDto | null =
     !manualMode && stagedQueue.length > 0 ? (stagedQueue[0] ?? null) : null;
+  const activeStagedId = activeStaged?.staged_id ?? null;
+  const isMediaClipboardMode =
+    manualMode && mediaNotice !== null && mediaNotice.kind === "media_url";
 
   const [url, setUrl] = useState(initialUrl);
-  const [fileName, setFileName] = useState("");
+  const [fileName, setFileName] = useState(mediaNotice?.suggested_filename ?? "");
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
+  const [queueId, setQueueId] = useState("main");
+  const [priority, setPriority] = useState<Priority>("normal");
+  const [queues, setQueues] = useState<readonly QueueDto[]>([]);
   const [expectedHash, setExpectedHash] = useState("");
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [manualPreview, setManualPreview] = useState<AddDownloadPreviewDto | null>(null);
   const [freeBytes, setFreeBytes] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
-  // `350ms` Input Grace Lock on new browser captures preventing accidental ad-popup clicks (`TH-20`)!
-  const [graceLocked, setGraceLocked] = useState(activeStaged !== null);
 
-  // Sync fields whenever the front staged capture item changes
-  const activeStagedId = activeStaged?.staged_id ?? null;
-  useEffect(() => {
-    if (activeStaged === null) {
-      setGraceLocked(false);
-      return;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const discardBtnRef = useRef<HTMLButtonElement | null>(null);
+  const activeManualProbeIdRef = useRef<string | null>(null);
+  const userEditedNameRef = useRef(false);
+  const userEditedDirRef = useRef(false);
+  const headingId = useId();
+
+  const graceLocked = useSynchronousGraceLock(activeStagedId, DEFAULT_GRACE_LOCK_MS);
+
+  const releaseActiveManualProbe = useCallback((): void => {
+    const prevId = activeManualProbeIdRef.current;
+    if (prevId !== null) {
+      activeManualProbeIdRef.current = null;
+      void vortexApi.discardStagedDownload(prevId).catch(() => undefined);
     }
-    setUrl(activeStaged.url);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void vortexApi
+      .listQueues()
+      .then((list) => {
+        if (!cancelled) setQueues(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releaseActiveManualProbe();
+    };
+  }, [releaseActiveManualProbe]);
+
+  useEffect(() => {
+    if (activeStaged === null) return;
+    userEditedNameRef.current = false;
+    userEditedDirRef.current = false;
+    setUrl(activeStaged.display_url);
     setFileName(activeStaged.suggested_file_name);
     setSaveDir(activeStaged.suggested_save_dir);
     setFreeBytes(activeStaged.free_disk_bytes);
     setExpectedHash("");
     setOverwriteExisting(false);
     setErrorMsg("");
-    setGraceLocked(true);
-    const lockTimer = setTimeout(() => setGraceLocked(false), 350);
-    return () => clearTimeout(lockTimer);
   }, [activeStagedId]);
 
-  // Sync initial URL in manual mode
   useEffect(() => {
     if (!manualMode) return;
+    userEditedNameRef.current = false;
+    userEditedDirRef.current = false;
     setUrl(initialUrl);
     if (defaultSaveDir.length > 0 && saveDir.length === 0) {
       setSaveDir(defaultSaveDir);
     }
   }, [manualMode, initialUrl, defaultSaveDir]);
 
-  // Manual mode: trigger warm `prepareAddDownload` pre-stream (`16 MiB` RAM ring buffer)
   useEffect(() => {
-    if (!manualMode) {
+    if (!manualMode || isMediaClipboardMode) {
       setManualPreview(null);
-      return;
+      return undefined;
     }
     const trimmed = url.trim();
-    const lower = trimmed.toLowerCase();
-    if (
-      !lower.startsWith("http://") &&
-      !lower.startsWith("https://") &&
-      !lower.startsWith("ftp://") &&
-      !lower.startsWith("ftps://")
-    ) {
+    if (!PROBEABLE_URL_RE.test(trimmed)) {
       setManualPreview(null);
-      return;
+      return undefined;
     }
     let cancelled = false;
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       void vortexApi
         .prepareAddDownload(trimmed)
         .then((p) => {
-          if (cancelled) return;
+          if (cancelled) {
+            void vortexApi.discardStagedDownload(p.staged_id).catch(() => undefined);
+            return;
+          }
+          if (
+            activeManualProbeIdRef.current !== null &&
+            activeManualProbeIdRef.current !== p.staged_id
+          ) {
+            void vortexApi
+              .discardStagedDownload(activeManualProbeIdRef.current)
+              .catch(() => undefined);
+          }
+          activeManualProbeIdRef.current = p.staged_id;
           setManualPreview(p);
-          setFileName(p.suggested_file_name);
-          setSaveDir(p.suggested_save_dir);
+          if (!userEditedNameRef.current) setFileName(p.suggested_file_name);
+          if (!userEditedDirRef.current) setSaveDir(p.suggested_save_dir);
           setFreeBytes(p.free_disk_bytes);
           setErrorMsg("");
         })
-        .catch(() => {
-          // Keep user-editable fields if remote server requires direct download or auth
-        });
+        .catch(() => undefined);
     }, 180);
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     };
-  }, [manualMode, url]);
+  }, [isMediaClipboardMode, manualMode, url]);
+
+  useEffect(() => {
+    const trimmedDir = saveDir.trim();
+    if (trimmedDir.length === 0) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void vortexApi
+        .getFreeDiskBytes(trimmedDir)
+        .then((bytes) => {
+          if (!cancelled) setFreeBytes(bytes);
+        })
+        .catch(() => undefined);
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [saveDir]);
 
   const effectiveSecurity: ContentSecurityAssessment | null =
     activeStaged?.security ?? manualPreview?.security ?? null;
@@ -256,7 +226,10 @@ export function SmartConfirmModal({
   const effectiveDuplicate = activeStaged?.duplicate ?? manualPreview?.duplicate ?? null;
   const effectiveServerChecksum =
     activeStaged?.server_checksum ?? manualPreview?.server_checksum ?? null;
-  const effectiveCategory = activeStaged?.category_id ?? manualPreview?.category_id ?? "others";
+  const effectiveCategory =
+    activeStaged?.category_id ??
+    manualPreview?.category_id ??
+    (isMediaClipboardMode ? "video" : "others");
   const originalFileName =
     activeStaged?.suggested_file_name ?? manualPreview?.suggested_file_name ?? "";
   const originalExt = extractExtension(originalFileName);
@@ -264,34 +237,69 @@ export function SmartConfirmModal({
     originalExt.length > 0 &&
     fileName.trim().length > 0 &&
     !fileName.trim().toLowerCase().endsWith(originalExt.toLowerCase());
-  const isInteractiveViewer =
-    manualPreview?.url_provider_hint === "interactive_viewer" ||
-    (effectiveSecurity?.warnings.includes("html_trap") ?? false);
+
   const isDanger = effectiveSecurity?.risk_level === "danger";
-  const enterLocked = effectiveSecurity?.block_enter_shortcut ?? false;
+  const isWeaponized =
+    effectiveSecurity?.warnings.includes("weaponized_script_or_shortcut") ?? false;
+  const isHtmlTrap = effectiveSecurity?.warnings.includes("html_trap") ?? false;
+  const enterLocked =
+    (effectiveSecurity?.block_enter_shortcut ?? false) || isDanger || isWeaponized || isHtmlTrap;
+  const isInteractiveViewer =
+    !isMediaClipboardMode &&
+    (manualPreview?.url_provider_hint === "interactive_viewer" || isHtmlTrap);
   const isLowDisk =
     freeBytes !== null && effectiveTotalSize !== null && effectiveTotalSize > freeBytes;
+  const blockableHost = activeStaged?.security.origin_host ?? "";
 
-  const blockableHost =
-    activeStaged !== null
-      ? (activeStaged.security.referrer_host ?? activeStaged.security.origin_host)
-      : "";
+  useEffect(() => {
+    if (enterLocked) discardBtnRef.current?.focus();
+  }, [enterLocked, activeStagedId]);
+
+  const handleDiscard = useCallback(async (): Promise<void> => {
+    if (submitting || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (activeStaged !== null) {
+        await onDiscardStaged(activeStaged.staged_id);
+        return;
+      }
+      releaseActiveManualProbe();
+      setManualPreview(null);
+      onCloseManual();
+    } finally {
+      setBusyAction(false);
+    }
+  }, [
+    activeStaged,
+    busyAction,
+    onCloseManual,
+    onDiscardStaged,
+    releaseActiveManualProbe,
+    submitting,
+  ]);
+
+  useFocusTrap({
+    active: true,
+    containerRef: dialogRef,
+    ...(enterLocked ? { initialFocusRef: discardBtnRef } : {}),
+    onEscape: () => void handleDiscard(),
+  });
 
   const handleBrowseFolder = async (): Promise<void> => {
     try {
       const picked = await vortexApi.pickFolder(saveDir || undefined);
       if (picked !== null && picked.length > 0) {
+        userEditedDirRef.current = true;
         setSaveDir(picked);
-        const bytes = await vortexApi.getFreeDiskBytes(picked);
-        setFreeBytes(bytes);
+        setFreeBytes(await vortexApi.getFreeDiskBytes(picked));
       }
     } catch {
-      // User cancelled or picker unavailable
+      // Picker cancelled
     }
   };
 
   const handleSubmit = async (autoStart: boolean): Promise<void> => {
-    if (graceLocked || submitting) return;
+    if (graceLocked || submitting || busyAction) return;
     setSubmitting(true);
     setErrorMsg("");
     try {
@@ -305,198 +313,164 @@ export function SmartConfirmModal({
         ...(trimmedFileName.length > 0 ? { fileName: trimmedFileName } : {}),
         ...(trimmedSaveDir.length > 0 ? { saveDir: trimmedSaveDir } : {}),
         categoryId: effectiveCategory,
+        queueId,
+        priority,
         ...(trimmedHash.length > 0 ? { expectedChecksum: trimmedHash } : {}),
         autoStart,
         overwriteExisting,
       });
+      activeManualProbeIdRef.current = null;
       onConfirmed();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const apiErr = normalizeApiError(err);
+      setErrorMsg(
+        t(apiErr.userMessageKey, {
+          replace: apiErr.messageParams,
+          defaultValue: apiErr.technicalDetail || t("errors.fallback"),
+        }),
+      );
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleDiscard = async (): Promise<void> => {
-    if (submitting) return;
-    if (activeStaged !== null) {
-      await onDiscardStaged(activeStaged.staged_id);
-      return;
+  const handleOpenInBrowser = async (): Promise<void> => {
+    const trimmed = url.trim();
+    if (!HTTP_URL_RE.test(trimmed)) return;
+    try {
+      await vortexApi.openExternalUrl(trimmed);
+      await handleDiscard();
+    } catch (err) {
+      const apiErr = normalizeApiError(err);
+      setErrorMsg(
+        t(apiErr.userMessageKey, {
+          replace: apiErr.messageParams,
+          defaultValue: t("errors.fallback"),
+        }),
+      );
     }
-    if (manualPreview !== null) {
-      await vortexApi.discardStagedDownload(manualPreview.staged_id).catch(() => undefined);
-    }
-    onCloseManual();
   };
-
-  // Keyboard shortcuts (`Esc` to discard/close cleanly!)
-  useEffect(() => {
-    const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        void handleDiscard();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
 
   const dialogCard = (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal={!standaloneWindow}
-      aria-label={activeStaged !== null ? t("confirm.browserTitle") : t("confirm.manualTitle")}
+      aria-labelledby={headingId}
       className={`vtx-confirm-card ${standaloneWindow ? "vtx-confirm-standalone" : ""}`}
       data-testid="smart-confirm-dialog"
     >
-      {/* Header */}
-      <header className="vtx-confirm-header">
-        <div className="vtx-confirm-title-group">
-          {standaloneWindow ? (
-            <VortexLogo size={32} />
-          ) : (
-            <FileTypeBadge
-              categoryId={effectiveCategory}
-              fileName={fileName || "file.bin"}
-              size="md"
-            />
-          )}
-          <div style={{ minInlineSize: 0 }}>
-            <h2 className="vtx-confirm-heading">
-              {activeStaged !== null ? t("confirm.browserTitle") : t("confirm.manualTitle")}
-            </h2>
-            <div className="vtx-confirm-submeta">
-              {activeStaged !== null && (
-                <span className="vtx-pill vtx-pill-cyan">
-                  <Zap size={12} /> {t("confirm.warmStreamBadge")}
-                </span>
-              )}
-              {effectiveTotalSize !== null && (
-                <span className="vtx-pill vtx-tabular">{formatBytesDual(effectiveTotalSize)}</span>
-              )}
-              {manualPreview?.canonical_url_transformed === true && (
-                <span className="vtx-pill vtx-pill-cyan">{t("confirm.canonicalRewritten")}</span>
-              )}
-              {effectiveSupportsRange && (
-                <span className="vtx-pill vtx-pill-success">{t("confirm.rangeSupported")}</span>
-              )}
-              {effectiveServerChecksum !== null && (
-                <span
-                  className="vtx-pill vtx-pill-cyan"
-                  title={`${effectiveServerChecksum.algorithm}:${effectiveServerChecksum.hex_digest}`}
-                >
-                  <ShieldCheck size={12} />{" "}
-                  {t("confirm.serverDigestBadge", {
-                    algo: effectiveServerChecksum.algorithm.toUpperCase(),
-                  })}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
+      <ConfirmModalHeader
+        headingId={headingId}
+        standaloneWindow={standaloneWindow}
+        activeStaged={activeStaged}
+        stagedCount={stagedQueue.length}
+        isMediaClipboardMode={isMediaClipboardMode}
+        effectiveCategory={effectiveCategory}
+        fileName={fileName}
+        effectiveTotalSize={effectiveTotalSize}
+        canonicalTransformed={manualPreview?.canonical_url_transformed === true}
+        effectiveSupportsRange={effectiveSupportsRange}
+        effectiveServerChecksum={effectiveServerChecksum}
+        busyAction={busyAction}
+        onOpenMainWindow={() => void vortexApi.openMainWindow()}
+        onDiscard={() => void handleDiscard()}
+      />
 
-        <div className="vtx-confirm-header-actions">
-          {activeStaged !== null && stagedQueue.length > 1 && (
-            <span className="vtx-pill vtx-pill-warning vtx-tabular">
-              {t("confirm.queueCounter", { current: 1, total: stagedQueue.length })}
-            </span>
-          )}
-          {standaloneWindow && (
-            <button
-              type="button"
-              className="vtx-icon-btn"
-              title={t("confirm.openMainApp")}
-              aria-label={t("confirm.openMainApp")}
-              onClick={() => void vortexApi.openMainWindow()}
-            >
-              <ExternalLink size={15} />
-            </button>
-          )}
-          <button
-            type="button"
-            className="vtx-icon-btn"
-            aria-label={t("confirm.cancel")}
-            onClick={() => void handleDiscard()}
-          >
-            <X size={16} />
-          </button>
-        </div>
-      </header>
-
-      {/* Ad-Burst Storm Quarantine Banner (`TH-20`) */}
       {activeStaged !== null && (activeStaged.burst_quarantined || stagedQueue.length > 1) && (
         <div role="alert" className="vtx-burst-banner">
           <div className="vtx-burst-text">
-            <AlertTriangle size={16} />
+            <AlertTriangle size={16} aria-hidden="true" />
             <span>{t("confirm.burstBanner")}</span>
           </div>
           {stagedQueue.length > 1 && (
             <button
               type="button"
               className="vtx-btn vtx-btn-danger-ghost"
-              onClick={() => void onDiscardAllStaged()}
+              disabled={busyAction}
+              onClick={async () => {
+                setBusyAction(true);
+                try {
+                  await onDiscardAllStaged();
+                } finally {
+                  setBusyAction(false);
+                }
+              }}
             >
-              <Trash2 size={14} />
+              <Trash2 size={14} aria-hidden="true" />
               <span>{t("confirm.discardAll", { count: stagedQueue.length })}</span>
             </button>
           )}
         </div>
       )}
 
-      {/* Body Form */}
       <form
         className="vtx-confirm-body"
         onSubmit={(ev) => {
           ev.preventDefault();
-          if (enterLocked) return;
+          if (enterLocked || graceLocked) return;
           void handleSubmit(true);
         }}
       >
-        {/* Security Shield */}
-        {effectiveSecurity !== null && <SecurityShieldBanner security={effectiveSecurity} />}
+        {isMediaClipboardMode && (
+          <div role="status" className="vtx-shield-banner vtx-shield-safe">
+            <div className="vtx-shield-icon">
+              <Film size={20} aria-hidden="true" />
+            </div>
+            <div className="vtx-shield-body">
+              <div className="vtx-shield-title">{t("confirm.mediaModeTitle")}</div>
+              <div className="vtx-shield-desc">{t("confirm.mediaModeDesc")}</div>
+            </div>
+          </div>
+        )}
 
-        {/* Interactive Webpage / HTML Trap Escape Hatch (`UX-M01`) */}
-        {isInteractiveViewer && url.trim().startsWith("http") && (
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              className="vtx-btn"
-              onClick={() => void vortexApi.openExternalUrl(url.trim())}
-            >
-              <ExternalLink size={14} />
+        {!isMediaClipboardMode && effectiveSecurity !== null && (
+          <SecurityShieldBanner security={effectiveSecurity} />
+        )}
+
+        {isInteractiveViewer && HTTP_URL_RE.test(url.trim()) && (
+          <div className="vtx-flex-end">
+            <button type="button" className="vtx-btn" onClick={() => void handleOpenInBrowser()}>
+              <ExternalLink size={14} aria-hidden="true" />
               <span>{t("confirm.openInBrowser")}</span>
             </button>
           </div>
         )}
 
-        {/* URL Field (editable in manual mode, read-only redacted display in browser mode) */}
         {manualMode ? (
           <label className="vtx-field">
             <span className="vtx-field-label">{t("addDialog.urlLabel")}</span>
             <input
               type="url"
               className="vtx-input vtx-ltr-isolate"
+              dir="ltr"
               placeholder={t("addDialog.urlPlaceholder")}
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                releaseActiveManualProbe();
+                setManualPreview(null);
+                setUrl(e.target.value);
+              }}
               required
-              autoFocus
             />
           </label>
         ) : (
-          <div className="vtx-url-preview vtx-ltr-isolate" title={activeStaged?.display_url}>
+          <div
+            className="vtx-url-preview vtx-ltr-isolate"
+            dir="ltr"
+            title={activeStaged?.display_url}
+          >
             {activeStaged?.display_url}
           </div>
         )}
 
-        {/* Duplicate Alert (`UX-M08`) */}
         {effectiveDuplicate !== null && (
           <div role="alert" className="vtx-inline-warn">
             <div className="vtx-inline-warn-head">
-              <AlertTriangle size={15} />
+              <AlertTriangle size={15} aria-hidden="true" />
               <span>{t("addDialog.duplicateWarn", { name: effectiveDuplicate.file_name })}</span>
             </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "center" }}>
+            <div className="vtx-flex-wrap-row">
               <label className="vtx-checkbox-label">
                 <input
                   type="checkbox"
@@ -514,7 +488,7 @@ export function SmartConfirmModal({
                     void handleDiscard();
                   }}
                 >
-                  <ExternalLink size={13} />
+                  <ExternalLink size={13} aria-hidden="true" />
                   <span>{t("confirm.jumpToExisting")}</span>
                 </button>
               )}
@@ -522,12 +496,12 @@ export function SmartConfirmModal({
           </div>
         )}
 
-        {/* Filename (`UX-M04` stem-only focus selection & extension-deletion guard) */}
         <label className="vtx-field">
           <span className="vtx-field-label">{t("addDialog.nameLabel")}</span>
           <input
             type="text"
             className="vtx-input vtx-ltr-isolate"
+            dir="ltr"
             value={fileName}
             onFocus={(e) => {
               const ext = extractExtension(e.currentTarget.value);
@@ -535,20 +509,24 @@ export function SmartConfirmModal({
                 ext.length > 0
                   ? e.currentTarget.value.length - ext.length
                   : e.currentTarget.value.length;
-              if (stemEnd > 0) {
-                e.currentTarget.setSelectionRange(0, stemEnd);
-              }
+              if (stemEnd > 0) e.currentTarget.setSelectionRange(0, stemEnd);
             }}
-            onChange={(e) => setFileName(e.target.value)}
-            required
+            onChange={(e) => {
+              userEditedNameRef.current = true;
+              setFileName(e.target.value);
+            }}
+            required={!isMediaClipboardMode}
           />
           {extensionAltered && (
-            <div role="status" className="vtx-inline-warn" style={{ marginBlockStart: "6px" }}>
+            <div role="status" className="vtx-inline-warn vtx-mt-xs">
               <span>{t("confirm.extRemovedWarn", { ext: originalExt })}</span>
               <button
                 type="button"
                 className="vtx-btn"
-                onClick={() => setFileName((prev) => `${prev.trim()}${originalExt}`)}
+                onClick={() => {
+                  userEditedNameRef.current = true;
+                  setFileName((prev) => replaceExtension(prev, originalExt));
+                }}
               >
                 {t("confirm.restoreExt", { ext: originalExt })}
               </button>
@@ -556,7 +534,6 @@ export function SmartConfirmModal({
           )}
         </label>
 
-        {/* Save Directory + Native Win32 Browse Button */}
         <div className="vtx-field">
           <label htmlFor="vtx-confirm-dir" className="vtx-field-label">
             {t("addDialog.dirLabel")}
@@ -566,18 +543,22 @@ export function SmartConfirmModal({
               id="vtx-confirm-dir"
               type="text"
               className="vtx-input vtx-ltr-isolate"
+              dir="ltr"
               value={saveDir}
-              onChange={(e) => setSaveDir(e.target.value)}
+              onChange={(e) => {
+                userEditedDirRef.current = true;
+                setSaveDir(e.target.value);
+              }}
               required
             />
             <button type="button" className="vtx-btn" onClick={() => void handleBrowseFolder()}>
-              <FolderOpen size={15} />
+              <FolderOpen size={15} aria-hidden="true" />
               <span>{t("confirm.browse")}</span>
             </button>
           </div>
           {freeBytes !== null && (
             <div className={`vtx-disk-hint vtx-tabular ${isLowDisk ? "vtx-disk-hint-danger" : ""}`}>
-              <HardDrive size={13} />
+              <HardDrive size={13} aria-hidden="true" />
               <span>
                 {isLowDisk
                   ? t("confirm.lowDiskWarn")
@@ -587,7 +568,14 @@ export function SmartConfirmModal({
           )}
         </div>
 
-        {/* Collapsible Advanced Options */}
+        <ConfirmQueuePriorityRow
+          queues={queues}
+          queueId={queueId}
+          priority={priority}
+          onChangeQueue={setQueueId}
+          onChangePriority={setPriority}
+        />
+
         <div>
           <button
             type="button"
@@ -595,7 +583,11 @@ export function SmartConfirmModal({
             onClick={() => setShowAdvanced((v) => !v)}
             aria-expanded={showAdvanced}
           >
-            {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            {showAdvanced ? (
+              <ChevronUp size={14} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={14} aria-hidden="true" />
+            )}
             <span>{t("confirm.advancedToggle")}</span>
           </button>
 
@@ -606,6 +598,7 @@ export function SmartConfirmModal({
                 <input
                   type="text"
                   className="vtx-input vtx-ltr-isolate"
+                  dir="ltr"
                   placeholder={t("addDialog.hashPlaceholder")}
                   value={expectedHash}
                   onChange={(e) => setExpectedHash(e.target.value)}
@@ -629,66 +622,27 @@ export function SmartConfirmModal({
           </div>
         )}
 
-        {/* Action Footer */}
-        <footer className="vtx-confirm-footer">
-          <div className="vtx-confirm-footer-start">
-            <button
-              type="button"
-              className="vtx-btn vtx-btn-danger-ghost"
-              data-testid="btn-discard-staged"
-              onClick={() => void handleDiscard()}
-            >
-              <Trash2 size={14} />
-              <span>{activeStaged !== null ? t("confirm.discard") : t("confirm.cancel")}</span>
-            </button>
-
-            {activeStaged !== null && blockableHost.length > 0 && (
-              <button
-                type="button"
-                className="vtx-btn vtx-btn-ghost"
-                onClick={() => void onBlockHost(activeStaged.staged_id, blockableHost)}
-              >
-                <Ban size={14} />
-                <span>{t("confirm.blockHost", { host: blockableHost })}</span>
-              </button>
-            )}
-          </div>
-
-          <div className="vtx-confirm-footer-end">
-            <button
-              type="button"
-              className="vtx-btn"
-              disabled={graceLocked || submitting}
-              onClick={() => void handleSubmit(false)}
-            >
-              <Clock size={14} />
-              <span>{t("confirm.addPaused")}</span>
-            </button>
-
-            {isDanger ? (
-              <button
-                type="button"
-                className="vtx-btn vtx-btn-danger"
-                disabled={graceLocked || submitting}
-                data-testid="btn-confirm-start"
-                onClick={() => void handleSubmit(true)}
-              >
-                <AlertOctagon size={14} />
-                <span>{t("confirm.startDangerAnyway")}</span>
-              </button>
-            ) : (
-              <button
-                type="submit"
-                className="vtx-btn vtx-btn-primary"
-                disabled={graceLocked || submitting}
-                data-testid="btn-confirm-start"
-              >
-                <Download size={14} />
-                <span>{graceLocked ? t("confirm.graceLockHint") : t("confirm.startNow")}</span>
-              </button>
-            )}
-          </div>
-        </footer>
+        <ConfirmModalFooter
+          discardBtnRef={discardBtnRef}
+          activeStaged={activeStaged}
+          blockableHost={blockableHost}
+          enterLocked={enterLocked}
+          graceLocked={graceLocked}
+          submitting={submitting}
+          busyAction={busyAction}
+          onDiscard={() => void handleDiscard()}
+          onBlockHost={async () => {
+            if (activeStaged === null) return;
+            setBusyAction(true);
+            try {
+              await onBlockHost(activeStaged.staged_id, blockableHost);
+            } finally {
+              setBusyAction(false);
+            }
+          }}
+          onAddPaused={() => void handleSubmit(false)}
+          onStartDangerAnyway={() => void handleSubmit(true)}
+        />
       </form>
     </div>
   );
@@ -696,6 +650,5 @@ export function SmartConfirmModal({
   if (standaloneWindow) {
     return <main className="vtx-standalone-confirm-shell">{dialogCard}</main>;
   }
-
   return <div className="vtx-modal-scrim">{dialogCard}</div>;
 }

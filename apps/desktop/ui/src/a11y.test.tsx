@@ -1,12 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import axe from "axe-core";
 import { Linter } from "eslint";
-import { JSDOM } from "jsdom";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { act, createElement } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import eslintConfig from "../../../../eslint.config.mjs";
 import {
   checkCssText,
@@ -14,33 +11,26 @@ import {
   runWorkspaceCssLogicalCheck,
 } from "../../../../scripts/check-css-logical.mjs";
 import { App } from "./App.js";
-import type { StagedDownloadDto } from "./bindings/client.js";
+import { createDomHarness, runMountedAxe } from "./__tests__/domHarness.js";
+import {
+  vortexApi,
+  type AppConfigDto,
+  type DownloadSummaryDto,
+  type StagedDownloadDto,
+} from "./bindings/client.js";
+import { resetDevMockState } from "./bindings/devMock.js";
 import { SmartConfirmModal } from "./features/capture/SmartConfirmModal.js";
 import { DiagnosticsPanel } from "./features/diagnostics/DiagnosticsPanel.js";
+import { VirtualizedDownloadsTable } from "./features/downloads/VirtualizedDownloadsTable.js";
+import { useDownloadsStore } from "./features/downloads/store.js";
 import { SettingsModal } from "./features/settings/SettingsModal.js";
+import { ensureI18n } from "./shared/i18n/index.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
-
-async function assertZeroAxeViolations(markup: string, wrapInMain = false): Promise<void> {
-  const bodyContent = wrapInMain ? `<main>${markup}</main>` : markup;
-  const dom = new JSDOM(
-    `<!doctype html><html lang="ar" dir="rtl" data-theme="dark"><head><title>Vortex</title></head><body>${bodyContent}</body></html>`,
-    { pretendToBeVisual: true },
-  );
-
-  const results = await axe.run(dom.window.document.documentElement, {
-    rules: {
-      // Color contrast is verified mathematically in @vortex/design-tokens contrast.test.ts
-      "color-contrast": { enabled: false },
-    },
-  });
-
-  expect(results.violations).toEqual([]);
-}
+const repoRoot = path.resolve(currentDir, "../../../..");
 
 const SAMPLE_DANGER_STAGED: StagedDownloadDto = {
   staged_id: "0192f3a4-0000-7000-8000-000000000888",
-  url: "https://sketchy-cdn.example/video.mp4",
   display_url: "https://sketchy-cdn.example/video.mp4",
   suggested_file_name: "Movie.2026.mp4.exe",
   category_id: "programs",
@@ -63,101 +53,350 @@ const SAMPLE_DANGER_STAGED: StagedDownloadDto = {
   burst_quarantined: true,
   created_at_ms: 1_764_000_000_000,
   expires_at_ms: 1_764_000_120_000,
+  server_checksum: null,
 };
 
-describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
-  it("passes axe-core WCAG 2.2 AA audit with 0 violations on Main Edge-to-Edge UI", async () => {
-    const markup = renderToStaticMarkup(createElement(App));
-    await assertZeroAxeViolations(markup);
+const SAMPLE_SETTINGS_CONFIG: AppConfigDto = {
+  schema_version: 1,
+  max_connections_per_download: 8,
+  auto_scale_connections: true,
+  enable_http2: true,
+  max_concurrent_downloads: 3,
+  checkpoint_interval_secs: 20,
+  idle_timeout_secs: 30,
+  max_retries: 10,
+  min_free_disk_bytes: 268_435_456,
+  default_download_dir: "D:/Downloads",
+  auto_start_handoff: false,
+  warm_instant_webview: false,
+  prevent_sleep_while_active: true,
+  clipboard_monitor_enabled: true,
+  theme: "dark",
+  language: "ar",
+  global_speed_limit_bps: null,
+  allow_private_network: false,
+  pause_on_metered_network: false,
+  capture_rules: {
+    enabled: true,
+    min_file_size_bytes: 1_048_576,
+    extensions: ["zip"],
+    mime_types: ["application/zip"],
+    excluded_hosts: ["localhost"],
+    capture_in_incognito: false,
+  },
+  feature_flags: {
+    enable_http3: false,
+    enable_ledbat: false,
+    enable_wasm_plugins: false,
+    enable_youtube_hybrid: false,
+  },
+};
+
+function makeGridRows(count: number): DownloadSummaryDto[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `0192f3a4-0000-7000-8000-${String(idx + 1).padStart(12, "0")}`,
+    file_name: idx === 0 ? "completed-guide.pdf" : `archive-${idx + 1}.zip`,
+    save_dir: "D:/Downloads",
+    display_url: `https://mirror.example.org/file-${idx + 1}.zip`,
+    total_size: 10_485_760,
+    downloaded_bytes: idx === 0 ? 10_485_760 : 5_242_880,
+    state_slug: idx === 0 ? "completed" : "downloading",
+    speed_bps: idx === 0 ? 0 : 8_388_608,
+    eta_secs: idx === 0 ? null : 2,
+    active_workers: idx === 0 ? 0 : 4,
+    supports_range: true,
+    category_id: idx === 0 ? "documents" : "compressed",
+    queue_id: "main",
+    priority: "normal",
+    created_at_ms: 1_764_000_000_000 + idx,
+    completed_at_ms: idx === 0 ? 1_764_000_050_000 : null,
+    error: null,
+  }));
+}
+
+function collectTsxFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== "__tests__") collectTsxFiles(full, out);
+    } else if (entry.name.endsWith(".tsx") && !entry.name.endsWith(".test.tsx")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe("Mounted WCAG 2.2 AA (axe-core), WAI-ARIA role=grid & RTL CSS Guards (C4-021, C4-032)", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetDevMockState();
+    useDownloadsStore.setState({
+      items: [],
+      allItems: [],
+      selectedId: null,
+      activeStateFilter: null,
+      activeCategoryFilter: null,
+      searchQuery: "",
+      stagedQueue: [],
+      inspectorOpen: false,
+      degradedMode: false,
+    });
+    await ensureI18n().changeLanguage("en");
   });
 
-  it("passes axe-core WCAG 2.2 AA audit on SmartConfirmModal (Danger Masquerade + Burst Quarantine)", async () => {
-    const markup = renderToStaticMarkup(
-      createElement(SmartConfirmModal, {
-        stagedQueue: [SAMPLE_DANGER_STAGED, { ...SAMPLE_DANGER_STAGED, staged_id: "second-id" }],
-        manualMode: false,
-        standaloneWindow: true,
-        onConfirmed: () => undefined,
-        onDiscardStaged: async () => undefined,
-        onDiscardAllStaged: async () => undefined,
-        onBlockHost: async () => undefined,
-        onCloseManual: () => undefined,
-      }),
-    );
-    expect(markup).toContain("sketchy-cdn.example");
-    await assertZeroAxeViolations(markup);
+  it("passes mounted CSS-loaded axe-core WCAG 2.2 AA audit with 0 violations on Main UI in EN (LTR) and AR (RTL)", async () => {
+    const sampleRows = makeGridRows(3);
+    vi.spyOn(vortexApi, "listDownloads").mockResolvedValue(sampleRows);
+    vi.spyOn(vortexApi, "listStagedDownloads").mockResolvedValue([]);
+    vi.spyOn(vortexApi, "takePendingOpenUrls").mockResolvedValue([]);
+
+    for (const lng of ["en", "ar"] as const) {
+      await ensureI18n().changeLanguage(lng);
+      const harness = createDomHarness({ lang: lng, theme: "dark", injectStyles: true });
+      try {
+        await harness.render(createElement(App));
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const results = await runMountedAxe(harness.dom);
+        expect(results.violations, `axe violations in App (${lng})`).toEqual([]);
+      } finally {
+        await harness.cleanup();
+      }
+    }
   });
 
-  it("passes axe-core WCAG 2.2 AA audit on SettingsModal and DiagnosticsPanel", async () => {
-    const settingsMarkup = renderToStaticMarkup(
-      createElement(SettingsModal, {
-        config: {
-          schema_version: 1,
-          max_connections_per_download: 8,
-          max_concurrent_downloads: 3,
-          checkpoint_interval_secs: 20,
-          idle_timeout_secs: 30,
-          max_retries: 10,
-          min_free_disk_bytes: 268_435_456,
-          default_download_dir: "D:/Downloads",
-          auto_start_handoff: false,
-          warm_instant_webview: false,
-          prevent_sleep_while_active: true,
-          clipboard_monitor_enabled: true,
-          theme: "dark",
-          language: "ar",
-          global_speed_limit_bps: null,
-          capture_rules: {
-            enabled: true,
-            min_file_size_bytes: 1_048_576,
-            extensions: ["zip"],
-            mime_types: ["application/zip"],
-            excluded_hosts: ["localhost"],
-            capture_in_incognito: false,
-          },
-          feature_flags: {
-            enable_http3: false,
-            enable_ledbat: false,
-            enable_wasm_plugins: false,
-            enable_youtube_hybrid: false,
-          },
-        },
-        theme: "dark",
-        onChangeTheme: () => undefined,
-        onChangeLanguage: () => undefined,
-        onSave: async () => undefined,
-        onClose: () => undefined,
-      }),
-    );
-    await assertZeroAxeViolations(settingsMarkup, true);
+  it('VirtualizedDownloadsTable uses WAI-ARIA role="grid", roving tabIndex, arrow keys and multi-selection with 0 nested-interactive violations (C4-021 / W4-R4-11)', async () => {
+    await ensureI18n().changeLanguage("en");
+    const rows = makeGridRows(50);
+    const onSelect = vi.fn();
+    const onInspect = vi.fn();
+    const onOpenFile = vi.fn();
+    const onDelete = vi.fn();
 
-    const diagMarkup = renderToStaticMarkup(createElement(DiagnosticsPanel));
-    await assertZeroAxeViolations(diagMarkup, true);
+    const harness = createDomHarness({ lang: "en", theme: "dark", injectStyles: true });
+    try {
+      await harness.render(
+        createElement(
+          "main",
+          null,
+          createElement(VirtualizedDownloadsTable, {
+            items: rows,
+            selectedId: rows[0]?.id ?? null,
+            onSelect,
+            onInspectProgress: onInspect,
+            onTogglePauseResume: () => undefined,
+            onOpenFile,
+            onDelete,
+          }),
+        ),
+      );
+
+      // 1. WAI-ARIA 1.2 grid / row / gridcell hierarchy + 0 axe-core nested-interactive / color-contrast violations
+      const grid = harness.container.querySelector('[role="grid"]');
+      expect(grid).not.toBeNull();
+      expect(grid?.getAttribute("aria-multiselectable")).toBe("true");
+      expect(grid?.getAttribute("aria-rowcount")).toBe("50");
+
+      const domRows = Array.from(harness.container.querySelectorAll<HTMLElement>('[role="row"]'));
+      expect(domRows.length).toBeGreaterThan(0);
+      expect(domRows[0]?.querySelectorAll('[role="gridcell"]').length).toBe(5);
+
+      // Exact 1 roving tabIndex="0" across all rendered rows
+      const tabbableRows = domRows.filter((r) => r.getAttribute("tabindex") === "0");
+      expect(tabbableRows.length).toBe(1);
+
+      const results = await runMountedAxe(harness.dom);
+      expect(results.violations).toEqual([]);
+
+      // 2. Pressing Enter on a nested [Delete] button MUST NOT open inspector!
+      const firstRowDeleteBtn = domRows[0]?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Delete"]',
+      );
+      expect(firstRowDeleteBtn).not.toBeNull();
+      firstRowDeleteBtn?.focus();
+      await act(async () => {
+        firstRowDeleteBtn?.dispatchEvent(
+          new harness.dom.window.KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onInspect).not.toHaveBeenCalled();
+
+      // 3. Pressing Enter directly on completed row 0 invokes onOpenFile (Design-System §5.2)
+      domRows[0]?.focus();
+      await act(async () => {
+        domRows[0]?.dispatchEvent(
+          new harness.dom.window.KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onOpenFile).toHaveBeenCalledWith(rows[0]);
+
+      // 4. ArrowDown / End / Home move roving focus
+      await act(async () => {
+        domRows[0]?.dispatchEvent(
+          new harness.dom.window.KeyboardEvent("keydown", {
+            key: "ArrowDown",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(domRows[1]?.getAttribute("tabindex")).toBe("0");
+      expect(domRows[0]?.getAttribute("tabindex")).toBe("-1");
+
+      // 5. Ctrl+Click & Shift+Click multi-selection tracks multiple selected rows
+      await act(async () => {
+        domRows[2]?.dispatchEvent(
+          new harness.dom.window.MouseEvent("click", { bubbles: true, ctrlKey: true }),
+        );
+      });
+      expect(domRows[1]?.getAttribute("aria-selected")).toBe("true");
+      expect(domRows[2]?.getAttribute("aria-selected")).toBe("true");
+
+      await act(async () => {
+        domRows[4]?.dispatchEvent(
+          new harness.dom.window.MouseEvent("click", { bubbles: true, shiftKey: true }),
+        );
+      });
+      expect(domRows[3]?.getAttribute("aria-selected")).toBe("true");
+      expect(domRows[4]?.getAttribute("aria-selected")).toBe("true");
+    } finally {
+      await harness.cleanup();
+    }
   });
 
-  it("enforces zero physical left/right declarations across CSS files", () => {
+  it("passes mounted axe-core WCAG 2.2 AA audit on SmartConfirmModal, SettingsModal and DiagnosticsPanel in EN and AR", async () => {
+    for (const lng of ["en", "ar"] as const) {
+      await ensureI18n().changeLanguage(lng);
+
+      // SmartConfirmModal
+      const confirmHarness = createDomHarness({ lang: lng, theme: "dark", injectStyles: true });
+      try {
+        await confirmHarness.render(
+          createElement(SmartConfirmModal, {
+            stagedQueue: [
+              SAMPLE_DANGER_STAGED,
+              { ...SAMPLE_DANGER_STAGED, staged_id: "second-id" },
+            ],
+            manualMode: false,
+            standaloneWindow: true,
+            onConfirmed: () => undefined,
+            onDiscardStaged: async () => undefined,
+            onDiscardAllStaged: async () => undefined,
+            onBlockHost: async () => undefined,
+            onCloseManual: () => undefined,
+          }),
+        );
+        expect(confirmHarness.container.textContent).toContain("sketchy-cdn.example");
+        const results = await runMountedAxe(confirmHarness.dom);
+        expect(results.violations, `SmartConfirmModal violations (${lng})`).toEqual([]);
+      } finally {
+        await confirmHarness.cleanup();
+      }
+
+      // SettingsModal
+      const settingsHarness = createDomHarness({ lang: lng, theme: "dark", injectStyles: true });
+      try {
+        await settingsHarness.render(
+          createElement(
+            "main",
+            null,
+            createElement(SettingsModal, {
+              config: SAMPLE_SETTINGS_CONFIG,
+              theme: "dark",
+              onChangeTheme: () => undefined,
+              onChangeLanguage: () => undefined,
+              onSave: async () => undefined,
+              onClose: () => undefined,
+            }),
+          ),
+        );
+        const results = await runMountedAxe(settingsHarness.dom);
+        expect(results.violations, `SettingsModal violations (${lng})`).toEqual([]);
+      } finally {
+        await settingsHarness.cleanup();
+      }
+
+      // DiagnosticsPanel
+      const diagHarness = createDomHarness({ lang: lng, theme: "dark", injectStyles: true });
+      try {
+        await diagHarness.render(
+          createElement(
+            "main",
+            null,
+            createElement(DiagnosticsPanel, { onClose: () => undefined }),
+          ),
+        );
+        await act(async () => {
+          await Promise.resolve();
+        });
+        const results = await runMountedAxe(diagHarness.dom);
+        expect(results.violations, `DiagnosticsPanel violations (${lng})`).toEqual([]);
+      } finally {
+        await diagHarness.cleanup();
+      }
+    }
+  });
+
+  it("enforces zero physical left/right declarations across all CSS files and pill-styles.ts (fail if missing)", () => {
     const cssFiles = [
       path.resolve(currentDir, "styles.css"),
-      path.resolve(currentDir, "../../../../packages/design-tokens/tokens.css"),
-      path.resolve(currentDir, "../../../../extension/src/entrypoints/popup/style.css"),
-      path.resolve(currentDir, "../../../../extension/src/entrypoints/options/style.css"),
+      path.resolve(currentDir, "shared/ui/shared-ui.css"),
+      path.resolve(repoRoot, "packages/design-tokens/tokens.css"),
+      path.resolve(repoRoot, "extension/src/entrypoints/popup/style.css"),
+      path.resolve(repoRoot, "extension/src/entrypoints/options/style.css"),
     ];
 
     const bannedPhysicalCss =
-      /(?:margin|padding|border)-(?:left|right)\s*:|text-align\s*:\s*(?:left|right)|float\s*:\s*(?:left|right)/i;
+      /(?:^|[;{\s])(?:(?:margin|padding|border|scroll-margin|scroll-padding)-(?:left|right)(?:-(?:width|style|color))?|border-(?:top|bottom)-(?:left|right)-radius|left|right)\s*:|(?:text-align|float|clear)\s*:\s*(?:left|right)\b/i;
+
+    // Prove regex itself catches bare left:, border-left-color:, border-top-left-radius:, clear: left, scroll-padding-left:
+    expect(bannedPhysicalCss.test(".x { left: 4px; }")).toBe(true);
+    expect(bannedPhysicalCss.test(".x { border-left-color: red; }")).toBe(true);
+    expect(bannedPhysicalCss.test(".x { border-top-left-radius: 4px; }")).toBe(true);
+    expect(bannedPhysicalCss.test(".x { clear: left; }")).toBe(true);
+    expect(bannedPhysicalCss.test(".x { scroll-padding-left: 8px; }")).toBe(true);
 
     for (const file of cssFiles) {
-      if (!fs.existsSync(file)) continue;
+      expect(fs.existsSync(file), `Required CSS file missing: ${file}`).toBe(true);
       const text = fs.readFileSync(file, "utf8");
-      expect(
-        bannedPhysicalCss.test(text),
-        `Found banned physical left/right CSS property in ${file}`,
-      ).toBe(false);
+      expect(checkCssText(text, file), `Physical CSS violation in ${file}`).toEqual([]);
+    }
+
+    const pillStylesPath = path.resolve(repoRoot, "extension/src/lib/video-pill/pill-styles.ts");
+    expect(fs.existsSync(pillStylesPath), `Required file missing: ${pillStylesPath}`).toBe(true);
+    expect(checkEmbeddedTsCss(fs.readFileSync(pillStylesPath, "utf8"), pillStylesPath)).toEqual([]);
+  });
+
+  it("ESLint vortex-rtl/no-physical-directions and no-restricted-imports pass across real apps/desktop/ui/src/**/*.tsx files (C4-032)", () => {
+    const linter = new Linter({ configType: "flat", cwd: repoRoot });
+
+    const tsxFiles = collectTsxFiles(currentDir);
+    expect(tsxFiles.length).toBeGreaterThanOrEqual(8);
+    for (const file of tsxFiles) {
+      const code = fs.readFileSync(file, "utf8");
+      const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
+      const errs = linter
+        .verify(code, eslintConfig, { filename: rel })
+        .filter(
+          (m) =>
+            m.ruleId === "vortex-rtl/no-physical-directions" ||
+            m.ruleId === "no-restricted-imports",
+        );
+      expect(errs, `ESLint violations in ${rel}`).toEqual([]);
     }
   });
 
   it("ESLint vortex-rtl/no-physical-directions blocks physical classes, extracted styles, dynamic className & vanilla DOM (W0-G06)", () => {
-    const repoRoot = path.resolve(currentDir, "../../../..");
     const linter = new Linter({ configType: "flat", cwd: repoRoot });
 
     const rtlErrors = (code: string, filename = "apps/desktop/ui/src/Sample.tsx") =>
@@ -165,28 +404,24 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
         .verify(code, eslintConfig, { filename })
         .filter((m) => m.ruleId === "vortex-rtl/no-physical-directions");
 
-    // 1. Inline physical className & inline style
     expect(
       rtlErrors(
         `export const Bad = () => <div className="ml-4 text-left" style={{ marginLeft: 8 }} />;`,
       ).length,
     ).toBeGreaterThanOrEqual(3);
 
-    // 2. Extracted React.CSSProperties object & string-literal keys + physical textAlign value
     expect(
       rtlErrors(
         `import type { CSSProperties } from "react";\nexport const s: CSSProperties = { marginLeft: 8, left: 0, "padding-right": "4px", textAlign: "left" };`,
       ).length,
     ).toBeGreaterThanOrEqual(4);
 
-    // 3. Dynamic className (ternary, logical &&, helper calls)
     expect(
       rtlErrors(
         `export const Dyn = ({ ok }: { ok: boolean }) => <div className={ok ? "ml-4" : ["p-2", ok && "text-right"].join(" ")} />;`,
       ).length,
     ).toBeGreaterThanOrEqual(2);
 
-    // 4. Vanilla DOM mutations (extension/ style.*, setProperty, classList, className)
     expect(
       rtlErrors(
         [
@@ -203,7 +438,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       ).length,
     ).toBeGreaterThanOrEqual(6);
 
-    // 5. Positive: logical properties, CSS custom properties, and non-style geometry rects pass cleanly
     expect(
       rtlErrors(
         [
@@ -216,14 +450,10 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
   });
 
   it("scripts/check-css-logical.mjs catches physical CSS & Shadow CSS while honoring viewport-anchor ignore (W0-G06)", () => {
-    const repoRoot = path.resolve(currentDir, "../../../..");
-
-    // Workspace passes cleanly
     const live = runWorkspaceCssLogicalCheck(repoRoot);
     expect(live.scannedFiles).toBeGreaterThanOrEqual(6);
     expect(live.violations).toEqual([]);
 
-    // Adversarial CSS stylesheet
     const cssViolations = checkCssText(
       [
         `/* margin-left: 8px; commented out must not trigger */`,
@@ -243,7 +473,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       "5:border-top-left-radius",
     ]);
 
-    // Adversarial embedded Shadow CSS in pill-styles.ts
     const shadowViolations = checkEmbeddedTsCss(
       [
         `export const HOST = "position: fixed; right: 0;";`,
@@ -261,7 +490,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
   });
 
   it("ESLint no-restricted-imports enforces Tauri invoke() ban & FSD boundaries in shared/** and features/** (W0-G05)", () => {
-    const repoRoot = path.resolve(currentDir, "../../../..");
     const linter = new Linter({ configType: "flat", cwd: repoRoot });
 
     const restrictedErrors = (code: string, filename: string) =>
@@ -269,7 +497,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
         .verify(code, eslintConfig, { filename })
         .filter((m) => m.ruleId === "no-restricted-imports");
 
-    // 1. invoke() MUST remain banned in shared/** (non-clobbered flat-config merge)
     expect(
       restrictedErrors(
         `import { invoke } from "@tauri-apps/api/core";\nexport const x = invoke;`,
@@ -277,7 +504,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       ).length,
     ).toBeGreaterThanOrEqual(1);
 
-    // 2. invoke() MUST remain banned in features/**
     expect(
       restrictedErrors(
         `import { invoke } from "@tauri-apps/api/core";\nexport const x = invoke;`,
@@ -285,7 +511,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       ).length,
     ).toBeGreaterThanOrEqual(1);
 
-    // 3. shared/ MUST NOT import upward from ../../App or from features/
     expect(
       restrictedErrors(
         `import { App } from "../../App";\nexport const x = App;`,
@@ -299,7 +524,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       ).length,
     ).toBeGreaterThanOrEqual(1);
 
-    // 4. features/<slice> MUST NOT import upward from ../../App or deep into another feature
     expect(
       restrictedErrors(
         `import { App } from "../../App.js";\nexport const x = App;`,
@@ -313,7 +537,6 @@ describe("WCAG 2.2 AA (axe-core) & RTL CSS Logical Properties guard", () => {
       ).length,
     ).toBeGreaterThanOrEqual(1);
 
-    // 5. Cross-feature public barrel import & bindings/ invoke() remain allowed
     expect(
       restrictedErrors(
         `import { captureApi } from "../capture/index.js";\nexport const x = captureApi;`,

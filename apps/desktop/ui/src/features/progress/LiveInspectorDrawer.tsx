@@ -1,14 +1,27 @@
 /**
- * Dockable Live Inspector Drawer (`512-Bin` Segment Map + `60s` Speed Chart — `P1.5-T09`).
+ * Dockable Live Inspector Drawer (`512-Bin` Segment Map + `60s` Speed Chart — `C1-004`, `C4-024`).
  *
- * Replaces the old standalone Progress screen and removes ALL hardcoded demo fallbacks so
- * real selected-download telemetry is always shown cleanly alongside the main list.
+ * - Subscribes directly to leaf `10 Hz` telemetry (`useDownloadRowTelemetry` / `useDownloadSpeedHistory`).
+ * - Clears stale `details` immediately when switching rows (zero cross-row checksum flash).
+ * - Promotes `[Reveal in Folder]` as primary CTA for completed high-risk executables (`TH-23`).
+ * - Dispatches ALL `16 / 16` `SuggestedAction` variants cleanly via `suggestedActions.ts`.
+ * - Strictly zero JSX `style={{...}}` attributes (`style-src 'self'` CSP compliance).
  */
 
+import type { SuggestedAction } from "@vortex/protocol";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ExternalLink, FolderOpen, Pause, Play, ShieldAlert, ShieldCheck, X } from "lucide-react";
-import type { SuggestedAction } from "@vortex/protocol";
+import {
+  CheckCircle2,
+  ExternalLink,
+  FolderOpen,
+  KeyRound,
+  Pause,
+  Play,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
@@ -18,10 +31,13 @@ import {
 } from "../../bindings/client.js";
 import { SegmentBarCanvas } from "../../SegmentBarCanvas.js";
 import { formatBytes, formatBytesDual, formatEta, formatSpeed } from "../../shared/lib/format.js";
+import { isExecutableFilename } from "../../shared/security/executable-policy.js";
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
 import { SpeedChartCanvas } from "../../shared/ui/SpeedChartCanvas.js";
 import { VtxErrorCard } from "../../shared/ui/VtxErrorCard.js";
+import { useDownloadRowTelemetry, useDownloadSpeedHistory } from "../downloads/index.js";
 import { LinkRefreshPanel } from "./LinkRefreshPanel.js";
+import { dispatchSuggestedAction } from "./suggestedActions.js";
 
 interface LiveInspectorDrawerProps {
   readonly item: DownloadSummaryDto | null;
@@ -33,6 +49,9 @@ interface LiveInspectorDrawerProps {
   readonly onTogglePauseResume: (item: DownloadSummaryDto) => void;
   readonly onRevealInFolder: (id: string) => void;
   readonly onOpenFile: (item: DownloadSummaryDto) => void;
+  readonly onOpenDiagnostics?: (autoPreview?: boolean) => void;
+  readonly onInspectUrl?: (url: string) => void;
+  readonly onRefresh?: () => void;
   readonly onLinkRefreshed?: (updated: DownloadSummaryDto) => void;
   readonly refreshRequestNonce?: number;
   readonly onClose: () => void;
@@ -43,38 +62,58 @@ const FULL_512_BINS = new Uint8Array(512).fill(1);
 
 export function LiveInspectorDrawer({
   item,
-  liveBins,
-  speedHistory,
-  protocol,
-  concurrencyMode,
+  liveBins: propBins,
+  speedHistory: propSpeedHistory,
+  protocol: propProtocol,
+  concurrencyMode: propConcurrencyMode,
   theme,
   onTogglePauseResume,
   onRevealInFolder,
   onOpenFile,
+  onOpenDiagnostics,
+  onInspectUrl,
+  onRefresh,
   onLinkRefreshed,
   refreshRequestNonce = 0,
   onClose,
 }: LiveInspectorDrawerProps) {
   const { t } = useTranslation();
+  const itemId = item?.id ?? null;
+
+  const liveTelemetry = useDownloadRowTelemetry(itemId);
+  const storeSpeedHistory = useDownloadSpeedHistory(itemId);
+
   const [details, setDetails] = useState<DownloadDetailsDto | null>(null);
   const [hashInput, setHashInput] = useState("");
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<ChecksumVerificationDto | null>(null);
   const [verifyError, setVerifyError] = useState("");
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
+  const [credentialsUrl, setCredentialsUrl] = useState("");
+  const [applyingCredentials, setApplyingCredentials] = useState(false);
+  const [actionStatus, setActionStatus] = useState("");
+  const [actionError, setActionError] = useState("");
 
-  const itemId = item?.id ?? null;
+  // Immediately clear stale details & per-item UI state when switching rows (`C4-024`)
   useEffect(() => {
+    setDetails(null);
     setHashInput("");
     setVerifyResult(null);
     setVerifyError("");
     setLocalRefreshNonce(0);
+    setCredentialsOpen(false);
+    setCredentialsUrl("");
+    setActionStatus("");
+    setActionError("");
   }, [itemId]);
+
+  const effectiveStateSlug = liveTelemetry?.state_slug ?? item?.state_slug ?? "";
 
   useEffect(() => {
     if (itemId === null) {
       setDetails(null);
-      return;
+      return undefined;
     }
     let cancelled = false;
     void vortexApi
@@ -86,41 +125,53 @@ export function LiveInspectorDrawer({
     return () => {
       cancelled = true;
     };
-  }, [itemId, item?.state_slug]);
+  }, [itemId, effectiveStateSlug]);
+
+  const effectiveBins = propBins ?? liveTelemetry?.bins;
+  const effectiveSpeedHistory = propSpeedHistory ?? storeSpeedHistory;
+  const effectiveProtocol = propProtocol ?? liveTelemetry?.protocol;
+  const effectiveConcurrencyMode = propConcurrencyMode ?? liveTelemetry?.concurrency_mode;
+  const effectiveDownloaded = liveTelemetry?.downloaded_bytes ?? item?.downloaded_bytes ?? 0;
+  const effectiveTotal = liveTelemetry?.total_size ?? item?.total_size ?? null;
+  const effectiveSpeedBps = liveTelemetry?.speed_fast_bps ?? item?.speed_bps ?? 0;
+  const effectiveEtaSecs =
+    liveTelemetry !== undefined ? liveTelemetry.eta_secs : (item?.eta_secs ?? null);
+  const effectiveWorkers = liveTelemetry?.active_workers ?? item?.active_workers ?? 0;
 
   const binsArray = useMemo(() => {
-    if (liveBins !== undefined && liveBins.length === 512) {
-      return Uint8Array.from(liveBins);
+    if (effectiveBins !== undefined && effectiveBins.length === 512) {
+      return Uint8Array.from(effectiveBins);
     }
     if (details !== null && details.bins.length === 512) {
       return Uint8Array.from(details.bins);
     }
-    if (item?.state_slug === "completed") {
+    if (effectiveStateSlug === "completed") {
       return FULL_512_BINS;
     }
     return EMPTY_512_BINS;
-  }, [details, item?.state_slug, liveBins]);
+  }, [details, effectiveBins, effectiveStateSlug]);
 
   const chartSamples = useMemo(() => {
-    if (speedHistory !== undefined && speedHistory.length >= 2) {
-      return speedHistory;
+    if (effectiveSpeedHistory !== undefined && effectiveSpeedHistory.length >= 2) {
+      return effectiveSpeedHistory;
     }
-    return [0, item?.speed_bps ?? 0];
-  }, [item?.speed_bps, speedHistory]);
+    return [0, effectiveSpeedBps];
+  }, [effectiveSpeedBps, effectiveSpeedHistory]);
 
   if (item === null) {
     return null;
   }
 
-  const isCompleted = item.state_slug === "completed";
-  const isDownloading = item.state_slug === "downloading";
+  const isCompleted = effectiveStateSlug === "completed";
+  const isDownloading = effectiveStateSlug === "downloading";
+  const isExecCompleted = isCompleted && isExecutableFilename(item.file_name);
   const storedChecksum = details?.checksum ?? null;
   const storedVerified = details?.checksum_verified === true;
   const showIntegrityPanel = isCompleted || storedChecksum !== null;
   const effectiveRefreshNonce = refreshRequestNonce + localRefreshNonce;
   const showLinkRefreshPanel =
     !isCompleted &&
-    (item.state_slug === "needs_attention" ||
+    (effectiveStateSlug === "needs_attention" ||
       item.error?.suggestedActions.includes("RefreshLink") === true ||
       effectiveRefreshNonce > 0);
 
@@ -134,20 +185,44 @@ export function LiveInspectorDrawer({
       setVerifyResult(res);
       if (res.matched) {
         const refreshed = await vortexApi.getDownloadDetails(item.id).catch(() => null);
-        if (refreshed !== null) {
-          setDetails(refreshed);
-        }
+        if (refreshed !== null) setDetails(refreshed);
       }
     } catch (err) {
-      if (err instanceof Error) {
-        setVerifyError(err.message);
-      } else {
-        const apiErr = normalizeApiError(err);
-        setVerifyError(apiErr.technicalDetail || t("progress.integrityError"));
-      }
+      const apiErr = normalizeApiError(err);
+      setVerifyError(
+        t(apiErr.userMessageKey, {
+          replace: apiErr.messageParams,
+          defaultValue: apiErr.technicalDetail || t("progress.integrityError"),
+        }),
+      );
       setVerifyResult(null);
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleApplyCredentials = async (): Promise<void> => {
+    const trimmed = credentialsUrl.trim();
+    if (applyingCredentials || trimmed.length === 0) return;
+    setApplyingCredentials(true);
+    setActionError("");
+    try {
+      const updated = await vortexApi.applyManualLinkRefresh(item.id, trimmed);
+      setCredentialsOpen(false);
+      setCredentialsUrl("");
+      setActionStatus(t("linkRefresh.successNotice"));
+      onLinkRefreshed?.(updated);
+      onRefresh?.();
+    } catch (err) {
+      const apiErr = normalizeApiError(err);
+      setActionError(
+        t(apiErr.userMessageKey, {
+          replace: apiErr.messageParams,
+          defaultValue: apiErr.technicalDetail || t("errors.fallback"),
+        }),
+      );
+    } finally {
+      setApplyingCredentials(false);
     }
   };
 
@@ -156,10 +231,10 @@ export function LiveInspectorDrawer({
       <header className="vtx-inspector-head">
         <div className="vtx-inspector-title-group">
           <FileTypeBadge categoryId={item.category_id} fileName={item.file_name} size="sm" />
-          <div style={{ minInlineSize: 0 }}>
+          <div className="vtx-min-w-0">
             <strong className="vtx-inspector-filename">{item.file_name}</strong>
             <div className="vtx-inspector-sub vtx-tabular">
-              {formatBytes(item.downloaded_bytes)} / {formatBytesDual(item.total_size)}
+              {formatBytes(effectiveDownloaded)} / {formatBytesDual(effectiveTotal)}
             </div>
           </div>
         </div>
@@ -167,24 +242,45 @@ export function LiveInspectorDrawer({
         <div className="vtx-inspector-actions">
           {!isCompleted ? (
             <button type="button" className="vtx-btn" onClick={() => onTogglePauseResume(item)}>
-              {isDownloading ? <Pause size={14} /> : <Play size={14} />}
+              {isDownloading ? (
+                <Pause size={14} aria-hidden="true" />
+              ) : (
+                <Play size={14} aria-hidden="true" />
+              )}
               <span>{isDownloading ? t("toolbar.pause") : t("toolbar.resume")}</span>
             </button>
+          ) : isExecCompleted ? (
+            <>
+              <button
+                type="button"
+                className="vtx-btn vtx-btn-primary"
+                onClick={() => onRevealInFolder(item.id)}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                <span>{t("toolbar.openFolder")}</span>
+              </button>
+              <button type="button" className="vtx-btn" onClick={() => onOpenFile(item)}>
+                <ExternalLink size={14} aria-hidden="true" />
+                <span>{t("toolbar.openFile")}</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
               className="vtx-btn vtx-btn-primary"
               onClick={() => onOpenFile(item)}
             >
-              <ExternalLink size={14} />
+              <ExternalLink size={14} aria-hidden="true" />
               <span>{t("toolbar.openFile")}</span>
             </button>
           )}
 
-          <button type="button" className="vtx-btn" onClick={() => onRevealInFolder(item.id)}>
-            <FolderOpen size={14} />
-            <span>{t("toolbar.openFolder")}</span>
-          </button>
+          {!isExecCompleted && (
+            <button type="button" className="vtx-btn" onClick={() => onRevealInFolder(item.id)}>
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>{t("toolbar.openFolder")}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -192,7 +288,7 @@ export function LiveInspectorDrawer({
             aria-label={t("progress.closeInspector")}
             onClick={onClose}
           >
-            <X size={16} />
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
       </header>
@@ -214,34 +310,30 @@ export function LiveInspectorDrawer({
         <div className="vtx-inspector-metrics">
           <div className="vtx-metric-tile">
             <span className="vtx-metric-label">{t("progress.speed")}</span>
-            <strong className="vtx-tabular" style={{ color: "var(--vtx-brand-cyan)" }}>
-              {formatSpeed(item.speed_bps)}
+            <strong className="vtx-tabular vtx-status-text-cyan">
+              {formatSpeed(effectiveSpeedBps)}
             </strong>
           </div>
           <div className="vtx-metric-tile">
             <span className="vtx-metric-label">{t("progress.eta")}</span>
-            <strong className="vtx-tabular">{formatEta(item.eta_secs)}</strong>
+            <strong className="vtx-tabular">{formatEta(effectiveEtaSecs)}</strong>
           </div>
           <div className="vtx-metric-tile">
             <span className="vtx-metric-label">{t("progress.workers")}</span>
             <strong className="vtx-tabular">
-              {item.active_workers}
-              {concurrencyMode !== undefined && (
+              {effectiveWorkers}
+              {effectiveConcurrencyMode !== undefined && (
                 <span
-                  style={{
-                    fontSize: "11px",
-                    fontWeight: 500,
-                    marginInlineStart: "6px",
-                    color:
-                      concurrencyMode === "capped"
-                        ? "var(--vtx-status-warning)"
-                        : "var(--vtx-brand-cyan)",
-                  }}
+                  className={
+                    effectiveConcurrencyMode === "capped"
+                      ? "vtx-worker-mode vtx-worker-mode-capped"
+                      : "vtx-worker-mode"
+                  }
                 >
                   (
-                  {concurrencyMode === "capped"
+                  {effectiveConcurrencyMode === "capped"
                     ? t("progress.modeCapped")
-                    : concurrencyMode === "auto"
+                    : effectiveConcurrencyMode === "auto"
                       ? t("progress.modeAuto")
                       : t("progress.modeFixed")}
                   )
@@ -251,17 +343,14 @@ export function LiveInspectorDrawer({
           </div>
           <div className="vtx-metric-tile">
             <span className="vtx-metric-label">
-              {protocol !== undefined ? t("progress.protocol") : t("progress.resumeCap")}
+              {effectiveProtocol !== undefined ? t("progress.protocol") : t("progress.resumeCap")}
             </span>
             <strong
-              className="vtx-ltr-isolate"
-              style={{
-                color:
-                  protocol === "HTTP/2" ? "var(--vtx-brand-cyan)" : "var(--vtx-status-success)",
-              }}
+              className={`vtx-ltr-isolate ${effectiveProtocol === "HTTP/2" ? "vtx-status-text-cyan" : "vtx-status-text-success"}`}
+              dir="ltr"
             >
-              {protocol !== undefined
-                ? protocol
+              {effectiveProtocol !== undefined
+                ? effectiveProtocol
                 : item.supports_range
                   ? t("progress.supported")
                   : t("progress.singleStream")}
@@ -279,7 +368,11 @@ export function LiveInspectorDrawer({
                 role={verifyResult.matched ? "status" : "alert"}
                 className={`vtx-pill ${verifyResult.matched ? "vtx-pill-success" : "vtx-pill-danger"}`}
               >
-                {verifyResult.matched ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
+                {verifyResult.matched ? (
+                  <ShieldCheck size={12} aria-hidden="true" />
+                ) : (
+                  <ShieldAlert size={12} aria-hidden="true" />
+                )}
                 <span>
                   {t(
                     verifyResult.matched
@@ -294,7 +387,7 @@ export function LiveInspectorDrawer({
                 role="status"
                 className={`vtx-pill ${storedVerified ? "vtx-pill-success" : "vtx-pill-cyan"}`}
               >
-                <ShieldCheck size={12} />
+                <ShieldCheck size={12} aria-hidden="true" />
                 <span>
                   {t(storedVerified ? "progress.integrityVerified" : "progress.integrityExpected", {
                     algo: storedChecksum.algorithm.toUpperCase(),
@@ -305,7 +398,7 @@ export function LiveInspectorDrawer({
           </div>
 
           {verifyResult !== null ? (
-            <div className="vtx-integrity-digests vtx-ltr-isolate">
+            <div className="vtx-integrity-digests vtx-ltr-isolate" dir="ltr">
               <div className="vtx-digest-row">
                 <span className="vtx-metric-label">{t("progress.integrityComputedLabel")}:</span>
                 <code className="vtx-digest-code">
@@ -322,7 +415,7 @@ export function LiveInspectorDrawer({
               )}
             </div>
           ) : storedChecksum !== null ? (
-            <code className="vtx-digest-code vtx-ltr-isolate">
+            <code className="vtx-digest-code vtx-ltr-isolate" dir="ltr">
               {storedChecksum.algorithm}:{storedChecksum.hex_digest}
             </code>
           ) : null}
@@ -338,6 +431,7 @@ export function LiveInspectorDrawer({
               <input
                 type="text"
                 className="vtx-input vtx-ltr-isolate"
+                dir="ltr"
                 aria-label={t("progress.integrityTitle")}
                 placeholder={t("progress.integrityInputPlaceholder")}
                 value={hashInput}
@@ -349,7 +443,7 @@ export function LiveInspectorDrawer({
                 disabled={verifying || hashInput.trim().length === 0}
                 data-testid="btn-verify-checksum"
               >
-                <ShieldCheck size={14} />
+                <ShieldCheck size={14} aria-hidden="true" />
                 <span>
                   {verifying ? t("progress.integrityVerifying") : t("progress.integrityVerifyBtn")}
                 </span>
@@ -373,27 +467,73 @@ export function LiveInspectorDrawer({
         />
       )}
 
+      {credentialsOpen && (
+        <form
+          className="vtx-credentials-box"
+          data-testid="inspector-credentials-form"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void handleApplyCredentials();
+          }}
+        >
+          <span className="vtx-inline-gap-sm vtx-field-label">
+            <KeyRound size={14} aria-hidden="true" />
+            <span>{t("progress.credentialsTitle")}</span>
+          </span>
+          <div className="vtx-input-group">
+            <input
+              type="url"
+              className="vtx-input vtx-ltr-isolate"
+              dir="ltr"
+              aria-label={t("progress.credentialsUrlLabel")}
+              placeholder={t("progress.credentialsUrlPlaceholder")}
+              value={credentialsUrl}
+              onChange={(e) => setCredentialsUrl(e.target.value)}
+              required
+            />
+            <button
+              type="submit"
+              className="vtx-btn vtx-btn-primary"
+              disabled={applyingCredentials || credentialsUrl.trim().length === 0}
+            >
+              {t("progress.credentialsSubmit")}
+            </button>
+            <button type="button" className="vtx-btn" onClick={() => setCredentialsOpen(false)}>
+              {t("progress.credentialsCancel")}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {actionStatus.length > 0 && (
+        <div role="status" className="vtx-status-inline">
+          <CheckCircle2 size={14} aria-hidden="true" />
+          <span>{actionStatus}</span>
+        </div>
+      )}
+
+      {actionError.length > 0 && (
+        <div role="alert" className="vtx-inline-error">
+          {actionError}
+        </div>
+      )}
+
       {item.error !== null && (
         <VtxErrorCard
           error={item.error}
           onAction={(action: SuggestedAction) => {
-            if (action === "RefreshLink") {
-              setLocalRefreshNonce((n) => n + 1);
-            } else if (action === "OpenReferrerInBrowser") {
-              void vortexApi.openDownloadReferrer(item.id);
-            } else if (action === "SyncSystemClock") {
-              void vortexApi.openExternalUrl("ms-settings:dateandtime");
-            } else if (action === "OpenWindowsSecurity") {
-              void vortexApi.openExternalUrl("windowsdefender://threat");
-            } else if (action === "Retry" || action === "RestartFromBeginning") {
-              onTogglePauseResume(item);
-            } else if (
-              action === "ChangeFolder" ||
-              action === "FreeDiskSpace" ||
-              action === "ReconnectDrive"
-            ) {
-              onRevealInFolder(item.id);
-            }
+            void dispatchSuggestedAction(action, {
+              item,
+              t,
+              onArmLinkRefresh: () => setLocalRefreshNonce((n) => n + 1),
+              onOpenCredentials: () => setCredentialsOpen(true),
+              onRevealInFolder,
+              ...(onOpenDiagnostics !== undefined ? { onOpenDiagnostics } : {}),
+              ...(onInspectUrl !== undefined ? { onInspectUrl } : {}),
+              ...(onRefresh !== undefined ? { onRefresh } : {}),
+              onStatus: setActionStatus,
+              onError: setActionError,
+            });
           }}
         />
       )}

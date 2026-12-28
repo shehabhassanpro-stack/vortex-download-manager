@@ -1,4 +1,5 @@
 @import "@vortex/design-tokens/tokens.css";
+@import "./shared/ui/shared-ui.css";
 
 *,
 *::before,
@@ -48,9 +49,7 @@ html[dir="ltr"] body {
   }
 }
 
-/* ============================================================================
- * 1. Edge-to-Edge Windows 11 Mica Shell (`100vw x 100vh`)
- * ============================================================================ */
+/* 1. Edge-to-Edge Windows 11 Mica Shell (100vw x 100vh) */
 
 .vtx-app-shell {
   display: flex;
@@ -168,14 +167,13 @@ html[dir="ltr"] body {
 }
 
 .vtx-search-input:focus {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
   border-color: var(--vtx-brand-primary);
   inline-size: 260px;
 }
 
-/* ============================================================================
- * 2. Workspace Body (Navigation Rail + Main Stage)
- * ============================================================================ */
+/* 2. Workspace Body (Navigation Rail + Main Stage) */
 
 .vtx-workspace-body {
   display: flex;
@@ -323,9 +321,7 @@ html[dir="ltr"] body {
   position: relative;
 }
 
-/* ============================================================================
- * 3. Virtualized Download Rows & Semantic File Badges
- * ============================================================================ */
+/* 3. Virtualized Download Rows & Semantic File Badges */
 
 .vtx-row {
   display: grid;
@@ -434,7 +430,7 @@ html[dir="ltr"] body {
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  opacity: 0.35;
+  opacity: 0.78;
   transition: opacity var(--vtx-duration-micro) var(--vtx-ease-standard);
 }
 
@@ -444,9 +440,7 @@ html[dir="ltr"] body {
   opacity: 1;
 }
 
-/* ============================================================================
- * 4. Crafted Empty State Illustration
- * ============================================================================ */
+/* 4. Crafted Empty State Illustration */
 
 .vtx-empty-state {
   flex: 1;
@@ -510,9 +504,7 @@ html[dir="ltr"] body {
   font-weight: 500;
 }
 
-/* ============================================================================
- * 5. Dockable Live Inspector Drawer
- * ============================================================================ */
+/* 5. Dockable Live Inspector Drawer */
 
 .vtx-inspector-drawer {
   border-block-start: 1px solid var(--vtx-border-strong);
@@ -641,9 +633,7 @@ html[dir="ltr"] body {
   display: block;
 }
 
-/* ============================================================================
- * 6. Buttons, Inputs, Pills & Icon Controls
- * ============================================================================ */
+/* 6. Buttons, Inputs, Pills & Icon Controls */
 
 .vtx-btn {
   display: inline-flex;
@@ -677,7 +667,12 @@ html[dir="ltr"] body {
 
 .vtx-btn:focus-visible,
 .vtx-icon-btn:focus-visible,
-.vtx-nav-item:focus-visible {
+.vtx-nav-item:focus-visible,
+.vtx-row:focus-visible,
+.vtx-disclosure-btn:focus-visible,
+.vtx-chip-remove:focus-visible,
+.vtx-input:focus-visible,
+.vtx-search-input:focus-visible {
   outline: 2px solid var(--vtx-brand-primary);
   outline-offset: 2px;
 }
@@ -696,7 +691,7 @@ html[dir="ltr"] body {
 
 .vtx-btn-danger {
   background: var(--vtx-status-danger);
-  color: #ffffff;
+  color: var(--vtx-status-on-danger);
   border-color: transparent;
 }
 
@@ -768,7 +763,8 @@ html[dir="ltr"] body {
 }
 
 .vtx-input:focus {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
   border-color: var(--vtx-brand-primary);
 }
 
@@ -817,9 +813,7 @@ html[dir="ltr"] body {
   color: var(--vtx-status-warning);
 }
 
-/* ============================================================================
- * 7. Smart Capture Confirmation, Settings & Diagnostics Modals
- * ============================================================================ */
+/* 7. Smart Capture Confirmation, Settings & Diagnostics Modals */
 
 .vtx-modal-scrim {
   position: fixed;
@@ -1197,6 +1191,10 @@ html[dir="ltr"] body {
 .vtx-chip-remove {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  border-radius: var(--vtx-radius-pill);
   border: none;
   background: transparent;
   color: var(--vtx-text-muted);
@@ -1322,9 +1320,7 @@ html[dir="ltr"] body {
   color: var(--vtx-text-primary);
 }
 
-/* ============================================================================
- * 8. Bottom Status Bar, Floating Undo Toast & Drag-Drop Portal
- * ============================================================================ */
+/* 8. Bottom Status Bar, Floating Undo Toast & Drag-Drop Portal */
 
 .vtx-status-bar {
   display: flex;

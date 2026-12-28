@@ -1,9 +1,9 @@
 /**
- * Calm Clipboard URL Detection Banner (`P2-T15`, `ADR-019`, `SADD §15.6`).
+ * Calm Clipboard URL Detection Banner (`P2-T15`, `ADR-019`, `SADD §15.6`, `C4-023`).
  *
  * Non-intrusive, OKLCH-styled, 100% Logical Properties bilingual EN (LTR) / AR (RTL) notice.
- * Displays ONLY the redacted `displayUrl` (never raw query tokens) and requires explicit user
- * confirmation via `[Add Download]` (prefilling the Add-Download modal) or `[Dismiss]`.
+ * Displays ONLY the redacted `display_url` (`dir="ltr"` isolated) and requires explicit user
+ * confirmation via `[Add Download]` or `[Dismiss]`.
  */
 
 import { useTranslation } from "react-i18next";
@@ -39,7 +39,7 @@ export function ClipboardBanner({ item, onAddDownload, onDismiss }: ClipboardBan
   const { t } = useTranslation();
   const isMedia = item.kind === "media_url";
   const titleKey = isMedia ? "clipboard.titleMedia" : "clipboard.titleFile";
-  const badgeText = isMedia ? t(mediaBadgeKey(item.mediaKind)) : t("clipboard.badgeFile");
+  const badgeText = isMedia ? t(mediaBadgeKey(item.media_kind)) : t("clipboard.badgeFile");
 
   return (
     <section
@@ -60,13 +60,17 @@ export function ClipboardBanner({ item, onAddDownload, onDismiss }: ClipboardBan
             <span className="vtx-clipboard-banner-badge">{badgeText}</span>
           </div>
           <div className="vtx-clipboard-banner-meta">
-            {item.suggestedFilename !== null && item.suggestedFilename.length > 0 && (
-              <span className="vtx-clipboard-banner-filename vtx-ltr-isolate">
-                {item.suggestedFilename}
+            {item.suggested_filename !== null && item.suggested_filename.length > 0 && (
+              <span className="vtx-clipboard-banner-filename vtx-ltr-isolate" dir="ltr">
+                {item.suggested_filename}
               </span>
             )}
-            <span className="vtx-clipboard-banner-url vtx-ltr-isolate" title={item.displayUrl}>
-              {item.displayUrl}
+            <span
+              className="vtx-clipboard-banner-url vtx-ltr-isolate"
+              dir="ltr"
+              title={item.display_url}
+            >
+              {item.display_url}
             </span>
           </div>
         </div>

@@ -1,44 +1,21 @@
 /**
- * Semantic File-Type Badge with crisp `lucide-react` vector icons (`P1.5-T08` / `P1.5-T09`).
+ * Semantic File-Type Badge with crisp `lucide-react` vector icons (`P1.5-T08`, `C4-018`, `C4-031`).
+ *
+ * Delegates executable classification directly to `shared/security/executable-policy.ts` (`56`
+ * canonical Windows extensions + NTFS ADS / trailing `[. ]+$` / RTLO stripping), prioritizes
+ * executable risk strictly BEFORE category icons, and uses semantic CSS classes with zero inline styles.
  */
 
 import { Cpu, FileArchive, FileBox, FileText, Film, Image as ImageIcon, Music } from "lucide-react";
+import { extractFileExtension, isExecutableFilename } from "../security/executable-policy.js";
 
-const EXECUTABLE_EXTS = new Set([
-  "exe",
-  "msi",
-  "msix",
-  "msp",
-  "bat",
-  "cmd",
-  "ps1",
-  "vbs",
-  "vbe",
-  "js",
-  "jse",
-  "hta",
-  "scr",
-  "cpl",
-  "reg",
-  "jar",
-  "lnk",
-  "com",
-  "iso",
-  "img",
-]);
+export { extractFileExtension, isExecutableFilename };
 
-export function extractFileExtension(fileName: string): string {
-  const clean = fileName.trim().replace(/\.+$/, "");
-  const dot = clean.lastIndexOf(".");
-  if (dot <= 0 || dot === clean.length - 1) {
-    return "";
-  }
-  return clean.slice(dot + 1).toLowerCase();
-}
-
-export function isExecutableFilename(fileName: string): boolean {
-  return EXECUTABLE_EXTS.has(extractFileExtension(fileName));
-}
+const VIDEO_EXTS = new Set(["mp4", "mkv", "webm", "avi", "mov"]);
+const AUDIO_EXTS = new Set(["mp3", "flac", "wav", "m4a", "opus"]);
+const ARCHIVE_EXTS = new Set(["zip", "rar", "7z", "tar", "gz", "bz2", "zst", "xz", "iso", "img"]);
+const DOCUMENT_EXTS = new Set(["pdf", "doc", "docx", "epub", "txt"]);
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "svg"]);
 
 interface FileTypeBadgeProps {
   readonly categoryId: string;
@@ -46,56 +23,50 @@ interface FileTypeBadgeProps {
   readonly size?: "sm" | "md" | "lg";
 }
 
-export function FileTypeBadge({ categoryId, fileName, size = "md" }: FileTypeBadgeProps) {
-  const ext = extractFileExtension(fileName);
-  const iconPx = size === "lg" ? 22 : size === "sm" ? 15 : 18;
-  const dim = size === "lg" ? 44 : size === "sm" ? 28 : 36;
+type BadgeKind = "default" | "video" | "audio" | "archive" | "program" | "document" | "image";
 
-  let tint = "var(--vtx-brand-subtle)";
-  let fg = "var(--vtx-brand-primary)";
-  let Icon = FileBox;
-
-  if (categoryId === "video" || ["mp4", "mkv", "webm", "avi", "mov"].includes(ext)) {
-    tint = "var(--vtx-tint-video)";
-    fg = "#a78bfa";
-    Icon = Film;
-  } else if (categoryId === "audio" || ["mp3", "flac", "wav", "m4a", "opus"].includes(ext)) {
-    tint = "var(--vtx-tint-audio)";
-    fg = "#ec4899";
-    Icon = Music;
-  } else if (
-    categoryId === "compressed" ||
-    ["zip", "rar", "7z", "tar", "gz", "zst", "xz", "iso", "img"].includes(ext)
-  ) {
-    tint = "var(--vtx-tint-archive)";
-    fg = "var(--vtx-status-warning)";
-    Icon = FileArchive;
-  } else if (categoryId === "programs" || EXECUTABLE_EXTS.has(ext)) {
-    tint = "var(--vtx-tint-program)";
-    fg = "var(--vtx-status-active)";
-    Icon = Cpu;
-  } else if (categoryId === "documents" || ["pdf", "doc", "docx", "epub", "txt"].includes(ext)) {
-    tint = "var(--vtx-tint-document)";
-    fg = "var(--vtx-status-success)";
-    Icon = FileText;
-  } else if (categoryId === "images" || ["png", "jpg", "jpeg", "webp", "svg"].includes(ext)) {
-    tint = "var(--vtx-tint-image)";
-    fg = "var(--vtx-brand-primary)";
-    Icon = ImageIcon;
+function resolveBadgeAppearance(
+  categoryId: string,
+  fileName: string,
+): {
+  readonly kind: BadgeKind;
+  readonly Icon: typeof FileBox;
+} {
+  // Security-first (`C4-031`): high-risk executables ALWAYS display the program/executable badge
+  // even when categorized under compressed/documents/media (e.g. renamed "installer.exe").
+  if (isExecutableFilename(fileName) || categoryId === "programs") {
+    return { kind: "program", Icon: Cpu };
   }
+
+  const ext = extractFileExtension(fileName);
+  if (categoryId === "video" || VIDEO_EXTS.has(ext)) {
+    return { kind: "video", Icon: Film };
+  }
+  if (categoryId === "audio" || AUDIO_EXTS.has(ext)) {
+    return { kind: "audio", Icon: Music };
+  }
+  if (categoryId === "compressed" || ARCHIVE_EXTS.has(ext)) {
+    return { kind: "archive", Icon: FileArchive };
+  }
+  if (categoryId === "documents" || DOCUMENT_EXTS.has(ext)) {
+    return { kind: "document", Icon: FileText };
+  }
+  if (categoryId === "images" || IMAGE_EXTS.has(ext)) {
+    return { kind: "image", Icon: ImageIcon };
+  }
+  return { kind: "default", Icon: FileBox };
+}
+
+export function FileTypeBadge({ categoryId, fileName, size = "md" }: FileTypeBadgeProps) {
+  const iconPx = size === "lg" ? 22 : size === "sm" ? 15 : 18;
+  const { kind, Icon } = resolveBadgeAppearance(categoryId, fileName);
 
   return (
     <span
-      className="vtx-file-badge"
+      className={`vtx-file-badge vtx-file-badge-${size} vtx-file-badge-${kind}`}
       aria-hidden="true"
-      style={{
-        inlineSize: `${dim}px`,
-        blockSize: `${dim}px`,
-        background: tint,
-        color: fg,
-      }}
     >
-      <Icon size={iconPx} strokeWidth={1.9} />
+      <Icon size={iconPx} strokeWidth={1.75} />
     </span>
   );
 }
