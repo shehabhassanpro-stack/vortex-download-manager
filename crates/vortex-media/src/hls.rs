@@ -1,4 +1,5 @@
-//! Native `HLS` (`.m3u8`) master & `VOD` media playlist parser with `ADR-011` `DRM` guard (`P2-T08b`).
+//! Native `HLS` (`.m3u8`) master & `VOD` media playlist parser with strict `RFC 8216` state
+//! tracking and `ADR-011` `DRM` guard (`P2-T08b`, `C3-043`, `C3-045`).
 
 use std::collections::BTreeMap;
 
@@ -6,34 +7,24 @@ use url::Url;
 use vortex_application::AppResult;
 use vortex_error::TraceId;
 
-use crate::catalog::drm_unsupported_err;
 pub use crate::hls_crypto::{
-    HLS_AES128_IV_LEN, HLS_AES128_KEY_LEN, decrypt_aes128_cbc, resolve_hls_iv,
+    HLS_AES128_IV_LEN, HLS_AES128_KEY_LEN, decrypt_aes128_cbc, decrypt_aes128_cbc_in_place,
+    resolve_hls_iv,
 };
 use crate::hls_crypto::{
-    RawByteRange, malformed_err, parse_attribute_list, parse_hex_iv, parse_raw_byterange,
+    RawByteRange, malformed_err, parse_attribute_list, parse_raw_byterange,
     resolve_and_validate_stream_url, sec_err, validate_base_url,
 };
+use crate::hls_tags::{build_variant, parse_key_tag, parse_map_tag, parse_media_rendition};
 
 /// Maximum accepted `HLS` / `DASH` manifest payload size (`4 MiB` — `TH-27`).
 pub const MAX_STREAM_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum segments accepted in a single `HLS` or `DASH` track (`20,000` — `DoS` cap).
+/// Maximum segments accepted in a single `HLS` track (`20,000` — `DoS` cap).
 pub const MAX_STREAM_SEGMENTS: usize = 20_000;
 
 /// Maximum variant or rendition entries accepted in an `HLS` master playlist.
 pub const MAX_HLS_VARIANTS: usize = 1_024;
-
-const HLS_DRM_KEYFORMATS: &[&str] = &[
-    "com.apple.streamingkeydelivery",
-    "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
-    "9a04f079-9840-4286-ab92-e65be0885f95",
-    "94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
-    "com.microsoft.playready",
-    "widevine",
-    "playready",
-    "fairplay",
-];
 
 /// Resolved inclusive-offset byte range for an `HLS` segment or `#EXT-X-MAP` init header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +66,8 @@ pub struct HlsInitSegment {
 pub struct HlsSegment {
     /// `RFC 8216` media sequence number (`media_sequence + index`).
     pub sequence: u64,
+    /// Discontinuity epoch incremented on every `#EXT-X-DISCONTINUITY` tag (`C3-045`).
+    pub discontinuity_epoch: u32,
     /// Validated `http`/`https` segment `URL`.
     pub uri: String,
     /// Segment duration in seconds from `#EXTINF`.
@@ -177,9 +170,10 @@ pub enum HlsPlaylist {
 ///
 /// # Errors
 /// - `VTX-SEC-001`: oversized manifest (`> 4 MiB`), `> 20,000` segments, unsafe/non-`HTTP(S)` `URL`,
-///   or unsupported live/infinite stream lacking `#EXT-X-ENDLIST`.
+///   `https -> http` scheme downgrade, or unsupported live/infinite stream lacking `#EXT-X-ENDLIST`.
 /// - `VTX-SEC-002`: `DRM` encryption (`SAMPLE-AES`, `SAMPLE-AES-CTR`, `FairPlay`, `Widevine`, `PlayReady`).
-/// - `VTX-NET-005`: invalid `UTF-8`, missing `#EXTM3U` header, malformed attributes, or empty playlist.
+/// - `VTX-NET-005`: invalid `UTF-8`, missing `#EXTM3U` header, malformed attributes, post-segment
+///   `#EXT-X-MEDIA-SEQUENCE`, invalid implicit `#EXT-X-BYTERANGE`, or empty playlist.
 pub fn parse_hls_playlist(
     raw_bytes: &[u8],
     base_url: &str,
@@ -285,6 +279,9 @@ fn parse_master_playlist(
 struct MediaParseState {
     target_duration: Option<f64>,
     media_sequence: u64,
+    seen_media_sequence: bool,
+    seen_first_segment: bool,
+    discontinuity_epoch: u32,
     has_endlist: bool,
     encryption: HlsEncryption,
     init_map: Option<HlsInitSegment>,
@@ -340,6 +337,14 @@ fn apply_media_tag(
     base: &Url,
     trace_id: TraceId,
 ) -> AppResult<()> {
+    if line == "#EXT-X-DISCONTINUITY" {
+        st.discontinuity_epoch = st
+            .discontinuity_epoch
+            .checked_add(1)
+            .ok_or_else(|| malformed_err(trace_id, "HLS discontinuity epoch overflow"))?;
+        st.last_range_end = None;
+        return Ok(());
+    }
     if let Some(rest) = line
         .strip_prefix("#EXT-X-KEY:")
         .or_else(|| line.strip_prefix("#EXT-X-SESSION-KEY:"))
@@ -348,9 +353,23 @@ fn apply_media_tag(
     } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
         st.init_map = Some(parse_map_tag(rest, base, &st.encryption, trace_id)?);
     } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+        if st.seen_first_segment || st.seen_media_sequence {
+            return Err(malformed_err(
+                trace_id,
+                "#EXT-X-MEDIA-SEQUENCE must appear at most once and before the first media segment (RFC 8216 §4.3.3.2)",
+            ));
+        }
         st.media_sequence = rest.trim().parse::<u64>().map_err(|_| {
             malformed_err(trace_id, format!("Invalid #EXT-X-MEDIA-SEQUENCE `{rest}`"))
         })?;
+        st.seen_media_sequence = true;
+    } else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+        if st.seen_first_segment {
+            return Err(malformed_err(
+                trace_id,
+                "#EXT-X-DISCONTINUITY-SEQUENCE must appear before the first media segment (RFC 8216 §4.3.3.3)",
+            ));
+        }
     } else if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
         st.target_duration = rest
             .trim()
@@ -390,10 +409,20 @@ fn push_media_segment(
     let uri = resolve_and_validate_stream_url(base, line, trace_id)?;
     let byte_range = resolve_segment_byterange(st, &uri, trace_id)?;
     let duration_secs = st.pending_duration.take().unwrap_or(0.0);
-    st.total_duration += duration_secs;
+    let next_total_dur = st.total_duration + duration_secs;
+    if !next_total_dur.is_finite() {
+        return Err(malformed_err(trace_id, "HLS total duration overflow"));
+    }
+    st.total_duration = next_total_dur;
+    st.seen_first_segment = true;
     let idx = u64::try_from(st.segments.len()).unwrap_or(u64::MAX);
+    let sequence = st
+        .media_sequence
+        .checked_add(idx)
+        .ok_or_else(|| malformed_err(trace_id, "HLS #EXT-X-MEDIA-SEQUENCE arithmetic overflow"))?;
     st.segments.push(HlsSegment {
-        sequence: st.media_sequence.saturating_add(idx),
+        sequence,
+        discontinuity_epoch: st.discontinuity_epoch,
         uri,
         duration_secs,
         byte_range,
@@ -409,6 +438,9 @@ fn resolve_segment_byterange(
     trace_id: TraceId,
 ) -> AppResult<Option<HlsByteRange>> {
     let Some(raw) = st.pending_range.take() else {
+        // RFC 8216 §4.3.2.2: omitted @offset applies only immediately after a preceding
+        // byte-ranged media segment targeting the same URI.
+        st.last_range_end = None;
         return Ok(None);
     };
     let offset = match raw.offset {
@@ -431,154 +463,4 @@ fn resolve_segment_byterange(
         length: raw.length,
         offset,
     }))
-}
-
-fn parse_key_tag(rest: &str, base: &Url, trace_id: TraceId) -> AppResult<HlsEncryption> {
-    let attrs = parse_attribute_list(rest, trace_id)?;
-    let method = attrs
-        .get("METHOD")
-        .map_or_default(|s| s.to_ascii_uppercase());
-    let keyformat = attrs
-        .get("KEYFORMAT")
-        .map_or_default(|s| s.to_ascii_lowercase());
-    let raw_uri = attrs.get("URI").map(String::as_str);
-
-    if is_drm_key(&method, &keyformat, raw_uri) {
-        return Err(drm_unsupported_err(
-            trace_id,
-            format!("DRM-protected HLS stream detected (METHOD={method}, KEYFORMAT={keyformat})"),
-        ));
-    }
-    match method.as_str() {
-        "NONE" => Ok(HlsEncryption::None),
-        "AES-128" => {
-            if !keyformat.is_empty() && keyformat != "identity" {
-                return Err(drm_unsupported_err(
-                    trace_id,
-                    format!("Unsupported HLS KEYFORMAT `{keyformat}`"),
-                ));
-            }
-            let uri_str = raw_uri.ok_or_else(|| {
-                malformed_err(trace_id, "HLS AES-128 #EXT-X-KEY is missing required URI")
-            })?;
-            let key_uri = resolve_and_validate_stream_url(base, uri_str, trace_id)?;
-            let iv = attrs
-                .get("IV")
-                .map(|raw_iv| parse_hex_iv(raw_iv, trace_id))
-                .transpose()?;
-            Ok(HlsEncryption::Aes128 { key_uri, iv })
-        }
-        other => Err(drm_unsupported_err(
-            trace_id,
-            format!("Unsupported HLS encryption METHOD `{other}`"),
-        )),
-    }
-}
-
-fn is_drm_key(method_upper: &str, keyformat_lower: &str, raw_uri: Option<&str>) -> bool {
-    if matches!(
-        method_upper,
-        "SAMPLE-AES" | "SAMPLE-AES-CTR" | "SAMPLE-AES-CENC"
-    ) || HLS_DRM_KEYFORMATS
-        .iter()
-        .any(|pat| keyformat_lower.contains(pat))
-    {
-        return true;
-    }
-    raw_uri.is_some_and(|uri| {
-        let lower = uri.to_ascii_lowercase();
-        lower.starts_with("skd://") || HLS_DRM_KEYFORMATS.iter().any(|pat| lower.contains(pat))
-    })
-}
-
-fn parse_map_tag(
-    rest: &str,
-    base: &Url,
-    encryption: &HlsEncryption,
-    trace_id: TraceId,
-) -> AppResult<HlsInitSegment> {
-    let attrs = parse_attribute_list(rest, trace_id)?;
-    let raw_uri = attrs
-        .get("URI")
-        .ok_or_else(|| malformed_err(trace_id, "#EXT-X-MAP is missing required URI attribute"))?;
-    let uri = resolve_and_validate_stream_url(base, raw_uri, trace_id)?;
-    let byte_range = match attrs.get("BYTERANGE") {
-        Some(raw) => {
-            let parsed = parse_raw_byterange(raw, trace_id)?;
-            Some(HlsByteRange {
-                length: parsed.length,
-                offset: parsed.offset.unwrap_or(0),
-            })
-        }
-        None => None,
-    };
-    Ok(HlsInitSegment {
-        uri,
-        byte_range,
-        encryption: encryption.clone(),
-    })
-}
-
-fn parse_media_rendition(
-    rest: &str,
-    base: &Url,
-    trace_id: TraceId,
-) -> AppResult<Option<HlsRendition>> {
-    let attrs = parse_attribute_list(rest, trace_id)?;
-    let kind = match attrs.get("TYPE").map(String::as_str) {
-        Some("AUDIO") => HlsRenditionKind::Audio,
-        Some("SUBTITLES") => HlsRenditionKind::Subtitles,
-        _ => return Ok(None),
-    };
-    let uri = match attrs.get("URI") {
-        Some(raw) if !raw.trim().is_empty() => {
-            Some(resolve_and_validate_stream_url(base, raw, trace_id)?)
-        }
-        _ => None,
-    };
-    Ok(Some(HlsRendition {
-        kind,
-        group_id: attrs.get("GROUP-ID").cloned().unwrap_or_default(),
-        name: attrs.get("NAME").cloned().unwrap_or_default(),
-        language: attrs.get("LANGUAGE").cloned(),
-        uri,
-        is_default: attrs.get("DEFAULT").is_some_and(|v| v == "YES"),
-        autoselect: attrs.get("AUTOSELECT").is_some_and(|v| v == "YES"),
-    }))
-}
-
-fn build_variant(
-    uri: String,
-    attrs: &BTreeMap<String, String>,
-    trace_id: TraceId,
-) -> AppResult<HlsVariant> {
-    let bandwidth = attrs
-        .get("BANDWIDTH")
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| malformed_err(trace_id, "#EXT-X-STREAM-INF missing valid BANDWIDTH"))?;
-    let (width, height) = attrs
-        .get("RESOLUTION")
-        .and_then(|s| parse_resolution(s))
-        .map_or((None, None), |(w, h)| (Some(w), Some(h)));
-    Ok(HlsVariant {
-        uri,
-        bandwidth,
-        average_bandwidth: attrs
-            .get("AVERAGE-BANDWIDTH")
-            .and_then(|s| s.parse::<u64>().ok()),
-        width,
-        height,
-        frame_rate: attrs
-            .get("FRAME-RATE")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0),
-        codecs: attrs.get("CODECS").cloned(),
-        audio_group: attrs.get("AUDIO").cloned(),
-        subtitles_group: attrs.get("SUBTITLES").cloned(),
-    })
-}
-
-fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
-    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }

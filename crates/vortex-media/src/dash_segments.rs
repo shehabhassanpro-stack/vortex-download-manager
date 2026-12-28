@@ -1,373 +1,266 @@
-//! `DASH` `SegmentTemplate` (`SegmentTimeline` & fixed duration) and `SegmentList` resolver (`P2-T08b`).
+//! Lazy `O(1)`-RAM `MPEG-DASH` addressing types ([`DashAddressingPlan`], [`DashLazyTemplateCursor`],
+//! [`DashSegmentIter`], [`DashTimelineRun`]) (`C3-046`, `C3-047`).
 
-use url::Url;
 use vortex_application::AppResult;
 use vortex_error::TraceId;
 
 use crate::dash::{DashByteRange, DashSegment};
-use crate::dash_xml::{XmlNode, expand_dash_template};
-use crate::hls::MAX_STREAM_SEGMENTS;
-use crate::hls_crypto::{malformed_err, resolve_and_validate_stream_url, sec_err};
+use crate::dash_xml::expand_dash_template_escaped;
+use crate::hls_crypto::{malformed_err, resolve_and_validate_stream_url, validate_base_url};
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RawSegmentTemplate {
-    pub(crate) initialization: Option<String>,
-    pub(crate) media: Option<String>,
-    pub(crate) timescale: Option<u64>,
-    pub(crate) duration: Option<u64>,
-    pub(crate) start_number: Option<u64>,
-    pub(crate) timeline: Vec<TimelineEntry>,
+/// Maximum segments permitted in a single `DASH` `Representation` (`25,000` — `C3-046`).
+pub const MAX_DASH_SEGMENTS_PER_REPRESENTATION: u128 = 25_000;
+
+/// Maximum combined segments permitted across all tracks of a `DASH` download job (`50,000` — `C3-046`).
+pub const MAX_DASH_TOTAL_JOB_SEGMENTS: u128 = 50_000;
+
+/// Compact run-length segment group produced from a `DASH` `<SegmentTimeline>` `<S>` element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DashTimelineRun {
+    /// Zero-based index of the first segment produced by this run.
+    pub first_seg_index: u32,
+    /// Number of segments produced by this run (`>= 1`).
+    pub count: u32,
+    /// Starting presentation timestamp in timescale ticks (`u128`).
+    pub start_time: u128,
+    /// Duration of each segment in timescale ticks (`>= 1`).
+    pub duration: u128,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TimelineEntry {
-    pub(crate) t: Option<u64>,
-    pub(crate) d: u64,
-    pub(crate) r: i64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DashTemplateTickMode {
+    Fixed { duration: u128 },
+    Timeline(Vec<DashTimelineRun>),
 }
 
-impl RawSegmentTemplate {
-    pub(crate) fn from_node(node: &XmlNode) -> Self {
-        let mut timeline = Vec::new();
-        if let Some(tl) = node.first_child("SegmentTimeline") {
-            for s in tl.children_named("S") {
-                if let Some(d) = s.attr("d").and_then(|v| v.parse::<u64>().ok()) {
-                    timeline.push(TimelineEntry {
-                        t: s.attr("t").and_then(|v| v.parse::<u64>().ok()),
-                        d,
-                        r: s.attr("r").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
-                    });
+/// Lazy `O(1)`-RAM `MPEG-DASH` `<SegmentTemplate>` cursor (`sizeof <= 256 B`, zero upfront
+/// `Vec<DashSegment>` allocation — `C3-046`, `C3-047`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashLazyTemplateCursor {
+    pub(crate) base_url: String,
+    pub(crate) media_template: String,
+    pub(crate) escaped_rep_id: String,
+    pub(crate) bandwidth: u64,
+    pub(crate) timescale: u64,
+    pub(crate) start_number: u64,
+    pub(crate) presentation_time_offset: u128,
+    pub(crate) verified_total_segments: u32,
+    pub(crate) mode: DashTemplateTickMode,
+}
+
+const _: () = assert!(std::mem::size_of::<DashLazyTemplateCursor>() <= 256);
+
+impl DashLazyTemplateCursor {
+    /// Pre-verified segment count (`1..=25,000`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.verified_total_segments as usize
+    }
+
+    /// Returns `true` if this cursor yields zero segments.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.verified_total_segments == 0
+    }
+
+    /// Configured `SegmentTemplate@presentationTimeOffset` in timescale ticks.
+    #[must_use]
+    pub const fn presentation_time_offset(&self) -> u128 {
+        self.presentation_time_offset
+    }
+
+    /// `RFC 3986`-escaped `$RepresentationID$` token value.
+    #[must_use]
+    pub fn escaped_rep_id(&self) -> &str {
+        &self.escaped_rep_id
+    }
+
+    /// Exact total duration across all segments in seconds, computed in `O(|runs|)`.
+    #[must_use]
+    pub fn total_duration_secs(&self) -> Option<f64> {
+        let total_ticks: u128 = match &self.mode {
+            DashTemplateTickMode::Fixed { duration } => {
+                u128::from(self.verified_total_segments).checked_mul(*duration)?
+            }
+            DashTemplateTickMode::Timeline(runs) => {
+                let mut acc = 0_u128;
+                for run in runs {
+                    let span = u128::from(run.count).checked_mul(run.duration)?;
+                    acc = acc.checked_add(span)?;
                 }
+                acc
+            }
+        };
+        #[allow(clippy::cast_precision_loss)]
+        Some((total_ticks as f64) / (self.timescale as f64))
+    }
+
+    /// Resolves the segment at zero-based `index` lazily in `O(1)` (`Fixed`) or `O(log |runs|)`
+    /// (`Timeline`) without allocating a full segment list (`C3-046`).
+    ///
+    /// # Errors
+    /// Returns `VTX-NET-005` if `index >= self.len()` or `VTX-SEC-001` if URL validation fails.
+    pub fn segment_at(&self, index: usize, trace_id: TraceId) -> AppResult<DashSegment> {
+        let total = self.len();
+        if index >= total {
+            return Err(malformed_err(
+                trace_id,
+                format!("DASH segment index {index} out of bounds (len={total})"),
+            ));
+        }
+        let idx_u128 = u128::try_from(index).unwrap_or(u128::MAX);
+        let seg_num = u128::from(self.start_number)
+            .checked_add(idx_u128)
+            .ok_or_else(|| malformed_err(trace_id, "DASH $Number$ arithmetic overflow"))?;
+        let (seg_time, seg_dur_ticks) = self.resolve_ticks_at(index, trace_id)?;
+        let expanded = expand_dash_template_escaped(
+            &self.media_template,
+            &self.escaped_rep_id,
+            seg_num,
+            seg_time,
+            u128::from(self.bandwidth),
+            trace_id,
+        )?;
+        let base = validate_base_url(&self.base_url, trace_id)?;
+        let url = resolve_and_validate_stream_url(&base, &expanded, trace_id)?;
+        #[allow(clippy::cast_precision_loss)]
+        let duration_secs = Some((seg_dur_ticks as f64) / (self.timescale as f64));
+        Ok(DashSegment {
+            url,
+            byte_range: None,
+            duration_secs,
+        })
+    }
+
+    /// Returns a lazy `O(1)`-RAM iterator over every segment described by this template cursor.
+    #[must_use]
+    pub const fn iter(&self, trace_id: TraceId) -> DashSegmentIter<'_> {
+        DashSegmentIter {
+            cursor: self,
+            next_index: 0,
+            trace_id,
+        }
+    }
+
+    fn resolve_ticks_at(&self, index: usize, trace_id: TraceId) -> AppResult<(u128, u128)> {
+        match &self.mode {
+            DashTemplateTickMode::Fixed { duration } => {
+                let offset = u128::try_from(index)
+                    .unwrap_or(u128::MAX)
+                    .checked_mul(*duration)
+                    .and_then(|d| self.presentation_time_offset.checked_add(d))
+                    .ok_or_else(|| malformed_err(trace_id, "DASH $Time$ overflow"))?;
+                Ok((offset, *duration))
+            }
+            DashTemplateTickMode::Timeline(runs) => {
+                let idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+                let pos = runs.partition_point(|r| r.first_seg_index <= idx_u32);
+                let run = pos
+                    .checked_sub(1)
+                    .and_then(|i| runs.get(i))
+                    .ok_or_else(|| malformed_err(trace_id, "DASH timeline cursor lookup failed"))?;
+                let delta = u128::from(idx_u32.saturating_sub(run.first_seg_index));
+                let seg_time = delta
+                    .checked_mul(run.duration)
+                    .and_then(|d| run.start_time.checked_add(d))
+                    .ok_or_else(|| malformed_err(trace_id, "DASH timeline $Time$ overflow"))?;
+                Ok((seg_time, run.duration))
             }
         }
-        Self {
-            initialization: node.attr("initialization").map(str::to_owned),
-            media: node.attr("media").map(str::to_owned),
-            timescale: node.attr("timescale").and_then(|v| v.parse::<u64>().ok()),
-            duration: node.attr("duration").and_then(|v| v.parse::<u64>().ok()),
-            start_number: node.attr("startNumber").and_then(|v| v.parse::<u64>().ok()),
-            timeline,
-        }
     }
 }
 
-pub(crate) fn merge_templates(
-    parent: Option<&RawSegmentTemplate>,
-    child: Option<&RawSegmentTemplate>,
-) -> Option<RawSegmentTemplate> {
-    match (parent, child) {
-        (None, None) => None,
-        (Some(p), None) => Some(p.clone()),
-        (None, Some(c)) => Some(c.clone()),
-        (Some(p), Some(c)) => Some(RawSegmentTemplate {
-            initialization: c
-                .initialization
-                .clone()
-                .or_else(|| p.initialization.clone()),
-            media: c.media.clone().or_else(|| p.media.clone()),
-            timescale: c.timescale.or(p.timescale),
-            duration: c.duration.or(p.duration),
-            start_number: c.start_number.or(p.start_number),
-            timeline: if c.timeline.is_empty() {
-                p.timeline.clone()
-            } else {
-                c.timeline.clone()
-            },
-        }),
-    }
-}
-
-pub(crate) fn resolve_segment_template(
-    tpl: &RawSegmentTemplate,
-    rep_id: &str,
-    bandwidth: u64,
-    rep_base: &Url,
-    period_duration: Option<f64>,
-    trace_id: TraceId,
-) -> AppResult<(Option<DashSegment>, Vec<DashSegment>)> {
-    let timescale = tpl.timescale.unwrap_or(1);
-    if timescale == 0 {
-        return Err(malformed_err(
-            trace_id,
-            "DASH SegmentTemplate timescale cannot be 0",
-        ));
-    }
-    let start_number = tpl.start_number.unwrap_or(1);
-    let init_segment = match &tpl.initialization {
-        Some(raw) => {
-            let expanded = expand_dash_template(raw, rep_id, start_number, 0, bandwidth, trace_id)?;
-            Some(DashSegment {
-                url: resolve_and_validate_stream_url(rep_base, &expanded, trace_id)?,
-                byte_range: None,
-                duration_secs: None,
-            })
-        }
-        None => None,
-    };
-    let media_tpl = tpl.media.as_deref().ok_or_else(|| {
-        malformed_err(trace_id, "DASH SegmentTemplate is missing media attribute")
-    })?;
-
-    let ctx = TemplateExpandCtx {
-        media_tpl,
-        rep_id,
-        bandwidth,
-        rep_base,
-        timescale,
-        start_number,
-        period_duration,
-        trace_id,
-    };
-    let mut segments = Vec::new();
-    if tpl.timeline.is_empty() {
-        expand_fixed_duration_segments(tpl.duration, &ctx, &mut segments)?;
-    } else {
-        expand_timeline_segments(&tpl.timeline, &ctx, &mut segments)?;
-    }
-
-    if segments.is_empty() {
-        return Err(malformed_err(
-            trace_id,
-            format!("DASH Representation `{rep_id}` produced zero media segments"),
-        ));
-    }
-    Ok((init_segment, segments))
-}
-
-struct TemplateExpandCtx<'a> {
-    media_tpl: &'a str,
-    rep_id: &'a str,
-    bandwidth: u64,
-    rep_base: &'a Url,
-    timescale: u64,
-    start_number: u64,
-    period_duration: Option<f64>,
+/// Lazy `Iterator` over [`DashLazyTemplateCursor`] yielding [`AppResult<DashSegment>`].
+#[derive(Debug)]
+pub struct DashSegmentIter<'a> {
+    cursor: &'a DashLazyTemplateCursor,
+    next_index: usize,
     trace_id: TraceId,
 }
 
-fn expand_fixed_duration_segments(
-    duration_opt: Option<u64>,
-    ctx: &TemplateExpandCtx<'_>,
-    segments: &mut Vec<DashSegment>,
-) -> AppResult<()> {
-    let dur_ticks = duration_opt.filter(|&d| d > 0).ok_or_else(|| {
-        malformed_err(
-            ctx.trace_id,
-            "DASH SegmentTemplate without SegmentTimeline requires positive duration",
-        )
-    })?;
-    let total_secs = ctx.period_duration.filter(|&d| d > 0.0).ok_or_else(|| {
-        malformed_err(
-            ctx.trace_id,
-            "DASH fixed-duration SegmentTemplate requires Period or MPD duration",
-        )
-    })?;
-    #[allow(clippy::cast_precision_loss)]
-    let seg_secs = (dur_ticks as f64) / (ctx.timescale as f64);
-    let count_f = (total_secs / seg_secs).ceil();
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let count = if !count_f.is_finite() || count_f <= 0.0 {
-        0_usize
-    } else if count_f > (MAX_STREAM_SEGMENTS as f64) {
-        return Err(sec_err(
-            ctx.trace_id,
-            format!("DASH SegmentTemplate exceeds maximum {MAX_STREAM_SEGMENTS} segments"),
-        ));
-    } else {
-        count_f as usize
-    };
-    for idx in 0..count {
-        let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
-        let expanded = expand_dash_template(
-            ctx.media_tpl,
-            ctx.rep_id,
-            ctx.start_number.saturating_add(idx_u64),
-            idx_u64.saturating_mul(dur_ticks),
-            ctx.bandwidth,
-            ctx.trace_id,
-        )?;
-        segments.push(DashSegment {
-            url: resolve_and_validate_stream_url(ctx.rep_base, &expanded, ctx.trace_id)?,
-            byte_range: None,
-            duration_secs: Some(seg_secs),
-        });
-    }
-    Ok(())
-}
+impl Iterator for DashSegmentIter<'_> {
+    type Item = AppResult<DashSegment>;
 
-fn expand_timeline_segments(
-    timeline: &[TimelineEntry],
-    ctx: &TemplateExpandCtx<'_>,
-    segments: &mut Vec<DashSegment>,
-) -> AppResult<()> {
-    let mut cur_time = 0_u64;
-    let mut cur_num = ctx.start_number;
-    for entry in timeline {
-        if entry.d == 0 {
-            return Err(malformed_err(
-                ctx.trace_id,
-                "DASH SegmentTimeline <S> duration d cannot be 0",
-            ));
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_index >= self.cursor.len() {
+            return None;
         }
-        if let Some(t) = entry.t {
-            cur_time = t;
-        }
-        let repeat_count = compute_timeline_repeat(
-            entry,
-            cur_time,
-            ctx.timescale,
-            ctx.period_duration,
-            ctx.trace_id,
-        )?;
-        if segments.len().saturating_add(repeat_count) > MAX_STREAM_SEGMENTS {
-            return Err(sec_err(
-                ctx.trace_id,
-                format!("DASH SegmentTimeline exceeds maximum {MAX_STREAM_SEGMENTS} segments"),
-            ));
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let seg_secs = (entry.d as f64) / (ctx.timescale as f64);
-        for _ in 0..repeat_count {
-            let expanded = expand_dash_template(
-                ctx.media_tpl,
-                ctx.rep_id,
-                cur_num,
-                cur_time,
-                ctx.bandwidth,
-                ctx.trace_id,
-            )?;
-            segments.push(DashSegment {
-                url: resolve_and_validate_stream_url(ctx.rep_base, &expanded, ctx.trace_id)?,
-                byte_range: None,
-                duration_secs: Some(seg_secs),
-            });
-            cur_time = cur_time.saturating_add(entry.d);
-            cur_num = cur_num.saturating_add(1);
-        }
+        let idx = self.next_index;
+        self.next_index += 1;
+        Some(self.cursor.segment_at(idx, self.trace_id))
     }
-    Ok(())
-}
 
-fn compute_timeline_repeat(
-    entry: &TimelineEntry,
-    cur_time: u64,
-    timescale: u64,
-    period_duration: Option<f64>,
-    trace_id: TraceId,
-) -> AppResult<usize> {
-    if entry.r >= 0 {
-        let total = u64::try_from(entry.r).unwrap_or(u64::MAX).saturating_add(1);
-        if total > (MAX_STREAM_SEGMENTS as u64) {
-            return Err(sec_err(
-                trace_id,
-                format!("DASH SegmentTimeline repeat count exceeds {MAX_STREAM_SEGMENTS}"),
-            ));
-        }
-        return Ok(usize::try_from(total).unwrap_or(MAX_STREAM_SEGMENTS));
-    }
-    let Some(dur_secs) = period_duration.filter(|&d| d > 0.0) else {
-        return Err(sec_err(
-            trace_id,
-            "DASH SegmentTimeline negative repeat r requires bounded static Period duration",
-        ));
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let rem_ticks = (dur_secs * (timescale as f64) - (cur_time as f64)).max(0.0);
-    #[allow(clippy::cast_precision_loss)]
-    let count_f = (rem_ticks / (entry.d as f64)).ceil();
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    if !count_f.is_finite() || count_f > (MAX_STREAM_SEGMENTS as f64) {
-        Err(sec_err(
-            trace_id,
-            format!("DASH SegmentTimeline repeat count exceeds {MAX_STREAM_SEGMENTS}"),
-        ))
-    } else {
-        Ok((count_f as usize).max(1))
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.cursor.len().saturating_sub(self.next_index);
+        (rem, Some(rem))
     }
 }
 
-pub(crate) fn resolve_segment_list(
-    list_node: &XmlNode,
-    rep_base: &Url,
-    trace_id: TraceId,
-) -> AppResult<(Option<DashSegment>, Vec<DashSegment>)> {
-    let init_segment = match list_node.first_child("Initialization") {
-        Some(init_node) => Some(DashSegment {
-            url: match init_node.attr("sourceURL") {
-                Some(raw) => resolve_and_validate_stream_url(rep_base, raw, trace_id)?,
-                None => rep_base.to_string(),
-            },
-            byte_range: init_node
-                .attr("range")
-                .map(|r| parse_dash_byte_range(r, trace_id))
-                .transpose()?,
-            duration_secs: None,
-        }),
-        None => None,
-    };
-
-    let mut segments = Vec::new();
-    for seg_node in list_node.children_named("SegmentURL") {
-        if segments.len() >= MAX_STREAM_SEGMENTS {
-            return Err(sec_err(
-                trace_id,
-                format!("DASH SegmentList exceeds maximum {MAX_STREAM_SEGMENTS} segments"),
-            ));
-        }
-        segments.push(DashSegment {
-            url: match seg_node.attr("media") {
-                Some(raw) => resolve_and_validate_stream_url(rep_base, raw, trace_id)?,
-                None => rep_base.to_string(),
-            },
-            byte_range: seg_node
-                .attr("mediaRange")
-                .map(|r| parse_dash_byte_range(r, trace_id))
-                .transpose()?,
-            duration_secs: None,
-        });
-    }
-    if segments.is_empty() {
-        return Err(malformed_err(
-            trace_id,
-            "DASH <SegmentList> contains zero <SegmentURL> entries",
-        ));
-    }
-    Ok((init_segment, segments))
+/// Unified `MPEG-DASH` representation addressing plan (`C3-046`, `C3-047`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DashAddressingPlan {
+    /// `<SegmentBase>` or single `<BaseURL>` On-Demand representation (`C3-047`).
+    SingleBase {
+        /// Validated `http`/`https` media resource `URL`.
+        media_url: String,
+        /// Optional validated `Initialization@sourceURL` (when distinct from `media_url`).
+        init_url: Option<String>,
+        /// Optional `<Initialization range="..."/>` byte sub-range.
+        init_range: Option<DashByteRange>,
+        /// Optional `<SegmentBase indexRange="..."/>` byte sub-range.
+        index_range: Option<DashByteRange>,
+        /// Optional presentation duration in seconds.
+        duration_secs: Option<f64>,
+    },
+    /// Explicit `<SegmentList>` (`len <= 25,000`).
+    ExplicitList {
+        /// Ordered media segments (`1..=25,000`).
+        segments: Vec<DashSegment>,
+    },
+    /// Lazy `O(1)`-memory `<SegmentTemplate>` (`sizeof <= 256 B`, zero upfront segment `Vec`!).
+    LazyTemplate(DashLazyTemplateCursor),
 }
 
-fn parse_dash_byte_range(raw: &str, trace_id: TraceId) -> AppResult<DashByteRange> {
-    let (start_s, end_s) = raw
-        .trim()
-        .split_once('-')
-        .ok_or_else(|| malformed_err(trace_id, format!("Invalid DASH byte range `{raw}`")))?;
-    let start = start_s
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| malformed_err(trace_id, format!("Invalid DASH range start `{start_s}`")))?;
-    let end = end_s
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| malformed_err(trace_id, format!("Invalid DASH range end `{end_s}`")))?;
-    if end < start {
-        return Err(malformed_err(
-            trace_id,
-            format!("DASH byte range end {end} < start {start}"),
-        ));
+impl DashAddressingPlan {
+    /// Returns the total number of media segments addressed by this plan in `O(1)`.
+    #[must_use]
+    pub const fn segment_count(&self) -> usize {
+        match self {
+            Self::SingleBase { .. } => 1,
+            Self::ExplicitList { segments } => segments.len(),
+            Self::LazyTemplate(cursor) => cursor.len(),
+        }
     }
-    let length = end
-        .checked_sub(start)
-        .and_then(|d| d.checked_add(1))
-        .ok_or_else(|| malformed_err(trace_id, "DASH byte range overflow"))?;
-    Ok(DashByteRange {
-        offset: start,
-        length,
-    })
+
+    /// Resolves segment `index` lazily (`O(1)` or `O(log |runs|)`).
+    ///
+    /// # Errors
+    /// Returns `VTX-NET-005` if `index` is out of bounds or template expansion fails.
+    pub fn segment_at(&self, index: usize, trace_id: TraceId) -> AppResult<DashSegment> {
+        match self {
+            Self::SingleBase {
+                media_url,
+                duration_secs,
+                ..
+            } => {
+                if index == 0 {
+                    Ok(DashSegment {
+                        url: media_url.clone(),
+                        byte_range: None,
+                        duration_secs: *duration_secs,
+                    })
+                } else {
+                    Err(malformed_err(
+                        trace_id,
+                        "SingleBase DASH index out of bounds",
+                    ))
+                }
+            }
+            Self::ExplicitList { segments } => segments
+                .get(index)
+                .cloned()
+                .ok_or_else(|| malformed_err(trace_id, "ExplicitList DASH index out of bounds")),
+            Self::LazyTemplate(cursor) => cursor.segment_at(index, trace_id),
+        }
+    }
 }

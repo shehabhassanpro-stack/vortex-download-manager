@@ -11,28 +11,37 @@
 //! - Pre-flight `2x` disk space reservation (`VTX-DISK-001`), parallel `9 MiB`-capped range
 //!   downloads bypassing `googlevideo.com` throttling, and atomic `FFmpeg` stream-copy / `MP3`
 //!   muxing (`P2-T08a`);
-//! - Native, bounded `HLS` (`.m3u8`) and `MPEG-DASH` (`.mpd`) parsers with in-memory `AES-128-CBC`
-//!   segment decryption (`Zeroizing<[u8; 16]>`), `VTX-SEC-002` `DRM` guards, bounded parallel
-//!   segment assembly (`1..=8` workers), and atomic `FFmpeg -c copy` muxing (`P2-T08b`).
+//! - Native, bounded `HLS` (`.m3u8`) and lazy `u128` `MPEG-DASH` (`.mpd`) parsers with origin-pinned
+//!   credentials, anti-downgrade (`https -> http`) defense, fail-closed `ADR-011` `DRM` guards,
+//!   bounded `32 MiB` windowed segment assembly with `spawn_blocking` in-place `AES-128-CBC`
+//!   decryption, `.ckpt` bitset resume, and atomic `FFmpeg -c copy` muxing (`P2-T08b`, `C3-043`..`C3-048`).
 
 #![forbid(unsafe_code)]
 
 pub mod catalog;
 pub mod cookies;
 pub mod dash;
+mod dash_resolve;
 mod dash_segments;
 mod dash_xml;
 pub mod fs_guard;
 pub mod hls;
 mod hls_crypto;
+mod hls_tags;
+pub mod lru_map;
 pub mod manifest;
 pub mod models;
 pub mod muxer;
 pub mod orchestrator;
 pub mod port_adapter;
 mod port_mapping;
+mod segment_budget;
+mod segment_checkpoint;
 pub mod segment_fetcher;
+mod segment_http;
+mod segment_key_cache;
 pub mod stream_catalog;
+mod stream_plan;
 mod streaming;
 pub mod toolchain;
 mod toolchain_install;
@@ -49,9 +58,11 @@ pub use cookies::{
     purge_orphaned_cookie_files,
 };
 pub use dash::{
-    DashAdaptationSet, DashByteRange, DashManifest, DashMediaKind, DashPeriod, DashRepresentation,
-    DashSegment, MAX_DASH_REPRESENTATIONS, MAX_DASH_XML_DEPTH, MAX_DASH_XML_NODES, parse_dash_mpd,
-    parse_iso8601_duration_secs,
+    DashAdaptationSet, DashAddressingPlan, DashByteRange, DashLazyTemplateCursor, DashManifest,
+    DashMediaKind, DashPeriod, DashRepresentation, DashSegment, DashSegmentIter, DashTimelineRun,
+    MAX_DASH_PRINTF_WIDTH, MAX_DASH_REPRESENTATIONS, MAX_DASH_SEGMENTS_PER_REPRESENTATION,
+    MAX_DASH_TOTAL_JOB_SEGMENTS, MAX_DASH_XML_DEPTH, MAX_DASH_XML_NODES, parse_dash_mpd,
+    parse_iso8601_duration_ms, parse_iso8601_duration_secs,
 };
 pub use fs_guard::{
     open_verified_regular_file, validate_lexical_and_ancestors, validate_lexical_containment,
@@ -61,8 +72,9 @@ pub use hls::{
     HLS_AES128_IV_LEN, HLS_AES128_KEY_LEN, HlsByteRange, HlsEncryption, HlsInitSegment,
     HlsMasterPlaylist, HlsMediaPlaylist, HlsPlaylist, HlsRendition, HlsRenditionKind, HlsSegment,
     HlsVariant, MAX_HLS_VARIANTS, MAX_STREAM_MANIFEST_BYTES, MAX_STREAM_SEGMENTS,
-    decrypt_aes128_cbc, parse_hls_playlist, resolve_hls_iv,
+    decrypt_aes128_cbc, decrypt_aes128_cbc_in_place, parse_hls_playlist, resolve_hls_iv,
 };
+pub use lru_map::BoundedLruMap;
 pub use manifest::{
     ALLOWED_ARTIFACT_LICENSES, ArtifactSpec, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_HEX_LEN,
     ED25519_SIGNATURE_LEN, MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES,
@@ -86,8 +98,10 @@ pub use orchestrator::{
 };
 pub use port_adapter::VortexMediaEngineAdapter;
 pub use segment_fetcher::{
-    AesKeyCache, DEFAULT_SEGMENT_CONCURRENCY, MAX_SEGMENT_CONCURRENCY, MAX_SINGLE_SEGMENT_BYTES,
-    MIN_SEGMENT_CONCURRENCY, SegmentTrackJob, download_segmented_track,
+    AesKeyCache, DEFAULT_AES_KEY_CACHE_CAPACITY, DEFAULT_SEGMENT_CONCURRENCY,
+    MAX_AES_KEY_CACHE_CAPACITY, MAX_SEGMENT_CONCURRENCY, MAX_SEGMENT_FETCH_ATTEMPTS,
+    MAX_SINGLE_SEGMENT_BYTES, MEDIA_SEGMENT_WINDOW_BUDGET_BYTES, MIN_SEGMENT_CONCURRENCY,
+    SegmentTrackJob, StreamFetchScope, download_segmented_track,
 };
 pub use stream_catalog::{
     ResolvedStreamManifest, SegmentByteRange, SegmentEncryption, SegmentSpec,

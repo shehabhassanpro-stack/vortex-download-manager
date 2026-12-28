@@ -292,25 +292,35 @@ fn local_http_source(allow_private_network: bool) -> Arc<dyn ByteSource> {
 }
 
 fn serve_byte_range_response(data: &[u8], headers: &HeaderMap) -> axum::response::Response {
+    let strong_etag = format!("\"{}\"", sha256_hex(data));
     if let Some(range_val) = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("bytes="))
         && let Some((s, e)) = range_val.split_once('-')
-        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
-        && end < data.len()
-        && start <= end
+        && let Ok(start) = s.parse::<usize>()
+        && !data.is_empty()
+        && start < data.len()
     {
-        let slice = data[start..=end].to_vec();
-        let cr = format!("bytes {start}-{end}/{}", data.len());
-        return (
-            StatusCode::PARTIAL_CONTENT,
-            [(header::CONTENT_RANGE, cr)],
-            slice,
-        )
-            .into_response();
+        let parsed_end = if e.is_empty() {
+            Some(data.len() - 1)
+        } else {
+            e.parse::<usize>().ok().map(|v| v.min(data.len() - 1))
+        };
+        if let Some(end) = parsed_end
+            && start <= end
+        {
+            let slice = data[start..=end].to_vec();
+            let cr = format!("bytes {start}-{end}/{}", data.len());
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [(header::CONTENT_RANGE, cr), (header::ETAG, strong_etag)],
+                slice,
+            )
+                .into_response();
+        }
     }
-    (StatusCode::OK, data.to_vec()).into_response()
+    (StatusCode::OK, [(header::ETAG, strong_etag)], data.to_vec()).into_response()
 }
 
 #[derive(Clone)]

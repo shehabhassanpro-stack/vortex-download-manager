@@ -1,141 +1,17 @@
-//! Unified `HLS`/`DASH` segment plans, stream quality models, and profile catalog builder (`P2-T08b`).
+//! Unified `HLS`/`DASH` stream quality models and profile catalog builder (`P2-T08b`, `C3-043`, `C3-046`).
 
 use std::path::PathBuf;
 
 use vortex_application::AppResult;
-use vortex_domain::FilenameSanitizer;
+use vortex_domain::{FilenameSanitizer, OriginKey};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::dash::{DashManifest, DashMediaKind, DashRepresentation};
-use crate::hls::{
-    HlsEncryption, HlsInitSegment, HlsMasterPlaylist, HlsMediaPlaylist, HlsPlaylist, HlsRendition,
-    HlsRenditionKind,
-};
-use crate::hls_crypto::{HLS_AES128_IV_LEN, resolve_hls_iv};
+use crate::hls::{HlsMasterPlaylist, HlsPlaylist, HlsRendition, HlsRenditionKind};
 use crate::models::{MediaAuthContext, MediaChapter};
 use crate::segment_fetcher::DEFAULT_SEGMENT_CONCURRENCY;
-
-/// Inclusive-offset byte sub-range for a segment fetch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentByteRange {
-    /// Starting byte offset.
-    pub offset: u64,
-    /// Number of bytes to fetch (`>= 1`).
-    pub length: u64,
-}
-
-/// Segment decryption instruction applied strictly in memory before writing to staging.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum SegmentEncryption {
-    /// Unencrypted segment bytes.
-    #[default]
-    None,
-    /// `AES-128-CBC` (`PKCS#7`) decryption using cached 16-byte key from `key_uri` and `iv`.
-    Aes128Cbc {
-        /// Validated `http`/`https` key endpoint `URL`.
-        key_uri: String,
-        /// Resolved 16-byte big-endian `IV` (explicit or implicit media sequence).
-        iv: [u8; HLS_AES128_IV_LEN],
-    },
-}
-
-/// Single fetchable initialization or media segment within a [`TrackSegmentPlan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentSpec {
-    /// Validated `http`/`https` segment `URL`.
-    pub url: String,
-    /// Optional sub-range within `url`.
-    pub byte_range: Option<SegmentByteRange>,
-    /// In-memory decryption mode.
-    pub encryption: SegmentEncryption,
-}
-
-/// Ordered sequence of initialization and media segments composing one elementary or muxed track.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrackSegmentPlan {
-    /// Ordered fetch items (optional `#EXT-X-MAP` / `Initialization` followed by media segments).
-    pub items: Vec<SegmentSpec>,
-    /// Number of media segments excluding initialization headers.
-    pub media_segment_count: usize,
-    /// Suggested staging track extension (e.g., `"mp4"`, `"m4a"`, `"ts"`, `"vtt"`).
-    pub ext: String,
-    /// Estimated total byte size for upfront disk reservation, if known.
-    pub estimated_total_bytes: Option<u64>,
-}
-
-impl TrackSegmentPlan {
-    /// Converts a validated `VOD` [`HlsMediaPlaylist`] into an ordered [`TrackSegmentPlan`].
-    #[must_use]
-    pub fn from_hls_media(playlist: &HlsMediaPlaylist, bandwidth_bps: Option<u64>) -> Self {
-        let mut items = Vec::with_capacity(playlist.segments.len() + 1);
-        let mut last_init: Option<HlsInitSegment> = None;
-
-        let mut push_hls =
-            |url: &str, br: Option<crate::hls::HlsByteRange>, enc: &HlsEncryption, seq: u64| {
-                items.push(SegmentSpec {
-                    url: url.to_owned(),
-                    byte_range: br.map(|r| SegmentByteRange {
-                        offset: r.offset,
-                        length: r.length,
-                    }),
-                    encryption: to_segment_encryption(enc, seq),
-                });
-            };
-        for seg in &playlist.segments {
-            if let Some(init) = &seg.init
-                && last_init.as_ref() != Some(init)
-            {
-                push_hls(&init.uri, init.byte_range, &init.encryption, seg.sequence);
-                last_init = Some(init.clone());
-            }
-            push_hls(&seg.uri, seg.byte_range, &seg.encryption, seg.sequence);
-        }
-
-        Self {
-            items,
-            media_segment_count: playlist.segments.len(),
-            ext: infer_hls_staging_ext(playlist),
-            estimated_total_bytes: estimate_bytes_from_bitrate(
-                bandwidth_bps,
-                Some(playlist.total_duration_secs),
-            ),
-        }
-    }
-
-    /// Converts a validated unencrypted [`DashRepresentation`] into an ordered [`TrackSegmentPlan`].
-    #[must_use]
-    pub fn from_dash_representation(
-        rep: &DashRepresentation,
-        period_duration_secs: Option<f64>,
-    ) -> Self {
-        let mut items =
-            Vec::with_capacity(rep.segments.len() + usize::from(rep.init_segment.is_some()));
-        let mut push_dash = |seg: &crate::dash::DashSegment| {
-            items.push(SegmentSpec {
-                url: seg.url.clone(),
-                byte_range: seg.byte_range.map(|r| SegmentByteRange {
-                    offset: r.offset,
-                    length: r.length,
-                }),
-                encryption: SegmentEncryption::None,
-            });
-        };
-        if let Some(init) = &rep.init_segment {
-            push_dash(init);
-        }
-        for seg in &rep.segments {
-            push_dash(seg);
-        }
-        let seg_sum: f64 = rep.segments.iter().filter_map(|s| s.duration_secs).sum();
-        let dur = period_duration_secs.or_else(|| (seg_sum > 0.0).then_some(seg_sum));
-        Self {
-            items,
-            media_segment_count: rep.segments.len(),
-            ext: infer_dash_staging_ext(rep),
-            estimated_total_bytes: estimate_bytes_from_bitrate(Some(rep.bandwidth), dur),
-        }
-    }
-}
+pub use crate::stream_plan::{SegmentByteRange, SegmentEncryption, SegmentSpec, TrackSegmentPlan};
+use crate::stream_plan::{estimate_bytes_from_bitrate, origin_and_https_from_url};
 
 /// Detected adaptive streaming manifest protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +25,7 @@ pub enum StreamManifestFormat {
 /// Concrete or lazy segment source for a single video, audio, or subtitle stream track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTrackSource {
-    /// Materialized segment list ready for bounded parallel download.
+    /// Materialized or lazy-template segment plan ready for bounded parallel download.
     Resolved(TrackSegmentPlan),
     /// Validated `HLS` media playlist `URL` resolved lazily before downloading segments.
     HlsPlaylistUrl {
@@ -200,6 +76,10 @@ pub struct StreamProfile {
     pub video: Option<StreamTrackSource>,
     /// Separate audio track source, if split.
     pub audio: Option<StreamTrackSource>,
+    /// Originating manifest canonical [`OriginKey`] (`TH-28`, `C3-043`).
+    pub manifest_origin: Option<OriginKey>,
+    /// `true` when the originating manifest used `https://` (`C3-043`).
+    pub manifest_is_https: bool,
 }
 
 /// Inspected `HLS` or `DASH` manifest catalog ready for user quality selection.
@@ -305,11 +185,18 @@ pub(crate) fn build_resolved_hls(
     parsed: HlsPlaylist,
     source_url: String,
     sanitized_title: String,
+    pinned_origin: Option<OriginKey>,
+    pinned_https: bool,
 ) -> ResolvedStreamManifest {
+    let (derived_origin, derived_https) = origin_and_https_from_url(&source_url);
+    let manifest_origin = pinned_origin.or(derived_origin);
+    let manifest_is_https = pinned_https || derived_https;
+
     match parsed {
         HlsPlaylist::Media(media) => {
             let duration = (media.total_duration_secs > 0.0).then_some(media.total_duration_secs);
-            let plan = TrackSegmentPlan::from_hls_media(&media, None);
+            let plan = TrackSegmentPlan::from_hls_media(&media, None)
+                .with_manifest_scope(manifest_origin.clone(), manifest_is_https);
             let profile = StreamProfile {
                 id: "hls-media-direct".to_owned(),
                 label: "HLS Stream".to_owned(),
@@ -323,6 +210,8 @@ pub(crate) fn build_resolved_hls(
                 estimated_size_bytes: plan.estimated_total_bytes,
                 video: Some(StreamTrackSource::Resolved(plan)),
                 audio: None,
+                manifest_origin,
+                manifest_is_https,
             };
             ResolvedStreamManifest {
                 format: StreamManifestFormat::Hls,
@@ -333,9 +222,13 @@ pub(crate) fn build_resolved_hls(
                 subtitles: Vec::new(),
             }
         }
-        HlsPlaylist::Master(master) => {
-            build_resolved_hls_master(master, source_url, sanitized_title)
-        }
+        HlsPlaylist::Master(master) => build_resolved_hls_master(
+            master,
+            source_url,
+            sanitized_title,
+            manifest_origin.as_ref(),
+            manifest_is_https,
+        ),
     }
 }
 
@@ -343,6 +236,8 @@ fn build_resolved_hls_master(
     master: HlsMasterPlaylist,
     source_url: String,
     sanitized_title: String,
+    manifest_origin: Option<&OriginKey>,
+    manifest_is_https: bool,
 ) -> ResolvedStreamManifest {
     let mut variants = master.variants;
     variants.sort_by(|a, b| {
@@ -378,6 +273,8 @@ fn build_resolved_hls_master(
                     url,
                     bandwidth_bps: None,
                 }),
+                manifest_origin: manifest_origin.cloned(),
+                manifest_is_https,
             }
         })
         .collect();
@@ -428,7 +325,13 @@ pub(crate) fn build_resolved_dash(
     manifest: &DashManifest,
     source_url: String,
     sanitized_title: String,
+    pinned_origin: Option<OriginKey>,
+    pinned_https: bool,
 ) -> ResolvedStreamManifest {
+    let (derived_origin, derived_https) = origin_and_https_from_url(&source_url);
+    let manifest_origin = pinned_origin.or(derived_origin);
+    let manifest_is_https = pinned_https || derived_https;
+
     let Some(period) = manifest.periods.first() else {
         return ResolvedStreamManifest {
             format: StreamManifestFormat::Dash,
@@ -452,10 +355,23 @@ pub(crate) fn build_resolved_dash(
 
     let mut profiles: Vec<StreamProfile> = videos
         .iter()
-        .map(|v| build_dash_video_profile(v, best_audio, dur))
+        .map(|v| {
+            build_dash_video_profile(
+                v,
+                best_audio,
+                dur,
+                manifest_origin.clone(),
+                manifest_is_https,
+            )
+        })
         .collect();
     if let Some(a) = best_audio {
-        profiles.push(build_dash_audio_profile(a, dur));
+        profiles.push(build_dash_audio_profile(
+            a,
+            dur,
+            manifest_origin.clone(),
+            manifest_is_https,
+        ));
     }
 
     let subtitles = texts
@@ -464,7 +380,12 @@ pub(crate) fn build_resolved_dash(
             id: format!("dash-sub-{}", t.id),
             language: t.language.clone(),
             name: t.language.clone().unwrap_or_else(|| t.id.clone()),
-            source: StreamTrackSource::Resolved(TrackSegmentPlan::from_dash_representation(t, dur)),
+            source: StreamTrackSource::Resolved(TrackSegmentPlan::from_dash_representation_scoped(
+                t,
+                dur,
+                manifest_origin.clone(),
+                manifest_is_https,
+            )),
         })
         .collect();
 
@@ -478,8 +399,18 @@ pub(crate) fn build_resolved_dash(
     }
 }
 
-fn build_dash_audio_profile(a: &DashRepresentation, dur: Option<f64>) -> StreamProfile {
-    let plan = TrackSegmentPlan::from_dash_representation(a, dur);
+fn build_dash_audio_profile(
+    a: &DashRepresentation,
+    dur: Option<f64>,
+    manifest_origin: Option<OriginKey>,
+    manifest_is_https: bool,
+) -> StreamProfile {
+    let plan = TrackSegmentPlan::from_dash_representation_scoped(
+        a,
+        dur,
+        manifest_origin.clone(),
+        manifest_is_https,
+    );
     let container_ext = if plan.ext == "webm" { "webm" } else { "m4a" }.to_owned();
     StreamProfile {
         id: format!("dash-audio-{}", a.id),
@@ -494,6 +425,8 @@ fn build_dash_audio_profile(a: &DashRepresentation, dur: Option<f64>) -> StreamP
         estimated_size_bytes: plan.estimated_total_bytes,
         video: None,
         audio: Some(StreamTrackSource::Resolved(plan)),
+        manifest_origin,
+        manifest_is_https,
     }
 }
 
@@ -521,9 +454,23 @@ fn build_dash_video_profile(
     v: &DashRepresentation,
     best_audio: Option<&DashRepresentation>,
     dur: Option<f64>,
+    manifest_origin: Option<OriginKey>,
+    manifest_is_https: bool,
 ) -> StreamProfile {
-    let v_plan = TrackSegmentPlan::from_dash_representation(v, dur);
-    let a_plan = best_audio.map(|a| TrackSegmentPlan::from_dash_representation(a, dur));
+    let v_plan = TrackSegmentPlan::from_dash_representation_scoped(
+        v,
+        dur,
+        manifest_origin.clone(),
+        manifest_is_https,
+    );
+    let a_plan = best_audio.map(|a| {
+        TrackSegmentPlan::from_dash_representation_scoped(
+            a,
+            dur,
+            manifest_origin.clone(),
+            manifest_is_https,
+        )
+    });
     let total_bw = v
         .bandwidth
         .saturating_add(best_audio.map_or(0, |a| a.bandwidth));
@@ -551,6 +498,8 @@ fn build_dash_video_profile(
         estimated_size_bytes: estimate_bytes_from_bitrate(Some(total_bw), dur),
         video: Some(StreamTrackSource::Resolved(v_plan)),
         audio: a_plan.map(StreamTrackSource::Resolved),
+        manifest_origin,
+        manifest_is_https,
     }
 }
 
@@ -580,69 +529,4 @@ fn format_quality_label(height: Option<u32>, fps: Option<f64>, bandwidth: Option
         || "Stream".to_owned(),
         |bps| format!("{} kbps", bps / 1_000),
     )
-}
-
-fn to_segment_encryption(enc: &HlsEncryption, sequence: u64) -> SegmentEncryption {
-    match enc {
-        HlsEncryption::None => SegmentEncryption::None,
-        HlsEncryption::Aes128 { key_uri, iv } => SegmentEncryption::Aes128Cbc {
-            key_uri: key_uri.clone(),
-            iv: resolve_hls_iv(*iv, sequence),
-        },
-    }
-}
-
-fn infer_hls_staging_ext(playlist: &HlsMediaPlaylist) -> String {
-    if playlist.segments.iter().any(|s| s.init.is_some()) {
-        return "mp4".to_owned();
-    }
-    let ext = playlist
-        .segments
-        .first()
-        .and_then(|first| first.uri.split('?').next())
-        .and_then(|p| std::path::Path::new(p).extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("m4s" | "mp4") => "mp4",
-        Some("m4a" | "aac") => "m4a",
-        Some("vtt" | "webvtt") => "vtt",
-        _ => "ts",
-    }
-    .to_owned()
-}
-
-fn infer_dash_staging_ext(rep: &DashRepresentation) -> String {
-    let mime = rep
-        .mime_type
-        .as_deref()
-        .map_or_default(str::to_ascii_lowercase);
-    if mime.contains("webm") {
-        "webm".to_owned()
-    } else if mime.starts_with("audio/mp4") {
-        "m4a".to_owned()
-    } else if mime.starts_with("text/vtt") {
-        "vtt".to_owned()
-    } else if mime.contains("ttml") {
-        "ttml".to_owned()
-    } else {
-        "mp4".to_owned()
-    }
-}
-
-fn estimate_bytes_from_bitrate(
-    bandwidth_bps: Option<u64>,
-    duration_secs: Option<f64>,
-) -> Option<u64> {
-    let bps = bandwidth_bps.filter(|&b| b > 0)?;
-    let secs = duration_secs.filter(|&d| d.is_finite() && d > 0.0)?;
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    {
-        let est = (bps as f64) * secs / 8.0;
-        (est.is_finite() && est > 0.0 && est <= (u64::MAX as f64)).then_some(est.ceil() as u64)
-    }
 }

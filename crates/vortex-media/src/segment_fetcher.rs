@@ -1,24 +1,33 @@
-//! Bounded parallel `HLS`/`DASH` segment downloader, single-flight `AES-128` key cache, and contiguous track assembler (`P2-T08b`).
+//! Bounded `32 MiB` parallel `HLS`/`DASH` segment downloader, single-flight `AES-128` key cache,
+//! offloaded in-place decryption, `3`-attempt retry, and `.ckpt` bitset resume (`P2-T08b`, `C3-043`, `C3-044`).
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use vortex_application::{
-    AppResult, ByteSource, ByteStream, FileSink, FileSinkFactory, ProbeOutcome, ResourceRequest,
-};
-use vortex_domain::{ByteRange, DownloadId, FilenameSanitizer};
+use vortex_application::{AppResult, ByteSource, FileSink, FileSinkFactory, SidecarMetadata};
+use vortex_domain::{ByteRange, DownloadId, RangeSet, ResumeValidators};
 use vortex_error::{ErrorCode, TraceId, VortexError};
-use zeroize::Zeroizing;
 
-use crate::hls::MAX_STREAM_MANIFEST_BYTES;
-use crate::hls_crypto::{HLS_AES128_KEY_LEN, decrypt_aes128_cbc};
+use crate::hls_crypto::decrypt_aes128_cbc_in_place;
 use crate::models::MediaAuthContext;
-use crate::stream_catalog::{SegmentByteRange, SegmentEncryption, SegmentSpec, TrackSegmentPlan};
+use crate::segment_checkpoint::{
+    SegmentCheckpoint, ckpt_path_for, compute_plan_fingerprint, load_verified_checkpoint,
+    save_checkpoint_atomic,
+};
+pub(crate) use crate::segment_http::fetch_bounded_manifest;
+use crate::segment_http::{RangedResourceCache, SegmentWindowBudget, fetch_segment_with_budget};
+pub use crate::segment_key_cache::{
+    AesKeyCache, DEFAULT_AES_KEY_CACHE_CAPACITY, MAX_AES_KEY_CACHE_CAPACITY, StreamFetchScope,
+};
+use crate::stream_catalog::{SegmentEncryption, SegmentSpec, TrackSegmentPlan};
 use crate::toolchain::ensure_no_reparse_components;
 use crate::track_transfer::purge_paths;
 
@@ -31,230 +40,17 @@ pub const MIN_SEGMENT_CONCURRENCY: usize = 1;
 /// Maximum allowed concurrent segment workers (`8`).
 pub const MAX_SEGMENT_CONCURRENCY: usize = 8;
 
+/// Hard RAM budget ceiling across concurrent segment fetch + out-of-order reorder buffer (`32 MiB` — `C3-044`).
+pub const MEDIA_SEGMENT_WINDOW_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum accepted byte size for a single media segment (`64 MiB` — `TH-27` `DoS` guard).
 pub const MAX_SINGLE_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
 
-type CachedAesKey = Arc<Zeroizing<[u8; HLS_AES128_KEY_LEN]>>;
-type KeyCacheMap = BTreeMap<String, Arc<OnceCell<CachedAesKey>>>;
+/// Maximum per-segment fetch attempts on retryable transient errors (`3` — `C3-044`).
+pub const MAX_SEGMENT_FETCH_ATTEMPTS: usize = 3;
 
-/// Single-flight in-memory cache of zeroized 16-byte `AES-128` decryption keys keyed by `URI`.
-///
-/// Plaintext keys live strictly inside [`Zeroizing`] buffers in RAM and are never written to disk.
-#[derive(Default)]
-pub struct AesKeyCache {
-    entries: Mutex<KeyCacheMap>,
-}
-
-impl std::fmt::Debug for AesKeyCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AesKeyCache").finish_non_exhaustive()
-    }
-}
-
-impl AesKeyCache {
-    /// Creates an empty [`AesKeyCache`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Fetches `key_uri` at most once across concurrent workers and returns the cached zeroized key.
-    ///
-    /// # Errors
-    /// - `VTX-SEC-001`: non-`HTTP(S)` key `URI` or `TH-26` `SSRF` block.
-    /// - `VTX-NET-005`: key response is not exactly `16` bytes.
-    /// - `VTX-NET-002` / `VTX-RES-*`: transport error or cancellation.
-    pub async fn get_or_fetch(
-        &self,
-        key_uri: &str,
-        byte_source: &Arc<dyn ByteSource>,
-        auth: &MediaAuthContext,
-        cancel: &CancellationToken,
-        trace_id: TraceId,
-    ) -> AppResult<Arc<Zeroizing<[u8; HLS_AES128_KEY_LEN]>>> {
-        let cell = {
-            let mut guard = self.entries.lock().await;
-            Arc::clone(
-                guard
-                    .entry(key_uri.to_owned())
-                    .or_insert_with(|| Arc::new(OnceCell::new())),
-            )
-        };
-        let key = cell
-            .get_or_try_init(|| async {
-                let raw = Zeroizing::new(
-                    fetch_bounded_bytes(
-                        byte_source,
-                        key_uri,
-                        None,
-                        auth,
-                        HLS_AES128_KEY_LEN + 1,
-                        cancel,
-                        trace_id,
-                    )
-                    .await?
-                    .bytes,
-                );
-                if raw.len() != HLS_AES128_KEY_LEN {
-                    return Err(VortexError::coded(
-                        ErrorCode::NetMalformedResponse,
-                        trace_id,
-                        format!(
-                            "HLS AES-128 key response must be exactly {HLS_AES128_KEY_LEN} bytes (got {})",
-                            raw.len()
-                        ),
-                    ));
-                }
-                let mut arr = [0_u8; HLS_AES128_KEY_LEN];
-                arr.copy_from_slice(&raw);
-                Ok(Arc::new(Zeroizing::new(arr)))
-            })
-            .await?;
-        Ok(Arc::clone(key))
-    }
-}
-
-/// Bounded HTTP response payload returned by manifest or segment fetches.
-pub(crate) struct FetchedPayload {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) final_url: String,
-    pub(crate) mime_type: Option<String>,
-}
-
-/// Fetches a manifest (`.m3u8` / `.mpd`) strictly capped at `4 MiB` (`MAX_STREAM_MANIFEST_BYTES`).
-pub(crate) async fn fetch_bounded_manifest(
-    byte_source: &Arc<dyn ByteSource>,
-    manifest_url: &str,
-    auth: &MediaAuthContext,
-    cancel: &CancellationToken,
-    trace_id: TraceId,
-) -> AppResult<FetchedPayload> {
-    fetch_bounded_bytes(
-        byte_source,
-        manifest_url,
-        None,
-        auth,
-        MAX_STREAM_MANIFEST_BYTES,
-        cancel,
-        trace_id,
-    )
-    .await
-}
-
-/// Fetches a single `HTTP`/`HTTPS` resource (or sub-range) bounded strictly by `max_bytes`.
-pub(crate) async fn fetch_bounded_bytes(
-    byte_source: &Arc<dyn ByteSource>,
-    raw_url: &str,
-    byte_range: Option<SegmentByteRange>,
-    auth: &MediaAuthContext,
-    max_bytes: usize,
-    cancel: &CancellationToken,
-    trace_id: TraceId,
-) -> AppResult<FetchedPayload> {
-    if cancel.is_cancelled() {
-        return Err(VortexError::coded(
-            ErrorCode::NetConnectionLost,
-            trace_id,
-            "Cancelled stream resource fetch",
-        ));
-    }
-    let req = build_stream_request(raw_url, auth, trace_id)?;
-    if let Some(sub) = byte_range {
-        return fetch_ranged_segment(byte_source, &req, sub, max_bytes, cancel, trace_id).await;
-    }
-
-    let probe = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                trace_id,
-                "Cancelled stream probe fetch",
-            ));
-        }
-        res = byte_source.probe_and_stream(&req) => res?,
-    };
-    let (info, stream) = match probe {
-        ProbeOutcome::Transferable {
-            info,
-            initial_stream,
-        } => (info, initial_stream),
-        ProbeOutcome::FallbackToBrowser {
-            reason,
-            status_code,
-            detail,
-        } => {
-            return Err(VortexError::coded(
-                ErrorCode::ResLinkExpired,
-                trace_id,
-                format!(
-                    "Stream fetch fell back to browser ({}, HTTP {status_code}): {detail}",
-                    reason.as_str()
-                ),
-            ));
-        }
-    };
-    if let Some(sz) = info.total_size
-        && sz > u64::try_from(max_bytes).unwrap_or(u64::MAX)
-    {
-        return Err(VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            format!("Remote stream payload ({sz} bytes) exceeds {max_bytes}-byte cap (TH-27)"),
-        ));
-    }
-    let bytes = read_bounded_stream(stream, max_bytes, info.total_size, cancel, trace_id).await?;
-    Ok(FetchedPayload {
-        bytes,
-        final_url: info.final_url,
-        mime_type: info.mime_type,
-    })
-}
-
-async fn fetch_ranged_segment(
-    byte_source: &Arc<dyn ByteSource>,
-    req: &ResourceRequest,
-    sub: SegmentByteRange,
-    max_bytes: usize,
-    cancel: &CancellationToken,
-    trace_id: TraceId,
-) -> AppResult<FetchedPayload> {
-    if usize::try_from(sub.length).unwrap_or(usize::MAX) > max_bytes {
-        return Err(VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            format!(
-                "Segment byte range ({} bytes) exceeds {max_bytes}-byte cap",
-                sub.length
-            ),
-        ));
-    }
-    let end = sub.offset.checked_add(sub.length).ok_or_else(|| {
-        VortexError::coded(
-            ErrorCode::NetMalformedResponse,
-            trace_id,
-            "Segment byte range overflow",
-        )
-    })?;
-    let range = ByteRange::new(sub.offset, end, trace_id)?;
-    let (stream, _) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(VortexError::coded(
-                ErrorCode::NetConnectionLost,
-                trace_id,
-                "Cancelled segment range fetch",
-            ));
-        }
-        res = byte_source.open_range(req, range) => res?,
-    };
-    let bytes = read_bounded_stream(stream, max_bytes, Some(sub.length), cancel, trace_id).await?;
-    Ok(FetchedPayload {
-        bytes,
-        final_url: req.url.clone(),
-        mime_type: None,
-    })
-}
+/// Reserved window headroom (`4 MiB`) kept available for the head segment before spawning lookahead.
+const HEAD_LOOKAHEAD_RESERVE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Parameters for downloading & assembling a [`TrackSegmentPlan`] into a contiguous staging file.
 pub struct SegmentTrackJob {
@@ -264,7 +60,7 @@ pub struct SegmentTrackJob {
     pub sink_factory: Arc<dyn FileSinkFactory>,
     /// Shared single-flight `AES-128` key cache.
     pub key_cache: Arc<AesKeyCache>,
-    /// Ordered init + media segments to assemble.
+    /// Ordered init + media segments (or lazy `DASH` cursor) to assemble.
     pub plan: TrackSegmentPlan,
     /// Staging destination path (checked against `TH-29` reparse points).
     pub dest_path: PathBuf,
@@ -278,16 +74,20 @@ pub struct SegmentTrackJob {
     pub trace_id: TraceId,
 }
 
-/// Downloads all segments in `job.plan` with bounded parallel workers, decrypts `AES-128-CBC`
-/// segments in memory, and writes them contiguously in exact sequence order via [`FileSinkFactory`].
+/// Downloads all segments in `job.plan` under a strict `32 MiB` byte-semaphore window, decrypts
+/// `AES-128-CBC` segments in-place on `spawn_blocking`, retries transient segment errors up to
+/// `3` attempts, persists `.ckpt` bitset checkpoints for pause/resume, and writes contiguously
+/// in exact sequence order via [`FileSinkFactory`] (`C3-043`, `C3-044`).
 ///
 /// # Errors
-/// Propagates `VTX-SEC-001`, `VTX-NET-*`, `VTX-INTG-001` (decrypt/unpad error), or `VTX-DISK-*`
-/// while purging partial staging files on any failure or cancellation.
+/// Propagates `VTX-SEC-001`, `VTX-NET-*`, `VTX-INTG-001` (decrypt/unpad error), or `VTX-DISK-*`.
+/// Purges partial files on permanent failure or pre-progress cancel; retains `.vortex` + `.ckpt`
+/// on mid-track cancellation after durable flush so subsequent calls resume cleanly.
 pub async fn download_segmented_track(job: SegmentTrackJob) -> AppResult<u64> {
     let trace_id = job.trace_id;
     ensure_no_reparse_components(&job.dest_path, trace_id)?;
-    if job.plan.items.is_empty() {
+    let total = job.plan.total_item_count();
+    if total == 0 {
         return Err(VortexError::coded(
             ErrorCode::NetMalformedResponse,
             trace_id,
@@ -297,66 +97,191 @@ pub async fn download_segmented_track(job: SegmentTrackJob) -> AppResult<u64> {
 
     let vortex_path = append_suffix(&job.dest_path, ".vortex");
     let meta_path = append_suffix(&job.dest_path, ".vortex.meta");
+    let ckpt_path = ckpt_path_for(&job.dest_path);
+    let fingerprint = compute_plan_fingerprint(&job.plan, trace_id)?;
+
+    let resumed =
+        load_verified_checkpoint(&job.dest_path, &vortex_path, total, &fingerprint, trace_id)
+            .await?;
+    let mut ckpt = resumed.unwrap_or_else(|| SegmentCheckpoint::new_empty(total, fingerprint));
+
     let sink = job
         .sink_factory
         .open(&vortex_path, &meta_path, trace_id)
         .await?;
 
-    let result = async {
+    let assemble_res = async {
         sink.prepare(None, trace_id).await?;
-        assemble_segments_windowed(&job, &sink).await?;
-        sink.finalize(&job.dest_path, trace_id).await
+        assemble_segments_windowed(&job, &sink, &mut ckpt).await
     }
     .await;
 
-    if let Err(err) = result {
-        drop(sink);
-        purge_paths(&[vortex_path, meta_path, job.dest_path], trace_id).await;
-        return Err(err);
+    match assemble_res {
+        Ok(()) => match sink.finalize(&job.dest_path, trace_id).await {
+            Ok(final_len) => {
+                purge_paths(&[ckpt_path], trace_id).await;
+                Ok(final_len)
+            }
+            Err(err) => {
+                drop(sink);
+                purge_paths(
+                    &[vortex_path, meta_path, ckpt_path, job.dest_path],
+                    trace_id,
+                )
+                .await;
+                Err(err)
+            }
+        },
+        Err(err) => {
+            if job.cancel.is_cancelled() && ckpt.next_write_index > 0 {
+                // ADR-008 Flush-Before-Commit: flush `.vortex` durably BEFORE writing final `.ckpt`.
+                let sidecar = build_track_sidecar(&job.dest_path, ckpt.write_offset, trace_id);
+                let _ = sink.flush_durable(&sidecar, trace_id).await;
+                let _ = save_checkpoint_atomic(&job.dest_path, ckpt, trace_id).await;
+                drop(sink);
+                return Err(err);
+            }
+            drop(sink);
+            purge_paths(
+                &[vortex_path, meta_path, ckpt_path, job.dest_path],
+                trace_id,
+            )
+            .await;
+            Err(err)
+        }
     }
-    result
+}
+
+struct BufferedSegment {
+    bytes: Bytes,
+    _permits: Vec<OwnedSemaphorePermit>,
+}
+
+struct WindowCoordinator {
+    total: usize,
+    concurrency: usize,
+    max_window: usize,
+    next_spawn: usize,
+    next_write: usize,
+    write_offset: u64,
+    head_idx: Arc<AtomicUsize>,
+    head_pressure: Arc<Notify>,
+    budget: Arc<SegmentWindowBudget>,
+    ranged_cache: Arc<RangedResourceCache>,
+    scope: Option<StreamFetchScope>,
+    retry_queue: BinaryHeap<Reverse<usize>>,
+    ready: BTreeMap<usize, BufferedSegment>,
+    in_flight: JoinSet<AppResult<(usize, BufferedSegment)>>,
+}
+
+impl WindowCoordinator {
+    fn new(job: &SegmentTrackJob, ckpt: &SegmentCheckpoint) -> Self {
+        let concurrency = job
+            .concurrency
+            .clamp(MIN_SEGMENT_CONCURRENCY, MAX_SEGMENT_CONCURRENCY);
+        let head_idx = Arc::new(AtomicUsize::new(ckpt.next_write_index));
+        let head_pressure = Arc::new(Notify::new());
+        let budget = Arc::new(SegmentWindowBudget::new(
+            MEDIA_SEGMENT_WINDOW_BUDGET_BYTES,
+            Arc::clone(&head_idx),
+            Arc::clone(&head_pressure),
+        ));
+        let scope = job
+            .plan
+            .manifest_origin
+            .clone()
+            .map(|manifest_origin| StreamFetchScope {
+                manifest_origin,
+                manifest_is_https: job.plan.manifest_is_https,
+            });
+        Self {
+            total: job.plan.total_item_count(),
+            concurrency,
+            max_window: concurrency.saturating_mul(2).max(2),
+            next_spawn: ckpt.next_write_index,
+            next_write: ckpt.next_write_index,
+            write_offset: ckpt.write_offset,
+            head_idx,
+            head_pressure,
+            budget,
+            ranged_cache: Arc::new(RangedResourceCache::new()),
+            scope,
+            retry_queue: BinaryHeap::new(),
+            ready: BTreeMap::new(),
+            in_flight: JoinSet::new(),
+        }
+    }
+
+    fn spawn_eligible_workers(
+        &mut self,
+        job: &SegmentTrackJob,
+        track_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        while self.in_flight.len() < self.concurrency {
+            let candidate = if let Some(&Reverse(evicted_idx)) = self.retry_queue.peek() {
+                Some((evicted_idx, true))
+            } else if self.next_spawn < self.total
+                && self.next_spawn.saturating_sub(self.next_write) < self.max_window
+            {
+                Some((self.next_spawn, false))
+            } else {
+                None
+            };
+            let Some((idx, from_retry)) = candidate else {
+                break;
+            };
+            // Reserve headroom for the head segment so lookahead never starves `next_write`!
+            if idx > self.next_write
+                && self.budget.available_permits() <= HEAD_LOOKAHEAD_RESERVE_BYTES
+            {
+                break;
+            }
+            if from_retry {
+                let _ = self.retry_queue.pop();
+            } else {
+                self.next_spawn += 1;
+            }
+            let spec = job.plan.item_at(idx, job.trace_id)?;
+            self.in_flight
+                .spawn(fetch_and_decrypt_with_retry(SegmentWorkerArgs {
+                    idx,
+                    spec,
+                    byte_source: Arc::clone(&job.byte_source),
+                    key_cache: Arc::clone(&job.key_cache),
+                    ranged_cache: Arc::clone(&self.ranged_cache),
+                    budget: Arc::clone(&self.budget),
+                    scope: self.scope.clone(),
+                    auth: job.auth.clone(),
+                    cancel: track_cancel.clone(),
+                    trace_id: job.trace_id,
+                }));
+        }
+        Ok(())
+    }
+
+    fn evict_furthest_ready_for_head(&mut self) {
+        if let Some((evicted_idx, evicted_seg)) = self.ready.pop_last() {
+            drop(evicted_seg); // Releases OwnedSemaphorePermits immediately!
+            self.retry_queue.push(Reverse(evicted_idx));
+        }
+    }
 }
 
 async fn assemble_segments_windowed(
     job: &SegmentTrackJob,
     sink: &Arc<dyn FileSink>,
+    ckpt: &mut SegmentCheckpoint,
 ) -> AppResult<()> {
-    let total = job.plan.items.len();
-    let concurrency = job
-        .concurrency
-        .clamp(MIN_SEGMENT_CONCURRENCY, MAX_SEGMENT_CONCURRENCY);
-    let max_window = concurrency.saturating_mul(2).max(2);
     let track_cancel = job.cancel.child_token();
-
-    let mut next_spawn = 0_usize;
-    let mut next_write = 0_usize;
-    let mut write_offset = 0_u64;
-    let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-    let mut in_flight: JoinSet<AppResult<(usize, Vec<u8>)>> = JoinSet::new();
+    let mut coord = WindowCoordinator::new(job, ckpt);
     let mut first_err: Option<VortexError> = None;
 
-    while next_write < total && first_err.is_none() {
-        while next_spawn < total
-            && in_flight.len() < concurrency
-            && next_spawn.saturating_sub(next_write) < max_window
-        {
-            let Some(spec) = job.plan.items.get(next_spawn).cloned() else {
-                break;
-            };
-            let idx = next_spawn;
-            next_spawn += 1;
-            in_flight.spawn(fetch_and_decrypt_segment(SegmentWorkerArgs {
-                idx,
-                spec,
-                byte_source: Arc::clone(&job.byte_source),
-                key_cache: Arc::clone(&job.key_cache),
-                auth: job.auth.clone(),
-                cancel: track_cancel.clone(),
-                trace_id: job.trace_id,
-            }));
+    while coord.next_write < coord.total && first_err.is_none() {
+        if let Err(err) = coord.spawn_eligible_workers(job, &track_cancel) {
+            first_err = Some(err);
+            break;
         }
-
-        let joined = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             () = track_cancel.cancelled() => {
                 first_err = Some(VortexError::coded(
@@ -366,22 +291,28 @@ async fn assemble_segments_windowed(
                 ));
                 break;
             }
-            item = in_flight.join_next() => item,
+            () = coord.head_pressure.notified() => {
+                coord.evict_furthest_ready_for_head();
+                continue;
+            }
+            item = coord.in_flight.join_next() => item,
         };
-
-        match joined {
-            Some(Ok(Ok((idx, bytes)))) => {
-                ready.insert(idx, bytes);
-                if let Err(err) = flush_ready_segments(
-                    sink,
-                    &mut ready,
-                    &mut next_write,
-                    &mut write_offset,
-                    job.trace_id,
-                )
-                .await
+        match outcome {
+            Some(Ok(Ok((idx, seg)))) => {
+                if idx > coord.next_write && coord.budget.is_head_waiting() {
+                    // Drop out-of-order segment immediately when head is starved for memory permits.
+                    drop(seg);
+                    coord.retry_queue.push(Reverse(idx));
+                } else {
+                    coord.ready.insert(idx, seg);
+                }
+                if let Err(err) =
+                    flush_ready_segments(sink, &mut coord, ckpt, &job.dest_path, job.trace_id).await
                 {
                     first_err = Some(err);
+                }
+                if coord.budget.is_head_waiting() && !coord.ready.contains_key(&coord.next_write) {
+                    coord.evict_furthest_ready_for_head();
                 }
             }
             Some(Ok(Err(err))) => first_err = Some(err),
@@ -398,8 +329,8 @@ async fn assemble_segments_windowed(
 
     if let Some(err) = first_err {
         track_cancel.cancel();
-        in_flight.abort_all();
-        while in_flight.join_next().await.is_some() {}
+        coord.in_flight.abort_all();
+        while coord.in_flight.join_next().await.is_some() {}
         return Err(err);
     }
     Ok(())
@@ -407,19 +338,29 @@ async fn assemble_segments_windowed(
 
 async fn flush_ready_segments(
     sink: &Arc<dyn FileSink>,
-    ready: &mut BTreeMap<usize, Vec<u8>>,
-    next_write: &mut usize,
-    write_offset: &mut u64,
+    coord: &mut WindowCoordinator,
+    ckpt: &mut SegmentCheckpoint,
+    dest_path: &Path,
     trace_id: TraceId,
 ) -> AppResult<()> {
-    while let Some(buf) = ready.remove(next_write) {
-        if !buf.is_empty() {
-            let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-            sink.write_at(*write_offset, Bytes::from(buf), trace_id)
+    let mut flushed_any = false;
+    while let Some(seg) = coord.ready.remove(&coord.next_write) {
+        if !seg.bytes.is_empty() {
+            let len = u64::try_from(seg.bytes.len()).unwrap_or(u64::MAX);
+            sink.write_at(coord.write_offset, seg.bytes, trace_id)
                 .await?;
-            *write_offset = write_offset.saturating_add(len);
+            coord.write_offset = coord.write_offset.saturating_add(len);
         }
-        *next_write += 1;
+        // `seg._permits` drop right here, releasing budget for subsequent workers immediately!
+        coord.next_write += 1;
+        coord.head_idx.store(coord.next_write, Ordering::Release);
+        flushed_any = true;
+    }
+    if flushed_any {
+        ckpt.mark_prefix_completed(coord.next_write, coord.write_offset);
+        if coord.next_write < coord.total {
+            save_checkpoint_atomic(dest_path, ckpt.clone(), trace_id).await?;
+        }
     }
     Ok(())
 }
@@ -429,118 +370,112 @@ struct SegmentWorkerArgs {
     spec: SegmentSpec,
     byte_source: Arc<dyn ByteSource>,
     key_cache: Arc<AesKeyCache>,
+    ranged_cache: Arc<RangedResourceCache>,
+    budget: Arc<SegmentWindowBudget>,
+    scope: Option<StreamFetchScope>,
     auth: MediaAuthContext,
     cancel: CancellationToken,
     trace_id: TraceId,
 }
 
-async fn fetch_and_decrypt_segment(args: SegmentWorkerArgs) -> AppResult<(usize, Vec<u8>)> {
-    let fetched = fetch_bounded_bytes(
+async fn fetch_and_decrypt_with_retry(
+    args: SegmentWorkerArgs,
+) -> AppResult<(usize, BufferedSegment)> {
+    let mut attempt = 0_usize;
+    loop {
+        attempt += 1;
+        match fetch_and_decrypt_once(&args).await {
+            Ok(seg) => return Ok((args.idx, seg)),
+            Err(err) => {
+                let retryable = err.as_api_error().recoverability().is_retryable();
+                if !retryable || attempt >= MAX_SEGMENT_FETCH_ATTEMPTS || args.cancel.is_cancelled()
+                {
+                    return Err(err);
+                }
+                let backoff_ms = err
+                    .as_api_error()
+                    .recoverability()
+                    .retry_after_ms()
+                    .map_or(20_u64.saturating_mul(attempt as u64), |ms| ms.min(250));
+                tokio::select! {
+                    biased;
+                    () = args.cancel.cancelled() => {
+                        return Err(VortexError::coded(
+                            ErrorCode::NetConnectionLost,
+                            args.trace_id,
+                            "Cancelled during segment retry backoff",
+                        ));
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_and_decrypt_once(args: &SegmentWorkerArgs) -> AppResult<BufferedSegment> {
+    let (raw_bytes, permits) = fetch_segment_with_budget(
+        args.idx,
         &args.byte_source,
         &args.spec.url,
         args.spec.byte_range,
         &args.auth,
+        args.scope.as_ref(),
+        Some(args.ranged_cache.as_ref()),
+        &args.budget,
         MAX_SINGLE_SEGMENT_BYTES,
         &args.cancel,
         args.trace_id,
     )
     .await?;
 
+    let payload = Bytes::from(raw_bytes);
     let plaintext = match &args.spec.encryption {
-        SegmentEncryption::None => fetched.bytes,
+        SegmentEncryption::None => payload,
         SegmentEncryption::Aes128Cbc { key_uri, iv } => {
             let key = args
                 .key_cache
-                .get_or_fetch(
+                .get_or_fetch_scoped(
                     key_uri,
+                    args.scope.as_ref(),
                     &args.byte_source,
                     &args.auth,
                     &args.cancel,
                     args.trace_id,
                 )
                 .await?;
-            decrypt_aes128_cbc(&fetched.bytes, &key, iv, args.trace_id)?
+            decrypt_aes128_cbc_in_place(payload, (*key).clone(), *iv, args.trace_id).await?
         }
     };
-    Ok((args.idx, plaintext))
+    Ok(BufferedSegment {
+        bytes: plaintext,
+        _permits: permits,
+    })
 }
 
-async fn read_bounded_stream(
-    mut stream: Box<dyn ByteStream>,
-    max_bytes: usize,
-    expected_len: Option<u64>,
-    cancel: &CancellationToken,
-    trace_id: TraceId,
-) -> AppResult<Vec<u8>> {
-    let initial_cap = expected_len
-        .and_then(|n| usize::try_from(n).ok())
-        .map_or(0, |n| n.min(max_bytes).min(1024 * 1024));
-    let mut out = Vec::with_capacity(initial_cap);
-
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(VortexError::coded(
-                    ErrorCode::NetConnectionLost,
-                    trace_id,
-                    "Cancelled stream body read",
-                ));
-            }
-            chunk = stream.next_chunk() => chunk?,
-        };
-        let Some(chunk) = next else {
-            break;
-        };
-        if chunk.is_empty() {
-            continue;
-        }
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(VortexError::coded(
-                ErrorCode::SecPolicyViolation,
-                trace_id,
-                format!("Stream response exceeded {max_bytes}-byte safety cap (TH-27)"),
-            ));
-        }
-        out.extend_from_slice(&chunk);
-    }
-
-    if let Some(exp) = expected_len
-        && u64::try_from(out.len()).unwrap_or(u64::MAX) < exp
+fn build_track_sidecar(dest_path: &Path, written_bytes: u64, trace_id: TraceId) -> SidecarMetadata {
+    let mut completed = RangeSet::new();
+    if written_bytes > 0
+        && let Ok(range) = ByteRange::new(0, written_bytes, trace_id)
     {
-        return Err(VortexError::coded(
-            ErrorCode::NetConnectionLost,
-            trace_id,
-            format!(
-                "Premature EOF on stream response: read {}/{exp} bytes",
-                out.len()
-            ),
-        ));
+        completed.insert(range);
     }
-    Ok(out)
-}
-
-fn build_stream_request(
-    raw_url: &str,
-    auth: &MediaAuthContext,
-    trace_id: TraceId,
-) -> AppResult<ResourceRequest> {
-    let valid_url = FilenameSanitizer::validate_http_url(raw_url).map_err(|err| {
-        VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            format!("Rejected unsafe stream URL `{raw_url}`: {err}"),
-        )
-    })?;
-    let mut req = ResourceRequest::new(DownloadId::new(), valid_url.to_string(), trace_id);
-    req.allow_private_redirect = auth.allow_private_redirect;
-    req.user_agent.clone_from(&auth.user_agent);
-    req.referrer.clone_from(&auth.referrer);
-    req.cookies.clone_from(&auth.cookies);
-    for (k, v) in &auth.headers {
-        req.headers.insert(k.clone(), v.clone());
+    SidecarMetadata {
+        version: 1,
+        download_id: DownloadId::new(),
+        url: String::new(),
+        final_url: None,
+        file_name: dest_path
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned()),
+        save_dir: dest_path.parent().map_or_default(Path::to_path_buf),
+        total_size: None,
+        supports_range: false,
+        validators: ResumeValidators::default(),
+        completed_ranges: completed,
+        expected_hash: None,
+        updated_at_ms: 0,
     }
-    Ok(req)
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {

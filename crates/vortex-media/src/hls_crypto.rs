@@ -1,14 +1,18 @@
-//! `HLS` `AES-128-CBC` decryption, `RFC 8216` attribute/range helpers, and safe stream `URL` resolution (`P2-T08b`).
+//! `HLS` `AES-128-CBC` decryption (sync & offloaded in-place `spawn_blocking`), strict `RFC 8216`
+//! attribute/range helpers, and anti-downgrade safe stream `URL` resolution (`P2-T08b`, `C3-043`..`C3-045`).
 
 use std::collections::BTreeMap;
 
 use aes::Aes128;
+use bytes::Bytes;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use url::Url;
 use vortex_application::AppResult;
-use vortex_domain::FilenameSanitizer;
+use vortex_domain::CanonicalUrl;
 use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_observability::RedactedUrl;
+use zeroize::Zeroizing;
 
 use crate::models::contains_ctl_or_crlf;
 
@@ -45,17 +49,61 @@ pub fn decrypt_aes128_cbc(
     iv: &[u8; HLS_AES128_IV_LEN],
     trace_id: TraceId,
 ) -> AppResult<Vec<u8>> {
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(HLS_AES128_KEY_LEN) {
+    validate_aes128_ciphertext_len(ciphertext.len(), trace_id)?;
+    let mut buf = ciphertext.to_vec();
+    decrypt_aes128_cbc_mut(&mut buf, key, iv, trace_id)?;
+    Ok(buf)
+}
+
+/// Offloads in-place `AES-128-CBC` `PKCS#7` decryption onto `tokio::task::spawn_blocking` (`C3-044`).
+///
+/// Converts uniquely-owned [`Bytes`] into `Vec<u8>` with zero extra plaintext allocation,
+/// freeing Tokio I/O worker threads during multi-megabyte segment decryption.
+///
+/// # Errors
+/// - `VTX-INTG-001`: ciphertext is empty, not a 16-byte multiple, or fails `PKCS#7` unpadding.
+/// - `VTX-BUG-001`: blocking decryption task failed to join.
+pub async fn decrypt_aes128_cbc_in_place(
+    ciphertext: Bytes,
+    key: Zeroizing<[u8; HLS_AES128_KEY_LEN]>,
+    iv: [u8; HLS_AES128_IV_LEN],
+    trace_id: TraceId,
+) -> AppResult<Bytes> {
+    validate_aes128_ciphertext_len(ciphertext.len(), trace_id)?;
+    let mut owned: Vec<u8> = ciphertext.into();
+    tokio::task::spawn_blocking(move || {
+        decrypt_aes128_cbc_mut(&mut owned, &key, &iv, trace_id)?;
+        Ok(Bytes::from(owned))
+    })
+    .await
+    .map_err(|_| {
+        VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            trace_id,
+            "Offloaded AES-128-CBC decryption task panicked or was cancelled",
+        )
+    })?
+}
+
+fn validate_aes128_ciphertext_len(len: usize, trace_id: TraceId) -> AppResult<()> {
+    if len == 0 || !len.is_multiple_of(HLS_AES128_KEY_LEN) {
         return Err(VortexError::coded(
             ErrorCode::IntgHashMismatch,
             trace_id,
             format!(
-                "Invalid AES-128-CBC HLS segment length ({} bytes; must be non-empty multiple of 16)",
-                ciphertext.len()
+                "Invalid AES-128-CBC HLS segment length ({len} bytes; must be non-empty multiple of 16)"
             ),
         ));
     }
-    let mut buf = ciphertext.to_vec();
+    Ok(())
+}
+
+fn decrypt_aes128_cbc_mut(
+    buf: &mut Vec<u8>,
+    key: &[u8; HLS_AES128_KEY_LEN],
+    iv: &[u8; HLS_AES128_IV_LEN],
+    trace_id: TraceId,
+) -> AppResult<()> {
     let decryptor = cbc::Decryptor::<Aes128>::new_from_slices(key, iv).map_err(|_| {
         VortexError::coded(
             ErrorCode::BugInternalIsolated,
@@ -64,7 +112,7 @@ pub fn decrypt_aes128_cbc(
         )
     })?;
     let plain_len = decryptor
-        .decrypt_padded::<Pkcs7>(&mut buf)
+        .decrypt_padded::<Pkcs7>(buf)
         .map_err(|_| {
             VortexError::coded(
                 ErrorCode::IntgHashMismatch,
@@ -74,13 +122,25 @@ pub fn decrypt_aes128_cbc(
         })?
         .len();
     buf.truncate(plain_len);
-    Ok(buf)
+    Ok(())
 }
 
-/// Safely resolves a relative or absolute manifest `URI` against `base` and enforces `http`/`https`.
+/// Safely resolves a relative or absolute manifest `URI` against `base`, enforces canonical
+/// `http`/`https` (zero userinfo/CTLs/backslashes), and blocks `https -> http` downgrades (`C3-043`).
 pub(crate) fn resolve_and_validate_stream_url(
     base: &Url,
     raw_uri: &str,
+    trace_id: TraceId,
+) -> AppResult<String> {
+    let manifest_is_https = base.scheme().eq_ignore_ascii_case("https");
+    resolve_and_validate_stream_url_with_policy(base, raw_uri, manifest_is_https, trace_id)
+}
+
+/// Like [`resolve_and_validate_stream_url`] with an explicit `manifest_is_https` policy flag (`C3-043`).
+pub(crate) fn resolve_and_validate_stream_url_with_policy(
+    base: &Url,
+    raw_uri: &str,
+    manifest_is_https: bool,
     trace_id: TraceId,
 ) -> AppResult<String> {
     let trimmed = raw_uri.trim();
@@ -90,22 +150,42 @@ pub(crate) fn resolve_and_validate_stream_url(
             "Rejected empty, UNC, or control-character stream URI (TH-19/TH-03)",
         ));
     }
+    let before_query_frag = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if before_query_frag.contains('\\') {
+        return Err(sec_err(
+            trace_id,
+            "Rejected stream URI containing forbidden backslash in authority/path (TH-03)",
+        ));
+    }
     let joined = base.join(trimmed).map_err(|err| {
         sec_err(
             trace_id,
-            format!("Failed to resolve stream URI `{trimmed}`: {err}"),
-        )
-    })?;
-    let validated = FilenameSanitizer::validate_http_url(joined.as_str()).map_err(|err| {
-        sec_err(
-            trace_id,
             format!(
-                "Rejected non-HTTP(S) stream URI `{}`: {err}",
-                joined.as_str()
+                "Failed to resolve stream URI `{}`: {err}",
+                RedactedUrl::parse(trimmed)
             ),
         )
     })?;
-    Ok(validated.to_string())
+    let canonical = CanonicalUrl::parse_http(joined.as_str()).map_err(|err| {
+        sec_err(
+            trace_id,
+            format!(
+                "Rejected unsafe stream URI `{}`: {err}",
+                RedactedUrl::parse(joined.as_str())
+            ),
+        )
+    })?;
+    if manifest_is_https && canonical.url().scheme() != "https" {
+        return Err(sec_err(
+            trace_id,
+            format!(
+                "Blocked insecure https -> {} stream URI downgrade `{}` (TH-28)",
+                canonical.url().scheme(),
+                RedactedUrl::parse(canonical.as_str())
+            ),
+        ));
+    }
+    Ok(canonical.as_str().to_owned())
 }
 
 pub(crate) fn validate_base_url(raw_url: &str, trace_id: TraceId) -> AppResult<Url> {
@@ -115,12 +195,17 @@ pub(crate) fn validate_base_url(raw_url: &str, trace_id: TraceId) -> AppResult<U
             "Manifest base URL contains control characters",
         ));
     }
-    FilenameSanitizer::validate_http_url(raw_url).map_err(|err| {
-        sec_err(
-            trace_id,
-            format!("Invalid manifest base URL `{raw_url}`: {err}"),
-        )
-    })
+    CanonicalUrl::parse_http(raw_url)
+        .map(CanonicalUrl::into_url)
+        .map_err(|err| {
+            sec_err(
+                trace_id,
+                format!(
+                    "Invalid manifest base URL `{}`: {err}",
+                    RedactedUrl::parse(raw_url)
+                ),
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -178,64 +263,143 @@ pub(crate) fn parse_hex_iv(raw: &str, trace_id: TraceId) -> AppResult<[u8; HLS_A
         .map_err(|_| malformed_err(trace_id, "HLS AES-128 IV decoded length mismatch"))
 }
 
+/// Strict `RFC 8216 §4.2` attribute-list state-machine lexer (`C3-045`).
+///
+/// Preserves quoted commas (`CODECS="avc1.640028,mp4a.40.2"`) through line EOF, rejects trailing
+/// garbage after closing quotes, rejects duplicate attribute names, and enforces `[A-Z0-9-]+` keys.
 pub(crate) fn parse_attribute_list(
     raw: &str,
     trace_id: TraceId,
 ) -> AppResult<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     let mut chars = raw.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c == ',' || c.is_ascii_whitespace() {
-            chars.next();
-            continue;
+    while chars.peek().is_some() {
+        skip_ascii_ws(&mut chars);
+        if chars.peek().is_none() {
+            break;
         }
-        let mut key = String::new();
-        let mut saw_eq = false;
-        while let Some(&ch) = chars.peek() {
-            if ch == '=' {
-                saw_eq = true;
-                chars.next();
-                break;
-            }
-            key.push(ch);
-            chars.next();
-        }
-        let key_clean = key.trim().to_ascii_uppercase();
-        if !saw_eq || key_clean.is_empty() {
-            return Err(malformed_err(trace_id, "Malformed HLS attribute list key"));
-        }
+        let key_clean = lex_attr_key(&mut chars, trace_id)?;
         let val = if chars.peek() == Some(&'"') {
-            chars.next();
-            let mut quoted = String::new();
-            let mut closed = false;
-            for ch in chars.by_ref() {
-                if ch == '"' {
-                    closed = true;
-                    break;
-                }
-                quoted.push(ch);
-            }
-            if !closed {
-                return Err(malformed_err(
-                    trace_id,
-                    format!("Unterminated quoted value for HLS attribute `{key_clean}`"),
-                ));
-            }
-            quoted
+            lex_quoted_attr_value(&mut chars, &key_clean, trace_id)?
         } else {
-            let mut unquoted = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch == ',' {
-                    break;
-                }
-                unquoted.push(ch);
-                chars.next();
-            }
-            unquoted.trim().to_owned()
+            lex_unquoted_attr_value(&mut chars, &key_clean, trace_id)?
         };
-        map.insert(key_clean, val);
+        if map.insert(key_clean.clone(), val).is_some() {
+            return Err(malformed_err(
+                trace_id,
+                format!("Duplicate HLS attribute `{key_clean}` in attribute list"),
+            ));
+        }
     }
     Ok(map)
+}
+
+fn skip_ascii_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.peek().is_some_and(char::is_ascii_whitespace) {
+        chars.next();
+    }
+}
+
+fn lex_attr_key(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    trace_id: TraceId,
+) -> AppResult<String> {
+    let mut key = String::new();
+    let mut saw_eq = false;
+    while let Some(&ch) = chars.peek() {
+        if ch == '=' {
+            saw_eq = true;
+            chars.next();
+            break;
+        }
+        if ch == ',' {
+            return Err(malformed_err(
+                trace_id,
+                "Malformed HLS attribute list entry missing `=`",
+            ));
+        }
+        key.push(ch);
+        chars.next();
+    }
+    let key_clean = key.trim().to_ascii_uppercase();
+    let valid_chars = key_clean
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    if !saw_eq || key_clean.is_empty() || !valid_chars {
+        return Err(malformed_err(trace_id, "Malformed HLS attribute list key"));
+    }
+    Ok(key_clean)
+}
+
+fn lex_quoted_attr_value(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    key_clean: &str,
+    trace_id: TraceId,
+) -> AppResult<String> {
+    chars.next(); // consume opening '"'
+    let mut quoted = String::new();
+    let mut closed = false;
+    for ch in chars.by_ref() {
+        if ch == '"' {
+            closed = true;
+            break;
+        }
+        if matches!(ch, '\r' | '\n' | '\0') {
+            return Err(malformed_err(
+                trace_id,
+                format!("Control character inside quoted HLS attribute `{key_clean}`"),
+            ));
+        }
+        quoted.push(ch);
+    }
+    if !closed {
+        return Err(malformed_err(
+            trace_id,
+            format!("Unterminated quoted value for HLS attribute `{key_clean}`"),
+        ));
+    }
+    skip_ascii_ws(chars);
+    match chars.peek() {
+        Some(&',') => {
+            chars.next();
+            Ok(quoted)
+        }
+        None => Ok(quoted),
+        Some(_) => Err(malformed_err(
+            trace_id,
+            format!("Unexpected trailing characters after quoted HLS attribute `{key_clean}`"),
+        )),
+    }
+}
+
+fn lex_unquoted_attr_value(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    key_clean: &str,
+    trace_id: TraceId,
+) -> AppResult<String> {
+    let mut unquoted = String::new();
+    while let Some(&ch) = chars.peek() {
+        if ch == ',' {
+            chars.next();
+            break;
+        }
+        if ch == '"' {
+            return Err(malformed_err(
+                trace_id,
+                format!("Unexpected quote inside unquoted HLS attribute `{key_clean}`"),
+            ));
+        }
+        unquoted.push(ch);
+        chars.next();
+    }
+    let cleaned = unquoted.trim().to_owned();
+    if cleaned.is_empty() {
+        return Err(malformed_err(
+            trace_id,
+            format!("Empty unquoted value for HLS attribute `{key_clean}`"),
+        ));
+    }
+    Ok(cleaned)
 }
 
 pub(crate) fn sec_err(trace_id: TraceId, msg: impl Into<String>) -> VortexError {
