@@ -514,6 +514,23 @@ impl PlatformIntegration for NoopPlatform {
     fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
         Ok(())
     }
+    fn verify_open_file_handle(
+        &self,
+        _f: &std::fs::File,
+        anchor: &Path,
+        _t: TraceId,
+    ) -> AppResult<PathBuf> {
+        Ok(anchor.to_path_buf())
+    }
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        _pid: u32,
+        _t: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        struct NoopJob;
+        impl vortex_application::ChildJobGuard for NoopJob {}
+        Ok(Box::new(NoopJob))
+    }
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }

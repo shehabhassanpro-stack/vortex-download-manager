@@ -23,9 +23,12 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use vortex_application::{ByteSource, FileSinkFactory};
-use vortex_domain::SystemClock;
-use vortex_error::{ErrorCode, Recoverability, TraceId};
+use vortex_application::{
+    AppResult, ByteSource, ByteStream, FileSinkFactory, ProbeOutcome, ResourceInfo,
+    ResourceRequest, TransportMetrics,
+};
+use vortex_domain::{ByteRange, ResumeValidators, SystemClock};
+use vortex_error::{ErrorCode, Recoverability, TraceId, VortexError};
 use vortex_io::{AlignedSlabPool, SparseFileSinkFactory, VolumeSpaceManager};
 use vortex_media::{
     ArtifactSpec, InstalledToolchains, MAX_STREAM_MANIFEST_BYTES, MAX_STREAM_SEGMENTS,
@@ -116,6 +119,82 @@ struct TestToolchainHarness {
     save_dir: PathBuf,
 }
 
+struct HttpsToolStream(Option<bytes::Bytes>);
+
+impl ByteStream for HttpsToolStream {
+    fn poll_next_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<AppResult<Option<bytes::Bytes>>> {
+        std::task::Poll::Ready(Ok(self.0.take()))
+    }
+
+    fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics::default()
+    }
+
+    fn set_stop_offset(&self, _stop_offset: u64) {}
+}
+
+struct HttpsToolFixtureSource {
+    ffmpeg: Arc<Vec<u8>>,
+    ytdlp: Arc<Vec<u8>>,
+}
+
+#[async_trait::async_trait]
+impl ByteSource for HttpsToolFixtureSource {
+    async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+        let data = if req.url.ends_with("/tools/ffmpeg.exe") {
+            Arc::clone(&self.ffmpeg)
+        } else if req.url.ends_with("/tools/yt-dlp.exe") {
+            Arc::clone(&self.ytdlp)
+        } else {
+            return Err(VortexError::coded(
+                ErrorCode::ResNotFound,
+                req.trace_id,
+                "unknown fixture tool",
+            ));
+        };
+        let info = ResourceInfo {
+            final_url: req.url.clone(),
+            total_size: Some(u64::try_from(data.len()).unwrap()),
+            supports_range: true,
+            mime_type: None,
+            suggested_filename: None,
+            raw_suggested_filename: None,
+            validators: ResumeValidators::default(),
+            server_checksum: None,
+            transport_metrics: TransportMetrics::default(),
+        };
+        Ok(ProbeOutcome::Transferable {
+            info: Box::new(info),
+            initial_stream: Box::new(HttpsToolStream(Some(bytes::Bytes::copy_from_slice(&data)))),
+        })
+    }
+
+    async fn open_range(
+        &self,
+        req: &ResourceRequest,
+        _range: ByteRange,
+    ) -> AppResult<(Box<dyn ByteStream>, TransportMetrics)> {
+        Err(VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            req.trace_id,
+            "unused",
+        ))
+    }
+
+    fn report_slow_peer(&self, _ip: std::net::IpAddr) {}
+
+    fn quarantine_slow_peer(
+        &self,
+        _scheme: &str,
+        _ip: std::net::IpAddr,
+        _ttl: std::time::Duration,
+    ) {
+    }
+}
+
 async fn setup_orchestrator_with_signed_ffmpeg(
     byte_source: Arc<dyn ByteSource>,
 ) -> TestToolchainHarness {
@@ -128,22 +207,21 @@ async fn setup_orchestrator_with_signed_ffmpeg(
 
     let fake_ffmpeg_bytes = Arc::new(compile_fake_ffmpeg_binary(&build_dir));
     let fake_ytdlp_bytes = Arc::new(b"FAKE-YTDLP-PLACEHOLDER".to_vec());
-    let tool_addr = serve_tool_binaries(&fake_ffmpeg_bytes, &fake_ytdlp_bytes).await;
+    let tool_source: Arc<dyn ByteSource> = Arc::new(HttpsToolFixtureSource {
+        ffmpeg: Arc::clone(&fake_ffmpeg_bytes),
+        ytdlp: Arc::clone(&fake_ytdlp_bytes),
+    });
 
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
     let pub_key: [u8; 32] = keypair.public_key().as_ref().try_into().unwrap();
-    let manifest_bytes = build_signed_manifest(tool_addr, &fake_ffmpeg_bytes, &fake_ytdlp_bytes);
+    let manifest_bytes = build_signed_manifest(&fake_ffmpeg_bytes, &fake_ytdlp_bytes);
     let sig_hex = hex::encode(keypair.sign(&manifest_bytes).as_ref());
 
     let mut tc_cfg = MediaToolchainConfig::new(toolchains_root, pub_key, 1);
     tc_cfg.allow_private_redirect = true;
-    let tc_mgr = Arc::new(MediaToolchainManager::new(
-        tc_cfg,
-        Arc::clone(&byte_source),
-        None,
-    ));
+    let tc_mgr = Arc::new(MediaToolchainManager::new(tc_cfg, tool_source, None));
     let toolchains = tc_mgr
         .ensure_installed(
             &manifest_bytes,
@@ -173,33 +251,7 @@ async fn setup_orchestrator_with_signed_ffmpeg(
     }
 }
 
-async fn serve_tool_binaries(ffmpeg: &Arc<Vec<u8>>, ytdlp: &Arc<Vec<u8>>) -> SocketAddr {
-    let ff = Arc::clone(ffmpeg);
-    let yt = Arc::clone(ytdlp);
-    let app = Router::new()
-        .route(
-            "/tools/ffmpeg.exe",
-            get(move || {
-                let b = Arc::clone(&ff);
-                async move { (StatusCode::OK, (*b).clone()) }
-            }),
-        )
-        .route(
-            "/tools/yt-dlp.exe",
-            get(move || {
-                let b = Arc::clone(&yt);
-                async move { (StatusCode::OK, (*b).clone()) }
-            }),
-        );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    addr
-}
-
-fn build_signed_manifest(addr: SocketAddr, ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u8> {
+fn build_signed_manifest(ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u8> {
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
         current_target_triple().to_owned(),
@@ -207,7 +259,7 @@ fn build_signed_manifest(addr: SocketAddr, ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u
             yt_dlp: ArtifactSpec {
                 version: "2026.12.06".to_owned(),
                 filename: "yt-dlp.exe".to_owned(),
-                url: format!("http://{addr}/tools/yt-dlp.exe"),
+                url: "https://toolchains.test/tools/yt-dlp.exe".to_owned(),
                 sha256: sha256_hex(ytdlp),
                 size_bytes: u64::try_from(ytdlp.len()).unwrap(),
                 license: "Unlicense".to_owned(),
@@ -215,7 +267,7 @@ fn build_signed_manifest(addr: SocketAddr, ffmpeg: &[u8], ytdlp: &[u8]) -> Vec<u
             ffmpeg_min: ArtifactSpec {
                 version: "7.1.0".to_owned(),
                 filename: "ffmpeg.exe".to_owned(),
-                url: format!("http://{addr}/tools/ffmpeg.exe"),
+                url: "https://toolchains.test/tools/ffmpeg.exe".to_owned(),
                 sha256: sha256_hex(ffmpeg),
                 size_bytes: u64::try_from(ffmpeg.len()).unwrap(),
                 license: "GPL-3.0-or-later".to_owned(),

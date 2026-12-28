@@ -128,6 +128,23 @@ impl PlatformIntegration for QuarantineSpyPlatform {
     fn enforce_owner_only_dir_acl(&self, _: &Path, _: TraceId) -> AppResult<()> {
         Ok(())
     }
+    fn verify_open_file_handle(
+        &self,
+        _: &std::fs::File,
+        anchor: &Path,
+        _: TraceId,
+    ) -> AppResult<PathBuf> {
+        Ok(anchor.to_path_buf())
+    }
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        _: u32,
+        _: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        struct NoopJob;
+        impl vortex_application::ChildJobGuard for NoopJob {}
+        Ok(Box::new(NoopJob))
+    }
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }

@@ -1,4 +1,4 @@
-//! Hexagonal Level 3 Adapter implementing [`vortex_application::MediaEnginePort`] (`P2-T09`).
+//! Hexagonal Level 3 Adapter implementing [`vortex_application::MediaEnginePort`] (`P2-T09`, `C3-029`, `C3-034`).
 //!
 //! Bridges `vortex-application` / `vortex-ipc` `media.*` RPC calls directly to
 //! [`MediaDownloadOrchestrator`], supporting native `HLS`/`DASH`, `YouTube` hybrid, and direct
@@ -18,6 +18,7 @@ use vortex_application::{
 use vortex_domain::{DownloadId, FilenameSanitizer};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
+use crate::cookies::purge_orphaned_cookie_files;
 use crate::models::{
     AudioTranscodeTarget, MediaAuthContext, QualityProfile, QualityProfileKind, ResolvedMedia,
     ResolvedVideo, StreamSource,
@@ -30,7 +31,7 @@ use crate::port_mapping::{
     title_from_url, unused_toolchains_placeholder,
 };
 use crate::stream_catalog::{ResolvedStreamManifest, StreamDownloadRequest};
-use crate::toolchain::{InstalledToolchains, MediaToolchainManager};
+use crate::toolchain::{InstalledToolchains, MediaToolchainManager, RequiredTool};
 use crate::ytdlp::ResolveMode;
 
 /// Maximum cached inspection catalogs retained in RAM (`TH-27` / `TH-28`: zero cookies stored).
@@ -113,7 +114,8 @@ impl std::fmt::Debug for VortexMediaEngineAdapter {
 }
 
 impl VortexMediaEngineAdapter {
-    /// Creates a new [`VortexMediaEngineAdapter`] backed by `toolchain_manager` and `orchestrator`.
+    /// Creates a new [`VortexMediaEngineAdapter`] backed by `toolchain_manager` and `orchestrator`,
+    /// purging any crash-orphaned ephemeral cookie files on startup (`C3-034`).
     #[must_use]
     pub fn new(
         toolchain_manager: Arc<MediaToolchainManager>,
@@ -121,6 +123,11 @@ impl VortexMediaEngineAdapter {
         shutdown_token: CancellationToken,
         allow_private_redirect: bool,
     ) -> Self {
+        let _ = purge_orphaned_cookie_files(
+            &toolchain_manager.config().toolchains_root,
+            toolchain_manager.platform(),
+            TraceId::new(),
+        );
         Self {
             toolchain_manager,
             orchestrator,
@@ -138,18 +145,18 @@ impl VortexMediaEngineAdapter {
         self
     }
 
-    fn resolve_toolchains(&self, trace_id: TraceId) -> AppResult<InstalledToolchains> {
+    async fn resolve_toolchains(
+        &self,
+        required: RequiredTool,
+        cancel: &CancellationToken,
+        trace_id: TraceId,
+    ) -> AppResult<InstalledToolchains> {
         if let Some(overridden) = &self.installed_toolchains_override {
             return Ok(overridden.clone());
         }
-        if let Some(installed) = self.toolchain_manager.status().installed() {
-            return Ok(installed.clone());
-        }
-        Err(VortexError::coded(
-            ErrorCode::ResNotFound,
-            trace_id,
-            "Verified media toolchain (yt-dlp & ffmpeg-min) is not installed yet",
-        ))
+        self.toolchain_manager
+            .ensure_verified_tool(required, cancel, trace_id)
+            .await
     }
 
     fn build_auth(
@@ -221,7 +228,9 @@ impl MediaEnginePort for VortexMediaEngineAdapter {
             }
             MediaSourceKind::Direct => Ok(inspect_direct_stream(&cmd.media_url, &page_url)),
             MediaSourceKind::Youtube | MediaSourceKind::Playlist => {
-                let toolchains = self.resolve_toolchains(trace_id)?;
+                let toolchains = self
+                    .resolve_toolchains(RequiredTool::YtDlpOnly, &cancel, trace_id)
+                    .await?;
                 let mode = if cmd.is_playlist || kind == MediaSourceKind::Playlist {
                     ResolveMode::Playlist
                 } else {
@@ -284,11 +293,13 @@ impl VortexMediaEngineAdapter {
         auth: MediaAuthContext,
         trace_id: TraceId,
     ) -> AppResult<MediaDownloadDispatchAckDto> {
-        let toolchains = self.resolve_toolchains(trace_id)?;
+        let cancel = self.shutdown_token.child_token();
+        let toolchains = self
+            .resolve_toolchains(RequiredTool::FfmpegOnly, &cancel, trace_id)
+            .await?;
         let manifest = if let Some(cached) = self.cached_stream(&cmd.media_url) {
             cached
         } else {
-            let cancel = self.shutdown_token.child_token();
             let fetched = self
                 .orchestrator
                 .inspect_stream_manifest(&cmd.media_url, &auth, &cancel, trace_id)
@@ -309,14 +320,8 @@ impl VortexMediaEngineAdapter {
                 )
             })?;
         let selected_subtitles = select_stream_subtitles(&manifest.subtitles, &cmd.subtitle_langs);
-        let title = cmd
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map_or_else(
-                || manifest.sanitized_title.clone(),
-                FilenameSanitizer::sanitize_untrusted,
-            );
+        let title =
+            resolve_sanitized_title(cmd.title.as_deref(), || manifest.sanitized_title.clone());
         let target_path = predict_target_path(&cmd.save_dir, &title, &profile.container_ext);
         let confirmed_format = profile.id.clone();
 
@@ -324,32 +329,14 @@ impl VortexMediaEngineAdapter {
         req.selected_subtitles = selected_subtitles;
         req.auth = auth;
 
-        let orchestrator = Arc::clone(&self.orchestrator);
-        let cancel = self.shutdown_token.child_token();
-        let bg_job_id = job_id.clone();
-        tokio::spawn(async move {
-            match orchestrator
-                .download_stream_profile(&toolchains, req, &cancel, trace_id)
-                .await
-            {
-                Ok(res) => {
-                    info!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        final_size = res.final_size_bytes,
-                        "Completed HLS/DASH media download job"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        error_code = %err.code(),
-                        "HLS/DASH media download job failed"
-                    );
-                }
-            }
-        });
+        spawn_stream_download_job(
+            Arc::clone(&self.orchestrator),
+            toolchains,
+            req,
+            cancel,
+            job_id.clone(),
+            trace_id,
+        );
 
         Ok(MediaDownloadDispatchAckDto {
             job_id,
@@ -367,36 +354,13 @@ impl VortexMediaEngineAdapter {
         auth: MediaAuthContext,
         trace_id: TraceId,
     ) -> AppResult<MediaDownloadDispatchAckDto> {
-        let toolchains = self.resolve_toolchains(trace_id)?;
-        let video = if let Some(cached) = self.cached_video(&cmd.media_url) {
-            cached
-        } else {
-            let cancel = self.shutdown_token.child_token();
-            match self
-                .orchestrator
-                .resolve_url(
-                    &toolchains,
-                    &cmd.media_url,
-                    ResolveMode::SingleVideo,
-                    &auth,
-                    &cancel,
-                    trace_id,
-                )
-                .await?
-            {
-                ResolvedMedia::Video(v) => {
-                    self.insert_cache(cmd.media_url.clone(), CachedCatalog::Video(v.clone()));
-                    *v
-                }
-                ResolvedMedia::Playlist(_) => {
-                    return Err(VortexError::coded(
-                        ErrorCode::SecPolicyViolation,
-                        trace_id,
-                        "Select an individual video entry from the playlist to dispatch download",
-                    ));
-                }
-            }
-        };
+        let cancel = self.shutdown_token.child_token();
+        let toolchains = self
+            .resolve_toolchains(RequiredTool::Both, &cancel, trace_id)
+            .await?;
+        let video = self
+            .resolve_or_load_cached_video(&toolchains, &cmd.media_url, &auth, &cancel, trace_id)
+            .await?;
 
         let profile = select_video_profile(&video.profiles, &cmd.format_id).ok_or_else(|| {
             VortexError::coded(
@@ -406,14 +370,7 @@ impl VortexMediaEngineAdapter {
             )
         })?;
         let selected_subtitles = select_video_subtitles(&video.subtitles, &cmd.subtitle_langs);
-        let title = cmd
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map_or_else(
-                || video.sanitized_title.clone(),
-                FilenameSanitizer::sanitize_untrusted,
-            );
+        let title = resolve_sanitized_title(cmd.title.as_deref(), || video.sanitized_title.clone());
         let target_path = predict_target_path(&cmd.save_dir, &title, &profile.container_ext);
         let confirmed_format = profile.id.clone();
 
@@ -426,33 +383,15 @@ impl VortexMediaEngineAdapter {
             output_filename: None,
             auth,
         };
-
-        let orchestrator = Arc::clone(&self.orchestrator);
-        let cancel = self.shutdown_token.child_token();
-        let bg_job_id = job_id.clone();
-        tokio::spawn(async move {
-            match orchestrator
-                .download_profile(&toolchains, req, &cancel, trace_id)
-                .await
-            {
-                Ok(res) => {
-                    info!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        final_size = res.final_size_bytes,
-                        "Completed hybrid media download job"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        error_code = %err.code(),
-                        "Hybrid media download job failed"
-                    );
-                }
-            }
-        });
+        spawn_profile_download_job(
+            Arc::clone(&self.orchestrator),
+            toolchains,
+            req,
+            cancel,
+            job_id.clone(),
+            trace_id,
+            "hybrid media",
+        );
 
         Ok(MediaDownloadDispatchAckDto {
             job_id,
@@ -463,6 +402,41 @@ impl VortexMediaEngineAdapter {
         })
     }
 
+    async fn resolve_or_load_cached_video(
+        &self,
+        toolchains: &InstalledToolchains,
+        media_url: &str,
+        auth: &MediaAuthContext,
+        cancel: &CancellationToken,
+        trace_id: TraceId,
+    ) -> AppResult<ResolvedVideo> {
+        if let Some(cached) = self.cached_video(media_url) {
+            return Ok(cached);
+        }
+        match self
+            .orchestrator
+            .resolve_url(
+                toolchains,
+                media_url,
+                ResolveMode::SingleVideo,
+                auth,
+                cancel,
+                trace_id,
+            )
+            .await?
+        {
+            ResolvedMedia::Video(v) => {
+                self.insert_cache(media_url.to_owned(), CachedCatalog::Video(v.clone()));
+                Ok(*v)
+            }
+            ResolvedMedia::Playlist(_) => Err(VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                trace_id,
+                "Select an individual video entry from the playlist to dispatch download",
+            )),
+        }
+    }
+
     fn dispatch_direct_job(
         &self,
         job_id: String,
@@ -471,53 +445,9 @@ impl VortexMediaEngineAdapter {
         trace_id: TraceId,
     ) -> MediaDownloadDispatchAckDto {
         let ext = infer_media_ext(&cmd.media_url);
-        let is_audio = matches!(
-            ext.as_str(),
-            "mp3" | "m4a" | "opus" | "flac" | "wav" | "ogg"
-        );
-        let title = cmd
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map_or_else(
-                || title_from_url(&cmd.media_url),
-                FilenameSanitizer::sanitize_untrusted,
-            );
-        let stream_src = StreamSource {
-            format_id: "direct".to_owned(),
-            url: cmd.media_url.clone(),
-            ext: ext.clone(),
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps: None,
-            tbr_kbps: None,
-            filesize_bytes: None,
-            is_estimated_size: true,
-            http_headers: BTreeMap::new(),
-        };
-        let profile = QualityProfile {
-            id: "direct".to_owned(),
-            label: if is_audio {
-                format!("Original Audio ({})", ext.to_ascii_uppercase())
-            } else {
-                format!("Original Stream ({})", ext.to_ascii_uppercase())
-            },
-            container_ext: ext.clone(),
-            kind: if is_audio {
-                QualityProfileKind::AudioOnly
-            } else {
-                QualityProfileKind::Progressive
-            },
-            height: None,
-            fps: None,
-            video: (!is_audio).then(|| stream_src.clone()),
-            audio: is_audio.then_some(stream_src),
-            audio_transcode: AudioTranscodeTarget::Copy,
-            total_size_bytes: None,
-            is_estimated_size: true,
-        };
+        let title =
+            resolve_sanitized_title(cmd.title.as_deref(), || title_from_url(&cmd.media_url));
+        let profile = build_direct_quality_profile(&cmd.media_url, &ext);
         let target_path = predict_target_path(&cmd.save_dir, &title, &ext);
         let req = MediaDownloadRequest {
             video_title: title.clone(),
@@ -529,33 +459,15 @@ impl VortexMediaEngineAdapter {
             auth,
         };
 
-        let toolchains = unused_toolchains_placeholder();
-        let orchestrator = Arc::clone(&self.orchestrator);
-        let cancel = self.shutdown_token.child_token();
-        let bg_job_id = job_id.clone();
-        tokio::spawn(async move {
-            match orchestrator
-                .download_profile(&toolchains, req, &cancel, trace_id)
-                .await
-            {
-                Ok(res) => {
-                    info!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        final_size = res.final_size_bytes,
-                        "Completed direct media stream download job"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        %trace_id,
-                        job_id = %bg_job_id,
-                        error_code = %err.code(),
-                        "Direct media stream download job failed"
-                    );
-                }
-            }
-        });
+        spawn_profile_download_job(
+            Arc::clone(&self.orchestrator),
+            unused_toolchains_placeholder(),
+            req,
+            self.shutdown_token.child_token(),
+            job_id.clone(),
+            trace_id,
+            "direct media stream",
+        );
 
         MediaDownloadDispatchAckDto {
             job_id,
@@ -565,4 +477,119 @@ impl VortexMediaEngineAdapter {
             target_path,
         }
     }
+}
+
+fn resolve_sanitized_title(
+    override_title: Option<&str>,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    override_title
+        .filter(|t| !t.trim().is_empty())
+        .map_or_else(fallback, FilenameSanitizer::sanitize_untrusted)
+}
+
+fn build_direct_quality_profile(media_url: &str, ext: &str) -> QualityProfile {
+    let is_audio = matches!(ext, "mp3" | "m4a" | "opus" | "flac" | "wav" | "ogg");
+    let stream_src = StreamSource {
+        format_id: "direct".to_owned(),
+        url: media_url.to_owned(),
+        ext: ext.to_owned(),
+        vcodec: None,
+        acodec: None,
+        width: None,
+        height: None,
+        fps: None,
+        tbr_kbps: None,
+        filesize_bytes: None,
+        is_estimated_size: true,
+        http_headers: BTreeMap::new(),
+    };
+    QualityProfile {
+        id: "direct".to_owned(),
+        label: if is_audio {
+            format!("Original Audio ({})", ext.to_ascii_uppercase())
+        } else {
+            format!("Original Stream ({})", ext.to_ascii_uppercase())
+        },
+        container_ext: ext.to_owned(),
+        kind: if is_audio {
+            QualityProfileKind::AudioOnly
+        } else {
+            QualityProfileKind::Progressive
+        },
+        height: None,
+        fps: None,
+        video: (!is_audio).then(|| stream_src.clone()),
+        audio: is_audio.then_some(stream_src),
+        audio_transcode: AudioTranscodeTarget::Copy,
+        total_size_bytes: None,
+        is_estimated_size: true,
+    }
+}
+
+fn spawn_stream_download_job(
+    orchestrator: Arc<MediaDownloadOrchestrator>,
+    toolchains: InstalledToolchains,
+    req: StreamDownloadRequest,
+    cancel: CancellationToken,
+    bg_job_id: String,
+    trace_id: TraceId,
+) {
+    tokio::spawn(async move {
+        match orchestrator
+            .download_stream_profile(&toolchains, req, &cancel, trace_id)
+            .await
+        {
+            Ok(res) => {
+                info!(
+                    %trace_id,
+                    job_id = %bg_job_id,
+                    final_size = res.final_size_bytes,
+                    "Completed HLS/DASH media download job"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    %trace_id,
+                    job_id = %bg_job_id,
+                    error_code = %err.code(),
+                    "HLS/DASH media download job failed"
+                );
+            }
+        }
+    });
+}
+
+fn spawn_profile_download_job(
+    orchestrator: Arc<MediaDownloadOrchestrator>,
+    toolchains: InstalledToolchains,
+    req: MediaDownloadRequest,
+    cancel: CancellationToken,
+    bg_job_id: String,
+    trace_id: TraceId,
+    label: &'static str,
+) {
+    tokio::spawn(async move {
+        match orchestrator
+            .download_profile(&toolchains, req, &cancel, trace_id)
+            .await
+        {
+            Ok(res) => {
+                info!(
+                    %trace_id,
+                    job_id = %bg_job_id,
+                    final_size = res.final_size_bytes,
+                    "Completed {label} download job"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    %trace_id,
+                    job_id = %bg_job_id,
+                    error_code = %err.code(),
+                    "{label} download job failed"
+                );
+            }
+        }
+    });
 }

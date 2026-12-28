@@ -16,6 +16,9 @@ use crate::dto::{BrowserIntegrationStatusDto, ClipboardUrlDetectedDto, ProgressS
 /// RAII token keeping `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` active until dropped (`§24.3`).
 pub trait SleepInhibitorGuard: Send + Sync {}
 
+/// RAII token binding an external child process PID to a kernel kill-on-close Job Object (`C3-033`).
+pub trait ChildJobGuard: Send + Sync {}
+
 /// Outcome of a single offloaded OS clipboard poll (`C1-091` / `ADR-019`).
 pub enum ClipboardPollOutcome {
     /// OS clipboard sequence counter matches `last_seq`; clipboard was NOT opened.
@@ -154,6 +157,32 @@ pub trait PlatformIntegration: Send + Sync {
     /// # Errors
     /// Returns [`AppResult`] if applying the directory ACL fails unexpectedly.
     fn enforce_owner_only_dir_acl(&self, dir: &Path, trace_id: TraceId) -> AppResult<()>;
+
+    /// Verifies an already-open `FILE_FLAG_OPEN_REPARSE_POINT` (`O_NOFOLLOW`) file handle is a
+    /// regular non-reparse file canonically anchored inside `anchor_dir` (`TH-29` / `C3-028`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` (`SecPolicyViolation`) if the handle is a directory, reparse point,
+    /// symlink, or resolves outside `anchor_dir`.
+    fn verify_open_file_handle(
+        &self,
+        file: &std::fs::File,
+        anchor_dir: &Path,
+        trace_id: TraceId,
+    ) -> AppResult<PathBuf>;
+
+    /// Assigns child process `pid` to a dedicated RAII kill-on-close Job Object (`C3-033`).
+    ///
+    /// Dropping the returned guard immediately terminates the child process and all its
+    /// descendants (such as unpacked `PyInstaller` workers) via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    ///
+    /// # Errors
+    /// Returns a typed [`vortex_error::VortexError`] if the Job Object cannot be created or assigned.
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        pid: u32,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn ChildJobGuard>>;
 
     /// Returns the monotonic OS clipboard change sequence counter (`GetClipboardSequenceNumber` on Windows — `P2-T15`).
     fn clipboard_sequence_number(&self) -> u32;

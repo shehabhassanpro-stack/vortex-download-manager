@@ -62,12 +62,12 @@ pub use media_port::{
 pub use origin_credentials::OriginPinnedCredentials;
 pub use ports::{
     AppEvent, ByteSource, ByteStream, ByteStreamExt, CategoryRecord, CategoryRepository,
-    ClipboardPollOutcome, ConfigPort, DatabaseHealthPort, DiagnosticsPort, DownloadListFilter,
-    DownloadRepository, EngineControlPort, EventBus, EventLogRepository, FallbackReason, FileSink,
-    FileSinkFactory, LinkRefreshBeginPayload, NextChunkFuture, PlatformIntegration, ProbeOutcome,
-    QueueRecord, QueueRepository, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
-    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger, WriteSlabMut,
-    WriteSlabPort, next_stream_chunk,
+    ChildJobGuard, ClipboardPollOutcome, ConfigPort, DatabaseHealthPort, DiagnosticsPort,
+    DownloadListFilter, DownloadRepository, EngineControlPort, EventBus, EventLogRepository,
+    FallbackReason, FileSink, FileSinkFactory, LinkRefreshBeginPayload, NextChunkFuture,
+    PlatformIntegration, ProbeOutcome, QueueRecord, QueueRepository, ResourceInfo, ResourceRequest,
+    SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId, TransportMetrics,
+    VolumeSpaceLedger, WriteSlabMut, WriteSlabPort, next_stream_chunk,
 };
 pub use router::ProtocolRouterByteSource;
 pub use use_cases::{

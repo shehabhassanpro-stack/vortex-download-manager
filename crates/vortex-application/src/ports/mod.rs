@@ -24,8 +24,8 @@ pub use network::{
     ResourceInfo, ResourceRequest, TransportMetrics, next_stream_chunk,
 };
 pub use platform::{
-    AppEvent, ClipboardPollOutcome, EventBus, LinkRefreshBeginPayload, PlatformIntegration,
-    SleepInhibitorGuard,
+    AppEvent, ChildJobGuard, ClipboardPollOutcome, EventBus, LinkRefreshBeginPayload,
+    PlatformIntegration, SleepInhibitorGuard,
 };
 pub use storage::{
     CategoryRecord, CategoryRepository, ConfigPort, DatabaseHealthPort, DownloadListFilter,

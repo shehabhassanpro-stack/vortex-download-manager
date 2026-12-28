@@ -1,4 +1,4 @@
-//! Signed toolchain manifest schema, detached `Ed25519` verification, and anti-downgrade policy (`P2-T07`).
+//! Signed toolchain manifest schema, detached `Ed25519` verification, and anti-downgrade policy (`P2-T07`, `C3-029`, `C3-035`).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use vortex_application::AppResult;
-use vortex_domain::FilenameSanitizer;
+use vortex_domain::{CanonicalUrl, FilenameSanitizer};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Supported [`ToolchainManifest`] schema version.
@@ -17,6 +17,18 @@ pub const TARGET_X86_64_WINDOWS_MSVC: &str = "x86_64-pc-windows-msvc";
 
 /// Windows ARM64 MSVC target triple key in [`ToolchainManifest::artifacts`].
 pub const TARGET_AARCH64_WINDOWS_MSVC: &str = "aarch64-pc-windows-msvc";
+
+/// Linux `x86_64` GNU target triple key in [`ToolchainManifest::artifacts`].
+pub const TARGET_X86_64_UNKNOWN_LINUX_GNU: &str = "x86_64-unknown-linux-gnu";
+
+/// Linux ARM64 GNU target triple key in [`ToolchainManifest::artifacts`].
+pub const TARGET_AARCH64_UNKNOWN_LINUX_GNU: &str = "aarch64-unknown-linux-gnu";
+
+/// macOS `x86_64` target triple key in [`ToolchainManifest::artifacts`].
+pub const TARGET_X86_64_APPLE_DARWIN: &str = "x86_64-apple-darwin";
+
+/// macOS ARM64 target triple key in [`ToolchainManifest::artifacts`].
+pub const TARGET_AARCH64_APPLE_DARWIN: &str = "aarch64-apple-darwin";
 
 /// Hard upper bound for a single toolchain artifact (`64 MiB` — `TH-27`).
 pub const MAX_ARTIFACT_SIZE_BYTES: u64 = 67_108_864;
@@ -37,9 +49,15 @@ pub const ED25519_SIGNATURE_HEX_LEN: usize = ED25519_SIGNATURE_LEN * 2;
 pub const ALLOWED_ARTIFACT_LICENSES: &[&str] =
     &["GPL-3.0-or-later", "Unlicense", "MIT", "Apache-2.0"];
 
-/// Supported target triples for Windows media toolchain releases.
-const SUPPORTED_TARGET_TRIPLES: &[&str] =
-    &[TARGET_X86_64_WINDOWS_MSVC, TARGET_AARCH64_WINDOWS_MSVC];
+/// Supported target triples for signed media toolchain releases (`C3-035`).
+const SUPPORTED_TARGET_TRIPLES: &[&str] = &[
+    TARGET_X86_64_WINDOWS_MSVC,
+    TARGET_AARCH64_WINDOWS_MSVC,
+    TARGET_X86_64_UNKNOWN_LINUX_GNU,
+    TARGET_AARCH64_UNKNOWN_LINUX_GNU,
+    TARGET_X86_64_APPLE_DARWIN,
+    TARGET_AARCH64_APPLE_DARWIN,
+];
 
 /// Maximum length of a sanitized artifact version token.
 const MAX_VERSION_LEN: usize = 64;
@@ -47,22 +65,89 @@ const MAX_VERSION_LEN: usize = 64;
 /// Maximum length of a sanitized artifact executable basename.
 const MAX_FILENAME_LEN: usize = 128;
 
-/// Windows reserved device basenames rejected in manifest filenames.
+/// Windows reserved device basenames rejected in manifest versions and filenames (`C3-035`).
 const WINDOWS_RESERVED_BASENAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "CLOCK$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{00B9}",
+    "COM\u{00B2}",
+    "COM\u{00B3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{00B9}",
+    "LPT\u{00B2}",
+    "LPT\u{00B3}",
 ];
 
-/// Returns the default Windows target triple matching the compiled architecture.
+/// Returns `true` when `public_key` is the invalid all-zero placeholder `[0u8; 32]` (`C3-029`).
+#[must_use]
+pub fn is_all_zero_public_key(public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> bool {
+    public_key.iter().all(|&b| b == 0)
+}
+
+/// Derives the non-colliding per-executable receipt filename (`{exe_filename}.verified.json` — `C3-035`).
+#[must_use]
+pub(crate) fn receipt_filename_for(exe_filename: &str) -> String {
+    format!("{exe_filename}.verified.json")
+}
+
+/// Returns the target triple matching the compiled OS and CPU architecture (`C3-035`).
 #[must_use]
 pub const fn current_target_triple() -> &'static str {
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
         TARGET_AARCH64_WINDOWS_MSVC
     }
-    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
     {
         TARGET_X86_64_WINDOWS_MSVC
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        TARGET_AARCH64_APPLE_DARWIN
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        TARGET_X86_64_APPLE_DARWIN
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        target_arch = "aarch64"
+    ))]
+    {
+        TARGET_AARCH64_UNKNOWN_LINUX_GNU
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_arch = "aarch64")
+    ))]
+    {
+        TARGET_X86_64_UNKNOWN_LINUX_GNU
     }
 }
 
@@ -75,7 +160,7 @@ pub struct ToolchainManifest {
     pub manifest_epoch: u64,
     /// Manifest publication timestamp in Unix milliseconds.
     pub published_at_ms: u64,
-    /// Target-keyed artifact specifications (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`).
+    /// Target-keyed artifact specifications.
     pub artifacts: BTreeMap<String, TargetToolchains>,
 }
 
@@ -93,9 +178,9 @@ pub struct TargetToolchains {
 pub struct ArtifactSpec {
     /// Upstream release version identifier (single safe path segment).
     pub version: String,
-    /// Sanitized executable basename only (no path separators, `..`, or drive letters).
+    /// Sanitized executable basename only (no path separators, leading `.`, `..`, or drive letters).
     pub filename: String,
-    /// Validated `http://` or `https://` download URL.
+    /// Strictly validated `https://` download URL (`C3-035`).
     pub url: String,
     /// Lowercase 64-character hex `SHA-256` digest of the exact binary payload.
     pub sha256: String,
@@ -181,12 +266,18 @@ impl ArtifactSpec {
         validate_version_segment(&self.version, tool_label, trace_id)?;
         validate_safe_basename(&self.filename, tool_label, trace_id)?;
 
-        FilenameSanitizer::validate_http_url(&self.url).map_err(|err| {
+        let canonical = CanonicalUrl::parse_http(&self.url).map_err(|err| {
             sec_err(
                 trace_id,
                 format!("Rejected unsafe {tool_label} artifact URL: {err}"),
             )
         })?;
+        if canonical.url().scheme() != "https" {
+            return Err(sec_err(
+                trace_id,
+                format!("Artifact {tool_label} URL must strictly use https:// (C3-035)"),
+            ));
+        }
 
         validate_sha256_lower_hex(&self.sha256, tool_label, trace_id)?;
 
@@ -210,14 +301,21 @@ impl ArtifactSpec {
 /// strictly BEFORE any JSON deserialization or network I/O.
 ///
 /// # Errors
-/// Returns `VTX-SEC-001` (`ErrorCode::SecPolicyViolation`) if the manifest payload size is invalid,
-/// the signature hex is malformed, or the cryptographic signature fails verification.
+/// Returns `VTX-SEC-001` (`ErrorCode::SecPolicyViolation`) if the public key is all-zero, the
+/// manifest payload size is invalid, the signature hex is malformed, or signature verification fails.
 pub fn verify_detached_ed25519_signature(
     raw_manifest_bytes: &[u8],
     signature_hex: &str,
     public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
     trace_id: TraceId,
 ) -> AppResult<()> {
+    if is_all_zero_public_key(public_key) {
+        return Err(sec_err(
+            trace_id,
+            "Rejected all-zero Ed25519 public key placeholder (C3-029)",
+        ));
+    }
+
     if raw_manifest_bytes.is_empty() || raw_manifest_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(sec_err(
             trace_id,
@@ -274,10 +372,8 @@ pub fn verify_and_parse_manifest(
     min_accepted_epoch: u64,
     trace_id: TraceId,
 ) -> AppResult<ToolchainManifest> {
-    // 1. Cryptographic signature verification strictly precedes JSON parsing or any network I/O.
     verify_detached_ed25519_signature(raw_manifest_bytes, signature_hex, public_key, trace_id)?;
 
-    // 2. Parse canonical JSON manifest.
     let manifest: ToolchainManifest =
         serde_json::from_slice(raw_manifest_bytes).map_err(|err| {
             sec_err(
@@ -286,9 +382,7 @@ pub fn verify_and_parse_manifest(
             )
         })?;
 
-    // 3. Enforce schema version, epoch floor, target triples, and per-artifact constraints.
     manifest.validate(min_accepted_epoch, trace_id)?;
-
     Ok(manifest)
 }
 
@@ -329,7 +423,17 @@ pub(crate) fn validate_sha256_lower_hex(
     ))
 }
 
-/// Validates that `version` is a safe single path segment (no traversal, separators, or control chars).
+/// Returns `true` when `segment`'s trimmed stem matches any reserved Windows device (`C3-035`).
+pub(crate) fn is_windows_reserved_device(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    WINDOWS_RESERVED_BASENAMES
+        .iter()
+        .any(|&dev| stem.eq_ignore_ascii_case(dev) || stem.to_uppercase() == dev)
+}
+
+/// Validates that `version` is a safe single path segment (no traversal, separators, control chars,
+/// or reserved Windows device names — `C3-035`).
 pub(crate) fn validate_version_segment(
     version: &str,
     tool_label: &str,
@@ -346,20 +450,23 @@ pub(crate) fn validate_version_segment(
         || version.contains("..")
         || version.starts_with('.')
         || version.ends_with('.')
+        || is_windows_reserved_device(version)
         || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
         return Err(sec_err(
             trace_id,
-            format!("Artifact {tool_label} version `{version}` contains forbidden characters"),
+            format!(
+                "Artifact {tool_label} version `{version}` contains forbidden characters or reserved device name"
+            ),
         ));
     }
     Ok(())
 }
 
-/// Validates that `filename` is strictly a safe single basename (rejecting separators, `..`,
-/// drive colons, bidi/RTLO spoofing, control characters, and Windows reserved device names).
+/// Validates that `filename` is strictly a safe single non-dotfile basename (rejecting leading `.`,
+/// separators, `..`, drive colons, bidi/RTLO spoofing, control chars, and Windows reserved devices).
 pub(crate) fn validate_safe_basename(
     filename: &str,
     tool_label: &str,
@@ -372,11 +479,11 @@ pub(crate) fn validate_safe_basename(
         ));
     }
 
-    if filename != filename.trim() || filename.ends_with('.') {
+    if filename != filename.trim() || filename.starts_with('.') || filename.ends_with('.') {
         return Err(sec_err(
             trace_id,
             format!(
-                "Artifact {tool_label} filename `{filename}` has forbidden leading/trailing whitespace or dot"
+                "Artifact {tool_label} filename `{filename}` has forbidden leading/trailing dot or whitespace"
             ),
         ));
     }
@@ -388,19 +495,16 @@ pub(crate) fn validate_safe_basename(
         ));
     }
 
-    if filename.chars().any(is_forbidden_filename_char) {
+    if filename.chars().any(is_forbidden_filename_char)
+        || FilenameSanitizer::contains_bidi_or_spoofing_chars(filename)
+    {
         return Err(sec_err(
             trace_id,
             format!("Artifact {tool_label} filename `{filename}` contains forbidden characters"),
         ));
     }
 
-    let stem = filename
-        .split('.')
-        .next()
-        .unwrap_or(filename)
-        .to_ascii_uppercase();
-    if WINDOWS_RESERVED_BASENAMES.contains(&stem.as_str()) {
+    if is_windows_reserved_device(filename) {
         return Err(sec_err(
             trace_id,
             format!(
@@ -429,10 +533,6 @@ fn is_forbidden_filename_char(ch: char) -> bool {
         || ch == '\0'
         || ch.is_control()
         || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
-        || matches!(
-            ch,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
 }
 
 fn sec_err(trace_id: TraceId, msg: impl Into<String>) -> VortexError {
@@ -492,7 +592,6 @@ mod tests {
         let (kp, pub_key) = test_keypair();
         let trace = TraceId::new();
 
-        // 1. Forbidden nonfree license
         let mut nonfree = valid_manifest(1);
         nonfree
             .artifacts
@@ -505,7 +604,6 @@ mod tests {
         let err = verify_and_parse_manifest(&raw, &sig, &pub_key, 1, trace).unwrap_err();
         assert_eq!(err.code(), ErrorCode::SecPolicyViolation);
 
-        // 2. Artifact exceeding 64 MiB hard ceiling
         let mut huge = valid_manifest(1);
         huge.artifacts
             .get_mut(TARGET_X86_64_WINDOWS_MSVC)
@@ -517,7 +615,6 @@ mod tests {
         let err = verify_and_parse_manifest(&raw, &sig, &pub_key, 1, trace).unwrap_err();
         assert_eq!(err.code(), ErrorCode::SecPolicyViolation);
 
-        // 3. Non-HTTP(S) URL (file://)
         let mut file_url = valid_manifest(1);
         file_url
             .artifacts
@@ -530,7 +627,6 @@ mod tests {
         let err = verify_and_parse_manifest(&raw, &sig, &pub_key, 1, trace).unwrap_err();
         assert_eq!(err.code(), ErrorCode::SecPolicyViolation);
 
-        // 4. Uppercase SHA-256 rejected (must be canonical lowercase hex)
         let mut upper_sha = valid_manifest(1);
         upper_sha
             .artifacts

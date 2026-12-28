@@ -13,10 +13,14 @@
 
 pub mod clipboard;
 pub mod diagnostics;
+pub mod handle_guard;
+pub mod job_object;
 pub mod lifecycle;
 pub mod motw;
 pub mod power_network;
 pub mod windows_os;
+mod windows_os_security;
+mod windows_os_shell;
 
 pub use clipboard::{
     CF_UNICODETEXT_FORMAT, ClipboardPrivacyFormats, FORMAT_CAN_INCLUDE_IN_HISTORY,
@@ -25,6 +29,8 @@ pub use clipboard::{
     get_windows_clipboard_sequence_number, read_windows_clipboard_unprotected_text,
 };
 pub use diagnostics::{DiagnosticBundleBuilder, crc32_ieee};
+pub use handle_guard::{NTFS_MAX_EXTENDED_PATH_UTF16, verify_open_file_handle};
+pub use job_object::{Win32ChildJobGuard, bind_pid_to_kill_on_close_job};
 pub use lifecycle::{
     GracefulShutdownCoordinator, SelfHealingSummary, install_os_shutdown_listeners,
     run_startup_self_healing, spawn_connectivity_monitor,

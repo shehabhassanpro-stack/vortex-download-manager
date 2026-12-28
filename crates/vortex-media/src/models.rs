@@ -10,6 +10,12 @@ use vortex_observability::SecretString;
 /// server-side throttling on open-ended or large (`32–64 MiB`) range requests (`ADR-020`).
 pub const YOUTUBE_RANGE_LEASE_CAP_BYTES: u64 = 9 * 1024 * 1024;
 
+/// Maximum length in bytes of a validated HTTP header name forwarded to `yt-dlp`.
+pub(crate) const MAX_HTTP_HEADER_NAME_BYTES: usize = 128;
+
+/// Maximum length in bytes of a validated HTTP header value forwarded to `yt-dlp`.
+pub(crate) const MAX_HTTP_HEADER_VALUE_BYTES: usize = 4_096;
+
 /// Optional browser authentication context forwarded safely to `yt-dlp` and native stream fetches.
 ///
 /// Secret cookie fields are stored in [`SecretString`] (zeroized on drop) and strictly redacted
@@ -24,7 +30,7 @@ pub struct MediaAuthContext {
     pub cookies: Option<SecretString>,
     /// Optional pre-formatted Netscape `cookies.txt` payload.
     pub netscape_cookies: Option<SecretString>,
-    /// Additional non-secret HTTP headers forwarded to stream requests.
+    /// Additional HTTP headers forwarded to stream and `yt-dlp` requests after strict validation.
     pub headers: BTreeMap<String, String>,
     /// Explicit opt-in allowing loopback/private redirects (`false` in production — `TH-26`).
     pub allow_private_redirect: bool,
@@ -227,9 +233,55 @@ pub enum ResolvedMedia {
     Playlist(Box<ResolvedPlaylist>),
 }
 
-/// Returns `true` if `s` contains CR, LF, NUL, or any Unicode control character (`TH-19`).
+/// Returns `true` if `s` contains CR, LF, NUL, Unicode line separators, or any control char (`TH-19`).
 #[must_use]
 pub(crate) fn contains_ctl_or_crlf(s: &str) -> bool {
-    s.chars()
-        .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+    s.chars().any(|c| {
+        matches!(c, '\r' | '\n' | '\0' | '\u{0085}' | '\u{2028}' | '\u{2029}') || c.is_control()
+    })
+}
+
+/// Validates an RFC 9110 `tchar` HTTP header name, rejecting leading `-` (`TH-19`, `C3-032`).
+#[must_use]
+pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HTTP_HEADER_NAME_BYTES
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns `true` for hop-by-hop or secret-bearing headers that MUST NOT be passed on CLI (`C3-032`).
+#[must_use]
+pub(crate) fn is_forbidden_cli_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "cookie"
+            | "proxy-authorization"
+            | "keep-alive"
+            | "te"
+            | "upgrade"
+    )
 }

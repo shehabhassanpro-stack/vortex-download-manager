@@ -163,6 +163,25 @@ impl PlatformIntegration for InstrumentedPlatform {
         Ok(())
     }
 
+    fn verify_open_file_handle(
+        &self,
+        _file: &std::fs::File,
+        anchor_dir: &Path,
+        _trace_id: TraceId,
+    ) -> AppResult<PathBuf> {
+        Ok(anchor_dir.to_path_buf())
+    }
+
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        _pid: u32,
+        _trace_id: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        struct NoopJob;
+        impl vortex_application::ChildJobGuard for NoopJob {}
+        Ok(Box::new(NoopJob))
+    }
+
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }

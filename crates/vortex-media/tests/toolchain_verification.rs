@@ -251,6 +251,23 @@ impl PlatformIntegration for MockPlatformAcl {
         Ok(())
     }
 
+    fn verify_open_file_handle(
+        &self,
+        file: &std::fs::File,
+        anchor_dir: &Path,
+        trace_id: TraceId,
+    ) -> AppResult<PathBuf> {
+        vortex_platform::verify_open_file_handle(file, anchor_dir, trace_id)
+    }
+
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        pid: u32,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        vortex_platform::bind_pid_to_kill_on_close_job(pid, trace_id)
+    }
+
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
@@ -404,7 +421,10 @@ async fn valid_signed_install_hits_verified_fast_path_and_re_verifies_on_disk() 
         .unwrap();
 
     assert_eq!(source.calls(), 2);
-    assert_eq!(platform.calls(), 1);
+    assert!(
+        platform.calls() >= 5,
+        "Owner-SID DACL must harden toolchains_root and tool subdirectories (C3-030)"
+    );
     assert!(installed.yt_dlp.executable_path.is_file());
     assert!(installed.ffmpeg_min.executable_path.is_file());
     assert!(
@@ -413,7 +433,7 @@ async fn valid_signed_install_hits_verified_fast_path_and_re_verifies_on_disk() 
             .executable_path
             .parent()
             .unwrap()
-            .join(".verified.json")
+            .join("yt-dlp.exe.verified.json")
             .is_file()
     );
     assert!(
@@ -422,10 +442,12 @@ async fn valid_signed_install_hits_verified_fast_path_and_re_verifies_on_disk() 
             .executable_path
             .parent()
             .unwrap()
-            .join(".verified.json")
+            .join("ffmpeg.exe.verified.json")
             .is_file()
     );
     assert!(root.join("state.json").is_file());
+    assert!(root.join("manifest.json").is_file());
+    assert!(root.join("manifest.sig").is_file());
     assert_eq!(collect_staging_files(&root), Vec::<PathBuf>::new());
 
     // Pre-execution verification succeeds.

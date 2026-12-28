@@ -470,6 +470,23 @@ impl PlatformIntegration for TestPlatform {
         Ok(())
     }
 
+    fn verify_open_file_handle(
+        &self,
+        file: &std::fs::File,
+        anchor_dir: &Path,
+        trace_id: TraceId,
+    ) -> AppResult<std::path::PathBuf> {
+        vortex_platform::verify_open_file_handle(file, anchor_dir, trace_id)
+    }
+
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        pid: u32,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        vortex_platform::bind_pid_to_kill_on_close_job(pid, trace_id)
+    }
+
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
@@ -1153,13 +1170,17 @@ async fn test_3_drm_rejection_returns_vtx_sec_002_before_any_download() {
         MediaOrchestratorConfig::default(),
     );
 
-    // Case A: Top-level `"_drm": "widevine"`
+    // Case A: Top-level `"_drm": "widevine"` (offline fake binary; bypass live DNS via allow_private_redirect)
+    let offline_auth = MediaAuthContext {
+        allow_private_redirect: true,
+        ..MediaAuthContext::default()
+    };
     let err = orchestrator
         .resolve_url(
             &toolchains,
             "https://www.youtube.com/watch?v=drm1&mode=drm",
             ResolveMode::SingleVideo,
-            &MediaAuthContext::default(),
+            &offline_auth,
             &CancellationToken::new(),
             TraceId::new(),
         )
@@ -1203,7 +1224,7 @@ async fn test_3_drm_rejection_returns_vtx_sec_002_before_any_download() {
             &toolchains,
             &url,
             ResolveMode::SingleVideo,
-            &MediaAuthContext::default(),
+            &offline_auth,
             &CancellationToken::new(),
             TraceId::new(),
         )
@@ -1267,7 +1288,13 @@ async fn test_4_argument_injection_and_ephemeral_cookie_zeroization() {
     let dir = TempDir::new().unwrap();
     let tc_root = dir.path().join("toolchains");
     let (tc_mgr, toolchains, platform) = install_signed_fake_toolchains(&tc_root).await;
-    let resolver = YtDlpResolver::new(tc_mgr, YtDlpConfig::default());
+    let resolver = YtDlpResolver::new(tc_mgr, YtDlpConfig::default()).with_host_resolver(Arc::new(
+        |_host, _port| {
+            Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))])
+        },
+    ));
 
     assert_hostile_urls_and_headers_rejected(&resolver, &toolchains).await;
 
@@ -1308,13 +1335,13 @@ async fn test_4_argument_injection_and_ephemeral_cookie_zeroization() {
             && !emitted_logs.contains("ANOTHER_SECRET_42")
     );
     let seen = fs::read_to_string(&marker_ok).expect("fake yt-dlp must have read cookies");
-    assert!(seen.contains(".www.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tSUPER_SECRET_COOKIE_XYZ987"));
-    assert!(
-        !tc_root
-            .join("tmp")
-            .join(format!("cookies-{trace_ok}.txt"))
-            .exists()
-    );
+    assert!(seen.contains("www.youtube.com\tFALSE\t/\tTRUE\t0\tSID\tSUPER_SECRET_COOKIE_XYZ987"));
+    let remaining_cookies: Vec<_> = fs::read_dir(tc_root.join("tmp"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("cookies-"))
+        .collect();
+    assert!(remaining_cookies.is_empty());
     assert!(platform.acl_calls.load(Ordering::SeqCst) >= 2);
 
     let marker_cancel = dir.path().join("cookie_seen_cancel.txt");
@@ -1347,12 +1374,12 @@ async fn test_4_argument_injection_and_ephemeral_cookie_zeroization() {
         .await
         .expect_err("cancelled yt-dlp run must return error");
     assert_eq!(cancel_err.code(), ErrorCode::NetConnectionLost);
-    assert!(
-        !tc_root
-            .join("tmp")
-            .join(format!("cookies-{trace_cancel}.txt"))
-            .exists()
-    );
+    let remaining_after_cancel: Vec<_> = fs::read_dir(tc_root.join("tmp"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("cookies-"))
+        .collect();
+    assert!(remaining_after_cancel.is_empty());
 }
 
 /// Minimal in-memory `tracing::Subscriber` asserting zero secret cookie leakage into logs.

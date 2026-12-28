@@ -5892,6 +5892,7 @@ dependencies = [
  "vortex-io",
  "vortex-net",
  "vortex-observability",
+ "vortex-platform",
  "vortex-storage",
  "vortex-test-lab",
  "zeroize",
