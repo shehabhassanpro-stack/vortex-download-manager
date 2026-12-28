@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use prost::Message;
-use vortex_error::{ApiError, ErrorCode, Recoverability, SuggestedAction, TraceId};
+use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, SuggestedAction, TraceId};
 use vortex_ipc::{
     MAX_PIPE_FRAME_BYTES, PROTOCOL_VERSION, decode_frame, encode_frame,
     json_bytes_to_proto_envelope, proto, proto_envelope_to_json_bytes, proto_error_from_api,
@@ -80,12 +80,14 @@ fn canonical_handoff_payload(rich_optionals: bool) -> proto::DownloadHandoff {
 
 fn all_21_golden_fixtures() -> Vec<(&'static str, proto::Envelope)> {
     let trace_id: TraceId = "0192f3a4-0000-7000-8000-000000000001".parse().unwrap();
-    let api_err = ApiError::new(ErrorCode::ResLinkExpired, trace_id)
-        .with_recoverability(Recoverability::UserActionRequired)
-        .with_user_message_key("errors.VTX-RES-002")
-        .with_actions(vec![SuggestedAction::RefreshLink])
+    let api_err = ApiError::new(ErrorCode::NetRateLimited, trace_id)
+        .with_recoverability(Recoverability::Transient {
+            retry_after_ms: SafeJsUint::try_new(1_500),
+        })
+        .with_user_message_key("errors.VTX-NET-004")
+        .with_actions(vec![SuggestedAction::Retry])
         .with_param("host", "cdn.example.com")
-        .with_technical_detail("HTTP 403 signed URL expired");
+        .with_technical_detail("HTTP 429 rate limited");
     let media_opt = proto::MediaStreamOption {
         format_id: "2160p60-av1".to_owned(),
         label: "2160p60 4K".to_owned(),
@@ -178,9 +180,9 @@ fn all_21_golden_fixtures() -> Vec<(&'static str, proto::Envelope)> {
                 proto::envelope::Body::DownloadHandoffAck(proto::DownloadHandoffAck {
                     download_id: "0192f3a4-0000-7000-8000-000000000077".to_owned(),
                     accepted: true,
-                    duplicate_found: false,
-                    fallback_to_browser: false,
-                    fallback_reason: String::new(),
+                    duplicate_found: true,
+                    fallback_to_browser: true,
+                    fallback_reason: "waf_tls_bound".to_owned(),
                 }),
             ),
         ),
@@ -447,9 +449,18 @@ fn all_21_golden_bin_and_json_fixtures_decode_identically() {
             validate_download_handoff(h, tid).unwrap();
         }
         if let Some(proto::envelope::Body::Error(ref wire_err)) = decoded_bin.body {
+            let api = proto_error_to_api(wire_err).unwrap();
             assert_eq!(
-                proto_error_to_api(wire_err).unwrap().code(),
-                ErrorCode::ResLinkExpired
+                wire_err.retry_after_ms,
+                Some(1_500),
+                "P1 #11: v1_api_error golden must freeze retry_after_ms tag #4 = Some(1500)"
+            );
+            assert_eq!(api.recoverability().retry_after_ms(), Some(1_500));
+        }
+        if let Some(proto::envelope::Body::DownloadHandoffAck(ref ack)) = decoded_bin.body {
+            assert!(
+                ack.duplicate_found && ack.fallback_to_browser && !ack.fallback_reason.is_empty(),
+                "P1 #11: v1_download_handoff_ack golden must populate all non-default proto3 fields"
             );
         }
     }
@@ -539,7 +550,6 @@ mod real_named_pipe {
                     TraceId::new(),
                 )
                 .unwrap();
-                let mut cloned = cli.try_clone(TraceId::new()).unwrap();
                 let hello = make_env(
                     &format!("h-{idx}"),
                     proto::envelope::Body::Hello(proto::HelloRequest {
@@ -550,15 +560,13 @@ mod real_named_pipe {
                         capabilities: vec!["health-check".to_owned()],
                     }),
                 );
-                cli.send_envelope(&hello).unwrap();
-                let ack = cloned.recv_envelope().unwrap().unwrap();
+                let ack = cli.request(&hello).unwrap().unwrap();
                 assert!(matches!(ack.body, Some(proto::envelope::Body::HelloAck(_))));
                 let ping = make_env(
                     &format!("p-{idx}"),
                     proto::envelope::Body::Ping(proto::Ping { sent_at_ms: idx }),
                 );
-                cloned.send_envelope(&ping).unwrap();
-                let reply = cli.recv_envelope().unwrap().unwrap();
+                let reply = cli.request(&ping).unwrap().unwrap();
                 assert!(
                     matches!(reply.body, Some(proto::envelope::Body::Pong(p)) if p.echo_sent_at_ms == idx)
                 );

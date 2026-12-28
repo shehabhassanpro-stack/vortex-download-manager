@@ -25,6 +25,7 @@ use crate::windows_os_security::to_wide_nul;
 pub use crate::windows_os_security::{
     SingleInstanceGuard, SingleInstanceOutcome, WindowsSleepGuard, create_owner_only_pipe_server,
     enforce_owner_only_directory_acl, query_current_user_sid, user_named_pipe_path,
+    verify_connected_pipe_owner_sid,
 };
 pub use crate::windows_os_shell::query_free_disk_bytes;
 use crate::windows_os_shell::{

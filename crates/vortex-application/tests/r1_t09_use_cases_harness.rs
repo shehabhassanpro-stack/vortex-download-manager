@@ -1320,6 +1320,7 @@ async fn c1_079_redirected_and_canonicalized_downloads_pin_secrets_to_initial_or
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: Some(SecretString::from("sid=SECRET_A".to_owned())),
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -1517,6 +1518,7 @@ async fn c1_081_concurrent_filename_reservation_and_staged_space_reservation() {
         size_bytes: Some(4 * 1024 * 1024 * 1024),
         user_agent: None,
         cookies: None,
+        authorization: None,
         headers: BTreeMap::new(),
         incognito: false,
         source: "determining-filename".to_owned(),
@@ -1603,6 +1605,7 @@ async fn c1_081_peek_propagates_stream_error_and_respects_1400ms_cumulative_budg
                 size_bytes: Some(2_048),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -1655,6 +1658,7 @@ async fn c1_081_peek_propagates_stream_error_and_respects_1400ms_cumulative_budg
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -1831,6 +1835,7 @@ async fn c1_083_completed_only_verify_open_no_resurrect_clear_mismatch_and_canon
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -1919,6 +1924,7 @@ async fn c1_083_completed_only_verify_open_no_resurrect_clear_mismatch_and_canon
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -2221,6 +2227,7 @@ async fn adversarial_concurrent_races_undo_expiry_shutdown_flush_and_pooled_matc
                 size_bytes: Some(512),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -2338,6 +2345,7 @@ async fn adversarial_boundary_inputs_path_traversal_unc_cross_origin_and_u64_max
                 size_bytes: Some(0),
                 user_agent: None,
                 cookies: Some(SecretString::from("sid=ORIGIN_A_ONLY".to_owned())),
+                authorization: Some(SecretString::from("Bearer ORIGIN_A_ONLY".to_owned())),
                 headers: BTreeMap::new(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -2353,6 +2361,10 @@ async fn adversarial_boundary_inputs_path_traversal_unc_cross_origin_and_u64_max
     assert!(
         last_req.cookies.is_none(),
         "C1-079: cross-origin browser final_url must strip origin-a cookies before probe"
+    );
+    assert!(
+        last_req.authorization.is_none(),
+        "C1-079 / C3-061: cross-origin browser final_url must strip origin-a Authorization before probe"
     );
 
     // 4. u64::MAX total_size saturates cleanly to SafeJsUint::MAX without panic (zero-panic boundary)

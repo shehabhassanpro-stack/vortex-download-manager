@@ -43,6 +43,7 @@ pub use windows_os::{
     FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
     OFFICIAL_FIREFOX_EXTENSION_ID, SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform,
     WindowsSleepGuard, create_owner_only_pipe_server, query_current_user_sid, user_named_pipe_path,
+    verify_connected_pipe_owner_sid,
 };
 
 /// Crate identifier verified by workspace smoke checks.

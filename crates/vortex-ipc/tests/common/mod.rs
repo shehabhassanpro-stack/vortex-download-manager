@@ -29,10 +29,12 @@ use vortex_domain::{
     HashAlgorithm, Priority, Queue, QueueId, RangeSet, ResumeValidators, SystemClock,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
+use vortex_observability::ExposeSecret;
 
 pub struct RecordingByteSource {
     pub recorded_headers: Mutex<Vec<BTreeMap<String, String>>>,
     pub recorded_cookies_present: Mutex<Vec<bool>>,
+    pub recorded_authorization: Mutex<Vec<Option<String>>>,
     pub recorded_urls: Mutex<Vec<String>>,
 }
 
@@ -41,6 +43,7 @@ impl RecordingByteSource {
         Self {
             recorded_headers: Mutex::new(Vec::new()),
             recorded_cookies_present: Mutex::new(Vec::new()),
+            recorded_authorization: Mutex::new(Vec::new()),
             recorded_urls: Mutex::new(Vec::new()),
         }
     }
@@ -75,6 +78,11 @@ impl ByteSource for RecordingByteSource {
             .lock()
             .unwrap()
             .push(req.cookies.is_some());
+        self.recorded_authorization.lock().unwrap().push(
+            req.authorization
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        );
         Ok(ProbeOutcome::Transferable {
             info: Box::new(ResourceInfo {
                 final_url: req.url.clone(),

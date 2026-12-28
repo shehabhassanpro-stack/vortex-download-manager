@@ -710,10 +710,17 @@ mod server_roundtrip {
         good_bytes: Bytes,
         bad_bytes: Bytes,
         total_size: u64,
+        recorded_auth: Mutex<Vec<Option<String>>>,
     }
     #[async_trait]
     impl ByteSource for MockByteSource {
         async fn probe_and_stream(&self, req: &ResourceRequest) -> AppResult<ProbeOutcome> {
+            use vortex_observability::ExposeSecret;
+            self.recorded_auth.lock().unwrap().push(
+                req.authorization
+                    .as_ref()
+                    .map(|s| s.expose_secret().to_owned()),
+            );
             let payload = if req.url.contains("good") {
                 self.good_bytes.clone()
             } else if req.url.contains("wrong") {
@@ -795,13 +802,15 @@ mod server_roundtrip {
         let (cfg_tx, _) = watch::channel(Arc::new(AppConfig::default()));
         let clock = Arc::new(FakeClock::new(1_764_000_000_000));
 
+        let byte_source = Arc::new(MockByteSource {
+            good_bytes: good_bytes.clone(),
+            bad_bytes,
+            total_size,
+            recorded_auth: Mutex::new(Vec::new()),
+        });
         let app = Arc::new(
             ApplicationService::new(
-                Arc::new(MockByteSource {
-                    good_bytes: good_bytes.clone(),
-                    bad_bytes,
-                    total_size,
-                }),
+                byte_source.clone(),
                 engine.clone(),
                 repo.clone(),
                 Arc::new(MemCatRepo),
@@ -993,7 +1002,9 @@ mod server_roundtrip {
                     "sizeBytes": total_size,
                     "userAgent": "Mozilla/5.0",
                     "cookies": "auth=rotated_cookie",
-                    "headers": {},
+                    "headers": {
+                        "Proxy-Authorization": "Basic CORP_PROXY_SECRET_MUST_NOT_LEAK"
+                    },
                     "incognito": false,
                     "source": "determining-filename",
                     "autoStart": true,
@@ -1013,6 +1024,15 @@ mod server_roundtrip {
         assert!(!match_ack.fallback_to_browser);
         assert_eq!(match_ack.download_id, dl.id().to_string());
         assert_eq!(engine.started.lock().unwrap().as_slice(), &[dl.id()]);
+
+        // P0 #3 (CWE-200): Proxy-Authorization MUST NEVER be promoted into origin Authorization!
+        {
+            let seen_auth = byte_source.recorded_auth.lock().unwrap();
+            assert!(
+                seen_auth.iter().all(Option::is_none),
+                "Proxy-Authorization leaked into origin ResourceRequest.authorization: {seen_auth:?}"
+            );
+        }
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;

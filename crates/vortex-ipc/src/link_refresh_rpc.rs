@@ -48,20 +48,22 @@ pub(crate) async fn handle_link_refresh_candidate(
             if let Some(h) = &mut cand.candidate {
                 zeroize_handoff_secrets(h);
             }
-            return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+            return make_error_reply(req_msg_id, err.as_api_error());
         }
     };
 
     let Some(mut handoff) = cand.candidate else {
         let api = ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
             .with_technical_detail("link_refresh_candidate.candidate payload missing");
-        return make_error_reply(req_msg_id, trace_id, &api);
+        return make_error_reply(req_msg_id, &api);
     };
 
     let secrets = extract_sensitive_headers(&mut handoff.cookies, &mut handoff.headers);
+    // P0 #3 (CWE-200): Never promote Proxy-Authorization into origin Authorization headers!
+    drop(secrets.proxy_authorization);
     let download_id = match DownloadId::try_from_uuid(download_uuid) {
         Ok(id) => id,
-        Err(err) => return make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => return make_error_reply(req_msg_id, err.as_api_error()),
     };
 
     let cmd = LinkRefreshCandidateCommand {
@@ -71,7 +73,7 @@ pub(crate) async fn handle_link_refresh_candidate(
         referrer: (!handoff.referrer.is_empty()).then_some(handoff.referrer),
         user_agent: (!handoff.user_agent.is_empty()).then_some(handoff.user_agent),
         cookies: secrets.cookies,
-        authorization: secrets.authorization.or(secrets.proxy_authorization),
+        authorization: secrets.authorization,
         headers: handoff.headers,
         top_level_site: (!handoff.top_level_site.is_empty()).then_some(handoff.top_level_site),
         is_browser_candidate: true,
@@ -92,6 +94,6 @@ pub(crate) async fn handle_link_refresh_candidate(
                 proto::envelope::Body::DownloadHandoffAck(ack),
             )
         }
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }

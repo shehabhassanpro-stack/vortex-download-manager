@@ -39,6 +39,7 @@ async fn redirected_and_canonicalized_downloads_pin_secrets_to_initial_origin_ne
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: Some(SecretString::from("sid=SECRET_A".to_owned())),
+                authorization: Some(SecretString::from("Bearer AUTH_A".to_owned())),
                 headers: empty_headers(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
@@ -60,6 +61,10 @@ async fn redirected_and_canonicalized_downloads_pin_secrets_to_initial_origin_ne
         .cloned()
         .expect("stored credentials");
     assert_eq!(creds.pinned_origin().as_str(), "https://auth-a.example:443");
+    assert_eq!(
+        creds.authorization().unwrap().expose_secret(),
+        "Bearer AUTH_A"
+    );
     assert!(!creds.matches_target_url("https://cdn-b.other.net/blob.bin"));
 
     // 2. prepare_add_download canonicalizing github.com/blob -> raw.githubusercontent.com

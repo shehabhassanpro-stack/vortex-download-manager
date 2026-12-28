@@ -77,7 +77,7 @@ fn require_cap(
     }
     let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
         .with_technical_detail("Requested RPC requires a capability not negotiated in Hello");
-    Some(make_error_reply(req_msg_id, trace_id, &api))
+    Some(make_error_reply(req_msg_id, &api))
 }
 
 /// Dispatches a single validated post-handshake RPC envelope while enforcing capability gates (`C3-062`).
@@ -92,7 +92,7 @@ pub(crate) async fn dispatch_rpc_envelope(
         zeroize_envelope_secrets(&mut env);
         let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
             .with_technical_detail("Envelope.body must be populated");
-        return make_error_reply(&req_msg_id, trace_id, &api);
+        return make_error_reply(&req_msg_id, &api);
     };
 
     match body {
@@ -191,7 +191,7 @@ async fn dispatch_media_or_link_rpc(
         _ => {
             let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
                 .with_technical_detail("Unsupported RPC request variant");
-            make_error_reply(req_msg_id, trace_id, &api)
+            make_error_reply(req_msg_id, &api)
         }
     }
 }
@@ -201,11 +201,9 @@ fn handoff_to_command(
     force_manual: bool,
 ) -> BrowserHandoffCommand {
     // Strip Authorization / Proxy-Authorization / Cookie case-insensitively out of plaintext
-    // `headers`; `Cookie` merges into zeroized `SecretString`, while `Authorization` /
-    // `Proxy-Authorization` are promoted and dropped zeroized since `BrowserHandoffCommand`
-    // has no separate auth field (`C3-061`).
+    // `headers`; forward `Cookie` and `Authorization` as zeroized `SecretString`s (`C3-061`, `P1 #5`),
+    // and explicitly drop `Proxy-Authorization` zeroized so proxy creds never leak to origins.
     let secrets = extract_sensitive_headers(&mut handoff.cookies, &mut handoff.headers);
-    drop(secrets.authorization);
     drop(secrets.proxy_authorization);
 
     BrowserHandoffCommand {
@@ -217,6 +215,7 @@ fn handoff_to_command(
         size_bytes: handoff.size_bytes,
         user_agent: (!handoff.user_agent.is_empty()).then_some(handoff.user_agent),
         cookies: secrets.cookies,
+        authorization: secrets.authorization,
         headers: handoff.headers,
         incognito: handoff.incognito,
         source: handoff.source,
@@ -237,7 +236,7 @@ async fn handle_download_handoff(
 ) -> proto::Envelope {
     if let Err(val_err) = validate_download_handoff(&handoff, trace_id) {
         zeroize_handoff_secrets(&mut handoff);
-        return make_error_reply(req_msg_id, trace_id, val_err.as_api_error());
+        return make_error_reply(req_msg_id, val_err.as_api_error());
     }
     let cmd = handoff_to_command(handoff, false);
     match app.handoff_from_browser(cmd, trace_id).await {
@@ -252,7 +251,7 @@ async fn handle_download_handoff(
                 fallback_reason: res.fallback_reason.unwrap_or_default(),
             }),
         ),
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 
@@ -267,7 +266,7 @@ async fn handle_download_batch(
         for item in &mut batch.items {
             zeroize_handoff_secrets(item);
         }
-        return make_error_reply(req_msg_id, trace_id, val_err.as_api_error());
+        return make_error_reply(req_msg_id, val_err.as_api_error());
     }
 
     let mut accepted_count = 0_usize;
@@ -275,8 +274,13 @@ async fn handle_download_batch(
     let mut first_download_id = String::new();
     let mut last_reason = String::new();
 
-    for item in batch.items {
+    let mut items = batch.items.into_iter();
+    while let Some(mut item) = items.next() {
         if cancel.is_cancelled() {
+            zeroize_handoff_secrets(&mut item);
+            for mut remaining in items {
+                zeroize_handoff_secrets(&mut remaining);
+            }
             break;
         }
         let cmd = handoff_to_command(item, true);
@@ -366,12 +370,12 @@ async fn handle_settings_changed(
     app: &ApplicationService,
 ) -> proto::Envelope {
     if let Err(err) = validate_settings_changed(&settings, trace_id) {
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     }
     let Some(rules) = settings.capture_rules else {
         let api = ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
             .with_technical_detail("SettingsChanged.capture_rules missing");
-        return make_error_reply(req_msg_id, trace_id, &api);
+        return make_error_reply(req_msg_id, &api);
     };
 
     let mut next_cfg = (*app.current_config()).clone();
@@ -395,7 +399,7 @@ async fn handle_settings_changed(
                 echo_sent_at_ms: unix_now_ms(),
             }),
         ),
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 
@@ -415,7 +419,7 @@ async fn handle_health_req(
                 free_disk_bytes: health.free_disk_bytes.get(),
             }),
         ),
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 
@@ -426,7 +430,7 @@ fn handle_bring_to_front(
     event_bus: &Arc<dyn EventBus>,
 ) -> proto::Envelope {
     if let Err(err) = validate_bring_to_front(&b, trace_id) {
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     }
     event_bus.publish(AppEvent::BringToFront {
         open_url: b.open_url,

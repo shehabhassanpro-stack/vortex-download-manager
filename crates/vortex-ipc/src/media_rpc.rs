@@ -8,12 +8,12 @@ use vortex_application::{
     MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, OriginPinnedCredentials,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
-use vortex_observability::SecretString;
 use zeroize::Zeroize;
 
 use crate::proto;
 use crate::server::{make_error_reply, make_reply, unix_now_ms};
 use crate::validation::{validate_media_detected, validate_media_download, validate_media_inspect};
+use crate::validation_fields::string_to_secret_zeroizing;
 
 pub(crate) fn handle_media_detected(
     req_msg_id: &str,
@@ -22,7 +22,7 @@ pub(crate) fn handle_media_detected(
     app: &ApplicationService,
 ) -> proto::Envelope {
     if let Err(err) = validate_media_detected(&detected, trace_id) {
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     }
 
     let notice = MediaDetectedNoticeDto {
@@ -46,7 +46,7 @@ pub(crate) fn handle_media_detected(
                 echo_sent_at_ms: unix_now_ms(),
             }),
         ),
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 
@@ -58,7 +58,7 @@ pub(crate) async fn handle_media_inspect(
 ) -> proto::Envelope {
     if let Err(err) = validate_media_inspect(&req, trace_id) {
         req.cookies.zeroize();
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     }
 
     let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
@@ -68,9 +68,9 @@ pub(crate) async fn handle_media_inspect(
             trace_id,
             "media.inspect media_url lacks a valid canonical origin (TH-28)",
         );
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     };
-    let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
+    let secret_cookies = (!req.cookies.is_empty()).then(|| string_to_secret_zeroizing(req.cookies));
     let cmd = MediaInspectCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),
         media_url: req.media_url,
@@ -115,7 +115,7 @@ pub(crate) async fn handle_media_inspect(
                 proto::envelope::Body::MediaInspectResp(wire),
             )
         }
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 
@@ -127,7 +127,7 @@ pub(crate) async fn handle_media_download(
 ) -> proto::Envelope {
     if let Err(err) = validate_media_download(&req, trace_id) {
         req.cookies.zeroize();
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     }
 
     let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
@@ -137,9 +137,9 @@ pub(crate) async fn handle_media_download(
             trace_id,
             "media.download media_url lacks a valid canonical origin (TH-28)",
         );
-        return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        return make_error_reply(req_msg_id, err.as_api_error());
     };
-    let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
+    let secret_cookies = (!req.cookies.is_empty()).then(|| string_to_secret_zeroizing(req.cookies));
     let cmd = MediaDownloadDispatchCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),
         media_url: req.media_url,
@@ -174,7 +174,7 @@ pub(crate) async fn handle_media_download(
                 proto::envelope::Body::MediaDownloadAck(wire),
             )
         }
-        Err(err) => make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
     }
 }
 

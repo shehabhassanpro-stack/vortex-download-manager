@@ -2,8 +2,7 @@
 //! zero Tokio/SQLite/Engine deps so `vortex-bridge.exe` compiles to `< 1 MB`, `P1-T24`, `C3-058`, `C3-064`).
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -56,12 +55,12 @@ pub fn validate_pipe_path(pipe_path: &str, trace_id: TraceId) -> Result<(), Vort
     Ok(())
 }
 
-/// Encodes and writes `envelope` (`4B LE + Protobuf`, `<= 4 MiB`) into any [`Write`] stream.
+/// Encodes, writes, and flushes `envelope` (`4B LE + Protobuf`, `<= 4 MiB`) into any [`Write`] stream.
 ///
 /// Wire bytes are wrapped in [`Zeroizing`] so credential payloads are scrubbed on return (`C3-061`).
 ///
 /// # Errors
-/// Returns `VTX-IPC-003` or `VTX-IPC-001` on framing or write error.
+/// Returns `VTX-IPC-003` or `VTX-IPC-001` on framing, write, or flush error.
 pub fn send_envelope_to<W: Write>(
     writer: &mut W,
     envelope: &proto::Envelope,
@@ -76,6 +75,13 @@ pub fn send_envelope_to<W: Write>(
             ErrorCode::IpcCoreUnreachable,
             tid,
             format!("Named Pipe write failed: {e}"),
+        )
+    })?;
+    writer.flush().map_err(|e| {
+        VortexError::coded(
+            ErrorCode::IpcCoreUnreachable,
+            tid,
+            format!("Named Pipe flush failed: {e}"),
         )
     })
 }
@@ -126,21 +132,27 @@ type InnerStream = File;
 #[cfg(unix)]
 type InnerStream = std::os::unix::net::UnixStream;
 
-/// Synchronous framed Protobuf client connected to `\\.\pipe\vortex-core-<USER_SID>` (or `0600` UDS on Unix).
+/// Single-owner half-duplex synchronous framed Protobuf client connected to
+/// `\\.\pipe\vortex-core-<USER_SID>` (or `0600` UDS on Unix).
 ///
-/// Serializes handle access across [`Self::try_clone`] clones via `Arc<Mutex<_>>` so synchronous
-/// Windows pipe handles never deadlock in kernel `FO_SYNCHRONOUS_IO` (`C3-058`).
+/// Intentionally non-cloneable (`&mut self` request/response) because Windows synchronous
+/// `FO_SYNCHRONOUS_IO` pipe handles serialize reads and writes in the kernel and would deadlock
+/// under concurrent full-duplex sharing; full-duplex callers use overlapped I/O (`vortex-bridge`)
+/// or async IOCP (`tokio::net::windows::named_pipe::ClientOptions`).
 #[derive(Debug)]
 pub struct SyncPipeClient {
-    stream: Arc<Mutex<InnerStream>>,
+    stream: InnerStream,
 }
 
 impl SyncPipeClient {
     /// Connects to `pipe_path` with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` on Windows
     /// (blocking `ImpersonateNamedPipeClient` privilege abuse, `C3-058`) and bounded retry/backoff.
     ///
+    /// Fails fast with `VTX-SEC-001` on `ERROR_ACCESS_DENIED (5)`. Privileged callers with Win32
+    /// FFI access SHOULD prefer [`Self::connect_verified_with_timeout`] to verify server Owner SID.
+    ///
     /// # Errors
-    /// Returns `VTX-SEC-001` on invalid pipe path or `VTX-IPC-001` if unreachable within `timeout`.
+    /// Returns `VTX-SEC-001` on invalid path / access denied or `VTX-IPC-001` if unreachable.
     pub fn connect_with_timeout(
         pipe_path: &str,
         timeout: Duration,
@@ -158,12 +170,17 @@ impl SyncPipeClient {
                     .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
                     .open(pipe_path)
                 {
-                    Ok(file) => {
-                        return Ok(Self {
-                            stream: Arc::new(Mutex::new(file)),
-                        });
-                    }
+                    Ok(file) => return Ok(Self { stream: file }),
                     Err(err) => {
+                        if err.kind() == ErrorKind::PermissionDenied
+                            || err.raw_os_error() == Some(5)
+                        {
+                            return Err(VortexError::coded(
+                                ErrorCode::SecPolicyViolation,
+                                trace_id,
+                                format!("Access denied opening Named Pipe {pipe_path}: {err}"),
+                            ));
+                        }
                         if Instant::now() >= deadline {
                             return Err(VortexError::coded(
                                 ErrorCode::IpcCoreUnreachable,
@@ -211,11 +228,16 @@ impl SyncPipeClient {
                 Ok(sock) => {
                     let _ = sock.set_read_timeout(Some(timeout));
                     let _ = sock.set_write_timeout(Some(timeout));
-                    return Ok(Self {
-                        stream: Arc::new(Mutex::new(sock)),
-                    });
+                    return Ok(Self { stream: sock });
                 }
                 Err(err) => {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        return Err(VortexError::coded(
+                            ErrorCode::SecPolicyViolation,
+                            trace_id,
+                            format!("Access denied opening Unix IPC socket: {err}"),
+                        ));
+                    }
                     if Instant::now() >= deadline {
                         return Err(VortexError::coded(
                             ErrorCode::IpcCoreUnreachable,
@@ -230,7 +252,7 @@ impl SyncPipeClient {
     }
 
     /// Connects and invokes caller-supplied OS ownership verification (`GetSecurityInfo` + `EqualSid`
-    /// in privileged callers) before returning the handle (`C3-058`).
+    /// in privileged callers) before returning the handle (`BP01 §2.6.1`, `INV-IPC-01`, `C3-058`).
     ///
     /// # Errors
     /// Returns any error produced by [`Self::connect_with_timeout`] or `verifier`.
@@ -246,31 +268,17 @@ impl SyncPipeClient {
     {
         use std::os::windows::io::AsRawHandle;
         let client = Self::connect_with_timeout(pipe_path, timeout, trace_id)?;
-        let raw = {
-            let guard = client.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.as_raw_handle()
-        };
+        let raw = client.stream.as_raw_handle();
         verifier(raw)?;
         Ok(client)
     }
 
-    /// Returns a synchronized handle clone sharing the serialized pipe lock (`C3-058`).
+    /// Encodes, writes, and flushes `envelope` (`4B LE + Protobuf`, `<= 4 MiB`) to the IPC pipe.
     ///
     /// # Errors
-    /// Never fails in safe serialized mode; returns `Result` for API stability.
-    pub fn try_clone(&self, _trace_id: TraceId) -> Result<Self, VortexError> {
-        Ok(Self {
-            stream: Arc::clone(&self.stream),
-        })
-    }
-
-    /// Encodes and writes `envelope` (`4B LE + Protobuf`, `<= 4 MiB`) to the IPC pipe.
-    ///
-    /// # Errors
-    /// Returns `VTX-IPC-003` or `VTX-IPC-001` on framing or write error.
+    /// Returns `VTX-IPC-003` or `VTX-IPC-001` on framing, write, or flush error.
     pub fn send_envelope(&mut self, envelope: &proto::Envelope) -> Result<(), VortexError> {
-        let mut guard = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        send_envelope_to(&mut *guard, envelope)
+        send_envelope_to(&mut self.stream, envelope)
     }
 
     /// Reads and decodes the next `proto::Envelope` from the IPC pipe (`Ok(None)` on clean EOF).
@@ -278,7 +286,61 @@ impl SyncPipeClient {
     /// # Errors
     /// Returns `VTX-IPC-003` on truncated/oversized/malformed frame or `VTX-IPC-001` on broken pipe.
     pub fn recv_envelope(&mut self) -> Result<Option<proto::Envelope>, VortexError> {
-        let mut guard = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        recv_envelope_from(&mut *guard)
+        recv_envelope_from(&mut self.stream)
+    }
+
+    /// Performs a single half-duplex request-response roundtrip (`send_envelope` then `recv_envelope`).
+    ///
+    /// # Errors
+    /// Returns any error from [`Self::send_envelope`] or [`Self::recv_envelope`].
+    pub fn request(
+        &mut self,
+        envelope: &proto::Envelope,
+    ) -> Result<Option<proto::Envelope>, VortexError> {
+        self.send_envelope(envelope)?;
+        self.recv_envelope()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::framing::PROTOCOL_VERSION;
+
+    struct FlushTrackingWriter {
+        buf: Vec<u8>,
+        flushed: usize,
+    }
+
+    impl Write for FlushTrackingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn send_envelope_to_flushes_underlying_writer() {
+        let mut writer = FlushTrackingWriter {
+            buf: Vec::new(),
+            flushed: 0,
+        };
+        let env = proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: "flush-check-1".to_owned(),
+            reply_to: String::new(),
+            trace_id: TraceId::new().to_string(),
+            timestamp_ms: 123,
+            body: Some(proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 123 })),
+        };
+        send_envelope_to(&mut writer, &env).unwrap();
+        assert_eq!(writer.flushed, 1);
+        assert_ne!(writer.buf, [] as [u8; 0]);
     }
 }

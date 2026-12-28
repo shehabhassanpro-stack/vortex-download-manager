@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use serde::Serialize;
 use serde_json::{Value, json};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
+use zeroize::Zeroizing;
 
 use crate::framing::{
     MAX_NATIVE_HOST_TO_EXT_BYTES, MAX_PIPE_FRAME_BYTES, proto_error_from_api,
@@ -168,7 +169,15 @@ fn decode_transfer_or_diag_json(
                 },
             ))
         }
-        "health.checkReq" => Ok(proto::envelope::Body::HealthReq(proto::HealthCheckReq {})),
+        "health.checkReq" => match payload {
+            Value::Object(map) if map.is_empty() => {
+                Ok(proto::envelope::Body::HealthReq(proto::HealthCheckReq {}))
+            }
+            _ => Err(ipc_invalid(
+                tid,
+                "health.checkReq payload must be an empty JSON object",
+            )),
+        },
         "health.checkResp" => Ok(proto::envelope::Body::HealthResp(
             parse_payload::<HealthCheckRespJson>(payload, tid)?.into(),
         )),
@@ -179,12 +188,14 @@ fn decode_transfer_or_diag_json(
     }
 }
 
-/// Converts a [`proto::Envelope`] into Channel A UTF-8 JSON bytes (`<= 1 MiB` enforced on write).
+/// Converts a [`proto::Envelope`] into zeroizing Channel A UTF-8 JSON bytes (`<= 1 MiB` enforced on write).
 ///
 /// # Errors
 /// Returns `VTX-IPC-003` if `env.body` or required nested structs are missing, `ApiError`
 /// discriminants are invalid, or JSON serialization fails.
-pub fn proto_envelope_to_json_bytes(env: &proto::Envelope) -> Result<Vec<u8>, VortexError> {
+pub fn proto_envelope_to_json_bytes(
+    env: &proto::Envelope,
+) -> Result<Zeroizing<Vec<u8>>, VortexError> {
     let tid = env
         .trace_id
         .parse::<TraceId>()
@@ -222,6 +233,7 @@ pub fn proto_envelope_to_json_bytes(env: &proto::Envelope) -> Result<Vec<u8>, Vo
     };
 
     serde_json::to_vec(&wire)
+        .map(Zeroizing::new)
         .map_err(|e| ipc_invalid(tid, format!("Channel A JSON serialize error: {e}")))
 }
 
@@ -325,12 +337,15 @@ fn to_payload_value<T: Serialize>(value: &T, tid: TraceId) -> Result<Value, Vort
         .map_err(|e| ipc_invalid(tid, format!("Channel A payload JSON serialize error: {e}")))
 }
 
-/// Reads a single 4-byte LE length-prefixed Native Messaging JSON frame from `reader`
-/// (`Ok(None)` strictly on clean `0`-byte EOF; rejects `1..=3` truncated header bytes with `VTX-IPC-003`).
+/// Reads a single 4-byte LE length-prefixed Native Messaging JSON frame from `reader` into a
+/// [`Zeroizing`] buffer (`Ok(None)` strictly on clean `0`-byte EOF; rejects `1..=3` truncated
+/// header bytes with `VTX-IPC-003`).
 ///
 /// # Errors
 /// Returns `VTX-IPC-003` on truncated/oversized/zero frame or `VTX-IPC-001` on I/O failure.
-pub fn read_native_json_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, VortexError> {
+pub fn read_native_json_frame<R: Read>(
+    reader: &mut R,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VortexError> {
     let tid = TraceId::new();
     let Some(len_buf) = read_header_or_clean_eof(reader, tid)? else {
         return Ok(None);
@@ -346,9 +361,9 @@ pub fn read_native_json_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>
         ));
     }
 
-    let mut payload = vec![0_u8; len];
+    let mut payload = Zeroizing::new(vec![0_u8; len]);
     reader
-        .read_exact(&mut payload)
+        .read_exact(payload.as_mut_slice())
         .map_err(|e| ipc_invalid(tid, format!("Truncated Native Messaging payload: {e}")))?;
     Ok(Some(payload))
 }
@@ -487,7 +502,10 @@ mod tests {
         let frozen_env = crate::framing::decode_frame(frozen_bin, MAX_PIPE_FRAME_BYTES).unwrap();
         let frozen_json = proto_envelope_to_json_bytes(&frozen_env).unwrap();
         let frozen_str = std::str::from_utf8(&frozen_json).unwrap();
-        assert!(frozen_str.contains(r#""recoverability":{"kind":"UserActionRequired"}"#));
+        assert!(
+            frozen_str.contains(r#""recoverability":{"kind":"Transient","retryAfterMs":1500}"#),
+            "expected frozen Transient retryAfterMs=1500 in {frozen_str}"
+        );
         assert_eq!(
             json_bytes_to_proto_envelope(&frozen_json).unwrap(),
             frozen_env

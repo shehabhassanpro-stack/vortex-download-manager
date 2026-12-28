@@ -13,13 +13,13 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GetLastError, HANDLE, HLOCAL, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
+    IsValidSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -69,12 +69,8 @@ fn read_token_user_buffer(token: HANDLE, trace_id: TraceId) -> AppResult<Vec<usi
     Ok(aligned_buf)
 }
 
-/// Queries the current Windows process token's Owner SID string (e.g., `"S-1-5-21-..."`).
-///
-/// # Errors
-/// Returns `VTX-SEC-001` if querying the process token fails.
 #[allow(unsafe_code)]
-pub fn query_current_user_sid(trace_id: TraceId) -> AppResult<String> {
+fn current_process_token_user_buf(trace_id: TraceId) -> AppResult<Vec<usize>> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for the lifetime of the process,
     // and `token` is a valid stack pointer receiving the opened `TOKEN_QUERY` handle.
@@ -92,7 +88,16 @@ pub fn query_current_user_sid(trace_id: TraceId) -> AppResult<String> {
     unsafe {
         let _ = CloseHandle(token);
     }
-    let aligned_buf = buf_res?;
+    buf_res
+}
+
+/// Queries the current Windows process token's Owner SID string (e.g., `"S-1-5-21-..."`).
+///
+/// # Errors
+/// Returns `VTX-SEC-001` if querying the process token fails.
+#[allow(unsafe_code)]
+pub fn query_current_user_sid(trace_id: TraceId) -> AppResult<String> {
+    let aligned_buf = current_process_token_user_buf(trace_id)?;
 
     // SAFETY: `GetTokenInformation` populated a valid `TOKEN_USER` at the start of `aligned_buf`.
     let sid_ptr = unsafe { (*aligned_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -120,6 +125,77 @@ pub fn query_current_user_sid(trace_id: TraceId) -> AppResult<String> {
     };
 
     Ok(sid_string)
+}
+
+/// Verifies that a connected Windows Named Pipe server kernel handle's Owner SID equals the
+/// current process user SID (`GetSecurityInfo` + `EqualSid`, `BP01 §2.6.1` / `INV-IPC-01`).
+///
+/// # Errors
+/// Returns `VTX-SEC-001` if querying either SID fails or the pipe owner differs from current user.
+#[allow(unsafe_code)]
+pub fn verify_connected_pipe_owner_sid(
+    raw_pipe: std::os::windows::io::RawHandle,
+    trace_id: TraceId,
+) -> AppResult<()> {
+    let pipe_handle: HANDLE = raw_pipe.cast();
+    if pipe_handle.is_null() {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "Connected Named Pipe handle is null",
+        ));
+    }
+
+    let aligned_buf = current_process_token_user_buf(trace_id)?;
+    // SAFETY: `read_token_user_buffer` populated a valid `TOKEN_USER` at the start of `aligned_buf`.
+    let user_sid: PSID = unsafe { (*aligned_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: Validates process token SID structure before passing to `EqualSid`.
+    if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == FALSE {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            "Process token user SID invalid",
+        ));
+    }
+
+    let mut pipe_owner_sid: PSID = ptr::null_mut();
+    let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: Queries `OWNER_SECURITY_INFORMATION` on the caller-supplied open kernel pipe handle.
+    let status = unsafe {
+        GetSecurityInfo(
+            pipe_handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut pipe_owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd_ptr,
+        )
+    };
+    let owner_ok = if status == 0 && !pipe_owner_sid.is_null() {
+        // SAFETY: Both `user_sid` (backed by `aligned_buf`) and `pipe_owner_sid` (backed by `sd_ptr`) are checked valid.
+        unsafe {
+            IsValidSid(pipe_owner_sid) != FALSE && EqualSid(user_sid, pipe_owner_sid) != FALSE
+        }
+    } else {
+        false
+    };
+    if !sd_ptr.is_null() {
+        // SAFETY: Releases `LocalAlloc` security descriptor allocated by `GetSecurityInfo`.
+        unsafe {
+            let _ = LocalFree(sd_ptr as HLOCAL);
+        }
+    }
+
+    if !owner_ok {
+        return Err(VortexError::coded(
+            ErrorCode::SecPolicyViolation,
+            trace_id,
+            format!("Connected Named Pipe server Owner SID mismatch (Win32 {status})"),
+        ));
+    }
+    Ok(())
 }
 
 /// Canonical per-user Named Pipe path (`\\.\pipe\vortex-core-<USER_SID>` — `Protocol-Spec.md` §1).
@@ -392,4 +468,43 @@ pub fn enforce_owner_only_directory_acl(dir: &Path, trace_id: TraceId) -> AppRes
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn verify_connected_pipe_owner_sid_accepts_owner_pipe_and_rejects_null_handle() {
+        let tid = TraceId::new();
+        assert_eq!(
+            verify_connected_pipe_owner_sid(ptr::null_mut(), tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let sid = query_current_user_sid(tid).unwrap();
+        let pipe_name = format!(r"\\.\pipe\vortex-core-plat-sid-{}", TraceId::new());
+        let server = create_owner_only_pipe_server(&pipe_name, &sid, true, tid).unwrap();
+        let connect_task = tokio::spawn(async move {
+            let _ = server.connect().await;
+            server
+        });
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(0x0010_0000 | 0x0001_0000)
+            .open(&pipe_name)
+            .unwrap();
+        verify_connected_pipe_owner_sid(file.as_raw_handle(), tid).unwrap();
+        drop(file);
+        let _ = connect_task.await;
+    }
 }

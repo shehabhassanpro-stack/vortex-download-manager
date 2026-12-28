@@ -3,11 +3,14 @@
 //! Translates Channel A (`stdin`/`stdout` 4B LE UTF-8 JSON) ↔ Channel B (`Named Pipe` 4B LE
 //! Protobuf v3) with:
 //! - Win32 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, Owner-SID verification, single-flight
-//!   auto-spawn, and `CancelIoEx` `< 20ms` shutdown in [`win32_pipe`].
-//! - Symmetric reconnectable pipe reader thread emitting `VTX-IPC-001` for orphaned RPCs on Core restart.
-//! - Outbound `> 1 MiB` Native Messaging `ApiError` (`VTX-IPC-003`) reply synthesis instead of silent drop.
+//!   auto-spawn, manual-reset `exit_event` + `CancelIoEx` `< 20ms` shutdown in [`win32_pipe`].
+//! - Symmetric reconnectable pipe reader thread replaying `Hello -> HelloAck` on Core restart and
+//!   emitting `VTX-IPC-001` for orphaned RPCs.
+//! - Outbound `> 1 MiB` Native Messaging `ApiError` (`VTX-IPC-003`) reply synthesis with aligned
+//!   `trace_id` and sanitized `reply_to`.
 //! - Truncated & redacted `bridge.jsonl` identifiers (`<= 128` control-free ASCII bytes).
 
+mod pipe_policy;
 mod win32_pipe;
 
 use std::collections::BTreeMap;
@@ -22,17 +25,17 @@ use serde_json::json;
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 use vortex_ipc::{
     MAX_NATIVE_HOST_TO_EXT_BYTES, PROTOCOL_VERSION, json_bytes_to_proto_envelope, proto,
-    proto_envelope_to_json_bytes, proto_error_from_api, read_native_json_frame, recv_envelope_from,
-    send_envelope_to, write_native_json_frame,
+    proto_envelope_to_json_bytes, proto_error_from_api, proto_error_to_api, read_native_json_frame,
+    recv_envelope_from, safe_reply_to, send_envelope_to, write_native_json_frame,
 };
 use vortex_observability::{
     RotatingFileConfig, SizeRotatingFile, redact_sensitive_text, sanitize_path_for_export,
 };
 
-use crate::win32_pipe::{
-    OverlappedPipeReader, OverlappedPipeWriter, SharedPipeHandle, cancel_pipe_io,
-    connect_or_autospawn_pipe, current_user_sid,
+use crate::pipe_policy::{
+    OverlappedPipeReader, OverlappedPipeWriter, connect_or_autospawn_pipe, current_user_sid,
 };
+use crate::win32_pipe::{OwnedEvent, SharedPipeHandle, cancel_pipe_io};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -106,26 +109,38 @@ struct ReaderMailboxState {
 struct ReaderMailbox {
     state: Mutex<ReaderMailboxState>,
     wake: Condvar,
+    exit_event: Arc<OwnedEvent>,
     pending_rpcs: Mutex<BTreeMap<String, TraceId>>,
 }
 
 impl ReaderMailbox {
-    fn new(initial_reader: OverlappedPipeReader) -> Self {
+    fn try_new(mut initial_reader: OverlappedPipeReader) -> io::Result<Self> {
+        let exit_event = Arc::new(OwnedEvent::new_manual_reset()?);
+        initial_reader.attach_exit_event(Arc::clone(&exit_event));
         let shared = initial_reader.shared_handle();
-        Self {
+        Ok(Self {
             state: Mutex::new(ReaderMailboxState {
                 exiting: false,
                 pending_reader: Some(initial_reader),
                 active_pipe: Some(shared),
             }),
             wake: Condvar::new(),
+            exit_event,
             pending_rpcs: Mutex::new(BTreeMap::new()),
-        }
+        })
     }
 
-    fn install_reader(&self, reader: OverlappedPipeReader) {
+    fn exit_event(&self) -> Arc<OwnedEvent> {
+        Arc::clone(&self.exit_event)
+    }
+
+    fn install_reader(&self, mut reader: OverlappedPipeReader) {
+        reader.attach_exit_event(Arc::clone(&self.exit_event));
         let shared = reader.shared_handle();
         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.exiting {
+            return;
+        }
         g.active_pipe = Some(shared);
         g.pending_reader = Some(reader);
         self.wake.notify_one();
@@ -139,6 +154,7 @@ impl ReaderMailbox {
                 return None;
             }
             if let Some(next) = g.pending_reader.take() {
+                g.active_pipe = Some(next.shared_handle());
                 return Some(next);
             }
             g = self.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
@@ -151,6 +167,7 @@ impl ReaderMailbox {
             g.exiting = true;
             g.pending_reader = None;
             let p = g.active_pipe.take();
+            self.exit_event.signal();
             self.wake.notify_all();
             p
         };
@@ -215,39 +232,33 @@ fn write_envelope_to_stdout<W: Write>(
         ApiError::new(ErrorCode::IpcFrameInvalid, tid)
             .with_technical_detail("Core response exceeded 1 MiB Native Messaging limit"),
     );
-    let err_env = make_error_envelope(reply_target, tid, &err);
+    let err_env = make_error_envelope(reply_target, &err);
     let small_bytes = proto_envelope_to_json_bytes(&err_env)?;
     write_native_json_frame(writer, &small_bytes)
 }
 
-fn make_error_envelope(reply_to: &str, trace_id: TraceId, err: &VortexError) -> proto::Envelope {
+fn make_error_envelope(reply_to: &str, err: &VortexError) -> proto::Envelope {
+    let api = err.as_api_error();
     proto::Envelope {
         protocol_version: PROTOCOL_VERSION,
         message_id: TraceId::new().to_string(),
-        reply_to: reply_to.to_owned(),
-        trace_id: trace_id.to_string(),
+        reply_to: safe_reply_to(reply_to).to_owned(),
+        trace_id: api.trace_id().to_string(),
         timestamp_ms: unix_now_ms(),
-        body: Some(proto::envelope::Body::Error(proto_error_from_api(
-            err.as_api_error(),
-        ))),
+        body: Some(proto::envelope::Body::Error(proto_error_from_api(api))),
     }
 }
 
-fn write_ipc_error_to_stdout(
-    stdout_lock: &Mutex<io::Stdout>,
-    reply_to: &str,
-    trace_id: TraceId,
-    err: &VortexError,
-) {
-    let err_env = make_error_envelope(reply_to, trace_id, err);
+fn write_ipc_error_to_stdout<W: Write>(stdout_lock: &Mutex<W>, reply_to: &str, err: &VortexError) {
+    let err_env = make_error_envelope(reply_to, err);
     if let Ok(mut out) = stdout_lock.lock() {
         let _ = write_envelope_to_stdout(&mut *out, &err_env);
     }
 }
 
-fn spawn_pipe_reader_worker(
+fn spawn_pipe_reader_worker<W: Write + Send + 'static>(
     mailbox: Arc<ReaderMailbox>,
-    stdout_shared: Arc<Mutex<io::Stdout>>,
+    stdout_shared: Arc<Mutex<W>>,
     logger: Arc<BridgeLogger>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -272,19 +283,54 @@ fn spawn_pipe_reader_worker(
                 // Core disconnected: fail orphaned RPCs immediately with VTX-IPC-001 and wait for reconnect!
                 for (orphaned_id, tid) in mailbox.drain_orphaned_rpcs() {
                     let err = VortexError::new(ApiError::new(ErrorCode::IpcCoreUnreachable, tid));
-                    write_ipc_error_to_stdout(&stdout_shared, &orphaned_id, tid, &err);
+                    write_ipc_error_to_stdout(&stdout_shared, &orphaned_id, &err);
                 }
                 active = mailbox.mark_disconnected_and_wait();
             }
         })
 }
 
+fn replay_hello_handshake(
+    tx: &mut OverlappedPipeWriter,
+    rx: &mut OverlappedPipeReader,
+    cached_hello: &proto::Envelope,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    let mut replay = cached_hello.clone();
+    replay.message_id = TraceId::new().to_string();
+    replay.reply_to.clear();
+    replay.trace_id = trace_id.to_string();
+    replay.timestamp_ms = unix_now_ms();
+    send_envelope_to(tx, &replay)?;
+    match recv_envelope_from(rx)? {
+        Some(proto::Envelope {
+            body: Some(proto::envelope::Body::HelloAck(_)),
+            ..
+        }) => Ok(()),
+        Some(proto::Envelope {
+            body: Some(proto::envelope::Body::Error(e)),
+            ..
+        }) => {
+            let api = proto_error_to_api(&e)
+                .unwrap_or_else(|_| ApiError::new(ErrorCode::IpcCoreUnreachable, trace_id));
+            Err(VortexError::new(api))
+        }
+        _ => Err(VortexError::coded(
+            ErrorCode::IpcCoreUnreachable,
+            trace_id,
+            "Core reconnect Hello replay did not return HelloAck",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_with_reconnect(
     pipe_writer: &mut OverlappedPipeWriter,
     pipe_path: &str,
     sid: &str,
     mailbox: &ReaderMailbox,
     logger: &BridgeLogger,
+    cached_hello: Option<&proto::Envelope>,
     env: &proto::Envelope,
     trace_id: TraceId,
 ) -> Result<(), VortexError> {
@@ -293,9 +339,26 @@ fn send_with_reconnect(
         return Ok(());
     }
     let tid_str = trace_id.to_string();
-    let (new_rx, mut new_tx) = connect_or_autospawn_pipe(pipe_path, sid, trace_id, |msg| {
-        logger.log("INFO", &tid_str, &env.message_id, msg);
-    })?;
+    let (mut new_rx, mut new_tx) =
+        match connect_or_autospawn_pipe(pipe_path, sid, trace_id, |msg| {
+            logger.log("INFO", &tid_str, &env.message_id, msg);
+        }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                mailbox.complete_rpc(&env.message_id);
+                return Err(err);
+            }
+        };
+    new_rx.attach_exit_event(mailbox.exit_event());
+
+    if !matches!(env.body, Some(proto::envelope::Body::Hello(_)))
+        && let Some(hello_env) = cached_hello
+        && let Err(err) = replay_hello_handshake(&mut new_tx, &mut new_rx, hello_env, trace_id)
+    {
+        mailbox.complete_rpc(&env.message_id);
+        return Err(err);
+    }
+
     mailbox.install_reader(new_rx);
     let res = send_envelope_to(&mut new_tx, env);
     *pipe_writer = new_tx;
@@ -335,7 +398,7 @@ fn read_initial_envelope(
     let first_env = match json_bytes_to_proto_envelope(&first_raw) {
         Ok(env) => env,
         Err(err) => {
-            write_ipc_error_to_stdout(stdout_shared, "", boot_tid, &err);
+            write_ipc_error_to_stdout(stdout_shared, "", &err);
             return Err(ExitCode::from(2));
         }
     };
@@ -380,17 +443,20 @@ fn main() -> ExitCode {
                 );
                 let unreachable =
                     VortexError::new(ApiError::new(ErrorCode::IpcCoreUnreachable, first_tid));
-                write_ipc_error_to_stdout(
-                    &stdout_shared,
-                    &first_env.message_id,
-                    first_tid,
-                    &unreachable,
-                );
+                write_ipc_error_to_stdout(&stdout_shared, &first_env.message_id, &unreachable);
                 return ExitCode::SUCCESS;
             }
         };
 
-    let mailbox = Arc::new(ReaderMailbox::new(pipe_reader));
+    let Ok(mailbox) = ReaderMailbox::try_new(pipe_reader).map(Arc::new) else {
+        logger.log(
+            "ERROR",
+            &first_tid_str,
+            &first_env.message_id,
+            "Failed creating bridge exit event",
+        );
+        return ExitCode::from(1);
+    };
     let reader_join = spawn_pipe_reader_worker(
         Arc::clone(&mailbox),
         Arc::clone(&stdout_shared),
@@ -430,6 +496,9 @@ fn run_stdin_pump(
     logger: &BridgeLogger,
     boot_tid: TraceId,
 ) {
+    let mut cached_hello =
+        matches!(first_env.body, Some(proto::envelope::Body::Hello(_))).then(|| first_env.clone());
+
     logger.log(
         "INFO",
         &first_env.trace_id,
@@ -439,7 +508,7 @@ fn run_stdin_pump(
     mailbox.record_outbound_rpc(&first_env.message_id, first_tid);
     if let Err(err) = send_envelope_to(pipe_writer, first_env) {
         mailbox.complete_rpc(&first_env.message_id);
-        write_ipc_error_to_stdout(stdout_shared, &first_env.message_id, first_tid, &err);
+        write_ipc_error_to_stdout(stdout_shared, &first_env.message_id, &err);
         return;
     }
 
@@ -447,14 +516,24 @@ fn run_stdin_pump(
         match read_native_json_frame(stdin) {
             Ok(Some(raw)) => match json_bytes_to_proto_envelope(&raw) {
                 Ok(env) => {
+                    if matches!(env.body, Some(proto::envelope::Body::Hello(_))) {
+                        cached_hello = Some(env.clone());
+                    }
                     let tid = env.trace_id.parse::<TraceId>().unwrap_or(boot_tid);
-                    if let Err(err) =
-                        send_with_reconnect(pipe_writer, pipe_path, sid, mailbox, logger, &env, tid)
-                    {
-                        write_ipc_error_to_stdout(stdout_shared, &env.message_id, tid, &err);
+                    if let Err(err) = send_with_reconnect(
+                        pipe_writer,
+                        pipe_path,
+                        sid,
+                        mailbox,
+                        logger,
+                        cached_hello.as_ref(),
+                        &env,
+                        tid,
+                    ) {
+                        write_ipc_error_to_stdout(stdout_shared, &env.message_id, &err);
                     }
                 }
-                Err(err) => write_ipc_error_to_stdout(stdout_shared, "", boot_tid, &err),
+                Err(err) => write_ipc_error_to_stdout(stdout_shared, "", &err),
             },
             Ok(None) => break,
             Err(err) => {
@@ -474,6 +553,23 @@ fn run_stdin_pump(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn sample_hello_env() -> proto::Envelope {
+        proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: "hello-1".to_owned(),
+            reply_to: String::new(),
+            trace_id: TraceId::new().to_string(),
+            timestamp_ms: 100,
+            body: Some(proto::envelope::Body::Hello(proto::HelloRequest {
+                client_kind: "extension-brave".to_owned(),
+                client_version: "0.1.1".to_owned(),
+                min_supported_v: PROTOCOL_VERSION,
+                max_supported_v: PROTOCOL_VERSION,
+                capabilities: vec!["handoff".to_owned()],
+            })),
+        }
+    }
 
     #[test]
     fn scrub_log_id_bounds_length_strips_ctls_and_redacts_secrets() {
@@ -506,9 +602,297 @@ mod tests {
         assert!(json_frame.len() < 512);
         let parsed = json_bytes_to_proto_envelope(&json_frame).unwrap();
         assert_eq!(parsed.reply_to, "req-99");
+        assert_eq!(parsed.trace_id, tid.to_string());
         assert!(matches!(
             parsed.body,
-            Some(proto::envelope::Body::Error(e)) if e.code == ErrorCode::IpcFrameInvalid.as_str()
+            Some(proto::envelope::Body::Error(e))
+                if e.code == ErrorCode::IpcFrameInvalid.as_str() && e.trace_id == parsed.trace_id
         ));
+    }
+
+    #[test]
+    fn make_error_envelope_aligns_trace_id_and_sanitizes_oversized_reply_to() {
+        let err = VortexError::coded(ErrorCode::IpcFrameInvalid, TraceId::new(), "bad json");
+        let env = make_error_envelope(&"Z".repeat(256), &err);
+        assert_eq!(env.reply_to, "");
+        assert_eq!(env.trace_id, err.trace_id().to_string());
+        match env.body {
+            Some(proto::envelope::Body::Error(e)) => assert_eq!(e.trace_id, env.trace_id),
+            other => panic!("expected Error body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn w3_t04_reader_mailbox_worker_joins_under_100ms_on_signal_exit_and_cancel() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let pipe_name = format!(r"\\.\pipe\vortex-core-mailbox-exit-{}", TraceId::new());
+        let srv = crate::win32_pipe::test_support::TestPipeServer::create(&pipe_name);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let srv_thread = std::thread::spawn(move || {
+            srv.wait_for_client();
+            let _ = ready_tx.send(());
+            let _ = release_rx.recv();
+            drop(srv);
+        });
+
+        let (reader, writer) = crate::pipe_policy::open_overlapped_pipe_pair(
+            &pipe_name,
+            Duration::from_secs(2),
+            TraceId::new(),
+        )
+        .unwrap();
+        let _ = ready_rx.recv_timeout(Duration::from_secs(1));
+        let _keep_writer = writer;
+
+        let mailbox = Arc::new(ReaderMailbox::try_new(reader).unwrap());
+        let stdout_shared = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let logger = Arc::new(BridgeLogger { inner: None });
+        let worker = spawn_pipe_reader_worker(Arc::clone(&mailbox), stdout_shared, logger).unwrap();
+
+        std::thread::sleep(Duration::from_millis(35));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let join_watcher = std::thread::spawn(move || {
+            let _ = worker.join();
+            let _ = done_tx.send(Instant::now());
+        });
+
+        let t0 = Instant::now();
+        mailbox.signal_exit_and_cancel();
+        let joined = done_rx.recv_timeout(Duration::from_millis(250));
+        drop(release_tx);
+        let _ = srv_thread.join();
+        assert!(
+            joined.is_ok(),
+            "C3-057 ZOMBIE HANG: ReaderMailbox worker failed to join within 250ms after signal_exit_and_cancel()"
+        );
+        let elapsed = joined.unwrap().saturating_duration_since(t0);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "W3-T04 worker join took {elapsed:?}, expected < 100ms"
+        );
+        let _ = join_watcher.join();
+    }
+
+    #[test]
+    fn w3_t04_pre_readfile_race_window_returns_eof_immediately() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let pipe_name = format!(r"\\.\pipe\vortex-core-prerace-{}", TraceId::new());
+        let srv = crate::win32_pipe::test_support::TestPipeServer::create(&pipe_name);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let srv_thread = std::thread::spawn(move || {
+            srv.wait_for_client();
+            let _ = ready_tx.send(());
+            let _ = release_rx.recv();
+            drop(srv);
+        });
+
+        let (reader, _writer) = crate::pipe_policy::open_overlapped_pipe_pair(
+            &pipe_name,
+            Duration::from_secs(2),
+            TraceId::new(),
+        )
+        .unwrap();
+        let _ = ready_rx.recv_timeout(Duration::from_secs(1));
+
+        let mailbox = ReaderMailbox::try_new(reader).unwrap();
+        // Worker obtains reader BEFORE ReadFile starts; signal_exit_and_cancel fires in the race window!
+        let mut active_reader = mailbox.mark_disconnected_and_wait().unwrap();
+        mailbox.signal_exit_and_cancel();
+
+        let t0 = Instant::now();
+        let mut buf = [0_u8; 32];
+        let n = active_reader.read(&mut buf).unwrap();
+        assert_eq!(n, 0);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        drop(release_tx);
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn send_with_reconnect_clears_pending_rpc_on_connect_failure() {
+        use std::time::Duration;
+
+        let pipe_name = format!(r"\\.\pipe\vortex-core-dead-reconnect-{}", TraceId::new());
+        let srv = crate::win32_pipe::test_support::TestPipeServer::create(&pipe_name);
+        let srv_thread = std::thread::spawn(move || {
+            srv.wait_for_client();
+            drop(srv);
+        });
+
+        let (reader, mut writer) = crate::pipe_policy::open_overlapped_pipe_pair(
+            &pipe_name,
+            Duration::from_secs(2),
+            TraceId::new(),
+        )
+        .unwrap();
+        srv_thread.join().unwrap();
+        let mailbox = ReaderMailbox::try_new(reader).unwrap();
+        let logger = BridgeLogger { inner: None };
+        let env = proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: "orphan-check-1".to_owned(),
+            reply_to: String::new(),
+            trace_id: TraceId::new().to_string(),
+            timestamp_ms: 100,
+            body: Some(proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 1 })),
+        };
+        let missing = format!(r"\\.\pipe\vortex-core-missing-{}", TraceId::new());
+        let err = send_with_reconnect(
+            &mut writer,
+            &missing,
+            "S-1-5-21-1000-2000-3000-1001",
+            &mailbox,
+            &logger,
+            Some(&sample_hello_env()),
+            &env,
+            TraceId::new(),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            mailbox.drain_orphaned_rpcs(),
+            Vec::new(),
+            "pending_rpcs leaked after failed reconnect!"
+        );
+    }
+
+    fn spawn_hello_enforcing_pipe_server(
+        pipe_name: &str,
+        done_tx: std::sync::mpsc::Sender<()>,
+    ) -> std::thread::JoinHandle<()> {
+        let srv2 = crate::win32_pipe::test_support::TestPipeServer::create(pipe_name);
+        std::thread::spawn(move || {
+            srv2.wait_for_client();
+            let mut file = srv2.into_file();
+            let first = recv_envelope_from(&mut file).unwrap().unwrap();
+            assert!(
+                matches!(first.body, Some(proto::envelope::Body::Hello(_))),
+                "P1 #6: Core reconnect MUST receive Hello first, got {:?}",
+                first.body
+            );
+            let ack = proto::Envelope {
+                protocol_version: PROTOCOL_VERSION,
+                message_id: TraceId::new().to_string(),
+                reply_to: first.message_id,
+                trace_id: first.trace_id,
+                timestamp_ms: 200,
+                body: Some(proto::envelope::Body::HelloAck(proto::HelloAck {
+                    negotiated_version: PROTOCOL_VERSION,
+                    core_version: "0.1.1".to_owned(),
+                    capabilities: vec!["handoff".to_owned()],
+                    capture_rules: Some(proto::CaptureRules {
+                        enabled: true,
+                        min_file_size_bytes: 1_048_576,
+                        extensions: vec![],
+                        mime_types: vec![],
+                        excluded_hosts: vec![],
+                        capture_in_incognito: false,
+                    }),
+                    language: Some("en".to_owned()),
+                })),
+            };
+            send_envelope_to(&mut file, &ack).unwrap();
+
+            let second = recv_envelope_from(&mut file).unwrap().unwrap();
+            let sent_at = match second.body {
+                Some(proto::envelope::Body::Ping(p)) => p.sent_at_ms,
+                other => panic!("expected post-restart Ping after HelloAck, got {other:?}"),
+            };
+            let pong = proto::Envelope {
+                protocol_version: PROTOCOL_VERSION,
+                message_id: TraceId::new().to_string(),
+                reply_to: second.message_id,
+                trace_id: second.trace_id,
+                timestamp_ms: 201,
+                body: Some(proto::envelope::Body::Pong(proto::Pong {
+                    echo_sent_at_ms: sent_at,
+                })),
+            };
+            send_envelope_to(&mut file, &pong).unwrap();
+            let _ = done_tx.send(());
+        })
+    }
+
+    #[test]
+    fn send_with_reconnect_replays_hello_before_post_restart_rpc() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pipe_name = format!(r"\\.\pipe\vortex-core-restart-replay-{}", TraceId::new());
+        let srv1 = crate::win32_pipe::test_support::TestPipeServer::create(&pipe_name);
+        let srv1_thread = std::thread::spawn(move || {
+            srv1.wait_for_client();
+            drop(srv1);
+        });
+
+        let (reader1, mut writer) = crate::pipe_policy::open_overlapped_pipe_pair(
+            &pipe_name,
+            Duration::from_secs(2),
+            TraceId::new(),
+        )
+        .unwrap();
+        srv1_thread.join().unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let srv2_thread = spawn_hello_enforcing_pipe_server(&pipe_name, done_tx);
+
+        let mailbox = Arc::new(ReaderMailbox::try_new(reader1).unwrap());
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let logger = Arc::new(BridgeLogger { inner: None });
+        let worker = spawn_pipe_reader_worker(
+            Arc::clone(&mailbox),
+            Arc::clone(&stdout_buf),
+            Arc::clone(&logger),
+        )
+        .unwrap();
+
+        let hello = sample_hello_env();
+        let ping = proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: "ping-after-restart".to_owned(),
+            reply_to: String::new(),
+            trace_id: TraceId::new().to_string(),
+            timestamp_ms: 200,
+            body: Some(proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 909 })),
+        };
+        send_with_reconnect(
+            &mut writer,
+            &pipe_name,
+            "S-1-5-21-1000-2000-3000-1001",
+            &mailbox,
+            &logger,
+            Some(&hello),
+            &ping,
+            TraceId::new(),
+        )
+        .unwrap();
+
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        mailbox.signal_exit_and_cancel();
+        drop(writer);
+        worker.join().unwrap();
+        srv2_thread.join().unwrap();
+
+        let out_bytes = stdout_buf.lock().unwrap().clone();
+        let mut cursor = io::Cursor::new(out_bytes);
+        let mut saw_pong = false;
+        while let Some(frame) = read_native_json_frame(&mut cursor).unwrap() {
+            let env = json_bytes_to_proto_envelope(&frame).unwrap();
+            if env.reply_to == "ping-after-restart"
+                && matches!(env.body, Some(proto::envelope::Body::Pong(p)) if p.echo_sent_at_ms == 909)
+            {
+                saw_pong = true;
+            }
+        }
+        assert!(saw_pong, "post-restart Ping did not yield Pong on stdout");
     }
 }

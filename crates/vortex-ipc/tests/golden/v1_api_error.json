@@ -1,20 +1,21 @@
 {
   "id": "0192f3a4-0000-7000-8000-000000000030",
   "payload": {
-    "category": "Resource",
-    "code": "VTX-RES-002",
+    "category": "Network",
+    "code": "VTX-NET-004",
     "messageParams": {
       "host": "cdn.example.com"
     },
     "recoverability": {
-      "kind": "UserActionRequired"
+      "kind": "Transient",
+      "retryAfterMs": 1500
     },
     "suggestedActions": [
-      "RefreshLink"
+      "Retry"
     ],
-    "technicalDetail": "HTTP 403 signed URL expired",
+    "technicalDetail": "HTTP 429 rate limited",
     "traceId": "0192f3a4-0000-7000-8000-000000000001",
-    "userMessageKey": "errors.VTX-RES-002"
+    "userMessageKey": "errors.VTX-NET-004"
   },
   "replyTo": "0192f3a4-0000-7000-8000-000000000010",
   "timestampMs": 1764094001000,

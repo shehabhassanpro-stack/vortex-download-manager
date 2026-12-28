@@ -4,10 +4,12 @@
 //! `PIPE_REJECT_REMOTE_CLIENTS` creation to [`PipeServerInstanceFactory`] implemented by `vortex-platform`.
 
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -29,7 +31,7 @@ use crate::server_handshake::{
 };
 use crate::server_rpc::{IpcConnectionContext, dispatch_rpc_envelope, rpc_kind_label};
 use crate::validation::validate_envelope_header;
-use crate::validation_fields::zeroize_envelope_secrets;
+use crate::validation_fields::{safe_reply_to, zeroize_envelope_secrets};
 
 /// Core capability strings advertised during `HelloAck` negotiation (`Protocol-Spec.md` §3).
 pub const CORE_CAPABILITIES: &[&str] = &[
@@ -40,6 +42,7 @@ pub const CORE_CAPABILITIES: &[&str] = &[
     "diag-dump",
     "health-check",
     "bring-to-front",
+    "settings-sync",
 ];
 
 /// Maximum simultaneous Named Pipe client connections allowed (`TH-32` `DoS` defense).
@@ -54,7 +57,12 @@ const MAX_INFLIGHT_RPCS_PER_CONN: usize = 8;
 /// Outbound reply queue depth per connection (`C3-063`).
 const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 
+/// Bounded graceful client-handler drain window on server shutdown (`P1 #10`).
+#[cfg(windows)]
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Safe factory port producing Owner-SID-hardened [`NamedPipeServer`] instances (`ADR-006`).
+#[cfg(windows)]
 pub trait PipeServerInstanceFactory: Send + Sync {
     /// Creates a new [`NamedPipeServer`] instance (`first_instance == true` on initial bind).
     ///
@@ -82,10 +90,12 @@ pub fn proto_capture_rules_from_config(cfg: &CaptureRulesConfig) -> proto::Captu
 
 /// Spawns the resilient multi-client Named Pipe IPC server loop (`P1-T24`, `C3-060`, `C3-063`).
 ///
-/// Survives transient `create_instance` errors via bounded exponential backoff (`50ms..=1s`).
+/// Dispatches each connected client BEFORE recreating the next pipe instance (so transient
+/// `create_instance` backoff never stalls active clients) and drains tracked handlers on shutdown.
 ///
 /// # Errors
 /// Returns [`VortexError`] immediately if binding the initial `FILE_FLAG_FIRST_PIPE_INSTANCE` pipe fails.
+#[cfg(windows)]
 pub fn spawn_ipc_server(
     pipe_factory: Arc<dyn PipeServerInstanceFactory>,
     app: Arc<ApplicationService>,
@@ -104,57 +114,93 @@ pub fn spawn_ipc_server(
 
     let handle = tokio::spawn(async move {
         let mut current_server = initial_server;
+        let mut client_tasks = JoinSet::<()>::new();
         loop {
             let connect_res = tokio::select! {
                 biased;
                 () = shutdown_token.cancelled() => break,
+                Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => continue,
                 r = current_server.connect() => r,
             };
+
+            dispatch_connected_pipe_client(
+                current_server,
+                connect_res,
+                &client_slots,
+                &mut client_tasks,
+                &app,
+                &event_bus,
+                &global_budget,
+                &shutdown_token,
+            );
 
             let Some(next_server) =
                 recreate_pipe_with_backoff(&pipe_factory, &pipe_active_flag, &shutdown_token).await
             else {
                 break;
             };
-            let connected_stream = current_server;
             current_server = next_server;
-
-            if let Err(err) = connect_res {
-                tracing::warn!(detail = %err, "Named Pipe client connect aborted");
-                continue;
-            }
-            let Ok(permit) = Arc::clone(&client_slots).try_acquire_owned() else {
-                tracing::warn!(
-                    error_code = %ErrorCode::IpcRateLimited,
-                    max_clients = MAX_CONCURRENT_PIPE_CLIENTS,
-                    "Rejecting excess Named Pipe client connection (TH-32 cap reached)"
-                );
-                drop(connected_stream);
-                continue;
-            };
-
-            let client_app = Arc::clone(&app);
-            let client_bus = Arc::clone(&event_bus);
-            let client_budget = Arc::clone(&global_budget);
-            let client_cancel = shutdown_token.child_token();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = serve_ipc_stream_with_budget(
-                    connected_stream,
-                    client_app,
-                    client_bus,
-                    client_budget,
-                    client_cancel,
-                )
-                .await;
-            });
         }
         pipe_active_flag.store(false, Ordering::SeqCst);
+        drain_client_tasks(&mut client_tasks, SHUTDOWN_DRAIN_TIMEOUT).await;
     });
 
     Ok(handle)
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_connected_pipe_client(
+    connected_stream: NamedPipeServer,
+    connect_res: std::io::Result<()>,
+    client_slots: &Arc<Semaphore>,
+    client_tasks: &mut JoinSet<()>,
+    app: &Arc<ApplicationService>,
+    event_bus: &Arc<dyn EventBus>,
+    global_budget: &Arc<GlobalPipeFloodBudget>,
+    shutdown_token: &CancellationToken,
+) {
+    if let Err(err) = connect_res {
+        tracing::warn!(detail = %err, "Named Pipe client connect aborted");
+        return;
+    }
+    let Ok(permit) = Arc::clone(client_slots).try_acquire_owned() else {
+        tracing::warn!(
+            error_code = %ErrorCode::IpcRateLimited,
+            max_clients = MAX_CONCURRENT_PIPE_CLIENTS,
+            "Rejecting excess Named Pipe client connection (TH-32 cap reached)"
+        );
+        drop(connected_stream);
+        return;
+    };
+
+    let client_app = Arc::clone(app);
+    let client_bus = Arc::clone(event_bus);
+    let client_budget = Arc::clone(global_budget);
+    let client_cancel = shutdown_token.child_token();
+    client_tasks.spawn(async move {
+        let _permit = permit;
+        let _ = serve_ipc_stream_with_budget(
+            connected_stream,
+            client_app,
+            client_bus,
+            client_budget,
+            client_cancel,
+        )
+        .await;
+    });
+}
+
+#[cfg(windows)]
+async fn drain_client_tasks(client_tasks: &mut JoinSet<()>, timeout: Duration) {
+    let drain_fut = async { while client_tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(timeout, drain_fut).await.is_err() {
+        client_tasks.abort_all();
+        while client_tasks.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(windows)]
 async fn recreate_pipe_with_backoff(
     pipe_factory: &Arc<dyn PipeServerInstanceFactory>,
     pipe_active_flag: &Arc<AtomicBool>,
@@ -266,6 +312,7 @@ async fn run_multiplexed_loop<R, W>(
         mpsc::channel::<proto::Envelope>(OUTBOUND_CHANNEL_CAPACITY);
     let rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS_PER_CONN));
     let mut rpc_tasks = JoinSet::<()>::new();
+    let mut bus_open = true;
 
     loop {
         tokio::select! {
@@ -277,8 +324,10 @@ async fn run_multiplexed_loop<R, W>(
                 }
             }
             Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {}
-            ev_res = cfg_rx.recv() => {
-                if !handle_bus_event(ev_res, &ctx, &mut write_half).await {
+            ev_res = cfg_rx.recv(), if bus_open => {
+                if matches!(ev_res, Err(broadcast::error::RecvError::Closed)) {
+                    bus_open = false;
+                } else if !handle_bus_event(ev_res, &ctx, &mut write_half).await {
                     break;
                 }
             }
@@ -356,25 +405,19 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
         Ok(None) => return false,
         Err(err) => {
             tracing::warn!(error_code = %err.code(), "Closing IPC client on invalid frame");
-            let _ = write_async_frame_timeout(
-                write_half,
-                &make_error_reply("", err.trace_id(), err.as_api_error()),
-            )
-            .await;
+            let _ =
+                write_async_frame_timeout(write_half, &make_error_reply("", err.as_api_error()))
+                    .await;
             return false;
         }
     };
 
     let now = tokio::time::Instant::now().into_std();
-    // Rate-limit FIRST before envelope header validation (`C3-060`).
+    // Rate-limit FIRST before envelope header validation (`C3-060`); sanitize `reply_to` (`P1 #8`).
     if let Err(rate_err) = consume_budgets(limiter, global_budget, now, TraceId::new()) {
         zeroize_envelope_secrets(&mut env);
         let disconnect = limiter.record_violation(now);
-        let reply = make_error_reply(
-            &env.message_id,
-            rate_err.trace_id(),
-            rate_err.as_api_error(),
-        );
+        let reply = make_error_reply(safe_reply_to(&env.message_id), rate_err.as_api_error());
         let write_ok = write_async_frame_timeout(write_half, &reply).await.is_ok();
         if disconnect {
             tracing::warn!(
@@ -430,7 +473,7 @@ async fn validate_post_handshake_header<W: AsyncWrite + Unpin>(
             );
             let write_ok = write_async_frame_timeout(
                 write_half,
-                &make_error_reply(&env.message_id, tid, &api),
+                &make_error_reply(safe_reply_to(&env.message_id), &api),
             )
             .await
             .is_ok();
@@ -441,7 +484,7 @@ async fn validate_post_handshake_header<W: AsyncWrite + Unpin>(
             let disconnect = limiter.record_violation(now);
             let write_ok = write_async_frame_timeout(
                 write_half,
-                &make_error_reply("", TraceId::new(), err.as_api_error()),
+                &make_error_reply(safe_reply_to(&env.message_id), err.as_api_error()),
             )
             .await
             .is_ok();
@@ -465,12 +508,9 @@ async fn spawn_rpc_if_permitted<W: AsyncWrite + Unpin>(
         zeroize_envelope_secrets(&mut env);
         let api = ApiError::new(ErrorCode::IpcRateLimited, trace_id)
             .with_technical_detail("Too many concurrent in-flight IPC RPCs on this connection");
-        return write_async_frame_timeout(
-            write_half,
-            &make_error_reply(&env.message_id, trace_id, &api),
-        )
-        .await
-        .is_ok();
+        return write_async_frame_timeout(write_half, &make_error_reply(&env.message_id, &api))
+            .await
+            .is_ok();
     };
 
     let kind = env.body.as_ref().map_or("empty", rpc_kind_label);
@@ -525,14 +565,11 @@ pub(crate) fn make_reply(
     }
 }
 
-pub(crate) fn make_error_reply(
-    reply_to: &str,
-    trace_id: TraceId,
-    api: &ApiError,
-) -> proto::Envelope {
+/// Builds an error reply envelope whose outer `trace_id` ALWAYS matches `api.trace_id()` (`P1 #8`).
+pub(crate) fn make_error_reply(reply_to: &str, api: &ApiError) -> proto::Envelope {
     make_reply(
         reply_to,
-        trace_id,
+        api.trace_id(),
         proto::envelope::Body::Error(proto_error_from_api(api)),
     )
 }

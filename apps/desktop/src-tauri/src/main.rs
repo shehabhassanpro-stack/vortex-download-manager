@@ -32,6 +32,7 @@ use vortex_error::TraceId;
 use vortex_ipc::{PROTOCOL_VERSION, SyncPipeClient, proto};
 use vortex_platform::{
     SingleInstanceGuard, SingleInstanceOutcome, query_current_user_sid, user_named_pipe_path,
+    verify_connected_pipe_owner_sid,
 };
 
 use crate::bootstrap::{boot_vortex_core, resolve_data_dir, wired_layers};
@@ -43,9 +44,12 @@ static GLOBAL: MiMalloc = MiMalloc;
 fn forward_to_existing_instance_and_exit(sid: &str, cli_url: Option<String>) {
     let tid = TraceId::new();
     let pipe = user_named_pipe_path(sid);
-    if let Ok(mut client) =
-        SyncPipeClient::connect_with_timeout(&pipe, Duration::from_millis(500), tid)
-    {
+    if let Ok(mut client) = SyncPipeClient::connect_verified_with_timeout(
+        &pipe,
+        Duration::from_millis(500),
+        tid,
+        |raw_pipe| verify_connected_pipe_owner_sid(raw_pipe, tid),
+    ) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()

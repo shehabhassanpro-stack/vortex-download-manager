@@ -208,5 +208,97 @@ async fn ipc_enforces_cumulative_2s_hello_deadline_pre_validation_rate_limit_and
         "alternating 2 violations + 1 valid Ping + 1 violation must disconnect via decaying strike window"
     );
 
+    // 5. P1 #8: Pre-validation errors MUST sanitize reply_to (no 4 MiB / CTL reflection) and
+    //    align outer Envelope.trace_id == inner ApiError.trace_id.
+    let (mut pre_err_client, pre_err_server) = tokio::io::duplex(64 * 1024);
+    let pre_err_srv = tokio::spawn(serve_ipc_stream(
+        pre_err_server,
+        Arc::clone(&app),
+        Arc::clone(&bus_dyn),
+        cancel.child_token(),
+    ));
+    let mut bad_pre = make_env(
+        &"X".repeat(512),
+        proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 1 }),
+    );
+    bad_pre.protocol_version = 0;
+    write_env(&mut pre_err_client, &bad_pre).await.unwrap();
+    let pre_err_reply = read_env(&mut pre_err_client).await.expect("error reply");
+    assert_eq!(
+        pre_err_reply.reply_to, "",
+        "oversized pre-validation message_id must not be reflected in reply_to"
+    );
+    match pre_err_reply.body {
+        Some(proto::envelope::Body::Error(e)) => {
+            assert_eq!(
+                pre_err_reply.trace_id, e.trace_id,
+                "P1 #8: outer Envelope.trace_id must match inner ApiError.trace_id"
+            );
+        }
+        other => panic!("expected Error reply, got {other:?}"),
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(200), pre_err_srv).await;
+
+    // Rate-limit reflection check with 4096-byte unvalidated message_id after exhausting burst.
+    let (mut rl_client, rl_server) = tokio::io::duplex(256 * 1024);
+    let rl_srv = tokio::spawn(serve_ipc_stream(
+        rl_server,
+        Arc::clone(&app),
+        Arc::clone(&bus_dyn),
+        cancel.child_token(),
+    ));
+    let _ack = do_hello(&mut rl_client, "extension-brave", &["handoff"]).await;
+    // Drain remaining burst tokens sequentially so every Pong completes cleanly before the flood frame.
+    let mut i = 0_i64;
+    loop {
+        write_env(
+            &mut rl_client,
+            &make_env(
+                &format!("rl-ok-{i}"),
+                proto::envelope::Body::Ping(proto::Ping { sent_at_ms: i }),
+            ),
+        )
+        .await
+        .unwrap();
+        let reply = read_env(&mut rl_client).await.expect("drain reply");
+        if matches!(
+            reply.body,
+            Some(proto::envelope::Body::Error(ref e)) if e.code == ErrorCode::IpcRateLimited.as_str()
+        ) {
+            assert_eq!(reply.reply_to, format!("rl-ok-{i}"));
+            break;
+        }
+        i += 1;
+        assert!(i <= 60, "expected burst to exhaust within 60 rapid Pings");
+    }
+    let huge_id = "R".repeat(4096);
+    write_env(
+        &mut rl_client,
+        &make_env(
+            &huge_id,
+            proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 999 }),
+        ),
+    )
+    .await
+    .unwrap();
+    let rl_reply = read_env(&mut rl_client)
+        .await
+        .expect("rate-limit reply for oversized id");
+    match rl_reply.body {
+        Some(proto::envelope::Body::Error(e)) => {
+            assert_eq!(e.code, ErrorCode::IpcRateLimited.as_str());
+            assert_eq!(
+                rl_reply.reply_to,
+                "",
+                "P1 #8: rate-limit reply reflected {} bytes of unvalidated message_id!",
+                rl_reply.reply_to.len()
+            );
+            assert_eq!(rl_reply.trace_id, e.trace_id);
+        }
+        other => panic!("expected VTX-IPC-004 Error for huge_id, got {other:?}"),
+    }
+    drop(rl_client);
+    let _ = tokio::time::timeout(Duration::from_millis(200), rl_srv).await;
+
     cancel.cancel();
 }

@@ -1,29 +1,21 @@
 //! Chartered Win32 Named Pipe FFI layer for `vortex-bridge.exe` (`C3-057`, `C3-058`, `C3-064`).
 //!
-//! Guarantees:
-//! 1. `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` on every `CreateFileW` open.
-//! 2. Mutual server Owner-SID verification (`GetSecurityInfo` + `EqualSid`) before sending any bytes.
-//! 3. `NULL` `lpNumberOfBytes*`, `ResetEvent`, immediate `GetLastError()`, and `CancelIoEx` +
-//!    `GetOverlappedResult(..., TRUE)` RAII cancellation before any stack `OVERLAPPED` unwinds.
-//! 4. Single-flight `Local\VortexCoreAutoSpawn_<SID>` mutex + `WaitNamedPipeW` + `CREATE_NO_WINDOW`.
-//! 5. Debug-only gating on `VORTEX_CORE_EXE` and `VORTEX_PIPE_SID_OVERRIDE`.
+//! Guarantees `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, Owner-SID `GetSecurityInfo` +
+//! `EqualSid` verification, `UnsafeCell<OVERLAPPED>` + `*mut OVERLAPPED` (zero `&OVERLAPPED` UB),
+//! manual-reset `exit_event` + `WaitForMultipleObjects`, RAII `CancelIoEx` + blocking drain,
+//! and typed `HANDLE` wrappers with explicit `Send`/`Sync` proofs.
 
-use std::ffi::OsStr;
-use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::cell::UnsafeCell;
+use std::io;
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use vortex_error::{ErrorCode, TraceId, VortexError};
-use vortex_ipc::validate_pipe_path;
+use vortex_error::{TraceId, VortexError};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, FALSE,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    TRUE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
@@ -39,14 +31,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken,
-    ReleaseMutex, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcessToken, ReleaseMutex,
+    ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
+
+use crate::pipe_policy::{format_autospawn_mutex_name, map_overlapped_err, pipe_sec_err};
 
 const PIPE_CLIENT_FLAGS: u32 =
     FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(HANDLE);
 
 #[allow(unsafe_code)]
 impl Drop for OwnedHandle {
@@ -74,59 +68,84 @@ impl Drop for LocalFreeGuard {
     }
 }
 
-/// Validates a canonical Windows SID (`^S-1-\d+(-\d+){1,15}$`) with zero NUL or path chars.
-pub(crate) fn validate_sid_str(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix("S-1-") else {
-        return false;
-    };
-    if raw.len() > 128 || rest.is_empty() {
-        return false;
+/// Owned Win32 manual-reset Event kernel `HANDLE` safe to share across threads (`C3-057`).
+pub(crate) struct OwnedEvent(OwnedHandle);
+
+#[allow(unsafe_code)]
+// SAFETY: Win32 event kernel HANDLEs are process-wide OS objects transferable across threads.
+unsafe impl Send for OwnedEvent {}
+
+#[allow(unsafe_code)]
+// SAFETY: Win32 `SetEvent`/`ResetEvent`/`WaitFor*` on a live event HANDLE are thread-safe.
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    #[allow(unsafe_code)]
+    pub(crate) fn new_manual_reset() -> io::Result<Self> {
+        // SAFETY: Creates an unnamed manual-reset Win32 event initially non-signaled.
+        let (h, err) = unsafe {
+            (
+                CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()),
+                GetLastError(),
+            )
+        };
+        if h.is_null() {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(err).unwrap_or(1),
+            ));
+        }
+        Ok(Self(OwnedHandle(h)))
     }
-    let mut parts = rest.split('-');
-    let Some(authority) = parts.next() else {
-        return false;
-    };
-    if authority.is_empty() || !authority.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+
+    pub(crate) fn as_raw(&self) -> HANDLE {
+        self.0.0
     }
-    let mut sub_count = 0_usize;
-    for sub in parts {
-        sub_count = sub_count.saturating_add(1);
-        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) || sub_count > 15 {
-            return false;
+
+    #[allow(unsafe_code)]
+    pub(crate) fn signal(&self) {
+        // SAFETY: `self.as_raw()` is an open owned Win32 event handle.
+        unsafe {
+            let _ = SetEvent(self.as_raw());
         }
     }
-    true
-}
 
-fn try_to_wide_nul(raw: &str) -> Option<Vec<u16>> {
-    if raw.contains('\0') {
-        return None;
+    #[allow(unsafe_code)]
+    pub(crate) fn reset(&self) {
+        // SAFETY: `self.as_raw()` is an open owned Win32 event handle.
+        unsafe {
+            let _ = ResetEvent(self.as_raw());
+        }
     }
-    Some(
-        OsStr::new(raw)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect(),
-    )
+
+    #[allow(unsafe_code)]
+    pub(crate) fn is_signaled(&self) -> bool {
+        // SAFETY: Zero-timeout poll on an open owned Win32 event handle.
+        unsafe { WaitForSingleObject(self.as_raw(), 0) == WAIT_OBJECT_0 }
+    }
 }
 
 #[allow(unsafe_code)]
 fn query_current_token_user() -> Result<(Vec<usize>, PSID), u32> {
     let mut raw_token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` is a pseudo-handle; `raw_token` receives an owned token handle.
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    let (opened, open_err) = unsafe {
+        (
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token),
+            GetLastError(),
+        )
+    };
     if opened == FALSE || raw_token.is_null() {
-        // SAFETY: Queries thread-local Win32 error immediately after `OpenProcessToken` failure.
-        return Err(unsafe { GetLastError() });
+        return Err(open_err.max(1));
     }
     let token = OwnedHandle(raw_token);
 
     let mut needed: u32 = 0;
     // SAFETY: Probes required byte length for `TokenUser` information class.
     let (probe_ok, probe_err) = unsafe {
-        let ok = GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &raw mut needed);
-        (ok, GetLastError())
+        (
+            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &raw mut needed),
+            GetLastError(),
+        )
     };
     if probe_ok != FALSE
         || probe_err != ERROR_INSUFFICIENT_BUFFER
@@ -135,23 +154,21 @@ fn query_current_token_user() -> Result<(Vec<usize>, PSID), u32> {
         return Err(probe_err.max(1));
     }
 
-    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
-    let mut buf: Vec<usize> = vec![0; words];
+    let mut buf: Vec<usize> = vec![0; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
     // SAFETY: `buf` is pointer-aligned and allocated for at least `needed` bytes.
-    let ok = unsafe {
-        GetTokenInformation(
+    let (ok, err) = unsafe {
+        let r = GetTokenInformation(
             token.0,
             TokenUser,
             buf.as_mut_ptr().cast(),
             needed,
             &raw mut needed,
-        )
+        );
+        (r, GetLastError())
     };
     if ok == FALSE {
-        // SAFETY: Queries thread-local Win32 error immediately after `GetTokenInformation` failure.
-        return Err(unsafe { GetLastError() });
+        return Err(err.max(1));
     }
-
     // SAFETY: `GetTokenInformation` wrote a valid `TOKEN_USER` header into `buf`.
     let sid_ptr = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     // SAFETY: Verifies `sid_ptr` is non-null and structurally valid before any SID operations.
@@ -163,9 +180,7 @@ fn query_current_token_user() -> Result<(Vec<usize>, PSID), u32> {
 
 /// Verifies the connected Named Pipe server object's Owner SID equals the current user SID (`C3-058`).
 #[allow(unsafe_code)]
-pub(crate) fn verify_connected_pipe_owner_matches_current_user(
-    raw_pipe: HANDLE,
-) -> Result<(), u32> {
+fn verify_connected_pipe_owner_matches_current_user(raw_pipe: HANDLE) -> Result<(), u32> {
     let (_tok_buf, user_sid) = query_current_token_user()?;
     let mut pipe_owner_sid: PSID = ptr::null_mut();
     let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -192,20 +207,14 @@ pub(crate) fn verify_connected_pipe_owner_matches_current_user(
     }
     // SAFETY: Both `user_sid` (backed by `_tok_buf`) and `pipe_owner_sid` (backed by `_sd_guard`) are valid SIDs.
     if unsafe { EqualSid(user_sid, pipe_owner_sid) } == FALSE {
-        return Err(5); // ERROR_ACCESS_DENIED
+        return Err(5);
     }
     Ok(())
 }
 
-/// Resolves the current Windows user SID string (`VORTEX_PIPE_SID_OVERRIDE` is debug/test-only, `C3-058`).
+/// Queries the current process Windows user SID string via Win32 token APIs.
 #[allow(unsafe_code)]
-pub(crate) fn current_user_sid() -> Option<String> {
-    #[cfg(any(test, debug_assertions))]
-    if let Ok(override_sid) = std::env::var("VORTEX_PIPE_SID_OVERRIDE")
-        && validate_sid_str(&override_sid)
-    {
-        return Some(override_sid);
-    }
+pub(crate) fn query_current_user_sid_os() -> Option<String> {
     let (_buf, sid_ptr) = query_current_token_user().ok()?;
     let mut wide_sid: *mut u16 = ptr::null_mut();
     // SAFETY: Converts valid `sid_ptr` into a NUL-terminated UTF-16 string allocated via `LocalAlloc`.
@@ -222,35 +231,34 @@ pub(crate) fn current_user_sid() -> Option<String> {
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len))
     };
-    validate_sid_str(&s).then_some(s)
+    Some(s)
 }
 
 /// Shared RAII Win32 Named Pipe `HANDLE` pinned via `Arc` so `CancelIoEx` never races `CloseHandle`.
-pub(crate) struct SharedPipeHandle(isize);
-
-impl SharedPipeHandle {
-    pub(crate) fn as_raw(&self) -> HANDLE {
-        self.0 as HANDLE
-    }
-}
+pub(crate) struct SharedPipeHandle(OwnedHandle);
 
 #[allow(unsafe_code)]
-impl Drop for SharedPipeHandle {
-    fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE as isize {
-            // SAFETY: Closes owned Named Pipe handle once all `Arc` references have dropped.
-            unsafe {
-                let _ = CloseHandle(self.0 as HANDLE);
-            }
-        }
+// SAFETY: Win32 Named Pipe kernel HANDLEs are process-wide references safely movable across threads.
+unsafe impl Send for SharedPipeHandle {}
+
+#[allow(unsafe_code)]
+// SAFETY: Concurrent overlapped `ReadFile`/`WriteFile`/`CancelIoEx` on a `FILE_FLAG_OVERLAPPED` HANDLE are thread-safe.
+unsafe impl Sync for SharedPipeHandle {}
+
+impl SharedPipeHandle {
+    pub(crate) fn from_owned(owned: OwnedHandle) -> Self {
+        Self(owned)
+    }
+
+    pub(crate) fn as_raw(&self) -> HANDLE {
+        self.0.0
     }
 }
 
 /// Cancels all pending overlapped I/O on `pipe` safely while `Arc<SharedPipeHandle>` pins it open (`C3-057`).
 #[allow(unsafe_code)]
 pub(crate) fn cancel_pipe_io(pipe: &Arc<SharedPipeHandle>) {
-    // SAFETY: `pipe` (`Arc<SharedPipeHandle>`) guarantees the kernel handle remains open and
-    // unrecycled throughout `CancelIoEx`; `NULL` cancels all pending I/O on this handle across threads.
+    // SAFETY: `pipe` (`Arc<SharedPipeHandle>`) guarantees the kernel handle remains open across `CancelIoEx`.
     unsafe {
         let _ = CancelIoEx(pipe.as_raw(), ptr::null());
     }
@@ -258,8 +266,9 @@ pub(crate) fn cancel_pipe_io(pipe: &Arc<SharedPipeHandle>) {
 
 struct ArmedOverlappedGuard<'a> {
     pipe: HANDLE,
-    ov: &'a OVERLAPPED,
+    ov: *mut OVERLAPPED,
     armed: bool,
+    _ov_lifetime: PhantomData<&'a UnsafeCell<OVERLAPPED>>,
 }
 
 #[allow(unsafe_code)]
@@ -268,299 +277,260 @@ impl Drop for ArmedOverlappedGuard<'_> {
         if self.armed {
             let mut transferred = 0_u32;
             // SAFETY: Cancels the still-armed stack `OVERLAPPED` and waits synchronously for kernel
-            // completion before the stack frame containing `*self.ov` is popped (`C3-058`).
+            // IRP completion before the stack frame containing `*self.ov` is popped (`C3-058`).
             unsafe {
-                let _ = CancelIoEx(self.pipe, self.ov);
-                let _ = GetOverlappedResult(self.pipe, self.ov, &raw mut transferred, TRUE);
+                let _ = CancelIoEx(self.pipe, self.ov.cast_const());
+                let _ = GetOverlappedResult(
+                    self.pipe,
+                    self.ov.cast_const(),
+                    &raw mut transferred,
+                    TRUE,
+                );
             }
         }
     }
+}
+
+struct OverlappedCall<'a> {
+    pipe: HANDLE,
+    ov: &'a UnsafeCell<OVERLAPPED>,
+    ov_event: HANDLE,
+    exit_event: Option<&'a OwnedEvent>,
+    is_read: bool,
+}
+
+#[allow(unsafe_code)]
+fn init_overlapped_for_event(event: &OwnedEvent) -> UnsafeCell<OVERLAPPED> {
+    event.reset();
+    // SAFETY: Zero-initialized `OVERLAPPED` stored in `UnsafeCell` to avoid `&OVERLAPPED` aliasing UB.
+    let ov = UnsafeCell::new(unsafe { std::mem::zeroed::<OVERLAPPED>() });
+    // SAFETY: No IRP is active yet; exclusively sets dedicated manual-reset `hEvent`.
+    unsafe {
+        (*ov.get()).hEvent = event.as_raw();
+    }
+    ov
 }
 
 #[allow(unsafe_code)]
 fn finish_overlapped(
-    pipe: HANDLE,
-    ov: &OVERLAPPED,
+    ctx: &OverlappedCall<'_>,
     immediate_ok: i32,
     immediate_err: u32,
-    is_read: bool,
 ) -> io::Result<usize> {
+    let ov_ptr = ctx.ov.get();
     let mut guard = ArmedOverlappedGuard {
-        pipe,
-        ov,
+        pipe: ctx.pipe,
+        ov: ov_ptr,
         armed: false,
+        _ov_lifetime: PhantomData,
     };
     let mut transferred = 0_u32;
     if immediate_ok != FALSE {
-        // SAFETY: Immediate completion on `FILE_FLAG_OVERLAPPED` still retrieves exact byte count via `GetOverlappedResult`.
-        let ok = unsafe { GetOverlappedResult(pipe, ov, &raw mut transferred, FALSE) };
-        if ok == FALSE {
-            // SAFETY: Reads thread-local error immediately after `GetOverlappedResult`.
-            let err = unsafe { GetLastError() };
-            return map_overlapped_err(err, is_read);
-        }
-        return Ok(transferred as usize);
+        // SAFETY: Immediate completion still retrieves exact byte count via `*const OVERLAPPED`.
+        let (ok, err) = unsafe {
+            (
+                GetOverlappedResult(ctx.pipe, ov_ptr.cast_const(), &raw mut transferred, FALSE),
+                GetLastError(),
+            )
+        };
+        return if ok == FALSE {
+            map_overlapped_err(err, ctx.is_read)
+        } else {
+            Ok(transferred as usize)
+        };
     }
     if immediate_err != ERROR_IO_PENDING {
-        return map_overlapped_err(immediate_err, is_read);
+        return map_overlapped_err(immediate_err, ctx.is_read);
     }
+
     guard.armed = true;
-    // SAFETY: Blocks until kernel retires `ov` before `guard` drops.
-    let wait_ok = unsafe { GetOverlappedResult(pipe, ov, &raw mut transferred, TRUE) };
-    guard.armed = false;
+    if let Some(exit_ev) = ctx.exit_event
+        && let Some(early) = wait_read_or_exit(ctx.pipe, ov_ptr, ctx.ov_event, exit_ev, &mut guard)
+    {
+        return early;
+    }
+
+    // SAFETY: Blocks until kernel retires `ov_ptr`; disarm ONLY if IRP is guaranteed retired.
+    let (wait_ok, wait_err) = unsafe {
+        (
+            GetOverlappedResult(ctx.pipe, ov_ptr.cast_const(), &raw mut transferred, TRUE),
+            GetLastError(),
+        )
+    };
+    if wait_ok != FALSE || wait_err != ERROR_IO_INCOMPLETE {
+        guard.armed = false;
+    }
     if wait_ok == FALSE {
-        // SAFETY: Reads thread-local error immediately after `GetOverlappedResult`.
-        let wait_err = unsafe { GetLastError() };
-        return map_overlapped_err(wait_err, is_read);
+        return map_overlapped_err(wait_err, ctx.is_read);
     }
     Ok(transferred as usize)
 }
 
-fn map_overlapped_err(err: u32, is_read: bool) -> io::Result<usize> {
-    if is_read
-        && matches!(
-            err,
-            ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_OPERATION_ABORTED
+#[allow(unsafe_code)]
+fn wait_read_or_exit(
+    pipe: HANDLE,
+    ov_ptr: *mut OVERLAPPED,
+    ov_event: HANDLE,
+    exit_ev: &OwnedEvent,
+    guard: &mut ArmedOverlappedGuard<'_>,
+) -> Option<io::Result<usize>> {
+    let handles = [exit_ev.as_raw(), ov_event];
+    // SAFETY: Waits on two valid non-null Win32 event handles owned across this call.
+    let (wait, wait_err) = unsafe {
+        (
+            WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE),
+            GetLastError(),
         )
-    {
-        return Ok(0);
-    }
-    Err(io::Error::from_raw_os_error(
-        i32::try_from(err).unwrap_or(1),
-    ))
-}
-
-pub(crate) struct OverlappedPipeReader {
-    pipe: Arc<SharedPipeHandle>,
-    event: isize,
-}
-
-impl OverlappedPipeReader {
-    pub(crate) fn shared_handle(&self) -> Arc<SharedPipeHandle> {
-        Arc::clone(&self.pipe)
-    }
-}
-
-#[allow(unsafe_code)]
-impl Drop for OverlappedPipeReader {
-    fn drop(&mut self) {
-        if self.event != 0 {
-            // SAFETY: Closes owned manual-reset Win32 event handle.
-            unsafe {
-                let _ = CloseHandle(self.event as HANDLE);
-            }
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-impl Read for OverlappedPipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let max_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: Resets owned manual-reset event before issuing async `ReadFile`.
-        unsafe {
-            let _ = ResetEvent(self.event as HANDLE);
-        }
-        // SAFETY: Zeroed `OVERLAPPED` with dedicated `hEvent`.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = self.event as HANDLE;
-        // SAFETY: Async overlapped `ReadFile` passes `NULL` `lpNumberOfBytesRead` per MSDN contract.
-        let (ok, err) = unsafe {
-            let r = ReadFile(
-                self.pipe.as_raw(),
-                buf.as_mut_ptr().cast(),
-                max_len,
-                ptr::null_mut(),
-                &raw mut ov,
-            );
-            (r, GetLastError())
-        };
-        finish_overlapped(self.pipe.as_raw(), &ov, ok, err, true)
-    }
-}
-
-pub(crate) struct OverlappedPipeWriter {
-    pipe: Arc<SharedPipeHandle>,
-    event: isize,
-}
-
-#[allow(unsafe_code)]
-impl Drop for OverlappedPipeWriter {
-    fn drop(&mut self) {
-        if self.event != 0 {
-            // SAFETY: Closes owned manual-reset Win32 event handle.
-            unsafe {
-                let _ = CloseHandle(self.event as HANDLE);
-            }
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-impl Write for OverlappedPipeWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: Resets owned manual-reset event before issuing async `WriteFile`.
-        unsafe {
-            let _ = ResetEvent(self.event as HANDLE);
-        }
-        // SAFETY: Zeroed `OVERLAPPED` with dedicated `hEvent`.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = self.event as HANDLE;
-        // SAFETY: Async overlapped `WriteFile` passes `NULL` `lpNumberOfBytesWritten` per MSDN contract.
-        let (ok, err) = unsafe {
-            let r = WriteFile(
-                self.pipe.as_raw(),
-                buf.as_ptr().cast(),
-                len,
-                ptr::null_mut(),
-                &raw mut ov,
-            );
-            (r, GetLastError())
-        };
-        finish_overlapped(self.pipe.as_raw(), &ov, ok, err, false)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Opens a validated, impersonation-safe, Owner-SID-verified overlapped Named Pipe pair (`C3-058`).
-#[allow(unsafe_code)]
-pub(crate) fn open_overlapped_pipe_pair(
-    pipe_path: &str,
-    timeout: Duration,
-    trace_id: TraceId,
-) -> Result<(OverlappedPipeReader, OverlappedPipeWriter), VortexError> {
-    validate_pipe_path(pipe_path, trace_id)?;
-    let Some(wide) = try_to_wide_nul(pipe_path) else {
-        return Err(VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            trace_id,
-            "Named Pipe path contains embedded NUL",
-        ));
     };
-    let deadline = Instant::now() + timeout;
-    let raw_pipe = loop {
-        // SAFETY: Opens validated pipe with `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
-        let (h, last_err) = unsafe {
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                PIPE_CLIENT_FLAGS,
-                ptr::null_mut(),
-            );
-            (handle, GetLastError())
-        };
-        if h != INVALID_HANDLE_VALUE && !h.is_null() {
-            break h;
-        }
-        if Instant::now() >= deadline {
-            return Err(VortexError::coded(
-                ErrorCode::IpcCoreUnreachable,
-                trace_id,
-                format!("Could not connect to Named Pipe {pipe_path}: Win32 {last_err}"),
-            ));
-        }
-        if last_err == ERROR_PIPE_BUSY {
-            let rem_ms = u32::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
+    if wait == WAIT_OBJECT_0 {
+        let mut transferred = 0_u32;
+        // SAFETY: Cancels pending `ov_ptr` and blockingly drains IRP before returning EOF (`C3-057`).
+        let (drain_ok, drain_err) = unsafe {
+            let _ = CancelIoEx(pipe, ov_ptr.cast_const());
+            (
+                GetOverlappedResult(pipe, ov_ptr.cast_const(), &raw mut transferred, TRUE),
+                GetLastError(),
             )
-            .unwrap_or(100)
-            .clamp(1, 250);
-            // SAFETY: Event-driven wait until a busy Named Pipe server instance frees up.
-            unsafe {
-                let _ = WaitNamedPipeW(wide.as_ptr(), rem_ms);
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(20));
+        };
+        if drain_ok != FALSE || drain_err != ERROR_IO_INCOMPLETE {
+            guard.armed = false;
         }
-    };
+        return Some(Ok(0));
+    }
+    if wait != WAIT_OBJECT_0 + 1 {
+        return Some(Err(io::Error::from_raw_os_error(
+            i32::try_from(wait_err).unwrap_or(1),
+        )));
+    }
+    None
+}
 
-    if let Err(owner_err) = verify_connected_pipe_owner_matches_current_user(raw_pipe) {
-        let _close = OwnedHandle(raw_pipe);
-        return Err(VortexError::coded(
-            ErrorCode::SecPolicyViolation,
+#[allow(unsafe_code)]
+pub(crate) fn overlapped_read(
+    pipe: &SharedPipeHandle,
+    event: &OwnedEvent,
+    exit_event: Option<&OwnedEvent>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let max_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let ov = init_overlapped_for_event(event);
+    // SAFETY: Async overlapped `ReadFile` passes `NULL` `lpNumberOfBytesRead` per MSDN contract.
+    let (ok, err) = unsafe {
+        let r = ReadFile(
+            pipe.as_raw(),
+            buf.as_mut_ptr().cast(),
+            max_len,
+            ptr::null_mut(),
+            ov.get(),
+        );
+        (r, GetLastError())
+    };
+    let ctx = OverlappedCall {
+        pipe: pipe.as_raw(),
+        ov: &ov,
+        ov_event: event.as_raw(),
+        exit_event,
+        is_read: true,
+    };
+    finish_overlapped(&ctx, ok, err)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn overlapped_write(
+    pipe: &SharedPipeHandle,
+    event: &OwnedEvent,
+    buf: &[u8],
+) -> io::Result<usize> {
+    let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let ov = init_overlapped_for_event(event);
+    // SAFETY: Async overlapped `WriteFile` passes `NULL` `lpNumberOfBytesWritten` per MSDN contract.
+    let (ok, err) = unsafe {
+        let r = WriteFile(
+            pipe.as_raw(),
+            buf.as_ptr().cast(),
+            len,
+            ptr::null_mut(),
+            ov.get(),
+        );
+        (r, GetLastError())
+    };
+    let ctx = OverlappedCall {
+        pipe: pipe.as_raw(),
+        ov: &ov,
+        ov_event: event.as_raw(),
+        exit_event: None,
+        is_read: false,
+    };
+    finish_overlapped(&ctx, ok, err)
+}
+
+/// Issues a single `CreateFileW` open with `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+#[allow(unsafe_code)]
+pub(crate) fn create_overlapped_pipe_handle(wide_path: &[u16]) -> Result<OwnedHandle, u32> {
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 validated by caller (`validate_pipe_path`).
+    let (h, err) = unsafe {
+        let handle = CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            PIPE_CLIENT_FLAGS,
+            ptr::null_mut(),
+        );
+        (handle, GetLastError())
+    };
+    if h != INVALID_HANDLE_VALUE && !h.is_null() {
+        Ok(OwnedHandle(h))
+    } else {
+        Err(err)
+    }
+}
+
+/// Yields via `WaitNamedPipeW` until a busy Named Pipe server instance frees up.
+#[allow(unsafe_code)]
+pub(crate) fn wait_named_pipe_raw(wide_path: &[u16], timeout_ms: u32) {
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 validated by caller.
+    unsafe {
+        let _ = WaitNamedPipeW(wide_path.as_ptr(), timeout_ms);
+    }
+}
+
+/// Verifies connected Named Pipe server Owner-SID (`GetSecurityInfo` + `EqualSid`).
+pub(crate) fn verify_pipe_owner(
+    raw_pipe: &OwnedHandle,
+    trace_id: TraceId,
+) -> Result<(), VortexError> {
+    verify_connected_pipe_owner_matches_current_user(raw_pipe.0).map_err(|owner_err| {
+        pipe_sec_err(
             trace_id,
             format!("Connected Named Pipe server Owner SID mismatch (Win32 {owner_err})"),
-        ));
-    }
-
-    build_pipe_pair(raw_pipe, trace_id)
-}
-
-#[allow(unsafe_code)]
-fn build_pipe_pair(
-    raw_pipe: HANDLE,
-    trace_id: TraceId,
-) -> Result<(OverlappedPipeReader, OverlappedPipeWriter), VortexError> {
-    let shared = Arc::new(SharedPipeHandle(raw_pipe as isize));
-    // SAFETY: Creates dedicated manual-reset event objects for full-duplex read and write halves.
-    let (rx_raw, tx_raw) = unsafe {
-        (
-            CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()),
-            CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()),
         )
-    };
-    if rx_raw.is_null() || tx_raw.is_null() {
-        let _r = OwnedHandle(rx_raw);
-        let _w = OwnedHandle(tx_raw);
-        return Err(VortexError::coded(
-            ErrorCode::IpcCoreUnreachable,
-            trace_id,
-            "CreateEventW failed for overlapped pipe",
-        ));
-    }
-    Ok((
-        OverlappedPipeReader {
-            pipe: Arc::clone(&shared),
-            event: rx_raw as isize,
-        },
-        OverlappedPipeWriter {
-            pipe: shared,
-            event: tx_raw as isize,
-        },
-    ))
+    })
 }
 
-struct AutoSpawnMutexGuard {
-    handle: HANDLE,
+pub(crate) struct AutoSpawnMutexGuard {
+    handle: OwnedHandle,
     locked: bool,
 }
 
 #[allow(unsafe_code)]
 impl AutoSpawnMutexGuard {
-    fn acquire(sid: &str, timeout_ms: u32) -> Option<Self> {
-        if !validate_sid_str(sid) {
-            return None;
-        }
-        let name = format!(r"Local\VortexCoreAutoSpawn_{sid}");
-        let wide = try_to_wide_nul(&name)?;
+    pub(crate) fn acquire(sid: &str, timeout_ms: u32) -> Option<Self> {
+        let wide = format_autospawn_mutex_name(sid)?;
         // SAFETY: Creates per-SID named mutex protecting single-flight Core auto-spawn (`C3-064`).
         let handle = unsafe { CreateMutexW(ptr::null(), FALSE, wide.as_ptr()) };
         if handle.is_null() {
             return None;
         }
+        let owned = OwnedHandle(handle);
         // SAFETY: Acquires named mutex with bounded timeout, handling `WAIT_ABANDONED` safely.
-        let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        let wait = unsafe { WaitForSingleObject(owned.0, timeout_ms) };
         let locked = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-        if !locked {
-            let _close = OwnedHandle(handle);
-            return None;
-        }
-        Some(Self { handle, locked })
+        locked.then_some(Self {
+            handle: owned,
+            locked,
+        })
     }
 }
 
@@ -570,144 +540,112 @@ impl Drop for AutoSpawnMutexGuard {
         if self.locked {
             // SAFETY: Releases mutex acquired on this thread by `WaitForSingleObject`.
             unsafe {
-                let _ = ReleaseMutex(self.handle);
-            }
-        }
-        if !self.handle.is_null() {
-            // SAFETY: Closes owned mutex handle.
-            unsafe {
-                let _ = CloseHandle(self.handle);
+                let _ = ReleaseMutex(self.handle.0);
             }
         }
     }
 }
 
-pub(crate) fn find_sibling_core_exe() -> Option<PathBuf> {
-    #[cfg(any(test, debug_assertions))]
-    if let Some(custom) = std::env::var_os("VORTEX_CORE_EXE") {
-        let p = PathBuf::from(custom);
-        if p.exists() {
-            return Some(p);
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::pipe_policy::try_to_wide_nul;
+    use std::fs::File;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    pub(crate) struct TestPipeServer {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Owned test Named Pipe server handle used strictly for unit test synchronization.
+    unsafe impl Send for TestPipeServer {}
+
+    impl TestPipeServer {
+        pub(crate) fn create(name: &str) -> Self {
+            let wide = try_to_wide_nul(name).unwrap();
+            // SAFETY: Creates a local same-user synchronous byte pipe server for unit tests.
+            let h = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    65_536,
+                    65_536,
+                    0,
+                    ptr::null(),
+                )
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            Self { handle: h }
+        }
+
+        pub(crate) fn wait_for_client(&self) {
+            // SAFETY: Blocks until local unit test client connects to this owned server handle.
+            let _ = unsafe { ConnectNamedPipe(self.handle, ptr::null_mut()) };
+        }
+
+        pub(crate) fn into_file(mut self) -> File {
+            let h = self.handle;
+            self.handle = ptr::null_mut();
+            // SAFETY: Transfers sole ownership of valid kernel pipe handle into `std::fs::File`.
+            unsafe { File::from_raw_handle(h.cast()) }
+        }
+
+        pub(crate) fn as_raw(&self) -> HANDLE {
+            self.handle
         }
     }
-    let self_exe = std::env::current_exe().ok()?;
-    let parent = self_exe.parent()?;
-    for candidate_name in ["vortex.exe", "vortex-desktop.exe"] {
-        let candidate = parent.join(candidate_name);
-        if candidate.exists() {
-            return Some(candidate);
+
+    impl Drop for TestPipeServer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                // SAFETY: Closes owned test pipe server handle on drop.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
         }
     }
-    None
-}
-
-fn try_autospawn_core_background(core_exe: &Path) -> Result<(), io::Error> {
-    // Direct spawn with `CREATE_NO_WINDOW` ONLY (no conflicting `DETACHED_PROCESS`, `C3-064`).
-    let _child = Command::new(core_exe)
-        .arg("--background")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-    Ok(())
-}
-
-/// Connects to `pipe_path`, or performs single-flight Core auto-spawn guarded by
-/// `Local\VortexCoreAutoSpawn_<SID>` + `WaitNamedPipeW` readiness (`C3-064`).
-pub(crate) fn connect_or_autospawn_pipe(
-    pipe_path: &str,
-    sid: &str,
-    trace_id: TraceId,
-    on_spawn_log: impl FnOnce(&str),
-) -> Result<(OverlappedPipeReader, OverlappedPipeWriter), VortexError> {
-    if let Ok(pair) = open_overlapped_pipe_pair(pipe_path, Duration::from_millis(80), trace_id) {
-        return Ok(pair);
-    }
-
-    let _spawn_guard = AutoSpawnMutexGuard::acquire(sid, 3_000);
-    if let Ok(pair) = open_overlapped_pipe_pair(pipe_path, Duration::from_millis(100), trace_id) {
-        return Ok(pair);
-    }
-
-    if let Some(core_exe) = find_sibling_core_exe() {
-        match try_autospawn_core_background(&core_exe) {
-            Ok(()) => on_spawn_log("Auto-spawned Vortex Core in --background mode"),
-            Err(e) => on_spawn_log(&format!("Failed auto-spawning Vortex Core: {e}")),
-        }
-        return open_overlapped_pipe_pair(pipe_path, Duration::from_millis(2_500), trace_id);
-    }
-
-    open_overlapped_pipe_pair(pipe_path, Duration::from_millis(150), trace_id)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 mod tests {
+    use std::io::Read;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Security::{
         RevertToSelf, SecurityIdentification, TokenImpersonationLevel,
     };
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    };
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+    use super::test_support::TestPipeServer;
     use super::*;
-
-    fn create_test_pipe_server(name: &str) -> OwnedHandle {
-        let wide = try_to_wide_nul(name).unwrap();
-        // SAFETY: Creates a local same-user synchronous byte pipe server for unit tests.
-        let h = unsafe {
-            CreateNamedPipeW(
-                wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                65_536,
-                65_536,
-                0,
-                ptr::null(),
-            )
-        };
-        assert_ne!(h, INVALID_HANDLE_VALUE);
-        OwnedHandle(h)
-    }
-
-    #[test]
-    fn sid_validator_blocks_injection_and_traversal() {
-        assert!(validate_sid_str("S-1-5-21-1000-2000-3000-1001"));
-        for bad in [
-            "",
-            r"..\evil",
-            "S-1-5-18)(A;;GA;;;WD",
-            "S-1-5-21\0evil",
-            "S-2-5-21",
-        ] {
-            assert!(!validate_sid_str(bad), "expected rejection for `{bad}`");
-        }
-    }
+    use crate::pipe_policy::open_overlapped_pipe_pair;
 
     #[test]
     fn client_enforces_sqos_identification_owner_sid_and_cancel_io_ex_under_50ms() {
         let pipe_name = format!(r"\\.\pipe\vortex-core-bridge-test-{}", TraceId::new());
-        let server = create_test_pipe_server(&pipe_name);
-        let server_raw = server.0 as isize;
+        let server = TestPipeServer::create(&pipe_name);
         let connected = Arc::new(AtomicBool::new(false));
         let conn_flag = Arc::clone(&connected);
 
         let srv_thread = std::thread::spawn(move || {
-            // SAFETY: Waits for local unit test client to connect.
-            let _ = unsafe { ConnectNamedPipe(server_raw as HANDLE, ptr::null_mut()) };
+            server.wait_for_client();
             conn_flag.store(true, Ordering::SeqCst);
 
-            // Verify client impersonation level is `SecurityIdentification` (NOT Impersonation/Delegation!).
             // SAFETY: Impersonates connected test client strictly to query its `TokenImpersonationLevel`.
             assert_ne!(
-                unsafe { ImpersonateNamedPipeClient(server_raw as HANDLE) },
+                unsafe { ImpersonateNamedPipeClient(server.as_raw()) },
                 FALSE
             );
             let mut tok: HANDLE = ptr::null_mut();
@@ -734,29 +672,30 @@ mod tests {
             };
             assert_ne!(q_ok, FALSE);
             assert_eq!(level, SecurityIdentification);
+            std::thread::sleep(Duration::from_millis(120));
         });
 
         let (mut reader, writer) =
             open_overlapped_pipe_pair(&pipe_name, Duration::from_secs(2), TraceId::new()).unwrap();
-        srv_thread.join().unwrap();
-        assert!(connected.load(Ordering::SeqCst));
+        let exit_ev = Arc::new(OwnedEvent::new_manual_reset().unwrap());
+        reader.attach_exit_event(Arc::clone(&exit_ev));
 
-        // Prove `CancelIoEx` unblocks `OverlappedPipeReader::read` and joins in < 50ms (`W3-T04`).
-        let shared = reader.shared_handle();
         let rx_thread = std::thread::spawn(move || {
             let mut buf = [0_u8; 16];
             reader.read(&mut buf)
         });
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
         let t0 = Instant::now();
-        cancel_pipe_io(&shared);
+        exit_ev.signal();
         let res = rx_thread.join().unwrap().unwrap();
         assert_eq!(res, 0);
         assert!(
             t0.elapsed() < Duration::from_millis(50),
-            "CancelIoEx join took {:?}",
+            "exit_event WaitForMultipleObjects cancel took {:?}",
             t0.elapsed()
         );
+        srv_thread.join().unwrap();
+        assert!(connected.load(Ordering::SeqCst));
         drop(writer);
     }
 

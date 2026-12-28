@@ -246,6 +246,61 @@ async fn ipc_blocks_pre_hello_bring_to_front_validates_all_fields_extracts_auth_
             .as_slice(),
         &[true]
     );
+    assert_eq!(
+        byte_source
+            .recorded_authorization
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[Some("Bearer SEC_H".to_owned())],
+        "P1 #5: Authorization header must be forwarded via BrowserHandoffCommand into ResourceRequest.authorization"
+    );
+
+    // 7. P1 #9: Opera & Vivaldi client_kind allowlist parity with @vortex/protocol
+    for browser_kind in ["extension-opera", "extension-vivaldi"] {
+        let hello = proto::HelloRequest {
+            client_kind: browser_kind.to_owned(),
+            client_version: "0.1.1".to_owned(),
+            min_supported_v: 1,
+            max_supported_v: 1,
+            capabilities: vec!["handoff".to_owned()],
+        };
+        assert!(
+            vortex_ipc::validate_hello_request(&hello, tid).is_ok(),
+            "P1 #9: HelloRequest.client_kind `{browser_kind}` must be accepted"
+        );
+    }
+
+    // 8. P2 #15: Embedded whitespace in host/authority and non-empty health.checkReq payloads must be rejected.
+    let mut ws_host = data_handoff.clone();
+    ws_host.headers.clear();
+    ws_host.url = "https://exa mple.com/file.zip".to_owned();
+    assert_eq!(
+        validate_download_handoff(&ws_host, tid).unwrap_err().code(),
+        ErrorCode::SecPolicyViolation
+    );
+    let bad_health_json = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "id": "0192f3a4-7000-7000-8000-000000000090",
+        "replyTo": "",
+        "traceId": tid.to_string(),
+        "timestampMs": 1_764_094_000_000_i64,
+        "type": "health.checkReq",
+        "payload": { "unexpected": true }
+    }))
+    .unwrap();
+    assert_eq!(
+        vortex_ipc::json_bytes_to_proto_envelope(&bad_health_json)
+            .unwrap_err()
+            .code(),
+        ErrorCode::IpcFrameInvalid
+    );
+
+    // 9. P2 #17: settings-sync capability advertised and negotiable 1:1 with server_rpc.rs.
+    assert!(
+        vortex_ipc::CORE_CAPABILITIES.contains(&"settings-sync"),
+        "P2 #17: CORE_CAPABILITIES must advertise settings-sync"
+    );
 
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;

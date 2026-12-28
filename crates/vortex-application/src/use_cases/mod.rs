@@ -258,6 +258,8 @@ pub struct BrowserHandoffCommand {
     pub user_agent: Option<String>,
     /// Merged `normal + CHIPS` cookies wrapped immediately in [`SecretString`].
     pub cookies: Option<SecretString>,
+    /// Origin-pinned `Authorization` header wrapped immediately in [`SecretString`] (`C3-061`, `TH-28`).
+    pub authorization: Option<SecretString>,
     /// Additional safe request headers (`<= 64`).
     pub headers: BTreeMap<String, String>,
     /// Whether triggered from an Incognito window.

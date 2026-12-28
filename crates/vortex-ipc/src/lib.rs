@@ -58,9 +58,10 @@ pub use rate_limit::{
 #[cfg(feature = "server")]
 pub use server::{
     CORE_CAPABILITIES, MAX_CONCURRENT_PIPE_CLIENTS, MAX_CONSECUTIVE_RATE_LIMIT_VIOLATIONS,
-    PipeServerInstanceFactory, proto_capture_rules_from_config, serve_ipc_stream,
-    serve_ipc_stream_with_budget, spawn_ipc_server,
+    proto_capture_rules_from_config, serve_ipc_stream, serve_ipc_stream_with_budget,
 };
+#[cfg(all(feature = "server", windows))]
+pub use server::{PipeServerInstanceFactory, spawn_ipc_server};
 pub use validation::{
     MAX_BATCH_LINKS, MAX_CLIENT_VERSION_BYTES, MAX_COOKIES_BYTES, MAX_ENVELOPE_ID_BYTES,
     MAX_HEADER_COUNT, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HELLO_CAPABILITIES,
@@ -71,3 +72,4 @@ pub use validation::{
     validate_link_refresh_candidate, validate_media_detected, validate_media_download,
     validate_media_inspect, validate_settings_changed,
 };
+pub use validation_fields::safe_reply_to;

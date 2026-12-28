@@ -26,7 +26,7 @@ use crate::server::{
 };
 use crate::server_rpc::IpcConnectionContext;
 use crate::validation::{validate_envelope_header, validate_hello_request};
-use crate::validation_fields::zeroize_envelope_secrets;
+use crate::validation_fields::{safe_reply_to, zeroize_envelope_secrets};
 
 /// Per-frame write timeout preventing stalled peers from pinning server tasks (`C3-063`).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -114,11 +114,8 @@ where
         Ok(Some(e)) => e,
         Ok(None) => return None,
         Err(err) => {
-            let _ = write_async_frame_timeout(
-                writer,
-                &make_error_reply("", TraceId::new(), err.as_api_error()),
-            )
-            .await;
+            let _ =
+                write_async_frame_timeout(writer, &make_error_reply("", err.as_api_error())).await;
             return None;
         }
     };
@@ -126,11 +123,7 @@ where
     let now = tokio::time::Instant::now().into_std();
     if let Err(rate_err) = consume_budgets(limiter, global_budget, now, TraceId::new()) {
         zeroize_envelope_secrets(&mut env);
-        let reply = make_error_reply(
-            &env.message_id,
-            rate_err.trace_id(),
-            rate_err.as_api_error(),
-        );
+        let reply = make_error_reply(safe_reply_to(&env.message_id), rate_err.as_api_error());
         let _ = write_async_frame_timeout(writer, &reply).await;
         return None;
     }
@@ -141,7 +134,7 @@ where
             zeroize_envelope_secrets(&mut env);
             let _ = write_async_frame_timeout(
                 writer,
-                &make_error_reply("", TraceId::new(), err.as_api_error()),
+                &make_error_reply(safe_reply_to(&env.message_id), err.as_api_error()),
             )
             .await;
             return None;
@@ -153,8 +146,7 @@ where
         zeroize_envelope_secrets(&mut env);
         let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
             .with_technical_detail("HelloRequest handshake must be the first frame");
-        let _ =
-            write_async_frame_timeout(writer, &make_error_reply(&req_msg_id, trace_id, &api)).await;
+        let _ = write_async_frame_timeout(writer, &make_error_reply(&req_msg_id, &api)).await;
         return None;
     };
 
@@ -170,11 +162,9 @@ async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
     event_bus: &Arc<dyn EventBus>,
 ) -> Option<IpcConnectionContext> {
     if let Err(err) = validate_hello_request(&hello, trace_id) {
-        let _ = write_async_frame_timeout(
-            writer,
-            &make_error_reply(req_msg_id, trace_id, err.as_api_error()),
-        )
-        .await;
+        let _ =
+            write_async_frame_timeout(writer, &make_error_reply(req_msg_id, err.as_api_error()))
+                .await;
         return None;
     }
 
@@ -188,8 +178,7 @@ async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
         let api = ApiError::new(ErrorCode::IpcVersionMismatch, trace_id)
             .with_actions(vec![SuggestedAction::UpdateVortex])
             .with_technical_detail("Incompatible IPC protocol version");
-        let _ =
-            write_async_frame_timeout(writer, &make_error_reply(req_msg_id, trace_id, &api)).await;
+        let _ = write_async_frame_timeout(writer, &make_error_reply(req_msg_id, &api)).await;
         return None;
     };
 

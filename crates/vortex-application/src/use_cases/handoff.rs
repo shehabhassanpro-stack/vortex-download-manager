@@ -131,9 +131,10 @@ impl ApplicationService {
         req.top_level_site.clone_from(&cmd.top_level_site);
         req.user_agent.clone_from(&cmd.user_agent);
         req.headers.clone_from(&cmd.headers);
-        // C1-079: Never forward Origin A cookies if browser final_url already crossed origins.
+        // C1-079 / C3-061: Never forward Origin A cookies or Authorization if browser final_url crossed origins.
         if probe_canonical.origin_key() == initial_origin {
             req.cookies.clone_from(&cmd.cookies);
+            req.authorization.clone_from(&cmd.authorization);
         }
         req.is_browser_handoff = true;
 
@@ -313,8 +314,11 @@ impl ApplicationService {
     ) -> AppResult<BrowserHandoffResultDto> {
         Self::ensure_dir_exists(a.save_dir.clone(), trace_id).await?;
         let duplicate_found = a.duplicate.is_some();
-        let creds =
-            OriginPinnedCredentials::with_verified_origin(a.initial_origin, cmd.cookies, None);
+        let creds = OriginPinnedCredentials::with_verified_origin(
+            a.initial_origin,
+            cmd.cookies,
+            cmd.authorization,
+        );
         let mut resource = Resource::new(cmd.url);
         resource.final_url = Some(a.info.final_url.clone());
         resource.referrer = cmd.referrer;
@@ -374,8 +378,11 @@ fn build_browser_staged_entry(
     burst_quarantined: bool,
 ) -> StagedProbeEntry {
     let display_url = RedactedUrl::parse(&a.info.final_url).to_string();
-    let creds =
-        OriginPinnedCredentials::with_verified_origin(a.initial_origin.clone(), cmd.cookies, None);
+    let creds = OriginPinnedCredentials::with_verified_origin(
+        a.initial_origin.clone(),
+        cmd.cookies,
+        cmd.authorization,
+    );
     StagedProbeEntry {
         seq,
         created_at_ms: now_ms,

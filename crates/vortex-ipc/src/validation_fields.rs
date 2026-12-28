@@ -12,9 +12,37 @@ use zeroize::Zeroize;
 
 use crate::proto;
 use crate::validation::{
-    MAX_CLIENT_VERSION_BYTES, MAX_HEADER_NAME_BYTES, MAX_HELLO_CAPABILITIES,
+    MAX_CLIENT_VERSION_BYTES, MAX_ENVELOPE_ID_BYTES, MAX_HEADER_NAME_BYTES, MAX_HELLO_CAPABILITIES,
     MAX_HELLO_CAPABILITY_BYTES, MAX_URL_BYTES, ValidatedUuidStr,
 };
+
+/// Sanitizes an untrusted pre-validation `message_id` before echoing it as `reply_to`:
+/// permits `1..=64` printable ASCII (CTL-free) bytes, returning `""` otherwise (`P1 #8`).
+#[must_use]
+pub fn safe_reply_to(raw: &str) -> &str {
+    if !raw.is_empty()
+        && raw.len() <= MAX_ENVELOPE_ID_BYTES
+        && raw.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        raw
+    } else {
+        ""
+    }
+}
+
+/// Converts a plaintext `String` into a [`SecretString`] without leaving an un-zeroized heap
+/// copy behind when `raw.capacity() > raw.len()` (`String::into_boxed_str` shrinks & frees).
+#[cfg(feature = "server")]
+pub(crate) fn string_to_secret_zeroizing(mut raw: String) -> SecretString {
+    let boxed: Box<str> = if raw.len() == raw.capacity() {
+        raw.into_boxed_str()
+    } else {
+        let exact: Box<str> = Box::from(raw.as_str());
+        raw.zeroize();
+        exact
+    };
+    SecretString::new(boxed)
+}
 
 /// Extracted sensitive request headers promoted out of plaintext `BTreeMap` into `SecretString`s (`C3-061`).
 #[cfg(feature = "server")]
@@ -120,7 +148,8 @@ pub(crate) fn is_allowed_http_url_strict(raw_url: &str) -> bool {
 }
 
 fn has_valid_host_and_port(authority: &str) -> bool {
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
         return false;
     }
     if let Some(after_bracket) = authority.strip_prefix('[') {
@@ -164,6 +193,8 @@ pub fn validate_hello_request(
         "extension-brave"
             | "extension-chrome"
             | "extension-edge"
+            | "extension-opera"
+            | "extension-vivaldi"
             | "extension-firefox"
             | "cli"
             | "desktop"
@@ -334,12 +365,12 @@ pub(crate) fn extract_sensitive_headers(
                 if val.is_empty() {
                     val.zeroize();
                 } else {
-                    authorization = Some(SecretString::from(val));
+                    authorization = Some(string_to_secret_zeroizing(val));
                 }
             } else if val.is_empty() {
                 val.zeroize();
             } else {
-                proxy_authorization = Some(SecretString::from(val));
+                proxy_authorization = Some(string_to_secret_zeroizing(val));
             }
         }
     }
@@ -351,7 +382,7 @@ pub(crate) fn extract_sensitive_headers(
         for part in &mut cookie_parts {
             part.zeroize();
         }
-        Some(SecretString::from(joined))
+        Some(string_to_secret_zeroizing(joined))
     };
 
     ExtractedHeaderSecrets {
@@ -401,5 +432,46 @@ pub(crate) fn zeroize_envelope_secrets(env: &mut proto::Envelope) {
         proto::envelope::Body::MediaInspect(m) => m.cookies.zeroize(),
         proto::envelope::Body::MediaDownload(m) => m.cookies.zeroize(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_reply_to_blocks_oversized_ctl_and_non_ascii_ids() {
+        assert_eq!(safe_reply_to("req-99"), "req-99");
+        assert_eq!(safe_reply_to(&"a".repeat(64)), "a".repeat(64));
+        assert_eq!(safe_reply_to(&"a".repeat(65)), "");
+        assert_eq!(safe_reply_to(""), "");
+        assert_eq!(safe_reply_to("bad\r\nid"), "");
+        assert_eq!(safe_reply_to("bad\0id"), "");
+        assert_eq!(safe_reply_to("non-ascii-\u{0627}"), "");
+    }
+
+    #[test]
+    fn strict_http_url_rejects_embedded_whitespace_in_authority() {
+        assert!(is_allowed_http_url_strict("https://example.com:8443/path"));
+        assert!(!is_allowed_http_url_strict("https://exa mple.com/path"));
+        assert!(!is_allowed_http_url_strict("https://example.com :80/path"));
+        assert!(!is_allowed_http_url_strict("https://[::1 ]/path"));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn string_to_secret_zeroizing_handles_exact_and_excess_capacity() {
+        use vortex_observability::ExposeSecret;
+
+        let exact = "Bearer exact_token".to_owned();
+        let exact_sec = string_to_secret_zeroizing(exact);
+        assert_eq!(exact_sec.expose_secret(), "Bearer exact_token");
+
+        let mut oversized = String::with_capacity(256);
+        oversized.push_str("Bearer excess_cap_token");
+        assert!(oversized.capacity() > oversized.len());
+        let oversized_sec = string_to_secret_zeroizing(oversized);
+        assert_eq!(oversized_sec.expose_secret(), "Bearer excess_cap_token");
     }
 }

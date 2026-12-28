@@ -308,8 +308,52 @@ mod batch_and_capabilities {
             Some(proto::envelope::Body::Error(e)) if e.code == ErrorCode::IpcFrameInvalid.as_str()
         ));
 
+        // 3. P2 #17: Client negotiating ONLY ["settings-sync"] receives it in HelloAck AND can sync settings!
+        let (mut sync_client, sync_server) = tokio::io::duplex(64 * 1024);
+        let sync_srv = tokio::spawn(serve_ipc_stream(
+            sync_server,
+            Arc::clone(&app),
+            Arc::clone(&bus_dyn),
+            cancel.child_token(),
+        ));
+        let sync_ack = do_hello(&mut sync_client, "extension-vivaldi", &["settings-sync"]).await;
+        assert_eq!(sync_ack.capabilities, vec!["settings-sync".to_owned()]);
+        write_env(
+            &mut sync_client,
+            &make_env(
+                "sync-settings-1",
+                proto::envelope::Body::SettingsChanged(proto::SettingsChanged {
+                    capture_rules: Some(proto::CaptureRules {
+                        enabled: true,
+                        min_file_size_bytes: 524_288,
+                        extensions: vec!["zip".to_owned()],
+                        mime_types: vec!["application/zip".to_owned()],
+                        excluded_hosts: vec!["localhost".to_owned()],
+                        capture_in_incognito: false,
+                    }),
+                    language: Some("en".to_owned()),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let mut saw_sync_ack = false;
+        for _ in 0..3 {
+            let reply = read_env(&mut sync_client).await.unwrap();
+            if reply.reply_to == "sync-settings-1" {
+                assert!(matches!(reply.body, Some(proto::envelope::Body::Pong(_))));
+                saw_sync_ack = true;
+                break;
+            }
+        }
+        assert!(
+            saw_sync_ack,
+            "settings-sync client must be allowed to update settings"
+        );
+
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), ext_srv).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), cli_srv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sync_srv).await;
     }
 }

@@ -284,6 +284,140 @@ mod async_harness {
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
+
+    #[tokio::test]
+    async fn closed_event_bus_does_not_spin_or_starve_inbound_frames() {
+        use std::sync::Mutex;
+        use tokio::sync::broadcast;
+
+        struct DroppableBus(Mutex<Option<broadcast::Sender<AppEvent>>>);
+        impl EventBus for DroppableBus {
+            fn publish(&self, ev: AppEvent) {
+                if let Some(tx) = self.0.lock().unwrap().as_ref() {
+                    let _ = tx.send(ev);
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+                self.0.lock().unwrap().as_ref().unwrap().subscribe()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _unused_bus) = build_test_app_and_bus(
+            tmp.path(),
+            Arc::new(RecordingByteSource::new()),
+            Arc::new(DelayedMediaEngine {
+                delay: Duration::ZERO,
+            }),
+            Vec::new(),
+            16,
+        );
+        let (tx, _rx) = broadcast::channel(16);
+        let droppable = Arc::new(DroppableBus(Mutex::new(Some(tx))));
+        let bus_dyn: Arc<dyn EventBus> = droppable.clone();
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(serve_ipc_stream(
+            server,
+            Arc::clone(&app),
+            bus_dyn,
+            cancel.child_token(),
+        ));
+
+        let _ack = do_hello(&mut client, "extension-brave", &["handoff"]).await;
+
+        // Drop the broadcast Sender so cfg_rx.recv() immediately yields RecvError::Closed!
+        let _ = droppable.0.lock().unwrap().take();
+        tokio::task::yield_now().await;
+
+        // Inbound Ping MUST still be processed immediately without biased select! starvation/spin.
+        write_env(
+            &mut client,
+            &make_env(
+                "after-bus-close",
+                proto::envelope::Body::Ping(proto::Ping { sent_at_ms: 777 }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_millis(300), read_env(&mut client)).await;
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        let env = reply
+            .expect("P0 #4: biased select! spun on closed EventBus and starved inbound Ping!")
+            .expect("stream closed unexpectedly");
+        assert_eq!(env.reply_to, "after-bus-close");
+        assert!(matches!(
+            env.body,
+            Some(proto::envelope::Body::Pong(p)) if p.echo_sent_at_ms == 777
+        ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn connected_client_not_stalled_during_create_instance_backoff_and_shutdown_drains_tasks()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, bus) = build_test_app_and_bus(
+            tmp.path(),
+            Arc::new(RecordingByteSource::new()),
+            Arc::new(DelayedMediaEngine {
+                delay: Duration::ZERO,
+            }),
+            Vec::new(),
+            32,
+        );
+        let bus_dyn: Arc<dyn EventBus> = bus;
+        let pipe_name = format!(r"\\.\pipe\vortex-core-test-backoff-{}", TraceId::new());
+        let factory = Arc::new(UniqueTestPipeFactory {
+            pipe_name: pipe_name.clone(),
+            fail_count: AtomicUsize::new(0),
+        });
+        let active = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let srv = spawn_ipc_server(
+            factory.clone(),
+            Arc::clone(&app),
+            bus_dyn,
+            Arc::clone(&active),
+            cancel.child_token(),
+            TraceId::new(),
+        )
+        .unwrap();
+
+        // Inject 4 transient failures (50 + 100 + 200 + 400 = 750ms backoff!) on next create_instance.
+        factory.fail_count.store(4, Ordering::SeqCst);
+
+        let mut c1 = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&pipe_name)
+            .unwrap();
+
+        // Already-connected c1 MUST receive HelloAck + Pong immediately (< 250ms), NOT stall behind 750ms backoff!
+        let t0 = Instant::now();
+        let _ack = tokio::time::timeout(
+            Duration::from_millis(250),
+            do_hello(&mut c1, "cli", &["health-check"]),
+        )
+        .await
+        .expect("P1 #10: already-connected client stalled behind create_instance backoff!");
+        assert!(t0.elapsed() < Duration::from_millis(250));
+
+        // Cancel shutdown while c1 is still open and verify srv drains all client tasks before returning!
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server failed to shut down")
+            .unwrap();
+        assert_eq!(
+            Arc::strong_count(&app),
+            1,
+            "P1 #10: active client task was NOT drained before spawn_ipc_server exited!"
+        );
+        drop(c1);
+    }
 }
 
 #[cfg(feature = "server")]

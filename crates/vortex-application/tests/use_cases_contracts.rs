@@ -120,6 +120,7 @@ async fn verify_checksum_and_open_require_completed_and_never_resurrect() {
                 size_bytes: Some(1_024),
                 user_agent: None,
                 cookies: None,
+                authorization: None,
                 headers: empty_headers(),
                 incognito: false,
                 source: "determining-filename".to_owned(),
