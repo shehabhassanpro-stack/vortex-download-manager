@@ -36,10 +36,10 @@ use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_observability::{FlightEvent, FlightRecorder, SecretString, redact_sensitive_text};
 use vortex_platform::{
-    DiagnosticBundleBuilder, GracefulShutdownCoordinator, SingleInstanceGuard,
-    SingleInstanceOutcome, WindowsPlatform, create_owner_only_pipe_server, layer_name,
-    query_current_user_sid, run_startup_self_healing, spawn_connectivity_monitor,
-    user_named_pipe_path,
+    DiagnosticBundleBuilder, GracefulShutdownCoordinator, HkcuTestKeyGuard, OFFICIAL_EXTENSION_ID,
+    SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform, create_owner_only_pipe_server,
+    inspect_path_kernel_dacl, layer_name, query_current_user_sid, run_startup_self_healing,
+    spawn_connectivity_monitor, user_named_pipe_path,
 };
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteCategoryRepository, SqliteDatabase,
@@ -155,9 +155,13 @@ async fn windows_sid_single_instance_mutex_owner_pipe_and_hkcu_registry_work() {
     assert!(matches!(reacquired, SingleInstanceOutcome::Primary(_)));
     drop(reacquired);
 
-    // 3. Owner-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS` Named Pipe round-trip!
+    // 3. Owner-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS` Named Pipe round-trip & squatting defense!
     let test_pipe = format!(r"\\.\pipe\vortex-test-{}-{}", sid, TraceId::new());
     let server = create_owner_only_pipe_server(&test_pipe, &sid, true, trace).unwrap();
+    assert!(
+        create_owner_only_pipe_server(&test_pipe, &sid, true, trace).is_err(),
+        "FILE_FLAG_FIRST_PIPE_INSTANCE must block duplicate first-instance bind"
+    );
     let server_join = tokio::spawn(async move {
         server.connect().await.unwrap();
         let mut srv = server;
@@ -173,11 +177,12 @@ async fn windows_sid_single_instance_mutex_owner_pipe_and_hkcu_registry_work() {
     assert_eq!(&pong, b"PONG");
     server_join.await.unwrap();
 
-    // 4. `HKCU` Native Host registration under isolated test registry prefix + `SetThreadExecutionState`
+    // 4. `HKCU` Native Host registration under RAII-guarded test prefix + `SetThreadExecutionState`
     let dir = tempdir().unwrap();
     let fake_bridge = dir.path().join("vortex-bridge.exe");
     std::fs::write(&fake_bridge, b"MZ-stub").unwrap();
     let test_reg_prefix = format!(r"Software\VortexAutomatedTest\{}", TraceId::new());
+    let _reg_guard = HkcuTestKeyGuard::new(&test_reg_prefix, trace).unwrap();
     let platform = WindowsPlatform::new(dir.path().join("manifests"))
         .with_registry_prefix_for_test(&test_reg_prefix);
 
@@ -185,11 +190,7 @@ async fn windows_sid_single_instance_mutex_owner_pipe_and_hkcu_registry_work() {
     assert!(before.iter().all(|b| !b.registered));
 
     let registered = platform
-        .register_native_hosts(
-            &fake_bridge,
-            &["abcdefghijklmnopabcdefghijklmnop".to_owned()],
-            trace,
-        )
+        .register_native_hosts(&fake_bridge, &[OFFICIAL_EXTENSION_ID.to_owned()], trace)
         .unwrap();
     assert_eq!(registered.len(), 4);
     assert!(registered.iter().all(|b| b.registered));
@@ -217,11 +218,6 @@ async fn windows_sid_single_instance_mutex_owner_pipe_and_hkcu_registry_work() {
 
     let sleep_guard = platform.acquire_sleep_inhibitor(trace).unwrap();
     drop(sleep_guard);
-
-    // Clean up our isolated test `HKCU\Software\VortexAutomatedTest` subtree via `reg delete`
-    let _ = std::process::Command::new("reg")
-        .args(["delete", &format!(r"HKCU\{test_reg_prefix}"), "/f"])
-        .output();
 }
 
 #[tokio::test]
@@ -266,6 +262,7 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     let fake_bridge = dir.path().join("vortex-bridge.exe");
     std::fs::write(&fake_bridge, b"MZ").unwrap();
     let reg_prefix = format!(r"Software\VortexAutomatedTest\{}", TraceId::new());
+    let _reg_guard = HkcuTestKeyGuard::new(&reg_prefix, trace).unwrap();
     let platform = Arc::new(
         WindowsPlatform::new(dir.path().join("manifests"))
             .with_registry_prefix_for_test(&reg_prefix),
@@ -613,6 +610,8 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
             !content.contains("supersecret_jwt_999")
                 && !content.contains("leak_me_not")
                 && !content.contains("secret77")
+                && !content.contains(r"Users\\PC")
+                && !content.contains(r"Users\PC")
                 && redact_sensitive_text(&content) == content,
             "Zero-Leakage invariant violated in {rel}!"
         );
@@ -622,10 +621,6 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     let coordinator =
         GracefulShutdownCoordinator::new(supervisor, Arc::new(db), CancellationToken::new());
     coordinator.execute(trace).await.unwrap();
-
-    let _ = std::process::Command::new("reg")
-        .args(["delete", &format!(r"HKCU\{reg_prefix}"), "/f"])
-        .output();
 }
 
 struct MultiHeaderMockSource {
@@ -1048,11 +1043,28 @@ fn owner_only_dir_acl_hardens_data_directory_th31() {
     let dir = tempdir().unwrap();
     let protected = dir.path().join("vortex_protected_data");
     let trace = TraceId::new();
+    let owner_sid = query_current_user_sid(trace).unwrap();
     let platform = WindowsPlatform::new(dir.path().join("manifests"));
     platform
         .enforce_owner_only_dir_acl(&protected, trace)
         .unwrap();
     assert!(protected.exists());
+
+    let audit = inspect_path_kernel_dacl(&protected, trace).unwrap();
+    assert!(
+        audit.dacl_protected,
+        "TH-31 requires SE_DACL_PROTECTED on hardened directory"
+    );
+    assert_ne!(audit.ace_sids, [] as [String; 0]);
+    assert!(
+        audit
+            .ace_sids
+            .iter()
+            .all(|s| s == &owner_sid || s == "S-1-5-18"),
+        "Unexpected non-owner/non-SYSTEM ACEs: {:?}",
+        audit.ace_sids
+    );
+
     // Must allow the owner process to read/write files inside the ACL-protected directory
     let probe_file = protected.join("probe.txt");
     std::fs::write(&probe_file, b"ok").unwrap();

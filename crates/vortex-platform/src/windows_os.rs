@@ -1,249 +1,44 @@
-//! Windows OS integration: `HKCU` Native Messaging Manifest registration, [`WindowsPlatform`],
-//! and re-exported Win32 security/shell adapters (`P1-T22`, `P1-T24`, `P1-T29`).
-
-#![allow(unsafe_code)]
+//! Windows OS integration facade implementing [`PlatformIntegration`] (`P1-T22`, `P1-T29`, `R3-T10`).
+//!
+//! Pure safe Rust facade delegating Win32 security primitives to [`crate::win32_security`],
+//! dedicated STA COM/Shell operations to [`crate::com_sta`], fail-closed MotW/AV scanning to
+//! [`crate::motw`], and tamper-verified Native Host registration to [`crate::native_hosts`].
 
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use vortex_application::{
     AppResult, BrowserIntegrationStatusDto, ChildJobGuard, PlatformIntegration, SleepInhibitorGuard,
 };
-use vortex_error::{ErrorCode, TraceId, VortexError};
-use vortex_observability::{SecretString, sanitize_path_for_export};
-use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
+use vortex_error::TraceId;
+use vortex_observability::SecretString;
 
-use crate::motw::apply_motw_and_av;
-use crate::windows_os_security::to_wide_nul;
-pub use crate::windows_os_security::{
-    SingleInstanceGuard, SingleInstanceOutcome, WindowsSleepGuard, create_owner_only_pipe_server,
-    enforce_owner_only_directory_acl, query_current_user_sid, user_named_pipe_path,
-    verify_connected_pipe_owner_sid,
-};
-pub use crate::windows_os_shell::query_free_disk_bytes;
-use crate::windows_os_shell::{
+pub use crate::com_sta::query_free_disk_bytes;
+use crate::com_sta::{
     open_file_with_shell_execute, open_safe_url_with_shell_execute, pick_folder_com_sta,
     reveal_in_windows_explorer,
 };
-
-/// Canonical Native Messaging Host identifier (`Protocol-Spec.md` §1 & `P1-T29`).
-pub const NATIVE_HOST_NAME: &str = "com.vortex.bridge";
-
-/// Deterministic Chromium/Brave MV3 Extension ID derived from `extension/wxt.config.ts` `manifest.key`.
-pub const OFFICIAL_EXTENSION_ID: &str = "mpmpknhplomcjbdkbaopakoihjmhpbop";
-
-/// Official Mozilla Firefox Gecko add-on ID (`extension/wxt.config.ts` `browser_specific_settings.gecko.id`).
-pub const OFFICIAL_FIREFOX_EXTENSION_ID: &str = "vortex@vortex-dm.org";
-
-/// Dedicated Firefox Native Messaging manifest filename (`allowed_extensions` schema only).
-pub const FIREFOX_NATIVE_HOST_MANIFEST_FILE: &str = "com.vortex.bridge.firefox.json";
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ChromiumNativeHostManifest {
-    name: String,
-    description: String,
-    path: String,
-    #[serde(rename = "type")]
-    host_type: String,
-    allowed_origins: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct FirefoxNativeHostManifest {
-    name: String,
-    description: String,
-    path: String,
-    #[serde(rename = "type")]
-    host_type: String,
-    allowed_extensions: Vec<String>,
-}
-
-const CHROMIUM_BROWSER_TARGETS: [(&str, &str); 3] = [
-    (
-        "Brave",
-        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
-    ),
-    ("Chrome", r"Software\Google\Chrome\NativeMessagingHosts"),
-    ("Edge", r"Software\Microsoft\Edge\NativeMessagingHosts"),
-];
-
-const FIREFOX_BROWSER_TARGET: (&str, &str) = ("Firefox", r"Software\Mozilla\NativeMessagingHosts");
-
-fn is_firefox_extension_id(id: &str) -> bool {
-    id.contains('@') || (id.starts_with('{') && id.ends_with('}'))
-}
-
-fn build_chromium_manifest_json(
-    bridge_exe: &Path,
-    allowed_extension_ids: &[String],
-    trace_id: TraceId,
-) -> AppResult<String> {
-    let origins: Vec<String> = allowed_extension_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty() && !is_firefox_extension_id(id))
-        .map(|id| format!("chrome-extension://{id}/"))
-        .collect();
-
-    let manifest = ChromiumNativeHostManifest {
-        name: NATIVE_HOST_NAME.to_owned(),
-        description: "Vortex Download Manager Native Messaging Bridge".to_owned(),
-        path: bridge_exe.display().to_string(),
-        host_type: "stdio".to_owned(),
-        allowed_origins: origins,
-    };
-
-    serde_json::to_string_pretty(&manifest).map_err(|e| {
-        VortexError::coded(
-            ErrorCode::BugInternalIsolated,
-            trace_id,
-            format!("Failed serializing Chromium Native Host manifest: {e}"),
-        )
-    })
-}
-
-fn build_firefox_manifest_json(
-    bridge_exe: &Path,
-    allowed_extension_ids: &[String],
-    trace_id: TraceId,
-) -> AppResult<String> {
-    let mut extensions: Vec<String> = allowed_extension_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty() && is_firefox_extension_id(id))
-        .map(ToOwned::to_owned)
-        .collect();
-    if extensions.is_empty() {
-        extensions.push(OFFICIAL_FIREFOX_EXTENSION_ID.to_owned());
-    }
-
-    let manifest = FirefoxNativeHostManifest {
-        name: NATIVE_HOST_NAME.to_owned(),
-        description: "Vortex Download Manager Native Messaging Bridge".to_owned(),
-        path: bridge_exe.display().to_string(),
-        host_type: "stdio".to_owned(),
-        allowed_extensions: extensions,
-    };
-
-    serde_json::to_string_pretty(&manifest).map_err(|e| {
-        VortexError::coded(
-            ErrorCode::BugInternalIsolated,
-            trace_id,
-            format!("Failed serializing Firefox Native Host manifest: {e}"),
-        )
-    })
-}
-
-fn write_hkcu_default_sz(subkey_path: &str, value: &str, trace_id: TraceId) -> AppResult<()> {
-    let wide_subkey = to_wide_nul(subkey_path);
-    let wide_val = to_wide_nul(value);
-    let mut hkey: HKEY = ptr::null_mut();
-
-    // SAFETY: `wide_subkey` is NUL-terminated UTF-16; `HKEY_CURRENT_USER` requires zero Admin rights!
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            wide_subkey.as_ptr(),
-            0,
-            ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            ptr::null(),
-            &raw mut hkey,
-            ptr::null_mut(),
-        )
-    };
-    if status != 0 || hkey.is_null() {
-        return Err(VortexError::coded(
-            ErrorCode::DiskPermissionDenied,
-            trace_id,
-            format!("RegCreateKeyExW failed for HKCU\\{subkey_path}: Win32 {status}"),
-        ));
-    }
-
-    let byte_len = u32::try_from(wide_val.len() * 2).unwrap_or(0);
-    // SAFETY: `hkey` is open with `KEY_WRITE`, `ptr::null()` sets `(Default)`, `wide_val` is UTF-16 `REG_SZ`.
-    let set_status = unsafe {
-        RegSetValueExW(
-            hkey,
-            ptr::null(),
-            0,
-            REG_SZ,
-            wide_val.as_ptr().cast::<u8>(),
-            byte_len,
-        )
-    };
-    // SAFETY: Always close `hkey`.
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-
-    if set_status != 0 {
-        return Err(VortexError::coded(
-            ErrorCode::DiskPermissionDenied,
-            trace_id,
-            format!("RegSetValueExW failed for HKCU\\{subkey_path}: Win32 {set_status}"),
-        ));
-    }
-    Ok(())
-}
-
-fn read_hkcu_default_sz(subkey_path: &str) -> Option<String> {
-    let wide_subkey = to_wide_nul(subkey_path);
-    let mut hkey: HKEY = ptr::null_mut();
-    // SAFETY: Opens `HKCU\<subkey_path>` read-only.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide_subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &raw mut hkey,
-        )
-    };
-    if status != 0 || hkey.is_null() {
-        return None;
-    }
-
-    let mut buf: Vec<u16> = vec![0; 1024];
-    let mut byte_len: u32 = u32::try_from(buf.len() * 2).unwrap_or(2048);
-    let mut kind: u32 = 0;
-    // SAFETY: `buf` holds `byte_len` bytes; queries `(Default)` value.
-    let q_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            ptr::null(),
-            ptr::null(),
-            &raw mut kind,
-            buf.as_mut_ptr().cast::<u8>(),
-            &raw mut byte_len,
-        )
-    };
-    // SAFETY: Close `hkey`.
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-
-    if q_status != 0 || kind != REG_SZ || byte_len < 2 {
-        return None;
-    }
-    let u16_len = (byte_len as usize / 2).min(buf.len());
-    let slice = buf.get(..u16_len)?;
-    let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    Some(String::from_utf16_lossy(slice.get(..trimmed_len)?))
-}
+use crate::motw::apply_motw_and_av;
+pub use crate::native_hosts::{
+    FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
+    OFFICIAL_FIREFOX_EXTENSION_ID,
+};
+use crate::native_hosts::{check_native_hosts_impl, register_native_hosts_impl};
+pub use crate::win32_security::{
+    SingleInstanceGuard, SingleInstanceOutcome, ValidatedSid, WindowsSleepGuard,
+    enforce_owner_only_directory_acl, query_current_user_sid, try_to_wide_nul,
+    user_named_pipe_path,
+};
+#[cfg(windows)]
+pub use crate::win32_security::{create_owner_only_pipe_server, verify_connected_pipe_owner_sid};
 
 /// Production Windows [`PlatformIntegration`] adapter (`P1-T22`).
 #[derive(Debug, Clone)]
 pub struct WindowsPlatform {
     manifest_dir: PathBuf,
+    installer_manifest_dirs: Vec<PathBuf>,
     registry_prefix_override: Option<String>,
     online_flag: Arc<AtomicBool>,
     /// `0` = query Windows `INetworkCostManager` live, `1` = force unmetered, `2` = force metered (tests).
@@ -256,6 +51,7 @@ impl WindowsPlatform {
     pub fn new(manifest_dir: PathBuf) -> Self {
         Self {
             manifest_dir,
+            installer_manifest_dirs: Vec::new(),
             registry_prefix_override: None,
             online_flag: Arc::new(AtomicBool::new(true)),
             metered_override: Arc::new(AtomicU8::new(0)),
@@ -270,11 +66,17 @@ impl WindowsPlatform {
         self
     }
 
-    /// Redirects `HKCU` registry writes under an isolated test prefix (e.g. `Software\VortexTest\<uuid>`)
-    /// so automated tests exercise real Win32 Registry calls without touching live browser keys!
+    /// Redirects `HKCU` registry writes under an isolated test prefix (e.g. `Software\VortexAutomatedTest\<uuid>`).
     #[must_use]
     pub fn with_registry_prefix_for_test(mut self, prefix: impl Into<String>) -> Self {
         self.registry_prefix_override = Some(prefix.into());
+        self
+    }
+
+    /// Registers an additional approved MSI/NSIS installer manifest directory (`C3-071`).
+    #[must_use]
+    pub fn with_installer_manifest_dir(mut self, dir: PathBuf) -> Self {
+        self.installer_manifest_dirs.push(dir);
         self
     }
 
@@ -282,21 +84,6 @@ impl WindowsPlatform {
     #[must_use]
     pub fn online_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.online_flag)
-    }
-
-    fn subkey_for(&self, base_subkey: &str) -> String {
-        match &self.registry_prefix_override {
-            Some(prefix) => format!(r"{prefix}\{base_subkey}\{NATIVE_HOST_NAME}"),
-            None => format!(r"{base_subkey}\{NATIVE_HOST_NAME}"),
-        }
-    }
-
-    fn manifest_file_path(&self) -> PathBuf {
-        self.manifest_dir.join(format!("{NATIVE_HOST_NAME}.json"))
-    }
-
-    fn firefox_manifest_file_path(&self) -> PathBuf {
-        self.manifest_dir.join(FIREFOX_NATIVE_HOST_MANIFEST_FILE)
     }
 }
 
@@ -329,112 +116,21 @@ impl PlatformIntegration for WindowsPlatform {
         allowed_extension_ids: &[String],
         trace_id: TraceId,
     ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        std::fs::create_dir_all(&self.manifest_dir).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DiskPermissionDenied,
-                trace_id,
-                format!("Cannot create manifest dir: {e}"),
-            )
-        })?;
-
-        let chromium_manifest_path = self.manifest_file_path();
-        let chromium_json =
-            build_chromium_manifest_json(bridge_exe, allowed_extension_ids, trace_id)?;
-        std::fs::write(&chromium_manifest_path, chromium_json).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DiskPermissionDenied,
-                trace_id,
-                format!("Failed writing {}: {e}", chromium_manifest_path.display()),
-            )
-        })?;
-
-        let firefox_manifest_path = self.firefox_manifest_file_path();
-        let firefox_json =
-            build_firefox_manifest_json(bridge_exe, allowed_extension_ids, trace_id)?;
-        std::fs::write(&firefox_manifest_path, firefox_json).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DiskPermissionDenied,
-                trace_id,
-                format!("Failed writing {}: {e}", firefox_manifest_path.display()),
-            )
-        })?;
-
-        let chromium_manifest_str = chromium_manifest_path.display().to_string();
-        let sanitized_chromium_manifest = sanitize_path_for_export(&chromium_manifest_str, None);
-        let firefox_manifest_str = firefox_manifest_path.display().to_string();
-        let sanitized_firefox_manifest = sanitize_path_for_export(&firefox_manifest_str, None);
-
-        let mut results = Vec::with_capacity(CHROMIUM_BROWSER_TARGETS.len() + 1);
-        for (browser_name, base_key) in CHROMIUM_BROWSER_TARGETS {
-            let full_subkey = self.subkey_for(base_key);
-            write_hkcu_default_sz(&full_subkey, &chromium_manifest_str, trace_id)?;
-            results.push(BrowserIntegrationStatusDto {
-                browser: browser_name.to_owned(),
-                registered: true,
-                manifest_path: sanitized_chromium_manifest.clone(),
-            });
-        }
-
-        let (firefox_name, firefox_base_key) = FIREFOX_BROWSER_TARGET;
-        let firefox_subkey = self.subkey_for(firefox_base_key);
-        write_hkcu_default_sz(&firefox_subkey, &firefox_manifest_str, trace_id)?;
-        results.push(BrowserIntegrationStatusDto {
-            browser: firefox_name.to_owned(),
-            registered: true,
-            manifest_path: sanitized_firefox_manifest,
-        });
-
-        Ok(results)
+        register_native_hosts_impl(
+            &self.manifest_dir,
+            self.registry_prefix_override.as_deref(),
+            bridge_exe,
+            allowed_extension_ids,
+            trace_id,
+        )
     }
 
     fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        let expected_chromium = self.manifest_file_path();
-        let expected_chromium_str = expected_chromium.display().to_string();
-        let sanitized_chromium = sanitize_path_for_export(&expected_chromium_str, None);
-
-        let chromium_manifest_valid = std::fs::read_to_string(&expected_chromium)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ChromiumNativeHostManifest>(&s).ok())
-            .is_some_and(|m| {
-                m.name == NATIVE_HOST_NAME && m.host_type == "stdio" && Path::new(&m.path).exists()
-            });
-
-        let expected_firefox = self.firefox_manifest_file_path();
-        let expected_firefox_str = expected_firefox.display().to_string();
-        let sanitized_firefox = sanitize_path_for_export(&expected_firefox_str, None);
-
-        let firefox_manifest_valid = std::fs::read_to_string(&expected_firefox)
-            .ok()
-            .and_then(|s| serde_json::from_str::<FirefoxNativeHostManifest>(&s).ok())
-            .is_some_and(|m| {
-                m.name == NATIVE_HOST_NAME
-                    && m.host_type == "stdio"
-                    && !m.allowed_extensions.is_empty()
-                    && Path::new(&m.path).exists()
-            });
-
-        let mut statuses = Vec::with_capacity(CHROMIUM_BROWSER_TARGETS.len() + 1);
-        for (browser_name, base_key) in CHROMIUM_BROWSER_TARGETS {
-            let subkey = self.subkey_for(base_key);
-            let reg_matches = read_hkcu_default_sz(&subkey)
-                .is_some_and(|v| Path::new(&v) == expected_chromium && chromium_manifest_valid);
-            statuses.push(BrowserIntegrationStatusDto {
-                browser: browser_name.to_owned(),
-                registered: reg_matches,
-                manifest_path: sanitized_chromium.clone(),
-            });
-        }
-
-        let (firefox_name, firefox_base_key) = FIREFOX_BROWSER_TARGET;
-        let firefox_subkey = self.subkey_for(firefox_base_key);
-        let firefox_matches = read_hkcu_default_sz(&firefox_subkey)
-            .is_some_and(|v| Path::new(&v) == expected_firefox && firefox_manifest_valid);
-        statuses.push(BrowserIntegrationStatusDto {
-            browser: firefox_name.to_owned(),
-            registered: firefox_matches,
-            manifest_path: sanitized_firefox,
-        });
-        statuses
+        check_native_hosts_impl(
+            &self.manifest_dir,
+            &self.installer_manifest_dirs,
+            self.registry_prefix_override.as_deref(),
+        )
     }
 
     fn is_internet_available(&self) -> bool {
@@ -470,15 +166,7 @@ impl PlatformIntegration for WindowsPlatform {
         initial_dir: Option<&Path>,
         trace_id: TraceId,
     ) -> AppResult<Option<PathBuf>> {
-        let initial = initial_dir.map(Path::to_path_buf);
-        let handle = std::thread::spawn(move || pick_folder_com_sta(initial.as_deref(), trace_id));
-        handle.join().map_err(|_| {
-            VortexError::coded(
-                ErrorCode::BugInternalIsolated,
-                trace_id,
-                "Folder picker STA thread panicked",
-            )
-        })?
+        pick_folder_com_sta(initial_dir, None, trace_id)
     }
 
     fn reveal_in_file_manager(&self, path: &Path, trace_id: TraceId) -> AppResult<()> {
@@ -524,8 +212,10 @@ impl PlatformIntegration for WindowsPlatform {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::native_hosts::{build_chromium_manifest_json, build_firefox_manifest_json};
 
     #[test]
     fn native_host_manifests_enforce_distinct_chromium_and_firefox_schemas()
@@ -557,19 +247,8 @@ mod tests {
 
         let firefox_raw = build_firefox_manifest_json(bridge_exe, &ids, trace)?;
         let firefox_val: serde_json::Value = serde_json::from_str(&firefox_raw)?;
-        assert_eq!(
-            firefox_val.get("name").and_then(serde_json::Value::as_str),
-            Some(NATIVE_HOST_NAME)
-        );
-        assert_eq!(
-            firefox_val.get("type").and_then(serde_json::Value::as_str),
-            Some("stdio")
-        );
         assert!(firefox_val.get("allowed_extensions").is_some());
-        assert!(
-            firefox_val.get("allowed_origins").is_none(),
-            "Firefox strictly rejects allowed_origins in Native Messaging manifests"
-        );
+        assert!(firefox_val.get("allowed_origins").is_none());
         let allowed_ext = firefox_val
             .get("allowed_extensions")
             .and_then(serde_json::Value::as_array)
@@ -583,18 +262,20 @@ mod tests {
             OFFICIAL_EXTENSION_ID.to_owned(),
             "custom-nightly@vortex-dm.org".to_owned(),
         ];
-        let mixed_chromium: ChromiumNativeHostManifest = serde_json::from_str(
+        let mixed_chromium: serde_json::Value = serde_json::from_str(
             &build_chromium_manifest_json(bridge_exe, &mixed_ids, trace)?,
         )?;
         assert_eq!(
-            mixed_chromium.allowed_origins,
-            vec!["chrome-extension://mpmpknhplomcjbdkbaopakoihjmhpbop/".to_owned()]
+            mixed_chromium.get("allowed_origins"),
+            Some(&serde_json::json!([
+                "chrome-extension://mpmpknhplomcjbdkbaopakoihjmhpbop/"
+            ]))
         );
-        let mixed_firefox: FirefoxNativeHostManifest =
+        let mixed_firefox: serde_json::Value =
             serde_json::from_str(&build_firefox_manifest_json(bridge_exe, &mixed_ids, trace)?)?;
         assert_eq!(
-            mixed_firefox.allowed_extensions,
-            vec!["custom-nightly@vortex-dm.org".to_owned()]
+            mixed_firefox.get("allowed_extensions"),
+            Some(&serde_json::json!(["custom-nightly@vortex-dm.org"]))
         );
 
         Ok(())

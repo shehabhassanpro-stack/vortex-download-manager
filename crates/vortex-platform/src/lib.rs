@@ -1,32 +1,43 @@
 //! Operating system integration behind `PlatformIntegration` & `DiagnosticsPort` traits
-//! (`crates/vortex-platform` — Level 3, `P1-T22` → `P1-T23`).
+//! (`crates/vortex-platform` — Level 3, `P1-T22` → `P1-T23`, `R3-T10`).
 //!
 //! Provides:
-//! - Genuine Windows Owner-SID resolution (`OpenProcessToken` + `ConvertSidToStringSidW`)
-//! - Single-Instance Named Mutex (`Local\VortexDownloadManager_SingleInstance_<SID>`)
+//! - Validated Windows Owner-SID resolution (`OpenProcessToken` + `ConvertSidToStringSidW`)
+//! - Owner-SID Single-Instance Named Mutex (`Local\VortexDownloadManager_SingleInstance_<SID>`)
 //! - Owner-SID Named Pipe Server Factory (`D:P(A;;GA;;;<SID>)` + `PIPE_REJECT_REMOTE_CLIENTS`)
-//! - `HKCU` Native Messaging manifest registration (`Brave`, `Chrome`, `Edge` — zero Admin)
-//! - Startup Self-Healing (`dirty active -> Paused` + `.vortex.meta` re-import)
-//! - Graceful Shutdown Coordinator (`<= 5s` flush + `WM_QUERYENDSESSION`/`WM_ENDSESSION` + `wal_checkpoint(TRUNCATE)`)
-//! - `SetThreadExecutionState` Sleep Prevention & Internet Connectivity Monitor
-//! - Self-Health Check & Zero-Leakage `.zip` [`DiagnosticBundleBuilder`]
+//! - Handle-anchored `SetSecurityInfo` Owner-Only NTFS DACLs (`Owner SID` + `SYSTEM`, `SE_DACL_PROTECTED`)
+//! - Dedicated `vortex-win32-sta` COM STA worker thread for Shell/FileDialog and fail-closed `IAttachmentExecute` MotW/AV
+//! - Tamper-verified `HKCU` Native Messaging manifest registration (`Brave`, `Chrome`, `Edge`, `Firefox` — zero Admin)
+//! - Startup Self-Healing, Graceful Shutdown Coordinator, Sleep Prevention & Diagnostics ZIP builder
 
 pub mod clipboard;
+pub mod com_sta;
 pub mod diagnostics;
 pub mod handle_guard;
 pub mod job_object;
 pub mod lifecycle;
 pub mod motw;
+pub mod native_hosts;
+mod native_hosts_reg;
 pub mod power_network;
+mod shell_ops;
+mod win32_dacl;
+mod win32_guards;
+mod win32_path;
+pub mod win32_security;
 pub mod windows_os;
-mod windows_os_security;
-mod windows_os_shell;
 
 pub use clipboard::{
     CF_UNICODETEXT_FORMAT, ClipboardPrivacyFormats, FORMAT_CAN_INCLUDE_IN_HISTORY,
     FORMAT_EXCLUDE_FROM_MONITOR, FORMAT_VIEWER_IGNORE, cached_privacy_formats,
     can_include_in_history_allows, decode_bounded_utf16le_secret,
     get_windows_clipboard_sequence_number, read_windows_clipboard_unprotected_text,
+};
+pub use com_sta::{
+    FOLDER_DIALOG_OPTIONS, build_explorer_select_command, open_file_with_shell_execute,
+    open_safe_url_with_shell_execute, pick_folder_com_sta, query_free_disk_bytes,
+    resolve_system_explorer_exe, reveal_in_windows_explorer, sta_worker_thread_id,
+    validate_and_canonicalize_browser_url, validate_open_file_target,
 };
 pub use diagnostics::{DiagnosticBundleBuilder, crc32_ieee};
 pub use handle_guard::{NTFS_MAX_EXTENDED_PATH_UTF16, verify_open_file_handle};
@@ -35,16 +46,33 @@ pub use lifecycle::{
     GracefulShutdownCoordinator, SelfHealingSummary, install_os_shutdown_listeners,
     run_startup_self_healing, spawn_connectivity_monitor,
 };
+pub use motw::{
+    AttachmentExecuteStage, HR_ACCESS_DENIED, HR_SECURITY_PROBLEM, HR_VIRUS_DELETED,
+    HR_VIRUS_INFECTED, apply_motw_and_av, apply_motw_and_av_with_file_name,
+    build_zone_identifier_content, map_attachment_execute_hresult, write_zone_identifier_ads,
+};
+pub use native_hosts::{
+    FIREFOX_NATIVE_HOST_MANIFEST_FILE, HkcuTestKeyGuard, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
+    OFFICIAL_FIREFOX_EXTENSION_ID, TEST_REGISTRY_PREFIX_ROOT, build_chromium_manifest_json,
+    build_firefox_manifest_json, is_valid_chromium_extension_id, is_valid_firefox_extension_id,
+    read_hkcu_default_sz, write_hkcu_default_expand_sz,
+};
 pub use power_network::{
     is_nlm_cost_metered, query_windows_metered_connection, request_windows_shutdown,
     request_windows_sleep,
 };
-pub use windows_os::{
-    FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
-    OFFICIAL_FIREFOX_EXTENSION_ID, SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform,
-    WindowsSleepGuard, create_owner_only_pipe_server, query_current_user_sid, user_named_pipe_path,
-    verify_connected_pipe_owner_sid,
+pub use win32_security::{
+    KernelDaclAudit, SingleInstanceGuard, SingleInstanceOutcome, ValidatedSid, WindowsSleepGuard,
+    enforce_owner_only_directory_acl, inspect_path_kernel_dacl, query_current_user_sid,
+    query_current_user_validated_sid, try_to_wide_nul, user_named_pipe_path,
+    user_named_pipe_path_validated,
 };
+#[cfg(windows)]
+pub use win32_security::{
+    create_owner_only_pipe_server, create_owner_only_pipe_server_validated,
+    inspect_handle_kernel_dacl, verify_connected_pipe_owner_sid,
+};
+pub use windows_os::WindowsPlatform;
 
 /// Crate identifier verified by workspace smoke checks.
 #[must_use]
