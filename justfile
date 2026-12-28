@@ -66,6 +66,10 @@ audit:
 arch-check:
     cargo run -p vortex-arch-check --locked
 
+# Verify GPLv3-only FFmpeg build recipe, reproducibility & muxer parity (ADR-013 / ADR-020 / C5-025)
+verify-ffmpeg-license:
+    powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1
+
 # Verify protobuf codegen & run Golden Wire binary (.bin) and JSON compatibility tests
 proto-gen:
     cargo nextest run -p vortex-ipc --all-features
@@ -92,5 +96,5 @@ build-ext-all:
     pnpm build:ext
     pnpm build:ext:firefox
 
-# Run full Phase 1 + Phase 1.6 quality & exit gate locally
-ci: fmt-check check check-bindings lint test arch-check audit
+# Run full Phase 1 + Phase 1.6 + Wave 3 quality & exit gate locally
+ci: fmt-check check check-bindings lint test arch-check verify-ffmpeg-license audit

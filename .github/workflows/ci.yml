@@ -51,6 +51,9 @@ jobs:
       - name: Run Architecture Fitness Function (tools/arch-check)
         run: cargo run -p vortex-arch-check --locked
 
+      - name: Verify GPLv3-only FFmpeg recipe compliance (C5-025)
+        run: powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1
+
       - name: Run full workspace test suite
         run: cargo nextest run --workspace --all-features --exclude vortex-bench --locked
 

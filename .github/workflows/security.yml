@@ -29,6 +29,9 @@ jobs:
       - name: Verify GPL-3.0-or-later license compatibility, advisories & sources
         run: cargo deny check
 
+      - name: Verify GPLv3-only FFmpeg recipe compliance (C5-025)
+        run: pwsh -NoLogo -NoProfile -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1
+
       - name: Audit Rust dependencies against RustSec
         run: cargo audit
 

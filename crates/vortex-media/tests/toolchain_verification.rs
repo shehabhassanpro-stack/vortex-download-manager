@@ -892,6 +892,85 @@ async fn single_flight_serializes_concurrent_installs_and_cancellation_cleans_st
     );
 }
 
+fn strip_bash_comments(script: &str) -> String {
+    script
+        .lines()
+        .map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let (mut in_s, mut in_d, mut esc) = (false, false, false);
+            for ch in line.chars() {
+                if esc {
+                    out.push(ch);
+                    esc = false;
+                } else if ch == '\\' && !in_s {
+                    out.push(ch);
+                    esc = true;
+                } else if ch == '\'' && !in_d {
+                    in_s = !in_s;
+                    out.push(ch);
+                } else if ch == '"' && !in_s {
+                    in_d = !in_d;
+                    out.push(ch);
+                } else if ch == '#' && !in_s && !in_d {
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const REQUIRED_RECIPE_FLAGS: &[&str] = &[
+    "--prefix=\"../prefix\"",
+    "--enable-gpl",
+    "--enable-version3",
+    "--disable-everything",
+    "--disable-debug",
+    "--disable-doc",
+    "--disable-autodetect",
+    "--disable-network",
+    "--disable-ffplay",
+    "--disable-ffprobe",
+    "--disable-pthreads",
+    "--enable-w32threads",
+    "--enable-libmp3lame",
+    "--enable-libopus",
+    "-specs=../repro.specs",
+    "-Wl,--no-insert-timestamp",
+    "unset PKG_CONFIG_PATH",
+    "PKG_CONFIG_LIBDIR=",
+    "ffmetadata",
+    "mov_text",
+    "ttml",
+    "concat",
+    "opus",
+    "av1_metadata",
+];
+
+const REQUIRED_VERIFIER_TOKENS: &[&str] = &[
+    "--enable-gpl",
+    "--enable-version3",
+    "--disable-gpl",
+    "--disable-version3",
+    "--enable-nonfree",
+    "libfdk_aac",
+    "fdk-aac",
+    "openssl",
+    "libnpp",
+    "cuda-nvcc",
+    "decklink",
+    "libndi_newtek",
+    "GPL version 3 or later",
+    "15728640",
+    "RequireBinary",
+    "COPYING.LAME-LGPLv2.1",
+    "COPYING.OPUS-BSD3",
+    "exit 1",
+];
+
 #[test]
 fn gplv3_recipe_static_compliance_enforces_gpl_version3_and_forbids_nonfree_flags() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -903,80 +982,82 @@ fn gplv3_recipe_static_compliance_enforces_gpl_version3_and_forbids_nonfree_flag
         .join("tools")
         .join("ffmpeg-min-build");
 
-    let build_sh_path = recipe_dir.join("build-ffmpeg-min.sh");
+    let build_sh = fs::read_to_string(recipe_dir.join("build-ffmpeg-min.sh")).unwrap();
     let verify_ps1_path = recipe_dir.join("verify-gpl-compliance.ps1");
-    let versions_env_path = recipe_dir.join("versions.env");
-    let readme_path = recipe_dir.join("README.md");
-
-    let build_sh = fs::read_to_string(&build_sh_path).unwrap();
     let verify_ps1 = fs::read_to_string(&verify_ps1_path).unwrap();
-    let versions_env = fs::read_to_string(&versions_env_path).unwrap();
-    let readme = fs::read_to_string(&readme_path).unwrap();
+    let versions_env = fs::read_to_string(recipe_dir.join("versions.env")).unwrap();
+    let readme = fs::read_to_string(recipe_dir.join("README.md")).unwrap();
 
-    // Extract the exact CONFIGURE_FLAGS block from build-ffmpeg-min.sh.
-    let start_marker = "# BEGIN CONFIGURE_FLAGS";
-    let end_marker = "# END CONFIGURE_FLAGS";
-    let start_idx = build_sh
-        .find(start_marker)
-        .expect("build-ffmpeg-min.sh must contain BEGIN CONFIGURE_FLAGS marker");
-    let end_idx = build_sh
-        .find(end_marker)
-        .expect("build-ffmpeg-min.sh must contain END CONFIGURE_FLAGS marker");
-    let configure_block = &build_sh[start_idx..end_idx];
-
-    // Mandatory GPLv3 and minimal flags MUST be active in configure flags.
-    for required_flag in [
-        "--enable-gpl",
-        "--enable-version3",
-        "--disable-everything",
-        "--disable-debug",
-        "--disable-doc",
-        "--disable-autodetect",
-        "--disable-network",
-        "--disable-ffplay",
-        "--disable-ffprobe",
-    ] {
+    // Whole-script comment-stripped audit (eliminating marker-window bypass, C5-025).
+    let active_build_sh = strip_bash_comments(&build_sh);
+    for required_flag in REQUIRED_RECIPE_FLAGS {
         assert!(
-            configure_block.contains(required_flag),
-            "missing required configure flag `{required_flag}`"
+            active_build_sh.contains(required_flag),
+            "build-ffmpeg-min.sh missing required active flag/directive `{required_flag}`"
         );
     }
 
-    // Forbidden nonfree / GPL-incompatible tokens MUST be absent from configure flags.
-    let lowered_configure = configure_block.to_ascii_lowercase();
-    for forbidden in ["--enable-nonfree", "fdk-aac", "libfdk_aac", "openssl"] {
-        assert!(
-            !lowered_configure.contains(forbidden),
-            "forbidden token `{forbidden}` must NEVER appear in CONFIGURE_FLAGS"
-        );
-    }
-
-    // Both build-ffmpeg-min.sh and verify-gpl-compliance.ps1 MUST carry active fail-fast guards.
-    for guard_token in [
-        "--enable-gpl",
-        "--enable-version3",
+    let non_guard_active: String = active_build_sh
+        .lines()
+        .filter(|l| {
+            l.trim()
+                != r#"if [[ "${lowered}" == *"--disable-gpl"* || "${lowered}" == *"--disable-version3"* ]]; then"#
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "--disable-gpl",
+        "--disable-version3",
         "--enable-nonfree",
-        "libfdk_aac",
-        "fdk-aac",
-        "openssl",
-        "exit 1",
+        ",hls,",
+        ",dash,",
+        ",crypto",
+        "--toolchain=msvc",
     ] {
         assert!(
-            build_sh.contains(guard_token),
-            "build-ffmpeg-min.sh guard missing `{guard_token}`"
+            !non_guard_active.contains(forbidden),
+            "forbidden token `{forbidden}` must NEVER appear active in build-ffmpeg-min.sh"
         );
+    }
+
+    for guard_token in REQUIRED_VERIFIER_TOKENS {
         assert!(
             verify_ps1.contains(guard_token),
             "verify-gpl-compliance.ps1 guard missing `{guard_token}`"
         );
     }
 
-    // versions.env pins exact FFmpeg release version and 64-char lowercase SHA-256.
     assert!(versions_env.contains("FFMPEG_VERSION="));
     assert!(versions_env.contains("FFMPEG_TARBALL_SHA256="));
+    assert!(versions_env.contains("LAME_TARBALL_SHA256="));
+    assert!(versions_env.contains("OPUS_TARBALL_SHA256="));
     assert!(versions_env.contains("LICENSE_SPDX=\"GPL-3.0-or-later\""));
+    assert!(versions_env.contains("MINGW_TARGET_TRIPLE=\"x86_64-pc-windows-gnu\""));
+    assert!(!versions_env.contains("x86_64-pc-windows-msvc"));
 
-    // README documents GPLv3 Complete Corresponding Source (CCS) obligations.
     assert!(readme.contains("Complete Corresponding Source"));
     assert!(readme.contains("GPL-3.0-or-later"));
+    assert!(readme.contains("powershell.exe"));
+    assert!(!readme.contains("pwsh -File"));
+
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&verify_ps1_path)
+            .output()
+            .expect("failed to execute verify-gpl-compliance.ps1");
+        assert!(
+            out.status.success(),
+            "verify-gpl-compliance.ps1 failed on repository recipe:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
