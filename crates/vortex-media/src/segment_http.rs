@@ -463,6 +463,7 @@ pub(crate) fn build_stream_request(
 
     if same_origin {
         req.referrer.clone_from(&auth.referrer);
+        req.top_level_site.clone_from(&auth.top_level_site);
         req.cookies.clone_from(&auth.cookies);
         for (k, v) in &auth.headers {
             if !is_valid_http_header_name(k) {

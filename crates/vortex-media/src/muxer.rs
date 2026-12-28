@@ -154,53 +154,21 @@ impl FfmpegMuxer {
             "Spawning verified FFmpeg for atomic muxing"
         );
 
-        let run_res = run_ffmpeg_process(
+        if let Err(err) = run_ffmpeg_process(
             &mut cmd,
             self.config.max_stderr_bytes,
             self.config.timeout,
             cancel,
             trace_id,
         )
-        .await;
-        let (stderr_bytes, status) = match run_res {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                purge_mux_staging(&muxing_path, ffmeta_path.as_deref(), trace_id).await;
-                return Err(err);
-            }
-        };
-
-        if !status.success() {
+        .await
+        {
             purge_mux_staging(&muxing_path, ffmeta_path.as_deref(), trace_id).await;
-            let stderr_redacted = redact_sensitive_text(&String::from_utf8_lossy(&stderr_bytes));
-            warn!(trace_id = %trace_id, exit_code = ?status.code(), stderr = %stderr_redacted, "FFmpeg failed; staging purged");
-            return Err(VortexError::coded(
-                ErrorCode::DiskFileLocked,
-                trace_id,
-                format!(
-                    "FFmpeg muxing failed (exit {:?}): {}",
-                    status.code(),
-                    stderr_redacted.trim()
-                ),
-            ));
+            return Err(err);
         }
 
         let final_size_bytes =
-            match verify_and_commit_muxed_output(&muxing_path, &request.final_path, trace_id).await
-            {
-                Ok(size) => size,
-                Err(err) => {
-                    purge_mux_staging(&muxing_path, ffmeta_path.as_deref(), trace_id).await;
-                    return Err(err);
-                }
-            };
-
-        if let Some(meta_path) = ffmeta_path.as_deref() {
-            remove_file_best_effort(meta_path, trace_id).await;
-        }
-        if request.cleanup_temp_inputs {
-            cleanup_request_inputs(request, trace_id).await;
-        }
+            commit_and_cleanup_mux(&muxing_path, ffmeta_path.as_deref(), request, trace_id).await?;
 
         info!(trace_id = %trace_id, final_path = %request.final_path.display(), final_size_bytes, "Atomic FFmpeg muxing committed");
         Ok(MuxOutput {
@@ -208,6 +176,29 @@ impl FfmpegMuxer {
             final_size_bytes,
         })
     }
+}
+
+async fn commit_and_cleanup_mux(
+    muxing_path: &Path,
+    ffmeta_path: Option<&Path>,
+    request: &MuxRequest,
+    trace_id: TraceId,
+) -> AppResult<u64> {
+    let final_size_bytes =
+        match verify_and_commit_muxed_output(muxing_path, &request.final_path, trace_id).await {
+            Ok(size) => size,
+            Err(err) => {
+                purge_mux_staging(muxing_path, ffmeta_path, trace_id).await;
+                return Err(err);
+            }
+        };
+    if let Some(meta_path) = ffmeta_path {
+        remove_file_best_effort(meta_path, trace_id).await;
+    }
+    if request.cleanup_temp_inputs {
+        cleanup_request_inputs(request, trace_id).await;
+    }
+    Ok(final_size_bytes)
 }
 
 /// Renders chapter markers in `FFmpeg` `FFMETADATA1` format with millisecond timebase.
@@ -426,7 +417,7 @@ fn apply_stream_mapping(
                         .arg(format!("{v}:a?"));
                 }
                 (None, Some(a)) => {
-                    cmd.arg("-map").arg(format!("{a}:a:0"));
+                    cmd.arg("-map").arg(format!("{a}:a:0")).arg("-vn");
                 }
                 (None, None) => {}
             }
@@ -491,7 +482,7 @@ async fn run_ffmpeg_process(
     timeout: Duration,
     cancel: &CancellationToken,
     trace_id: TraceId,
-) -> AppResult<(Vec<u8>, std::process::ExitStatus)> {
+) -> AppResult<()> {
     let mut child = cmd.spawn().map_err(|err| {
         VortexError::coded(
             ErrorCode::DiskFileLocked,
@@ -538,7 +529,21 @@ async fn run_ffmpeg_process(
             format!("Failed waiting for FFmpeg: {err}"),
         )
     })?;
-    Ok((err_join.unwrap_or_default(), status))
+    if !status.success() {
+        let stderr_bytes = err_join.unwrap_or_default();
+        let stderr_redacted = redact_sensitive_text(&String::from_utf8_lossy(&stderr_bytes));
+        warn!(trace_id = %trace_id, exit_code = ?status.code(), stderr = %stderr_redacted, "FFmpeg failed; staging purged");
+        return Err(VortexError::coded(
+            ErrorCode::DiskFileLocked,
+            trace_id,
+            format!(
+                "FFmpeg muxing failed (exit {:?}): {}",
+                status.code(),
+                stderr_redacted.trim()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 async fn read_capped_stderr<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {

@@ -68,6 +68,86 @@ pub struct TrackSegmentPlan {
     pub manifest_is_https: bool,
 }
 
+/// Multi-`<Period>` `MPEG-DASH` track plan preserving per-period init/segment continuity (`C3-040`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiPeriodTrackPlan {
+    /// Ordered per-period segment plans (`>= 1` period).
+    pub periods: Vec<TrackSegmentPlan>,
+    /// Summed duration across all periods in exact `u128` milliseconds, if known.
+    pub total_duration_ms: Option<u128>,
+    /// Suggested staging container extension (e.g., `"mp4"`, `"webm"`, `"m4a"`).
+    pub ext: String,
+    /// Combined estimated byte size across all periods, if known.
+    pub estimated_total_bytes: Option<u64>,
+    /// Originating manifest canonical [`OriginKey`] (`TH-28`).
+    pub manifest_origin: Option<OriginKey>,
+    /// `true` when the originating manifest used `https://`.
+    pub manifest_is_https: bool,
+}
+
+impl MultiPeriodTrackPlan {
+    /// Number of aggregated `<Period>` plans.
+    #[must_use]
+    pub fn period_count(&self) -> usize {
+        self.periods.len()
+    }
+
+    /// Total media segments across all aggregated periods.
+    #[must_use]
+    pub fn total_media_segment_count(&self) -> usize {
+        self.periods
+            .iter()
+            .fold(0_usize, |acc, p| acc.saturating_add(p.media_segment_count))
+    }
+
+    /// Returns `true` when multiple periods carry distinct initialization headers and require
+    /// per-period staging + lossless `FFmpeg -f concat` assembly (`C3-040`).
+    #[must_use]
+    pub fn requires_concat_mux(&self) -> bool {
+        if self.periods.len() <= 1 {
+            return false;
+        }
+        let first_init = self
+            .periods
+            .first()
+            .and_then(|p| p.items.first())
+            .map(|s| (&s.url, s.byte_range));
+        self.periods
+            .iter()
+            .skip(1)
+            .any(|p| p.items.first().map(|s| (&s.url, s.byte_range)) != first_init)
+    }
+
+    /// Flattens all period plans into a single ordered [`TrackSegmentPlan`] tagging each period
+    /// with a distinct `discontinuity_epoch` (`0..periods.len()`).
+    ///
+    /// # Errors
+    /// Propagates lazy segment resolution errors (`VTX-SEC-001` / `VTX-NET-005`).
+    pub fn flatten(&self, trace_id: TraceId) -> AppResult<TrackSegmentPlan> {
+        let mut items = Vec::new();
+        let mut media_segment_count = 0_usize;
+        for (period_idx, plan) in self.periods.iter().enumerate() {
+            let epoch = u32::try_from(period_idx).unwrap_or(u32::MAX);
+            let total = plan.total_item_count();
+            for i in 0..total {
+                let mut spec = plan.item_at(i, trace_id)?;
+                spec.discontinuity_epoch = epoch;
+                items.push(spec);
+            }
+            media_segment_count = media_segment_count.saturating_add(plan.media_segment_count);
+        }
+        Ok(TrackSegmentPlan {
+            items,
+            lazy_dash: None,
+            media_segment_count,
+            ext: self.ext.clone(),
+            estimated_total_bytes: self.estimated_total_bytes,
+            manifest_origin: self.manifest_origin.clone(),
+            manifest_is_https: self.manifest_is_https,
+        })
+    }
+}
+
 impl TrackSegmentPlan {
     /// Total fetchable items (explicit `items` plus any trailing lazy `DASH` template segments).
     #[must_use]
@@ -126,42 +206,33 @@ impl TrackSegmentPlan {
         let mut items = Vec::with_capacity(playlist.segments.len() + 1);
         let mut last_init: Option<(u32, HlsInitSegment)> = None;
 
-        let mut push_hls = |url: &str,
-                            br: Option<crate::hls::HlsByteRange>,
-                            enc: &HlsEncryption,
-                            seq: u64,
-                            epoch: u32| {
-            items.push(SegmentSpec {
-                url: url.to_owned(),
-                byte_range: br.map(|r| SegmentByteRange {
-                    offset: r.offset,
-                    length: r.length,
-                }),
-                encryption: to_segment_encryption(enc, seq),
-                discontinuity_epoch: epoch,
-            });
-        };
         for seg in &playlist.segments {
             if let Some(init) = &seg.init {
                 let key = (seg.discontinuity_epoch, init.clone());
                 if last_init.as_ref() != Some(&key) {
-                    push_hls(
-                        &init.uri,
-                        init.byte_range,
-                        &init.encryption,
-                        seg.sequence,
-                        seg.discontinuity_epoch,
-                    );
+                    // RFC 8216 §4.3.2.5: #EXT-X-MAP init sections have no media sequence number;
+                    // AES-128 applies ONLY when an explicit IV attribute is declared (`C3-040`).
+                    items.push(SegmentSpec {
+                        url: init.uri.clone(),
+                        byte_range: init.byte_range.map(|r| SegmentByteRange {
+                            offset: r.offset,
+                            length: r.length,
+                        }),
+                        encryption: to_init_segment_encryption(&init.encryption),
+                        discontinuity_epoch: seg.discontinuity_epoch,
+                    });
                     last_init = Some(key);
                 }
             }
-            push_hls(
-                &seg.uri,
-                seg.byte_range,
-                &seg.encryption,
-                seg.sequence,
-                seg.discontinuity_epoch,
-            );
+            items.push(SegmentSpec {
+                url: seg.uri.clone(),
+                byte_range: seg.byte_range.map(|r| SegmentByteRange {
+                    offset: r.offset,
+                    length: r.length,
+                }),
+                encryption: to_segment_encryption(&seg.encryption, seg.sequence),
+                discontinuity_epoch: seg.discontinuity_epoch,
+            });
         }
 
         let (manifest_origin, manifest_is_https) = origin_and_https_from_url(&playlist.url);
@@ -285,6 +356,120 @@ fn to_segment_encryption(enc: &HlsEncryption, sequence: u64) -> SegmentEncryptio
             iv: resolve_hls_iv(*iv, sequence),
         },
     }
+}
+
+fn to_init_segment_encryption(enc: &HlsEncryption) -> SegmentEncryption {
+    match enc {
+        HlsEncryption::Aes128 {
+            key_uri,
+            iv: Some(explicit_iv),
+        } => SegmentEncryption::Aes128Cbc {
+            key_uri: key_uri.clone(),
+            iv: *explicit_iv,
+        },
+        HlsEncryption::None | HlsEncryption::Aes128 { iv: None, .. } => SegmentEncryption::None,
+    }
+}
+
+/// Sniffs a container extension from leading container magic bytes (`C3-040`).
+#[must_use]
+pub fn sniff_container_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && bytes.get(4..8) == Some(b"ftyp") {
+        return Some("mp4");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return if bytes.windows(4).any(|w| w == b"webm") {
+            Some("webm")
+        } else {
+            Some("mkv")
+        };
+    }
+    if bytes.starts_with(b"OggS") {
+        return if bytes.windows(8).any(|w| w == b"OpusHead") {
+            Some("opus")
+        } else {
+            Some("ogg")
+        };
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2
+            && bytes.first() == Some(&0xFF)
+            && bytes.get(1).is_some_and(|b| (b & 0xE0) == 0xE0))
+    {
+        return Some("mp3");
+    }
+    if bytes.first() == Some(&0x47) && (bytes.len() < 189 || bytes.get(188) == Some(&0x47)) {
+        return Some("ts");
+    }
+    None
+}
+
+/// Infers a target container extension from magic bytes, `MIME` type, and `CODECS` (`C3-040`).
+#[must_use]
+pub fn sniff_container_ext(
+    codecs: Option<&str>,
+    mime_type: Option<&str>,
+    magic_bytes: Option<&[u8]>,
+    is_audio_only: bool,
+) -> &'static str {
+    if let Some(ext) = magic_bytes.and_then(sniff_container_from_magic) {
+        return ext;
+    }
+    if let Some(mime) = mime_type.map(str::to_ascii_lowercase) {
+        if mime.contains("webm") {
+            return "webm";
+        }
+        if mime.contains("matroska") {
+            return "mkv";
+        }
+        if mime.starts_with("audio/opus") {
+            return "opus";
+        }
+        if mime.starts_with("audio/ogg") {
+            return "ogg";
+        }
+        if mime.starts_with("audio/mpeg") {
+            return "mp3";
+        }
+        if mime.starts_with("audio/flac") {
+            return "flac";
+        }
+        if mime.starts_with("audio/mp4") {
+            return "m4a";
+        }
+    }
+    if let Some(raw_codecs) = codecs {
+        let lower = raw_codecs.to_ascii_lowercase();
+        let has_webm_video =
+            lower.contains("vp09") || lower.contains("vp9") || lower.contains("vp8");
+        let has_opus_or_vorbis = lower.contains("opus") || lower.contains("vorbis");
+        let has_mp4_video = lower.contains("avc")
+            || lower.contains("hvc")
+            || lower.contains("hev")
+            || lower.contains("av01");
+        if is_audio_only {
+            if lower.contains("opus") {
+                return "opus";
+            }
+            if lower.contains("flac") {
+                return "flac";
+            }
+            if lower.contains("mp4a") {
+                return "m4a";
+            }
+            if lower.contains("mp3") {
+                return "mp3";
+            }
+        } else if has_webm_video && !has_mp4_video {
+            return "webm";
+        } else if has_mp4_video && has_opus_or_vorbis {
+            return "mkv";
+        }
+    }
+    if is_audio_only { "m4a" } else { "mp4" }
 }
 
 fn infer_hls_staging_ext(playlist: &HlsMediaPlaylist) -> String {

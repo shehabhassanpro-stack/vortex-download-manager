@@ -26,6 +26,8 @@ pub struct MediaAuthContext {
     pub user_agent: Option<String>,
     /// Optional validated `http`/`https` `Referer` URL.
     pub referrer: Option<String>,
+    /// Optional validated `http`/`https` CHIPS `partitionKey.topLevelSite` origin (`C3-037`).
+    pub top_level_site: Option<String>,
     /// Optional raw `Cookie:` header string (`name=value; ...`) converted to Netscape format.
     pub cookies: Option<SecretString>,
     /// Optional pre-formatted Netscape `cookies.txt` payload.
@@ -41,6 +43,7 @@ impl fmt::Debug for MediaAuthContext {
         f.debug_struct("MediaAuthContext")
             .field("has_user_agent", &self.user_agent.is_some())
             .field("has_referrer", &self.referrer.is_some())
+            .field("has_top_level_site", &self.top_level_site.is_some())
             .field("has_cookies", &self.cookies.is_some())
             .field("has_netscape_cookies", &self.netscape_cookies.is_some())
             .field("header_count", &self.headers.len())
@@ -153,11 +156,17 @@ pub struct QualityProfile {
 
 impl QualityProfile {
     /// Returns `true` when this profile requires running `FFmpeg` (split mux, `MP3` transcode,
-    /// or embedding chapters/subtitles).
+    /// container-converting `AudioOnly` `.opus` remux from `WebM`/`MP4`, or embedding chapters/subtitles — `C3-039`).
     #[must_use]
-    pub const fn requires_muxing(&self, embed_chapters: bool, embed_subtitles: bool) -> bool {
+    pub fn requires_muxing(&self, embed_chapters: bool, embed_subtitles: bool) -> bool {
+        let opus_remux_required = matches!(self.kind, QualityProfileKind::AudioOnly)
+            && self.container_ext.eq_ignore_ascii_case("opus")
+            && self.audio.as_ref().is_some_and(|a| {
+                !a.ext.eq_ignore_ascii_case("opus") && !a.ext.eq_ignore_ascii_case("ogg")
+            });
         matches!(self.kind, QualityProfileKind::SplitVideoAudio)
             || matches!(self.audio_transcode, AudioTranscodeTarget::Mp3Best)
+            || opus_remux_required
             || embed_chapters
             || embed_subtitles
     }
@@ -180,6 +189,9 @@ pub struct PlaylistEntry {
     pub duration_secs: Option<f64>,
     /// Optional channel/uploader name.
     pub uploader: Option<String>,
+    /// Optional validated `http`/`https` thumbnail URL (`C3-038`).
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 /// Fully parsed single-video metadata and selectable quality catalog.
@@ -284,4 +296,81 @@ pub(crate) fn is_forbidden_cli_header(name: &str) -> bool {
             | "te"
             | "upgrade"
     )
+}
+
+/// Returns `true` for managed transport/auth headers stripped by [`dedup_media_request_headers`] (`C3-039`).
+#[must_use]
+pub(crate) fn is_managed_media_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "user-agent"
+            | "referer"
+            | "cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "range"
+            | "host"
+            | "accept-encoding"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "upgrade"
+    )
+}
+
+/// Strips managed/hop-by-hop colliding headers and deduplicates case-insensitively (`C3-039`).
+#[must_use]
+pub fn dedup_media_request_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut seen_lower = std::collections::BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        let trimmed_k = k.trim();
+        let trimmed_v = v.trim();
+        if !is_valid_http_header_name(trimmed_k)
+            || is_managed_media_header(trimmed_k)
+            || trimmed_v.len() > MAX_HTTP_HEADER_VALUE_BYTES
+            || contains_ctl_or_crlf(trimmed_k)
+            || contains_ctl_or_crlf(trimmed_v)
+        {
+            continue;
+        }
+        let lower = trimmed_k.to_ascii_lowercase();
+        if seen_lower.insert(lower) {
+            out.insert(trimmed_k.to_owned(), trimmed_v.to_owned());
+        }
+    }
+    out
+}
+
+/// Validates and normalizes a `BCP-47` subtitle language tag to strictly `[A-Za-z0-9-]{1,16}`
+/// (preserving `"und"` verbatim and rejecting path traversal or control characters — `C3-038`, `C3-039`).
+#[must_use]
+pub fn sanitize_subtitle_lang_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || contains_ctl_or_crlf(trimmed)
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return None;
+    }
+    let normalized = trimmed.replace('_', "-");
+    if normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || normalized.contains("--")
+        || !normalized
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(normalized)
 }

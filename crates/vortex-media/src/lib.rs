@@ -19,8 +19,10 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+mod catalog_profiles;
 pub mod cookies;
 pub mod dash;
+mod dash_multiperiod;
 mod dash_resolve;
 mod dash_segments;
 mod dash_xml;
@@ -28,13 +30,15 @@ pub mod fs_guard;
 pub mod hls;
 mod hls_crypto;
 mod hls_tags;
+mod inspection_cache;
 pub mod lru_map;
 pub mod manifest;
 pub mod models;
 pub mod muxer;
 pub mod orchestrator;
+mod playlist_dispatch;
 pub mod port_adapter;
-mod port_mapping;
+pub mod port_mapping;
 mod segment_budget;
 mod segment_checkpoint;
 pub mod segment_fetcher;
@@ -43,6 +47,9 @@ mod segment_key_cache;
 pub mod stream_catalog;
 mod stream_plan;
 mod streaming;
+pub mod supervisor_bridge;
+pub mod supervisor_control;
+mod supervisor_runner;
 pub mod toolchain;
 mod toolchain_install;
 mod toolchain_types;
@@ -86,7 +93,8 @@ pub use manifest::{
 pub use models::{
     AudioTranscodeTarget, MediaAuthContext, MediaChapter, PlaylistEntry, QualityProfile,
     QualityProfileKind, ResolvedMedia, ResolvedPlaylist, ResolvedVideo, StreamSource,
-    SubtitleTrack, YOUTUBE_RANGE_LEASE_CAP_BYTES,
+    SubtitleTrack, YOUTUBE_RANGE_LEASE_CAP_BYTES, dedup_media_request_headers,
+    sanitize_subtitle_lang_tag,
 };
 pub use muxer::{
     FFMPEG_DEFAULT_TIMEOUT_SECS, FFMPEG_MAX_STDERR_BYTES, FfmpegMuxer, LocalSubtitleInput,
@@ -96,7 +104,12 @@ pub use orchestrator::{
     DEFAULT_WORKERS_PER_MEDIA_TRACK, MEDIA_MUX_SAFETY_FLOOR_BYTES, MediaDownloadOrchestrator,
     MediaDownloadRequest, MediaDownloadResult, MediaOrchestratorConfig, required_media_disk_bytes,
 };
+pub use playlist_dispatch::MAX_PLAYLIST_BATCH_ITEMS;
 pub use port_adapter::VortexMediaEngineAdapter;
+pub use port_mapping::{
+    ALLOWED_DIRECT_MEDIA_EXTENSIONS, is_direct_media_ext, resolved_playlist_to_dto,
+    select_stream_subtitles, select_video_subtitles, validate_direct_media_ext,
+};
 pub use segment_fetcher::{
     AesKeyCache, DEFAULT_AES_KEY_CACHE_CAPACITY, DEFAULT_SEGMENT_CONCURRENCY,
     MAX_AES_KEY_CACHE_CAPACITY, MAX_SEGMENT_CONCURRENCY, MAX_SEGMENT_FETCH_ATTEMPTS,
@@ -104,10 +117,14 @@ pub use segment_fetcher::{
     SegmentTrackJob, StreamFetchScope, download_segmented_track,
 };
 pub use stream_catalog::{
-    ResolvedStreamManifest, SegmentByteRange, SegmentEncryption, SegmentSpec,
+    MultiPeriodTrackPlan, ResolvedStreamManifest, SegmentByteRange, SegmentEncryption, SegmentSpec,
     StreamDownloadRequest, StreamManifestFormat, StreamProfile, StreamSubtitleOption,
-    StreamTrackSource, TrackSegmentPlan,
+    StreamTrackSource, TrackSegmentPlan, sniff_container_ext, sniff_container_from_magic,
 };
+pub use supervisor_bridge::{
+    DEFAULT_MAX_CONCURRENT_MEDIA_JOBS, MEDIA_PROGRESS_TICK_MS, MediaJobSupervisor,
+};
+pub use supervisor_control::MediaAwareEngineControl;
 pub use toolchain::{
     FFMPEG_MIN_TOOL_NAME, InstalledTool, InstalledToolchains, MediaToolchainConfig,
     MediaToolchainManager, RequiredTool, ToolchainStatus, YT_DLP_TOOL_NAME,

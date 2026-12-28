@@ -37,13 +37,14 @@ pub(crate) fn build_track_request(
     req.allow_private_redirect = auth.allow_private_redirect;
     req.user_agent.clone_from(&auth.user_agent);
     req.referrer.clone_from(&auth.referrer);
+    req.top_level_site.clone_from(&auth.top_level_site);
     req.cookies.clone_from(&auth.cookies);
 
-    for (k, v) in &auth.headers {
-        req.headers.insert(k.clone(), v.clone());
+    for (k, v) in crate::models::dedup_media_request_headers(&auth.headers) {
+        req.headers.insert(k, v);
     }
-    for (k, v) in stream_headers {
-        req.headers.insert(k.clone(), v.clone());
+    for (k, v) in crate::models::dedup_media_request_headers(stream_headers) {
+        req.headers.insert(k, v);
     }
     Ok(req)
 }

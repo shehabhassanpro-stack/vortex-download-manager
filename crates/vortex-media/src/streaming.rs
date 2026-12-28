@@ -239,6 +239,7 @@ async fn resolve_track_source(
 ) -> AppResult<TrackSegmentPlan> {
     match source {
         StreamTrackSource::Resolved(plan) => Ok(plan.clone()),
+        StreamTrackSource::MultiPeriod(multi) => multi.flatten(trace_id),
         StreamTrackSource::HlsPlaylistUrl { url, bandwidth_bps } => {
             let fetched =
                 fetch_bounded_manifest(byte_source, url, auth, scope, cancel, trace_id).await?;

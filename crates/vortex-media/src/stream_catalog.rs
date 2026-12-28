@@ -1,4 +1,4 @@
-//! Unified `HLS`/`DASH` stream quality models and profile catalog builder (`P2-T08b`, `C3-043`, `C3-046`).
+//! Unified `HLS`/`DASH` stream quality models and profile catalog builder (`P2-T08b`, `C3-040`, `C3-043`, `C3-046`).
 
 use std::path::PathBuf;
 
@@ -6,12 +6,15 @@ use vortex_application::AppResult;
 use vortex_domain::{FilenameSanitizer, OriginKey};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-use crate::dash::{DashManifest, DashMediaKind, DashRepresentation};
+pub(crate) use crate::dash_multiperiod::build_resolved_dash;
 use crate::hls::{HlsMasterPlaylist, HlsPlaylist, HlsRendition, HlsRenditionKind};
 use crate::models::{MediaAuthContext, MediaChapter};
 use crate::segment_fetcher::DEFAULT_SEGMENT_CONCURRENCY;
-pub use crate::stream_plan::{SegmentByteRange, SegmentEncryption, SegmentSpec, TrackSegmentPlan};
-use crate::stream_plan::{estimate_bytes_from_bitrate, origin_and_https_from_url};
+use crate::stream_plan::origin_and_https_from_url;
+pub use crate::stream_plan::{
+    MultiPeriodTrackPlan, SegmentByteRange, SegmentEncryption, SegmentSpec, TrackSegmentPlan,
+    sniff_container_ext, sniff_container_from_magic,
+};
 
 /// Detected adaptive streaming manifest protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,11 +25,13 @@ pub enum StreamManifestFormat {
     Dash,
 }
 
-/// Concrete or lazy segment source for a single video, audio, or subtitle stream track.
+/// Concrete, multi-period, or lazy segment source for a single video, audio, or subtitle stream track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTrackSource {
     /// Materialized or lazy-template segment plan ready for bounded parallel download.
     Resolved(TrackSegmentPlan),
+    /// Multi-`<Period>` `MPEG-DASH` track plan aggregating continuity across all periods (`C3-040`).
+    MultiPeriod(MultiPeriodTrackPlan),
     /// Validated `HLS` media playlist `URL` resolved lazily before downloading segments.
     HlsPlaylistUrl {
         /// Validated `http`/`https` media playlist `URL`.
@@ -34,6 +39,27 @@ pub enum StreamTrackSource {
         /// Optional declared variant bitrate in bits per second for disk-space estimation.
         bandwidth_bps: Option<u64>,
     },
+}
+
+impl StreamTrackSource {
+    /// Number of periods represented by this track source (`1` for single-period/HLS, `N` for multi-period DASH).
+    #[must_use]
+    pub fn period_count(&self) -> usize {
+        match self {
+            Self::Resolved(_) | Self::HlsPlaylistUrl { .. } => 1,
+            Self::MultiPeriod(mp) => mp.period_count(),
+        }
+    }
+
+    /// Estimated total byte size of this track source, if known.
+    #[must_use]
+    pub const fn estimated_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Resolved(p) => p.estimated_total_bytes,
+            Self::MultiPeriod(mp) => mp.estimated_total_bytes,
+            Self::HlsPlaylistUrl { .. } => None,
+        }
+    }
 }
 
 /// Optional subtitle track advertised in an `HLS` master playlist or `DASH` `.mpd`.
@@ -58,7 +84,7 @@ pub struct StreamProfile {
     pub label: String,
     /// Originating manifest protocol (`HLS` or `DASH`).
     pub format: StreamManifestFormat,
-    /// Target output container extension (e.g., `"mp4"`, `"mkv"`, `"m4a"`).
+    /// Target output container extension (e.g., `"mp4"`, `"mkv"`, `"webm"`, `"m4a"`, `"opus"`).
     pub container_ext: String,
     /// Video width in pixels, if video.
     pub width: Option<u32>,
@@ -76,6 +102,9 @@ pub struct StreamProfile {
     pub video: Option<StreamTrackSource>,
     /// Separate audio track source, if split.
     pub audio: Option<StreamTrackSource>,
+    /// `true` when audio is muxed inside the video transport stream (e.g., `HLS` `CODECS` with audio
+    /// or a `URI`-less `DEFAULT=YES` `#EXT-X-MEDIA:TYPE=AUDIO` rendition — `C3-040`).
+    pub has_muxed_audio: bool,
     /// Originating manifest canonical [`OriginKey`] (`TH-28`, `C3-043`).
     pub manifest_origin: Option<OriginKey>,
     /// `true` when the originating manifest used `https://` (`C3-043`).
@@ -197,11 +226,12 @@ pub(crate) fn build_resolved_hls(
             let duration = (media.total_duration_secs > 0.0).then_some(media.total_duration_secs);
             let plan = TrackSegmentPlan::from_hls_media(&media, None)
                 .with_manifest_scope(manifest_origin.clone(), manifest_is_https);
+            let container_ext = if plan.ext == "m4a" { "m4a" } else { "mp4" }.to_owned();
             let profile = StreamProfile {
                 id: "hls-media-direct".to_owned(),
                 label: "HLS Stream".to_owned(),
                 format: StreamManifestFormat::Hls,
-                container_ext: "mp4".to_owned(),
+                container_ext,
                 width: None,
                 height: None,
                 frame_rate: None,
@@ -210,6 +240,7 @@ pub(crate) fn build_resolved_hls(
                 estimated_size_bytes: plan.estimated_total_bytes,
                 video: Some(StreamTrackSource::Resolved(plan)),
                 audio: None,
+                has_muxed_audio: true,
                 manifest_origin,
                 manifest_is_https,
             };
@@ -250,32 +281,13 @@ fn build_resolved_hls_master(
         .into_iter()
         .enumerate()
         .map(|(idx, var)| {
-            let audio_uri = var
-                .audio_group
-                .as_deref()
-                .and_then(|grp| select_hls_audio_uri(&master.renditions, grp));
-            StreamProfile {
-                id: format!("hls-v{idx}"),
-                label: format_quality_label(var.height, var.frame_rate, Some(var.bandwidth)),
-                format: StreamManifestFormat::Hls,
-                container_ext: "mp4".to_owned(),
-                width: var.width,
-                height: var.height,
-                frame_rate: var.frame_rate,
-                bandwidth: Some(var.bandwidth),
-                codecs: var.codecs,
-                estimated_size_bytes: None,
-                video: Some(StreamTrackSource::HlsPlaylistUrl {
-                    url: var.uri,
-                    bandwidth_bps: Some(var.bandwidth),
-                }),
-                audio: audio_uri.map(|url| StreamTrackSource::HlsPlaylistUrl {
-                    url,
-                    bandwidth_bps: None,
-                }),
-                manifest_origin: manifest_origin.cloned(),
+            hls_variant_to_profile(
+                idx,
+                var,
+                &master.renditions,
+                manifest_origin,
                 manifest_is_https,
-            }
+            )
         })
         .collect();
 
@@ -308,199 +320,113 @@ fn build_resolved_hls_master(
     }
 }
 
-fn select_hls_audio_uri(renditions: &[HlsRendition], group_id: &str) -> Option<String> {
-    let matching = || {
-        renditions.iter().filter(|r| {
-            matches!(r.kind, HlsRenditionKind::Audio) && r.group_id == group_id && r.uri.is_some()
-        })
+fn hls_variant_to_profile(
+    idx: usize,
+    var: crate::hls::HlsVariant,
+    renditions: &[HlsRendition],
+    manifest_origin: Option<&OriginKey>,
+    manifest_is_https: bool,
+) -> StreamProfile {
+    let (audio_uri, muxed_from_group) = var.audio_group.as_deref().map_or((None, false), |grp| {
+        select_hls_audio_rendition(renditions, grp)
+    });
+    let is_audio_only =
+        var.height.is_none() && var.width.is_none() && codecs_is_audio_only(var.codecs.as_deref());
+    let has_muxed_audio = audio_uri.is_none()
+        && (muxed_from_group
+            || codecs_includes_audio(var.codecs.as_deref())
+            || (var.audio_group.is_none() && var.codecs.is_none()));
+    let container_ext =
+        sniff_container_ext(var.codecs.as_deref(), None, None, is_audio_only).to_owned();
+    let track_src = StreamTrackSource::HlsPlaylistUrl {
+        url: var.uri,
+        bandwidth_bps: Some(var.bandwidth),
     };
-    matching()
+    StreamProfile {
+        id: format!("hls-v{idx}"),
+        label: format_quality_label(var.height, var.frame_rate, Some(var.bandwidth)),
+        format: StreamManifestFormat::Hls,
+        container_ext,
+        width: var.width,
+        height: var.height,
+        frame_rate: var.frame_rate,
+        bandwidth: Some(var.bandwidth),
+        codecs: var.codecs,
+        estimated_size_bytes: None,
+        video: (!is_audio_only).then(|| track_src.clone()),
+        audio: if is_audio_only {
+            Some(track_src)
+        } else {
+            audio_uri.map(|url| StreamTrackSource::HlsPlaylistUrl {
+                url,
+                bandwidth_bps: None,
+            })
+        },
+        has_muxed_audio,
+        manifest_origin: manifest_origin.cloned(),
+        manifest_is_https,
+    }
+}
+
+/// Resolves the winning `#EXT-X-MEDIA:TYPE=AUDIO` rendition for `group_id` (`C3-040`).
+///
+/// Per `RFC 8216 §4.3.4.1`, a winning `DEFAULT=YES` (or `AUTOSELECT=YES`) rendition that omits
+/// `URI` indicates audio is muxed inside the video variant — returning `(None, true)` rather than
+/// falling through to a secondary rendition's external URI.
+fn select_hls_audio_rendition(
+    renditions: &[HlsRendition],
+    group_id: &str,
+) -> (Option<String>, bool) {
+    let matching = || {
+        renditions
+            .iter()
+            .filter(|r| matches!(r.kind, HlsRenditionKind::Audio) && r.group_id == group_id)
+    };
+    let winner = matching()
         .find(|r| r.is_default)
         .or_else(|| matching().find(|r| r.autoselect))
-        .or_else(|| matching().next())
-        .and_then(|r| r.uri.clone())
+        .or_else(|| matching().next());
+    match winner {
+        Some(r) => match &r.uri {
+            Some(uri) => (Some(uri.clone()), false),
+            None => (None, true),
+        },
+        None => (None, false),
+    }
 }
 
-pub(crate) fn build_resolved_dash(
-    manifest: &DashManifest,
-    source_url: String,
-    sanitized_title: String,
-    pinned_origin: Option<OriginKey>,
-    pinned_https: bool,
-) -> ResolvedStreamManifest {
-    let (derived_origin, derived_https) = origin_and_https_from_url(&source_url);
-    let manifest_origin = pinned_origin.or(derived_origin);
-    let manifest_is_https = pinned_https || derived_https;
-
-    let Some(period) = manifest.periods.first() else {
-        return ResolvedStreamManifest {
-            format: StreamManifestFormat::Dash,
-            source_url,
-            sanitized_title,
-            duration_secs: manifest.duration_secs,
-            profiles: Vec::new(),
-            subtitles: Vec::new(),
-        };
+fn codecs_includes_audio(codecs: Option<&str>) -> bool {
+    let Some(raw) = codecs else {
+        return false;
     };
+    raw.split(',').any(|part| {
+        let c = part.trim().to_ascii_lowercase();
+        c.starts_with("mp4a")
+            || c.starts_with("ac-3")
+            || c.starts_with("ec-3")
+            || c.starts_with("opus")
+            || c.starts_with("vorbis")
+            || c.starts_with("flac")
+            || c.starts_with("alac")
+            || c == "mp3"
+    })
+}
 
-    let dur = period.duration_secs.or(manifest.duration_secs);
-    let (mut videos, mut audios, texts) = partition_dash_reps(period);
-    videos.sort_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+fn codecs_is_audio_only(codecs: Option<&str>) -> bool {
+    let Some(raw) = codecs else {
+        return false;
+    };
+    let has_video = raw.split(',').any(|part| {
+        let c = part.trim().to_ascii_lowercase();
+        c.starts_with("avc")
+            || c.starts_with("hvc")
+            || c.starts_with("hev")
+            || c.starts_with("av01")
+            || c.starts_with("vp09")
+            || c.starts_with("vp9")
+            || c.starts_with("vp8")
     });
-    audios.sort_by_key(|a| std::cmp::Reverse(a.bandwidth));
-    let best_audio = audios.first().copied();
-
-    let mut profiles: Vec<StreamProfile> = videos
-        .iter()
-        .map(|v| {
-            build_dash_video_profile(
-                v,
-                best_audio,
-                dur,
-                manifest_origin.clone(),
-                manifest_is_https,
-            )
-        })
-        .collect();
-    if let Some(a) = best_audio {
-        profiles.push(build_dash_audio_profile(
-            a,
-            dur,
-            manifest_origin.clone(),
-            manifest_is_https,
-        ));
-    }
-
-    let subtitles = texts
-        .into_iter()
-        .map(|t| StreamSubtitleOption {
-            id: format!("dash-sub-{}", t.id),
-            language: t.language.clone(),
-            name: t.language.clone().unwrap_or_else(|| t.id.clone()),
-            source: StreamTrackSource::Resolved(TrackSegmentPlan::from_dash_representation_scoped(
-                t,
-                dur,
-                manifest_origin.clone(),
-                manifest_is_https,
-            )),
-        })
-        .collect();
-
-    ResolvedStreamManifest {
-        format: StreamManifestFormat::Dash,
-        source_url,
-        sanitized_title,
-        duration_secs: dur,
-        profiles,
-        subtitles,
-    }
-}
-
-fn build_dash_audio_profile(
-    a: &DashRepresentation,
-    dur: Option<f64>,
-    manifest_origin: Option<OriginKey>,
-    manifest_is_https: bool,
-) -> StreamProfile {
-    let plan = TrackSegmentPlan::from_dash_representation_scoped(
-        a,
-        dur,
-        manifest_origin.clone(),
-        manifest_is_https,
-    );
-    let container_ext = if plan.ext == "webm" { "webm" } else { "m4a" }.to_owned();
-    StreamProfile {
-        id: format!("dash-audio-{}", a.id),
-        label: "Audio".to_owned(),
-        format: StreamManifestFormat::Dash,
-        container_ext,
-        width: None,
-        height: None,
-        frame_rate: None,
-        bandwidth: Some(a.bandwidth),
-        codecs: a.codecs.clone(),
-        estimated_size_bytes: plan.estimated_total_bytes,
-        video: None,
-        audio: Some(StreamTrackSource::Resolved(plan)),
-        manifest_origin,
-        manifest_is_https,
-    }
-}
-
-fn partition_dash_reps(
-    period: &crate::dash::DashPeriod,
-) -> (
-    Vec<&DashRepresentation>,
-    Vec<&DashRepresentation>,
-    Vec<&DashRepresentation>,
-) {
-    let (mut videos, mut audios, mut texts) = (Vec::new(), Vec::new(), Vec::new());
-    for aset in &period.adaptation_sets {
-        for rep in &aset.representations {
-            match rep.kind {
-                DashMediaKind::Video => videos.push(rep),
-                DashMediaKind::Audio => audios.push(rep),
-                DashMediaKind::Text => texts.push(rep),
-            }
-        }
-    }
-    (videos, audios, texts)
-}
-
-fn build_dash_video_profile(
-    v: &DashRepresentation,
-    best_audio: Option<&DashRepresentation>,
-    dur: Option<f64>,
-    manifest_origin: Option<OriginKey>,
-    manifest_is_https: bool,
-) -> StreamProfile {
-    let v_plan = TrackSegmentPlan::from_dash_representation_scoped(
-        v,
-        dur,
-        manifest_origin.clone(),
-        manifest_is_https,
-    );
-    let a_plan = best_audio.map(|a| {
-        TrackSegmentPlan::from_dash_representation_scoped(
-            a,
-            dur,
-            manifest_origin.clone(),
-            manifest_is_https,
-        )
-    });
-    let total_bw = v
-        .bandwidth
-        .saturating_add(best_audio.map_or(0, |a| a.bandwidth));
-    let container_ext = if v_plan.ext == "webm" && a_plan.as_ref().is_none_or(|a| a.ext == "webm") {
-        "webm".to_owned()
-    } else if v_plan.ext == "webm" || a_plan.as_ref().is_some_and(|a| a.ext == "webm") {
-        "mkv".to_owned()
-    } else {
-        "mp4".to_owned()
-    };
-    let id = match best_audio {
-        Some(a) => format!("dash-{}+{}", v.id, a.id),
-        None => format!("dash-{}", v.id),
-    };
-    StreamProfile {
-        id,
-        label: format_quality_label(v.height, v.frame_rate, Some(v.bandwidth)),
-        format: StreamManifestFormat::Dash,
-        container_ext,
-        width: v.width,
-        height: v.height,
-        frame_rate: v.frame_rate,
-        bandwidth: Some(total_bw),
-        codecs: v.codecs.clone(),
-        estimated_size_bytes: estimate_bytes_from_bitrate(Some(total_bw), dur),
-        video: Some(StreamTrackSource::Resolved(v_plan)),
-        audio: a_plan.map(StreamTrackSource::Resolved),
-        manifest_origin,
-        manifest_is_https,
-    }
+    !has_video && codecs_includes_audio(Some(raw))
 }
 
 pub(crate) fn derive_manifest_title(url_str: &str) -> String {
@@ -516,7 +442,11 @@ pub(crate) fn derive_manifest_title(url_str: &str) -> String {
     FilenameSanitizer::sanitize_untrusted(stem)
 }
 
-fn format_quality_label(height: Option<u32>, fps: Option<f64>, bandwidth: Option<u64>) -> String {
+pub(crate) fn format_quality_label(
+    height: Option<u32>,
+    fps: Option<f64>,
+    bandwidth: Option<u64>,
+) -> String {
     if let Some(h) = height {
         let fps_tag = fps.filter(|&f| f >= 48.0).map_or_default(|f| {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
