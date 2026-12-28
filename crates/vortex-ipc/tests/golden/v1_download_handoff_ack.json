@@ -1,0 +1,15 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000011",
+  "payload": {
+    "accepted": true,
+    "downloadId": "0192f3a4-0000-7000-8000-000000000077",
+    "duplicateFound": false,
+    "fallbackReason": "",
+    "fallbackToBrowser": false
+  },
+  "replyTo": "0192f3a4-0000-7000-8000-000000000010",
+  "timestampMs": 1764094000090,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "download.handoffAck",
+  "v": 1
+}

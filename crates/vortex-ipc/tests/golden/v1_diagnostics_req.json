@@ -1,0 +1,11 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000018",
+  "payload": {
+    "maxEntries": 500
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000160,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "diagnostics.dumpReq",
+  "v": 1
+}

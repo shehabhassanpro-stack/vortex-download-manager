@@ -1,19 +1,15 @@
-//! Server-side `linkRefresh.*` IPC RPC push & candidate handler (`SADD §8.7` / `P2-T14`).
-//!
-//! Pushes `linkRefresh.begin` over connected Named Pipe clients and validates/dispatches incoming
-//! `linkRefresh.candidate` messages with correlated `DownloadHandoffAck` replies inside Extension's
-//! `2.0s` `SafeSuggestGuard` budget.
+//! Server-side `linkRefresh.*` IPC RPC push & candidate handler (`SADD §8.7`, `P2-T14`, `C3-061`).
 
 use vortex_application::{
     ApplicationService, DownloadId, LinkRefreshBeginPayload, LinkRefreshCandidateCommand,
 };
-use vortex_error::TraceId;
-use vortex_observability::SecretString;
+use vortex_error::{ApiError, ErrorCode, TraceId};
 
 use crate::framing::PROTOCOL_VERSION;
 use crate::proto;
 use crate::server::{make_error_reply, make_reply, unix_now_ms};
 use crate::validation::validate_link_refresh_candidate;
+use crate::validation_fields::{extract_sensitive_headers, zeroize_handoff_secrets};
 
 /// Builds a server-to-extension `linkRefresh.begin` push [`proto::Envelope`].
 #[must_use]
@@ -36,32 +32,33 @@ pub(crate) fn build_link_refresh_begin_push(req: &LinkRefreshBeginPayload) -> pr
     }
 }
 
-/// Validates an inbound `linkRefresh.candidate` envelope, runs the `64 KiB` byte-prefix sanity
-/// check via [`ApplicationService::submit_ipc_link_refresh_candidate`], and returns a correlated
-/// `DownloadHandoffAck` (or `ApiError` on `VTX-SEC-001` policy violations).
+/// Validates an inbound `linkRefresh.candidate` envelope, extracts sensitive headers into
+/// zeroized `SecretString`s (`C3-061`), runs the `64 KiB` byte-prefix check, and replies.
 pub(crate) async fn handle_link_refresh_candidate(
     req_msg_id: &str,
     trace_id: TraceId,
-    cand: proto::LinkRefreshCandidate,
+    mut cand: proto::LinkRefreshCandidate,
     app: &ApplicationService,
 ) -> proto::Envelope {
     let download_uuid = match validate_link_refresh_candidate(&cand, trace_id)
         .and_then(|validated| validated.to_uuid(trace_id))
     {
         Ok(id) => id,
-        Err(err) => return make_error_reply(req_msg_id, trace_id, err.as_api_error()),
+        Err(err) => {
+            if let Some(h) = &mut cand.candidate {
+                zeroize_handoff_secrets(h);
+            }
+            return make_error_reply(req_msg_id, trace_id, err.as_api_error());
+        }
     };
 
-    let Some(handoff) = cand.candidate else {
-        let api =
-            vortex_error::ApiError::new(vortex_error::ErrorCode::SecPolicyViolation, trace_id)
-                .with_technical_detail("link_refresh_candidate.candidate payload missing");
+    let Some(mut handoff) = cand.candidate else {
+        let api = ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+            .with_technical_detail("link_refresh_candidate.candidate payload missing");
         return make_error_reply(req_msg_id, trace_id, &api);
     };
 
-    // Immediately wrap `cookies` (`normal + CHIPS`) in zeroized `SecretString` (`TH-28`)!
-    let secret_cookies = (!handoff.cookies.is_empty()).then(|| SecretString::from(handoff.cookies));
-
+    let secrets = extract_sensitive_headers(&mut handoff.cookies, &mut handoff.headers);
     let download_id = match DownloadId::try_from_uuid(download_uuid) {
         Ok(id) => id,
         Err(err) => return make_error_reply(req_msg_id, trace_id, err.as_api_error()),
@@ -73,8 +70,8 @@ pub(crate) async fn handle_link_refresh_candidate(
         final_url: (!handoff.final_url.is_empty()).then_some(handoff.final_url),
         referrer: (!handoff.referrer.is_empty()).then_some(handoff.referrer),
         user_agent: (!handoff.user_agent.is_empty()).then_some(handoff.user_agent),
-        cookies: secret_cookies,
-        authorization: None,
+        cookies: secrets.cookies,
+        authorization: secrets.authorization.or(secrets.proxy_authorization),
         headers: handoff.headers,
         top_level_site: (!handoff.top_level_site.is_empty()).then_some(handoff.top_level_site),
         is_browser_candidate: true,

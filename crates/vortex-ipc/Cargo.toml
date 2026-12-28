@@ -15,8 +15,10 @@ default = ["client"]
 client = []
 # Async Named Pipe server used by Vortex Core (vortex.exe)
 server = [
+    "dep:vortex-observability",
     "vortex-observability/full",
     "dep:vortex-application",
+    "dep:futures-core",
     "dep:tokio",
     "dep:tokio-util",
     "dep:async-trait",
@@ -26,13 +28,15 @@ server = [
 
 [dependencies]
 vortex-error.workspace = true
-vortex-observability = { workspace = true, default-features = false }
+vortex-observability = { workspace = true, default-features = false, optional = true }
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 
 # Optional server-only dependencies (never linked into vortex-bridge.exe!)
 vortex-application = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "macros", "net", "io-util"] }
 tokio-util = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }

@@ -1,37 +1,42 @@
-﻿//! Async Named Pipe IPC Server (`server` feature â€” `P1-T24` / `Protocol-Spec.md` Â§3â€“Â§7).
+//! Async Named Pipe IPC Server (`server` feature — `P1-T24`, `C3-056`, `C3-060`, `C3-061`, `C3-062`, `C3-063`).
 //!
 //! Zero `unsafe` inside `vortex-ipc`: delegates Owner-SID DACL (`D:P(A;;GA;;;<USER_SID>)`) +
-//! `PIPE_REJECT_REMOTE_CLIENTS` creation to [`PipeServerInstanceFactory`] implemented by `vortex-platform`!
+//! `PIPE_REJECT_REMOTE_CLIENTS` creation to [`PipeServerInstanceFactory`] implemented by `vortex-platform`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::task::JoinSet;
+use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ApplicationService, BrowserHandoffCommand, CaptureRulesConfig,
-    EventBus,
+    AppConfig, AppEvent, AppResult, ApplicationService, CaptureRulesConfig, EventBus,
 };
-use vortex_error::{ApiError, ErrorCode, SuggestedAction, TraceId, VortexError};
-use vortex_observability::SecretString;
+use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
-use crate::framing::{
-    MAX_PIPE_FRAME_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, encode_frame,
-    negotiate_capabilities, negotiate_version, proto_error_from_api,
-};
-use crate::link_refresh_rpc::{build_link_refresh_begin_push, handle_link_refresh_candidate};
-use crate::media_rpc::{handle_media_detected, handle_media_download, handle_media_inspect};
+use crate::framing::{PROTOCOL_VERSION, proto_error_from_api};
+use crate::link_refresh_rpc::build_link_refresh_begin_push;
 use crate::proto;
-use crate::rate_limit::IpcRateLimiter;
-use crate::validation::{validate_download_handoff, validate_envelope_header};
+use crate::rate_limit::{GlobalPipeFloodBudget, IpcRateLimiter};
+use crate::server_handshake::{
+    consume_budgets, ipc_length_codec, next_decoded_envelope, run_hello_handshake,
+    write_async_frame_timeout,
+};
+use crate::server_rpc::{IpcConnectionContext, dispatch_rpc_envelope, rpc_kind_label};
+use crate::validation::validate_envelope_header;
+use crate::validation_fields::zeroize_envelope_secrets;
 
 /// Core capability strings advertised during `HelloAck` negotiation (`Protocol-Spec.md` §3).
 pub const CORE_CAPABILITIES: &[&str] = &[
     "handoff",
     "media",
     "link-refresh",
+    "batch-grabber",
     "diag-dump",
     "health-check",
     "bring-to-front",
@@ -40,8 +45,14 @@ pub const CORE_CAPABILITIES: &[&str] = &[
 /// Maximum simultaneous Named Pipe client connections allowed (`TH-32` `DoS` defense).
 pub const MAX_CONCURRENT_PIPE_CLIENTS: usize = 16;
 
-/// Persistent flooder threshold: after this many consecutive `VTX-IPC-004` rejections, disconnect (`TH-32`).
-pub const MAX_CONSECUTIVE_RATE_LIMIT_VIOLATIONS: u32 = 3;
+/// Persistent flooder threshold: after this many strike points, disconnect (`TH-32`, `C3-060`).
+pub const MAX_CONSECUTIVE_RATE_LIMIT_VIOLATIONS: u32 = crate::rate_limit::MAX_STRIKE_POINTS;
+
+/// Maximum concurrent in-flight multiplexed RPC tasks per connection (`C3-063`).
+const MAX_INFLIGHT_RPCS_PER_CONN: usize = 8;
+
+/// Outbound reply queue depth per connection (`C3-063`).
+const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 
 /// Safe factory port producing Owner-SID-hardened [`NamedPipeServer`] instances (`ADR-006`).
 pub trait PipeServerInstanceFactory: Send + Sync {
@@ -69,9 +80,9 @@ pub fn proto_capture_rules_from_config(cfg: &CaptureRulesConfig) -> proto::Captu
     }
 }
 
-/// Spawns the multi-client Named Pipe IPC server loop (`P1-T24`).
+/// Spawns the resilient multi-client Named Pipe IPC server loop (`P1-T24`, `C3-060`, `C3-063`).
 ///
-/// Sets `pipe_active_flag = true` while listening and resets it to `false` on Graceful Shutdown.
+/// Survives transient `create_instance` errors via bounded exponential backoff (`50ms..=1s`).
 ///
 /// # Errors
 /// Returns [`VortexError`] immediately if binding the initial `FILE_FLAG_FIRST_PIPE_INSTANCE` pipe fails.
@@ -86,11 +97,13 @@ pub fn spawn_ipc_server(
     let initial_server = pipe_factory.create_instance(true, trace_id)?;
     pipe_active_flag.store(true, Ordering::SeqCst);
 
-    let client_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
+    let client_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
+    let global_budget = Arc::new(GlobalPipeFloodBudget::new(
+        tokio::time::Instant::now().into_std(),
+    ));
 
     let handle = tokio::spawn(async move {
         let mut current_server = initial_server;
-
         loop {
             let connect_res = tokio::select! {
                 biased;
@@ -98,16 +111,11 @@ pub fn spawn_ipc_server(
                 r = current_server.connect() => r,
             };
 
-            // Immediately create the NEXT pipe instance BEFORE servicing this client so concurrent
-            // callers (`bridge` + `cli` + secondary `vortex.exe`) never get `ERROR_FILE_NOT_FOUND`!
-            let next_server = match pipe_factory.create_instance(false, TraceId::new()) {
-                Ok(srv) => srv,
-                Err(err) => {
-                    tracing::error!(error_code = %err.code(), "Failed creating next Named Pipe instance");
-                    break;
-                }
+            let Some(next_server) =
+                recreate_pipe_with_backoff(&pipe_factory, &pipe_active_flag, &shutdown_token).await
+            else {
+                break;
             };
-
             let connected_stream = current_server;
             current_server = next_server;
 
@@ -115,7 +123,6 @@ pub fn spawn_ipc_server(
                 tracing::warn!(detail = %err, "Named Pipe client connect aborted");
                 continue;
             }
-
             let Ok(permit) = Arc::clone(&client_slots).try_acquire_owned() else {
                 tracing::warn!(
                     error_code = %ErrorCode::IpcRateLimited,
@@ -128,25 +135,60 @@ pub fn spawn_ipc_server(
 
             let client_app = Arc::clone(&app);
             let client_bus = Arc::clone(&event_bus);
+            let client_budget = Arc::clone(&global_budget);
             let client_cancel = shutdown_token.child_token();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ =
-                    serve_ipc_stream(connected_stream, client_app, client_bus, client_cancel).await;
+                let _ = serve_ipc_stream_with_budget(
+                    connected_stream,
+                    client_app,
+                    client_bus,
+                    client_budget,
+                    client_cancel,
+                )
+                .await;
             });
         }
-
         pipe_active_flag.store(false, Ordering::SeqCst);
     });
 
     Ok(handle)
 }
 
-/// Services a single bidirectional framed Protobuf IPC connection (usable on `NamedPipeServer` or `DuplexStream` in tests!).
+async fn recreate_pipe_with_backoff(
+    pipe_factory: &Arc<dyn PipeServerInstanceFactory>,
+    pipe_active_flag: &Arc<AtomicBool>,
+    shutdown: &CancellationToken,
+) -> Option<NamedPipeServer> {
+    let mut backoff = Duration::from_millis(50);
+    loop {
+        match pipe_factory.create_instance(false, TraceId::new()) {
+            Ok(srv) => {
+                pipe_active_flag.store(true, Ordering::SeqCst);
+                return Some(srv);
+            }
+            Err(err) => {
+                pipe_active_flag.store(false, Ordering::SeqCst);
+                tracing::error!(
+                    error_code = %err.code(),
+                    retry_ms = backoff.as_millis(),
+                    "Transient failure creating next Named Pipe instance; backing off"
+                );
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return None,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = backoff.saturating_mul(2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// Services a single bidirectional framed Protobuf IPC connection using a standalone flood budget.
 ///
 /// # Errors
 /// Returns [`VortexError`] if framing or I/O fails.
-#[allow(clippy::too_many_lines)]
 pub async fn serve_ipc_stream<S>(
     stream: S,
     app: Arc<ApplicationService>,
@@ -156,306 +198,300 @@ pub async fn serve_ipc_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut limiter = IpcRateLimiter::protocol_default(Instant::now());
-    let mut cfg_rx = event_bus.subscribe();
-    let mut handshake_done = false;
-    let mut consecutive_rate_violations: u32 = 0;
+    let budget = Arc::new(GlobalPipeFloodBudget::new(
+        tokio::time::Instant::now().into_std(),
+    ));
+    serve_ipc_stream_with_budget(stream, app, event_bus, budget, cancel).await
+}
 
-    // Enforce 2.0-second `HelloRequest` handshake timeout (`Protocol-Spec.md` Â§3)
-    let first_frame_opt = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Ok(()),
-        res = tokio::time::timeout(Duration::from_secs(2), read_async_frame(&mut reader)) => {
-            if let Ok(r) = res {
-                r?
-            } else {
-                tracing::warn!("IPC client failed to send HelloRequest within 2s handshake window");
-                return Ok(());
-            }
-        }
-    };
+/// Services a single bidirectional framed Protobuf IPC connection sharing `global_budget` (`C3-060`).
+///
+/// # Errors
+/// Returns [`VortexError`] if framing or I/O fails.
+pub async fn serve_ipc_stream_with_budget<S>(
+    stream: S,
+    app: Arc<ApplicationService>,
+    event_bus: Arc<dyn EventBus>,
+    global_budget: Arc<GlobalPipeFloodBudget>,
+    cancel: CancellationToken,
+) -> AppResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut framed = FramedRead::new(read_half, ipc_length_codec());
+    let mut limiter = IpcRateLimiter::protocol_default(tokio::time::Instant::now().into_std());
+    let cfg_rx = event_bus.subscribe();
 
-    let Some(first_env) = first_frame_opt else {
-        return Ok(());
-    };
-
-    let (first_reply, disconnect_first) = handle_client_envelope(
-        first_env,
-        &mut handshake_done,
+    let Some(ctx) = run_hello_handshake(
+        &mut framed,
+        &mut write_half,
         &mut limiter,
-        &mut consecutive_rate_violations,
+        &global_budget,
         &app,
         &event_bus,
+        &cancel,
     )
-    .await?;
-    if let Some(reply) = first_reply {
-        write_async_frame(&mut writer, &reply).await?;
-    }
-    if disconnect_first {
+    .await
+    else {
         return Ok(());
-    }
+    };
+
+    run_multiplexed_loop(
+        framed,
+        write_half,
+        limiter,
+        global_budget,
+        cfg_rx,
+        ctx,
+        cancel,
+    )
+    .await;
+    Ok(())
+}
+
+async fn run_multiplexed_loop<R, W>(
+    mut framed: FramedRead<R, LengthDelimitedCodec>,
+    mut write_half: W,
+    mut limiter: IpcRateLimiter,
+    global_budget: Arc<GlobalPipeFloodBudget>,
+    mut cfg_rx: broadcast::Receiver<AppEvent>,
+    ctx: IpcConnectionContext,
+    cancel: CancellationToken,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (outbound_tx, mut outbound_rx) =
+        mpsc::channel::<proto::Envelope>(OUTBOUND_CHANNEL_CAPACITY);
+    let rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS_PER_CONN));
+    let mut rpc_tasks = JoinSet::<()>::new();
 
     loop {
         tokio::select! {
             biased;
-
             () = cancel.cancelled() => break,
-
-            // Push live `SettingsChanged` and `LinkRefreshBegin` to connected Extension Bridges!
-            Ok(bus_ev) = cfg_rx.recv(), if handshake_done => {
-                let push_opt = match bus_ev {
-                    AppEvent::ConfigChanged(new_cfg) => Some(build_settings_changed_push(&new_cfg)),
-                    AppEvent::LinkRefreshRequested(req) => Some(build_link_refresh_begin_push(&req)),
-                    _ => None,
-                };
-                if let Some(push) = push_opt
-                    && write_async_frame(&mut writer, &push).await.is_err()
-                {
+            Some(reply) = outbound_rx.recv() => {
+                if write_async_frame_timeout(&mut write_half, &reply).await.is_err() {
                     break;
                 }
             }
-
-            frame_res = read_async_frame(&mut reader) => {
-                match frame_res {
-                    Ok(Some(env)) => {
-                        let (reply_opt, should_disconnect) = handle_client_envelope(
-                            env,
-                            &mut handshake_done,
-                            &mut limiter,
-                            &mut consecutive_rate_violations,
-                            &app,
-                            &event_bus,
-                        )
-                        .await?;
-                        if let Some(reply) = reply_opt {
-                            write_async_frame(&mut writer, &reply).await?;
-                        }
-                        if should_disconnect {
-                            tracing::warn!(
-                                error_code = %ErrorCode::IpcRateLimited,
-                                violations = consecutive_rate_violations,
-                                "Disconnecting persistent IPC flooder after consecutive rate-limit violations (TH-32)"
-                            );
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        tracing::warn!(error_code = %err.code(), "Closing IPC client on invalid frame");
-                        break;
-                    }
+            Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {}
+            ev_res = cfg_rx.recv() => {
+                if !handle_bus_event(ev_res, &ctx, &mut write_half).await {
+                    break;
+                }
+            }
+            frame_res = next_decoded_envelope(&mut framed) => {
+                let keep_going = handle_inbound_frame(
+                    frame_res,
+                    &mut limiter,
+                    &global_budget,
+                    &rpc_sem,
+                    &mut rpc_tasks,
+                    &outbound_tx,
+                    &mut write_half,
+                    &ctx,
+                    &cancel,
+                )
+                .await;
+                if !keep_going {
+                    break;
                 }
             }
         }
     }
 
-    Ok(())
+    rpc_tasks.abort_all();
+    while rpc_tasks.join_next().await.is_some() {}
 }
 
-#[allow(clippy::too_many_lines)]
-async fn handle_client_envelope(
-    env: proto::Envelope,
-    handshake_done: &mut bool,
+async fn handle_bus_event<W: AsyncWrite + Unpin>(
+    ev_res: Result<AppEvent, broadcast::error::RecvError>,
+    ctx: &IpcConnectionContext,
+    write_half: &mut W,
+) -> bool {
+    match ev_res {
+        Ok(AppEvent::ConfigChanged(new_cfg)) if ctx.can_receive_settings_push() => {
+            write_async_frame_timeout(write_half, &build_settings_changed_push(&new_cfg))
+                .await
+                .is_ok()
+        }
+        Ok(AppEvent::LinkRefreshRequested(req)) if ctx.has_cap("link-refresh") => {
+            write_async_frame_timeout(write_half, &build_link_refresh_begin_push(&req))
+                .await
+                .is_ok()
+        }
+        Ok(_) | Err(broadcast::error::RecvError::Closed) => true,
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            tracing::warn!(
+                skipped,
+                "IPC subscriber lagged; pushing state resync signal"
+            );
+            if ctx.can_receive_settings_push() {
+                let cfg = ctx.app.current_config();
+                return write_async_frame_timeout(write_half, &build_settings_changed_push(&cfg))
+                    .await
+                    .is_ok();
+            }
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
+    frame_res: Result<Option<proto::Envelope>, VortexError>,
     limiter: &mut IpcRateLimiter,
-    consecutive_rate_violations: &mut u32,
-    app: &ApplicationService,
-    event_bus: &Arc<dyn EventBus>,
-) -> AppResult<(Option<proto::Envelope>, bool)> {
-    let trace_id = match validate_envelope_header(&env) {
-        Ok(tid) => tid,
+    global_budget: &Arc<GlobalPipeFloodBudget>,
+    rpc_sem: &Arc<Semaphore>,
+    rpc_tasks: &mut JoinSet<()>,
+    outbound_tx: &mpsc::Sender<proto::Envelope>,
+    write_half: &mut W,
+    ctx: &IpcConnectionContext,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut env = match frame_res {
+        Ok(Some(e)) => e,
+        Ok(None) => return false,
         Err(err) => {
-            return Ok((
-                Some(make_error_reply("", TraceId::new(), err.as_api_error())),
-                false,
-            ));
+            tracing::warn!(error_code = %err.code(), "Closing IPC client on invalid frame");
+            let _ = write_async_frame_timeout(
+                write_half,
+                &make_error_reply("", err.trace_id(), err.as_api_error()),
+            )
+            .await;
+            return false;
         }
     };
 
-    if let Err(rate_err) = limiter.check_and_consume(Instant::now(), trace_id) {
-        *consecutive_rate_violations = consecutive_rate_violations.saturating_add(1);
-        let should_disconnect =
-            *consecutive_rate_violations >= MAX_CONSECUTIVE_RATE_LIMIT_VIOLATIONS;
-        return Ok((
-            Some(make_error_reply(
-                &env.message_id,
-                trace_id,
-                rate_err.as_api_error(),
-            )),
-            should_disconnect,
-        ));
+    let now = tokio::time::Instant::now().into_std();
+    // Rate-limit FIRST before envelope header validation (`C3-060`).
+    if let Err(rate_err) = consume_budgets(limiter, global_budget, now, TraceId::new()) {
+        zeroize_envelope_secrets(&mut env);
+        let disconnect = limiter.record_violation(now);
+        let reply = make_error_reply(
+            &env.message_id,
+            rate_err.trace_id(),
+            rate_err.as_api_error(),
+        );
+        let write_ok = write_async_frame_timeout(write_half, &reply).await.is_ok();
+        if disconnect {
+            tracing::warn!(
+                error_code = %ErrorCode::IpcRateLimited,
+                strikes = limiter.strike_points(),
+                "Disconnecting persistent IPC flooder after decaying strike threshold (TH-32)"
+            );
+            return false;
+        }
+        return write_ok;
     }
-    *consecutive_rate_violations = 0;
 
-    let req_msg_id = env.message_id.clone();
-    let span = tracing::info_span!(
-        "ipc.dispatch",
-        %trace_id,
-        msg_id = %req_msg_id
-    );
-    let _enter = span.enter();
-
-    let Some(body) = env.body else {
-        return Ok((None, false));
-    };
-
-    // Allow `BringToFront` directly for fast Single-Instance secondary process exit, otherwise require `Hello` first
-    if !*handshake_done
-        && !matches!(
-            body,
-            proto::envelope::Body::Hello(_)
-                | proto::envelope::Body::BringToFront(_)
-                | proto::envelope::Body::HealthReq(_)
-        )
+    let trace_id = match validate_post_handshake_header(
+        &mut env,
+        ctx.negotiated_version,
+        limiter,
+        now,
+        write_half,
+    )
+    .await
     {
-        let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
-            .with_technical_detail("HelloRequest handshake must precede RPC requests");
-        return Ok((Some(make_error_reply(&req_msg_id, trace_id, &api)), false));
-    }
-
-    let reply = match body {
-        proto::envelope::Body::Hello(hello) => {
-            if let Ok(negotiated) = negotiate_version(
-                hello.min_supported_v,
-                hello.max_supported_v,
-                MIN_SUPPORTED_PROTOCOL_VERSION,
-                PROTOCOL_VERSION,
-                trace_id,
-            ) {
-                *handshake_done = true;
-                let caps = negotiate_capabilities(&hello.capabilities, CORE_CAPABILITIES);
-                let cfg = app.current_config();
-                let ack = proto::HelloAck {
-                    negotiated_version: negotiated,
-                    core_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    capabilities: caps,
-                    capture_rules: Some(proto_capture_rules_from_config(&cfg.capture_rules)),
-                    language: Some(cfg.language.clone()),
-                };
-                Some(make_reply(
-                    &req_msg_id,
-                    trace_id,
-                    proto::envelope::Body::HelloAck(ack),
-                ))
-            } else {
-                let api = ApiError::new(ErrorCode::IpcVersionMismatch, trace_id)
-                    .with_actions(vec![SuggestedAction::UpdateVortex])
-                    .with_technical_detail("Incompatible IPC protocol version");
-                Some(make_error_reply(&req_msg_id, trace_id, &api))
-            }
-        }
-
-        proto::envelope::Body::Ping(ping) => Some(make_reply(
-            &req_msg_id,
-            trace_id,
-            proto::envelope::Body::Pong(proto::Pong {
-                echo_sent_at_ms: ping.sent_at_ms,
-            }),
-        )),
-
-        proto::envelope::Body::DownloadHandoff(handoff) => {
-            if let Err(val_err) = validate_download_handoff(&handoff, trace_id) {
-                return Ok((
-                    Some(make_error_reply(
-                        &req_msg_id,
-                        trace_id,
-                        val_err.as_api_error(),
-                    )),
-                    false,
-                ));
-            }
-
-            // Immediately wrap `cookies` (`normal + CHIPS`) in zeroized `SecretString`!
-            let secret_cookies =
-                (!handoff.cookies.is_empty()).then(|| SecretString::from(handoff.cookies));
-
-            let cmd = BrowserHandoffCommand {
-                url: handoff.url,
-                final_url: (!handoff.final_url.is_empty()).then_some(handoff.final_url),
-                referrer: (!handoff.referrer.is_empty()).then_some(handoff.referrer),
-                suggested_name: (!handoff.suggested_name.is_empty())
-                    .then_some(handoff.suggested_name),
-                mime_type: (!handoff.mime_type.is_empty()).then_some(handoff.mime_type),
-                size_bytes: handoff.size_bytes,
-                user_agent: (!handoff.user_agent.is_empty()).then_some(handoff.user_agent),
-                cookies: secret_cookies,
-                headers: handoff.headers,
-                incognito: handoff.incognito,
-                source: handoff.source,
-                auto_start: handoff.auto_start,
-                top_level_site: (!handoff.top_level_site.is_empty())
-                    .then_some(handoff.top_level_site),
-            };
-
-            match app.handoff_from_browser(cmd, trace_id).await {
-                Ok(res) => {
-                    let ack = proto::DownloadHandoffAck {
-                        download_id: res.download_id.unwrap_or_default(),
-                        accepted: res.accepted,
-                        duplicate_found: res.duplicate_found,
-                        fallback_to_browser: res.fallback_to_browser,
-                        fallback_reason: res.fallback_reason.unwrap_or_default(),
-                    };
-                    Some(make_reply(
-                        &req_msg_id,
-                        trace_id,
-                        proto::envelope::Body::DownloadHandoffAck(ack),
-                    ))
-                }
-                Err(err) => Some(make_error_reply(&req_msg_id, trace_id, err.as_api_error())),
-            }
-        }
-
-        proto::envelope::Body::MediaDetected(detected) => {
-            Some(handle_media_detected(&req_msg_id, trace_id, detected, app))
-        }
-
-        proto::envelope::Body::MediaInspect(inspect) => {
-            Some(handle_media_inspect(&req_msg_id, trace_id, inspect, app).await)
-        }
-
-        proto::envelope::Body::MediaDownload(download_req) => {
-            Some(handle_media_download(&req_msg_id, trace_id, download_req, app).await)
-        }
-
-        proto::envelope::Body::LinkRefreshCand(cand) => {
-            Some(handle_link_refresh_candidate(&req_msg_id, trace_id, cand, app).await)
-        }
-
-        proto::envelope::Body::HealthReq(_) => {
-            let health = app.get_health_status(trace_id).await?;
-            Some(make_reply(
-                &req_msg_id,
-                trace_id,
-                proto::envelope::Body::HealthResp(proto::HealthCheckResp {
-                    core_ok: health.core_ok,
-                    db_ok: health.db_ok,
-                    pipe_ok: health.pipe_ok,
-                    free_disk_bytes: health.free_disk_bytes.get(),
-                }),
-            ))
-        }
-
-        proto::envelope::Body::BringToFront(b) => {
-            event_bus.publish(AppEvent::BringToFront {
-                open_url: b.open_url,
-            });
-            Some(make_reply(
-                &req_msg_id,
-                trace_id,
-                proto::envelope::Body::Pong(proto::Pong {
-                    echo_sent_at_ms: unix_now_ms(),
-                }),
-            ))
-        }
-
-        _ => {
-            let api = ApiError::new(ErrorCode::IpcFrameInvalid, trace_id)
-                .with_technical_detail("Unsupported RPC request variant");
-            Some(make_error_reply(&req_msg_id, trace_id, &api))
-        }
+        Ok(tid) => tid,
+        Err(keep_going) => return keep_going,
     };
-    Ok((reply, false))
+
+    spawn_rpc_if_permitted(
+        env,
+        trace_id,
+        rpc_sem,
+        rpc_tasks,
+        outbound_tx,
+        write_half,
+        ctx,
+        cancel,
+    )
+    .await
+}
+
+async fn validate_post_handshake_header<W: AsyncWrite + Unpin>(
+    env: &mut proto::Envelope,
+    negotiated_version: u32,
+    limiter: &mut IpcRateLimiter,
+    now: std::time::Instant,
+    write_half: &mut W,
+) -> Result<TraceId, bool> {
+    match validate_envelope_header(env) {
+        Ok(tid) if env.protocol_version == negotiated_version => Ok(tid),
+        Ok(tid) => {
+            zeroize_envelope_secrets(env);
+            let disconnect = limiter.record_violation(now);
+            let api = ApiError::new(ErrorCode::IpcFrameInvalid, tid).with_technical_detail(
+                "Envelope.protocol_version does not match negotiated version",
+            );
+            let write_ok = write_async_frame_timeout(
+                write_half,
+                &make_error_reply(&env.message_id, tid, &api),
+            )
+            .await
+            .is_ok();
+            Err(!disconnect && write_ok)
+        }
+        Err(err) => {
+            zeroize_envelope_secrets(env);
+            let disconnect = limiter.record_violation(now);
+            let write_ok = write_async_frame_timeout(
+                write_half,
+                &make_error_reply("", TraceId::new(), err.as_api_error()),
+            )
+            .await
+            .is_ok();
+            Err(!disconnect && write_ok)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_rpc_if_permitted<W: AsyncWrite + Unpin>(
+    mut env: proto::Envelope,
+    trace_id: TraceId,
+    rpc_sem: &Arc<Semaphore>,
+    rpc_tasks: &mut JoinSet<()>,
+    outbound_tx: &mpsc::Sender<proto::Envelope>,
+    write_half: &mut W,
+    ctx: &IpcConnectionContext,
+    cancel: &CancellationToken,
+) -> bool {
+    let Ok(permit) = Arc::clone(rpc_sem).try_acquire_owned() else {
+        zeroize_envelope_secrets(&mut env);
+        let api = ApiError::new(ErrorCode::IpcRateLimited, trace_id)
+            .with_technical_detail("Too many concurrent in-flight IPC RPCs on this connection");
+        return write_async_frame_timeout(
+            write_half,
+            &make_error_reply(&env.message_id, trace_id, &api),
+        )
+        .await
+        .is_ok();
+    };
+
+    let kind = env.body.as_ref().map_or("empty", rpc_kind_label);
+    let rpc_span = tracing::info_span!(
+        "ipc_rpc",
+        %trace_id,
+        msg_id = %env.message_id,
+        kind
+    );
+    let tx = outbound_tx.clone();
+    let task_ctx = ctx.clone();
+    let task_cancel = cancel.child_token();
+    rpc_tasks.spawn(
+        async move {
+            let _permit = permit;
+            let reply = dispatch_rpc_envelope(env, trace_id, task_ctx, task_cancel).await;
+            let _ = tx.send(reply).await;
+        }
+        .instrument(rpc_span),
+    );
+    true
 }
 
 fn build_settings_changed_push(cfg: &AppConfig) -> proto::Envelope {
@@ -507,78 +543,4 @@ pub(crate) fn unix_now_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
-}
-
-async fn read_async_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> AppResult<Option<proto::Envelope>> {
-    use prost::Message;
-
-    let mut hdr = [0_u8; 4];
-    match reader.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => {
-            return Err(VortexError::coded(
-                ErrorCode::IpcCoreUnreachable,
-                TraceId::new(),
-                format!("IPC async header read failed: {e}"),
-            ));
-        }
-    }
-
-    let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > MAX_PIPE_FRAME_BYTES {
-        return Err(VortexError::coded(
-            ErrorCode::IpcFrameInvalid,
-            TraceId::new(),
-            format!("IPC async frame size {len} outside [1, {MAX_PIPE_FRAME_BYTES}]"),
-        ));
-    }
-
-    let mut buf = vec![0_u8; len];
-    reader.read_exact(&mut buf).await.map_err(|e| {
-        VortexError::coded(
-            ErrorCode::IpcFrameInvalid,
-            TraceId::new(),
-            format!("IPC async payload truncated: {e}"),
-        )
-    })?;
-
-    let env = proto::Envelope::decode(buf.as_slice()).map_err(|e| {
-        VortexError::coded(
-            ErrorCode::IpcFrameInvalid,
-            TraceId::new(),
-            format!("IPC async protobuf decode failed: {e}"),
-        )
-    })?;
-    Ok(Some(env))
-}
-
-async fn write_async_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    env: &proto::Envelope,
-) -> AppResult<()> {
-    let bytes = encode_frame(env, MAX_PIPE_FRAME_BYTES)?;
-    writer.write_all(&bytes).await.map_err(|e| {
-        VortexError::coded(
-            ErrorCode::IpcCoreUnreachable,
-            TraceId::new(),
-            format!("IPC async write failed: {e}"),
-        )
-    })?;
-    writer.flush().await.map_err(|e| {
-        VortexError::coded(
-            ErrorCode::IpcCoreUnreachable,
-            TraceId::new(),
-            format!("IPC async flush failed: {e}"),
-        )
-    })
 }

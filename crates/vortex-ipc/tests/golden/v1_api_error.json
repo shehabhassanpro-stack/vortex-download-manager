@@ -1,0 +1,24 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000030",
+  "payload": {
+    "category": "Resource",
+    "code": "VTX-RES-002",
+    "messageParams": {
+      "host": "cdn.example.com"
+    },
+    "recoverability": {
+      "kind": "UserActionRequired"
+    },
+    "suggestedActions": [
+      "RefreshLink"
+    ],
+    "technicalDetail": "HTTP 403 signed URL expired",
+    "traceId": "0192f3a4-0000-7000-8000-000000000001",
+    "userMessageKey": "errors.VTX-RES-002"
+  },
+  "replyTo": "0192f3a4-0000-7000-8000-000000000010",
+  "timestampMs": 1764094001000,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "error",
+  "v": 1
+}

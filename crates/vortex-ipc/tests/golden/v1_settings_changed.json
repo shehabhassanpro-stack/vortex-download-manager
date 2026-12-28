@@ -1,0 +1,27 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000017",
+  "payload": {
+    "captureRules": {
+      "captureInIncognito": false,
+      "enabled": true,
+      "excludedHosts": [
+        "localhost"
+      ],
+      "extensions": [
+        "zip",
+        "iso",
+        "mkv"
+      ],
+      "mimeTypes": [
+        "application/octet-stream"
+      ],
+      "minFileSizeBytes": 1048576
+    },
+    "language": "ar"
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000150,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "settings.changed",
+  "v": 1
+}

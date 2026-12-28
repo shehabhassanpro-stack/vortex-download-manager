@@ -1,0 +1,18 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000002",
+  "payload": {
+    "capabilities": [
+      "handoff",
+      "batch-grabber"
+    ],
+    "clientKind": "extension-brave",
+    "clientVersion": "0.1.1",
+    "maxSupportedV": 1,
+    "minSupportedV": 1
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000010,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "hello",
+  "v": 1
+}

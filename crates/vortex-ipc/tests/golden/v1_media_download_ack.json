@@ -1,0 +1,15 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000026",
+  "payload": {
+    "accepted": true,
+    "formatId": "2160p60-av1",
+    "jobId": "0192f3a4-0000-7000-8000-000000000088",
+    "targetPath": "C:\\Downloads\\Sample 4K.mp4",
+    "title": "Sample 4K"
+  },
+  "replyTo": "0192f3a4-0000-7000-8000-000000000014",
+  "timestampMs": 1764094000230,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "media.downloadAck",
+  "v": 1
+}

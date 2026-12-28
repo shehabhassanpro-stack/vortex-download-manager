@@ -709,8 +709,8 @@ mod server_media_e2e {
 
     #[tokio::test]
     async fn ipc_server_wires_media_inspect_download_detected_and_language_sync() {
-        let temp_dir = std::env::temp_dir().join(format!("vortex-media-ipc-{}", TraceId::new()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
+        let temp_dir_guard = tempfile::tempdir().unwrap();
+        let temp_dir = temp_dir_guard.path().to_path_buf();
 
         let recorded = Arc::new(Mutex::new(RecordedMediaCalls::default()));
         let media_port: Arc<dyn MediaEnginePort> = Arc::new(StubMediaEngine {
@@ -890,6 +890,5 @@ mod server_media_e2e {
 
         cancel.cancel();
         let _ = srv.await;
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

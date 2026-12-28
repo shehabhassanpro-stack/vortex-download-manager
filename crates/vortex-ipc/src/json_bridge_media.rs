@@ -1,23 +1,36 @@
-//! Channel A JSON (`camelCase`) ↔ Protobuf v3 codecs for `media.*` IPC messages (`P2-T09`).
+//! Channel A JSON (`camelCase`) ↔ Protobuf v3 codecs for `media.*` IPC messages (`P2-T09`, `C4-034`, `C3-062`).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
+use crate::json_bridge::deserialize_present_non_null;
 use crate::proto;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaStreamOptionJson {
     format_id: String,
     label: String,
     container: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     approx_size_bytes: Option<u64>,
     audio_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     height: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     fps: Option<u32>,
 }
 
@@ -49,8 +62,8 @@ impl From<proto::MediaStreamOption> for MediaStreamOptionJson {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaSubtitleOptionJson {
     language: String,
     label: String,
@@ -77,24 +90,37 @@ impl From<proto::MediaSubtitleOption> for MediaSubtitleOptionJson {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaDetectedJson {
     page_url: String,
     media_url: String,
     title: String,
     mime_type: String,
+    #[serde(default)]
     options: Vec<MediaStreamOptionJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     media_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     size_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     tab_id: Option<i32>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaInspectRequestJson {
     page_url: String,
     media_url: String,
@@ -103,56 +129,91 @@ struct MediaInspectRequestJson {
     cookies: String,
     top_level_site: String,
     is_playlist: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     media_kind: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaInspectRespJson {
     page_url: String,
     media_url: String,
     title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     duration_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     uploader: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     thumbnail_url: Option<String>,
     is_playlist: bool,
     playlist_count: u32,
+    #[serde(default)]
     options: Vec<MediaStreamOptionJson>,
+    #[serde(default)]
     subtitles: Vec<MediaSubtitleOptionJson>,
     resolved_kind: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaDownloadRequestJson {
     page_url: String,
     media_url: String,
     format_id: String,
+    #[serde(default)]
     subtitle_langs: Vec<String>,
     user_agent: String,
     cookies: String,
     top_level_site: String,
     is_playlist: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     referrer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     media_kind: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaDownloadAckJson {
     job_id: String,
     accepted: bool,
     format_id: String,
     title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
     target_path: Option<String>,
 }
 
@@ -165,6 +226,16 @@ fn parse_media_payload<T: serde::de::DeserializeOwned>(
             ErrorCode::IpcFrameInvalid,
             tid,
             format!("Invalid Channel A media payload fields: {e}"),
+        )
+    })
+}
+
+fn to_media_value<T: Serialize>(value: &T, tid: TraceId) -> Result<Value, VortexError> {
+    serde_json::to_value(value).map_err(|e| {
+        VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            tid,
+            format!("Channel A media JSON serialize error: {e}"),
         )
     })
 }
@@ -253,12 +324,14 @@ pub(crate) fn decode_media_json(
 
 /// Encodes `media.*` [`proto::envelope::Body`] variants into `(msg_type, json_payload)`.
 ///
-/// Returns `None` for non-media body variants.
-pub(crate) fn encode_media_json(body: &proto::envelope::Body) -> Option<(&'static str, Value)> {
+/// Never swallows serialization errors into `Value::Null` (`C4-034` / `C3-062`).
+pub(crate) fn encode_media_json(
+    body: &proto::envelope::Body,
+    tid: TraceId,
+) -> Result<Option<(&'static str, Value)>, VortexError> {
     match body {
-        proto::envelope::Body::MediaDetected(m) => Some((
-            "media.detected",
-            to_json_value(MediaDetectedJson {
+        proto::envelope::Body::MediaDetected(m) => {
+            let wire = MediaDetectedJson {
                 page_url: m.page_url.clone(),
                 media_url: m.media_url.clone(),
                 title: m.title.clone(),
@@ -267,11 +340,11 @@ pub(crate) fn encode_media_json(body: &proto::envelope::Body) -> Option<(&'stati
                 media_kind: m.media_kind.clone(),
                 size_bytes: m.size_bytes,
                 tab_id: m.tab_id,
-            }),
-        )),
-        proto::envelope::Body::MediaInspect(req) => Some((
-            "media.inspect",
-            to_json_value(MediaInspectRequestJson {
+            };
+            Ok(Some(("media.detected", to_media_value(&wire, tid)?)))
+        }
+        proto::envelope::Body::MediaInspect(req) => {
+            let wire = MediaInspectRequestJson {
                 page_url: req.page_url.clone(),
                 media_url: req.media_url.clone(),
                 referrer: req.referrer.clone(),
@@ -280,11 +353,11 @@ pub(crate) fn encode_media_json(body: &proto::envelope::Body) -> Option<(&'stati
                 top_level_site: req.top_level_site.clone(),
                 is_playlist: req.is_playlist,
                 media_kind: req.media_kind.clone(),
-            }),
-        )),
-        proto::envelope::Body::MediaInspectResp(resp) => Some((
-            "media.inspectResp",
-            to_json_value(MediaInspectRespJson {
+            };
+            Ok(Some(("media.inspect", to_media_value(&wire, tid)?)))
+        }
+        proto::envelope::Body::MediaInspectResp(resp) => {
+            let wire = MediaInspectRespJson {
                 page_url: resp.page_url.clone(),
                 media_url: resp.media_url.clone(),
                 title: resp.title.clone(),
@@ -296,11 +369,11 @@ pub(crate) fn encode_media_json(body: &proto::envelope::Body) -> Option<(&'stati
                 options: resp.options.iter().cloned().map(Into::into).collect(),
                 subtitles: resp.subtitles.iter().cloned().map(Into::into).collect(),
                 resolved_kind: resp.resolved_kind.clone(),
-            }),
-        )),
-        proto::envelope::Body::MediaDownload(req) => Some((
-            "media.download",
-            to_json_value(MediaDownloadRequestJson {
+            };
+            Ok(Some(("media.inspectResp", to_media_value(&wire, tid)?)))
+        }
+        proto::envelope::Body::MediaDownload(req) => {
+            let wire = MediaDownloadRequestJson {
                 page_url: req.page_url.clone(),
                 media_url: req.media_url.clone(),
                 format_id: req.format_id.clone(),
@@ -312,26 +385,19 @@ pub(crate) fn encode_media_json(body: &proto::envelope::Body) -> Option<(&'stati
                 referrer: req.referrer.clone(),
                 title: req.title.clone(),
                 media_kind: req.media_kind.clone(),
-            }),
-        )),
-        proto::envelope::Body::MediaDownloadAck(ack) => {
-            let mut obj = json!({
-                "jobId": ack.job_id,
-                "accepted": ack.accepted,
-                "formatId": ack.format_id,
-                "title": ack.title,
-            });
-            if let Some(target_path) = &ack.target_path
-                && let Some(map) = obj.as_object_mut()
-            {
-                map.insert("targetPath".to_owned(), Value::String(target_path.clone()));
-            }
-            Some(("media.downloadAck", obj))
+            };
+            Ok(Some(("media.download", to_media_value(&wire, tid)?)))
         }
-        _ => None,
+        proto::envelope::Body::MediaDownloadAck(ack) => {
+            let wire = MediaDownloadAckJson {
+                job_id: ack.job_id.clone(),
+                accepted: ack.accepted,
+                format_id: ack.format_id.clone(),
+                title: ack.title.clone(),
+                target_path: ack.target_path.clone(),
+            };
+            Ok(Some(("media.downloadAck", to_media_value(&wire, tid)?)))
+        }
+        _ => Ok(None),
     }
-}
-
-fn to_json_value<T: Serialize>(value: T) -> Value {
-    serde_json::to_value(value).unwrap_or(Value::Null)
 }

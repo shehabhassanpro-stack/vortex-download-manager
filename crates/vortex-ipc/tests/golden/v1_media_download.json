@@ -1,0 +1,24 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000014",
+  "payload": {
+    "cookies": "SID=sample",
+    "formatId": "2160p60-av1",
+    "isPlaylist": true,
+    "mediaKind": "youtube",
+    "mediaUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "pageUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "referrer": "https://www.youtube.com/",
+    "subtitleLangs": [
+      "ar",
+      "en"
+    ],
+    "title": "Sample 4K",
+    "topLevelSite": "https://youtube.com",
+    "userAgent": "Mozilla/5.0"
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000120,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "media.download",
+  "v": 1
+}

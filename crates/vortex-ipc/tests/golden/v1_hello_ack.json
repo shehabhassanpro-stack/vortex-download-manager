@@ -1,0 +1,36 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000020",
+  "payload": {
+    "capabilities": [
+      "batch-grabber",
+      "diag-dump",
+      "handoff",
+      "link-refresh",
+      "media"
+    ],
+    "captureRules": {
+      "captureInIncognito": false,
+      "enabled": true,
+      "excludedHosts": [
+        "localhost"
+      ],
+      "extensions": [
+        "zip",
+        "iso",
+        "mkv"
+      ],
+      "mimeTypes": [
+        "application/octet-stream"
+      ],
+      "minFileSizeBytes": 1048576
+    },
+    "coreVersion": "0.1.1",
+    "language": "ar",
+    "negotiatedVersion": 1
+  },
+  "replyTo": "0192f3a4-0000-7000-8000-000000000019",
+  "timestampMs": 1764094000050,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "hello.ack",
+  "v": 1
+}

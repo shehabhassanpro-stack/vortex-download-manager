@@ -1,9 +1,14 @@
-//! Binary length-delimited Protobuf framing, capability negotiation, and `ApiError` conversion.
+//! Binary length-delimited Protobuf framing, capability negotiation, strict header reader,
+//! and `ApiError` conversion (`P0-T14`, `C3-062`, `C3-064`).
 
 use std::collections::BTreeSet;
+use std::io::Read;
 
 use prost::Message;
-use vortex_error::{ApiError, ErrorCode, Recoverability, SuggestedAction, TraceId, VortexError};
+use vortex_error::{
+    ApiError, ErrorCategory, ErrorCode, MAX_API_ERROR_ACTIONS, MAX_API_ERROR_PARAMS,
+    Recoverability, SuggestedAction, TraceId, VortexError,
+};
 
 use crate::proto;
 
@@ -18,6 +23,50 @@ pub const MAX_PIPE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum Native Messaging Host → Extension payload size (`1 MiB` browser hard cap).
 pub const MAX_NATIVE_HOST_TO_EXT_BYTES: usize = 1024 * 1024;
+
+/// Reads a 4-byte LE frame header or returns clean EOF (`Ok(None)`) ONLY when `0` bytes were read.
+///
+/// Rejects `1..=3` truncated header bytes followed by EOF with `VTX-IPC-003` (`C3-064`).
+pub(crate) fn read_header_or_clean_eof<R: Read>(
+    reader: &mut R,
+    trace_id: TraceId,
+) -> Result<Option<[u8; 4]>, VortexError> {
+    let mut hdr = [0_u8; 4];
+    let mut filled = 0_usize;
+    while filled < 4 {
+        let Some(dst) = hdr.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    trace_id,
+                    format!("Truncated IPC frame header: EOF after {filled}/4 bytes"),
+                ));
+            }
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe && filled == 0 => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    trace_id,
+                    format!("Truncated IPC frame header: broken pipe after {filled}/4 bytes"),
+                ));
+            }
+            Err(e) => {
+                return Err(VortexError::coded(
+                    ErrorCode::IpcCoreUnreachable,
+                    trace_id,
+                    format!("IPC header read failed: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(Some(hdr))
+}
 
 /// Encodes a [`proto::Envelope`] with a 4-byte little-endian length prefix.
 ///
@@ -51,7 +100,7 @@ pub fn encode_frame(
         )
     })?;
 
-    let mut out = Vec::with_capacity(4 + payload_len);
+    let mut out = Vec::with_capacity(4_usize.saturating_add(payload_len));
     out.extend_from_slice(&len_u32.to_le_bytes());
     envelope.encode(&mut out).map_err(|err| {
         VortexError::coded(
@@ -175,38 +224,81 @@ pub fn proto_error_from_api(err: &ApiError) -> proto::ApiError {
     }
 }
 
-/// Converts a Protobuf [`proto::ApiError`] back into a typed [`ApiError`].
+/// Converts a Protobuf [`proto::ApiError`] back into a strictly validated [`ApiError`].
 ///
 /// # Errors
-/// Returns `VTX-IPC-003` if required enum discriminants or `trace_id` are invalid.
+/// Returns `VTX-IPC-003` if `trace_id` is invalid/nil, `code`/`category` mismatch,
+/// `recoverability` is invalid, bounds are exceeded, or any `suggested_actions` entry is unknown.
 pub fn proto_error_to_api(wire: &proto::ApiError) -> Result<ApiError, VortexError> {
-    let trace_id = wire
-        .trace_id
-        .parse::<TraceId>()
-        .unwrap_or_else(|_| TraceId::new());
+    proto_error_to_api_with_fallback(wire, TraceId::new())
+}
+
+pub(crate) fn proto_error_to_api_with_fallback(
+    wire: &proto::ApiError,
+    fallback_tid: TraceId,
+) -> Result<ApiError, VortexError> {
+    let tid: TraceId = wire.trace_id.parse().map_err(|_| {
+        VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            fallback_tid,
+            "ApiError.trace_id must be a valid non-nil UUID",
+        )
+    })?;
     let code: ErrorCode = wire.code.parse().map_err(|err| {
         VortexError::coded(
             ErrorCode::IpcFrameInvalid,
-            trace_id,
+            tid,
             format!("invalid ApiError.code: {err}"),
         )
     })?;
+    let category: ErrorCategory = wire.category.parse().map_err(|err| {
+        VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            tid,
+            format!("invalid ApiError.category: {err}"),
+        )
+    })?;
+    if category != code.category() {
+        return Err(VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            tid,
+            format!("ApiError.category `{category}` does not match code `{code}`"),
+        ));
+    }
     let recoverability = Recoverability::from_wire(&wire.recoverability, wire.retry_after_ms)
         .map_err(|err| {
             VortexError::coded(
                 ErrorCode::IpcFrameInvalid,
-                trace_id,
+                tid,
                 format!("invalid ApiError.recoverability: {err}"),
             )
         })?;
-    let mut actions = Vec::with_capacity(wire.suggested_actions.len());
-    for raw_action in &wire.suggested_actions {
-        if let Ok(parsed) = raw_action.parse::<SuggestedAction>() {
-            actions.push(parsed);
-        }
+    if wire.user_message_key.trim().is_empty()
+        || wire.user_message_key.chars().any(char::is_control)
+        || wire.suggested_actions.len() > MAX_API_ERROR_ACTIONS
+        || wire.message_params.len() > MAX_API_ERROR_PARAMS
+    {
+        return Err(VortexError::coded(
+            ErrorCode::IpcFrameInvalid,
+            tid,
+            "ApiError key, actions, or message_params out of bounds",
+        ));
     }
+    let actions = wire
+        .suggested_actions
+        .iter()
+        .map(|raw| {
+            raw.parse::<SuggestedAction>().map_err(|err| {
+                VortexError::coded(
+                    ErrorCode::IpcFrameInvalid,
+                    tid,
+                    format!("invalid ApiError.suggested_actions: {err}"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let mut api = ApiError::new(code, trace_id)
+    let mut api = ApiError::new(code, tid)
         .with_recoverability(recoverability)
         .with_user_message_key(&wire.user_message_key)
         .with_actions(actions)
@@ -220,6 +312,8 @@ pub fn proto_error_to_api(wire: &proto::ApiError) -> Result<ApiError, VortexErro
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     #[test]
@@ -230,15 +324,12 @@ mod tests {
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
-
-        let zero = [0_u8; 4];
         assert_eq!(
-            decode_frame(&zero, MAX_PIPE_FRAME_BYTES)
+            decode_frame(&[0_u8; 4], MAX_PIPE_FRAME_BYTES)
                 .unwrap_err()
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
-
         let too_large = (u32::try_from(MAX_PIPE_FRAME_BYTES).unwrap() + 1).to_le_bytes();
         assert_eq!(
             decode_frame(&too_large, MAX_PIPE_FRAME_BYTES)
@@ -246,7 +337,6 @@ mod tests {
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
-
         let mut mismatch = Vec::from(10_u32.to_le_bytes());
         mismatch.extend_from_slice(&[0xAA, 0xBB]);
         assert_eq!(
@@ -255,7 +345,6 @@ mod tests {
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
-
         let mut corrupt = Vec::from(2_u32.to_le_bytes());
         corrupt.extend_from_slice(&[0xFF, 0xFF]);
         assert_eq!(
@@ -264,14 +353,22 @@ mod tests {
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
-
-        let empty = proto::Envelope::default();
         assert_eq!(
-            encode_frame(&empty, MAX_PIPE_FRAME_BYTES)
+            encode_frame(&proto::Envelope::default(), MAX_PIPE_FRAME_BYTES)
                 .unwrap_err()
                 .code(),
             ErrorCode::IpcFrameInvalid
         );
+        assert!(
+            read_header_or_clean_eof(&mut Cursor::new(&[][..]), TraceId::new())
+                .unwrap()
+                .is_none()
+        );
+        for n in 1..=3 {
+            let err = read_header_or_clean_eof(&mut Cursor::new(vec![1_u8; n]), TraceId::new())
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::IpcFrameInvalid);
+        }
     }
 
     #[test]
@@ -295,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn api_error_round_trips_through_proto() {
+    fn api_error_round_trips_and_rejects_mismatch_nil_trace_and_unknown_action() {
         let tid = TraceId::new();
         let original = ApiError::new(ErrorCode::NetRateLimited, tid)
             .with_recoverability(Recoverability::Transient {
@@ -305,13 +402,33 @@ mod tests {
             .with_technical_detail("429 Too Many Requests");
 
         let wire = proto_error_from_api(&original);
-        let decoded = proto_error_to_api(&wire).unwrap();
-        assert_eq!(decoded, original);
+        assert_eq!(proto_error_to_api(&wire).unwrap(), original);
 
         let mut bad_code = wire.clone();
         bad_code.code = "INVALID".to_owned();
         assert_eq!(
             proto_error_to_api(&bad_code).unwrap_err().code(),
+            ErrorCode::IpcFrameInvalid
+        );
+
+        let mut bad_cat = wire.clone();
+        bad_cat.category = "Disk".to_owned();
+        assert_eq!(
+            proto_error_to_api(&bad_cat).unwrap_err().code(),
+            ErrorCode::IpcFrameInvalid
+        );
+
+        let mut bad_tid = wire.clone();
+        bad_tid.trace_id = "00000000-0000-0000-0000-000000000000".to_owned();
+        assert_eq!(
+            proto_error_to_api(&bad_tid).unwrap_err().code(),
+            ErrorCode::IpcFrameInvalid
+        );
+
+        let mut bad_action = wire.clone();
+        bad_action.suggested_actions = vec!["NotARealAction".to_owned()];
+        assert_eq!(
+            proto_error_to_api(&bad_action).unwrap_err().code(),
             ErrorCode::IpcFrameInvalid
         );
 

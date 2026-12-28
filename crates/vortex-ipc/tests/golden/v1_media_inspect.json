@@ -1,0 +1,18 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000024",
+  "payload": {
+    "cookies": "SID=sample",
+    "isPlaylist": true,
+    "mediaKind": "youtube",
+    "mediaUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "pageUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "referrer": "https://www.youtube.com/",
+    "topLevelSite": "https://youtube.com",
+    "userAgent": "Mozilla/5.0"
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000210,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "media.inspect",
+  "v": 1
+}

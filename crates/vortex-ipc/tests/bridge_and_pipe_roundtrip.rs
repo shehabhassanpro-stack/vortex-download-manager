@@ -104,7 +104,7 @@ fn channel_a_json_round_trips_all_phase1_envelope_types_and_enforces_1mib_cap() 
 
 #[test]
 fn sync_pipe_client_times_out_cleanly_with_ipc_core_unreachable() {
-    let missing_pipe = format!(r"\\.\pipe\vortex-missing-{}", TraceId::new());
+    let missing_pipe = format!(r"\\.\pipe\vortex-core-missing-{}", TraceId::new());
     let err = SyncPipeClient::connect_with_timeout(
         &missing_pipe,
         Duration::from_millis(60),
@@ -124,4 +124,192 @@ fn sync_pipe_client_times_out_cleanly_with_ipc_core_unreachable() {
     };
     let raw = encode_frame(&ping, 1024).unwrap();
     assert_eq!(decode_frame(&raw, 1024).unwrap(), ping);
+}
+
+#[cfg(feature = "server")]
+mod common;
+
+#[cfg(feature = "server")]
+mod batch_and_capabilities {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+    use vortex_application::{EventBus, LinkRefreshBeginPayload, LogEntryDto};
+    use vortex_domain::DownloadId;
+    use vortex_error::{ErrorCode, TraceId};
+    use vortex_ipc::{CORE_CAPABILITIES, proto, serve_ipc_stream};
+
+    use super::common::{
+        DelayedMediaEngine, RecordingByteSource, build_test_app_and_bus, do_hello, make_env,
+        read_env, write_env,
+    };
+
+    fn make_handoff(idx: usize) -> proto::DownloadHandoff {
+        proto::DownloadHandoff {
+            url: format!("https://example.com/file-{idx}.zip"),
+            final_url: format!("https://cdn.example.com/file-{idx}.zip"),
+            referrer: "https://example.com/page".to_owned(),
+            suggested_name: format!("file-{idx}.zip"),
+            mime_type: "application/zip".to_owned(),
+            size_bytes: Some(2_097_152),
+            user_agent: "Mozilla/5.0".to_owned(),
+            cookies: String::new(),
+            headers: BTreeMap::new(),
+            incognito: false,
+            source: "context-menu".to_owned(),
+            auto_start: true,
+            top_level_site: "https://example.com".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn server_handles_download_batch_diagnostics_and_enforces_capabilities() {
+        assert!(CORE_CAPABILITIES.contains(&"batch-grabber"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sample_log = LogEntryDto {
+            timestamp: "2026-12-28T00:00:00Z".to_owned(),
+            level: "INFO".to_owned(),
+            target: "vortex_core".to_owned(),
+            message: "Authorization: Bearer SUPER_SECRET_LOG_TOKEN".to_owned(),
+            trace_id: Some(TraceId::new().to_string()),
+        };
+        let (app, bus) = build_test_app_and_bus(
+            tmp.path(),
+            Arc::new(RecordingByteSource::new()),
+            Arc::new(DelayedMediaEngine {
+                delay: Duration::ZERO,
+            }),
+            vec![sample_log],
+            32,
+        );
+        let bus_dyn: Arc<dyn EventBus> = bus.clone();
+        let cancel = CancellationToken::new();
+
+        // 1. Authorized client with ["handoff", "batch-grabber", "diag-dump"]
+        let (mut ext_client, ext_server) = tokio::io::duplex(256 * 1024);
+        let ext_srv = tokio::spawn(serve_ipc_stream(
+            ext_server,
+            Arc::clone(&app),
+            Arc::clone(&bus_dyn),
+            cancel.child_token(),
+        ));
+        let ack = do_hello(
+            &mut ext_client,
+            "extension-brave",
+            &["handoff", "batch-grabber", "diag-dump"],
+        )
+        .await;
+        assert!(ack.capabilities.iter().any(|c| c == "batch-grabber"));
+
+        // Valid 3-item DownloadBatch -> accepted=true
+        write_env(
+            &mut ext_client,
+            &make_env(
+                "batch-ok",
+                proto::envelope::Body::DownloadBatch(proto::DownloadBatch {
+                    items: (0..3).map(make_handoff).collect(),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let batch_reply = read_env(&mut ext_client).await.unwrap();
+        assert!(matches!(
+            batch_reply.body,
+            Some(proto::envelope::Body::DownloadHandoffAck(a)) if a.accepted
+        ));
+
+        // Oversized 501-item DownloadBatch -> VTX-SEC-001
+        write_env(
+            &mut ext_client,
+            &make_env(
+                "batch-501",
+                proto::envelope::Body::DownloadBatch(proto::DownloadBatch {
+                    items: (0..501).map(make_handoff).collect(),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let over_reply = read_env(&mut ext_client).await.unwrap();
+        assert!(matches!(
+            over_reply.body,
+            Some(proto::envelope::Body::Error(e)) if e.code == ErrorCode::SecPolicyViolation.as_str()
+        ));
+
+        // DiagnosticsDumpReq -> redacted DiagnosticsDumpResp
+        write_env(
+            &mut ext_client,
+            &make_env(
+                "diag-1",
+                proto::envelope::Body::DiagnosticsReq(proto::DiagnosticsDumpReq {
+                    max_entries: 50,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let diag_reply = read_env(&mut ext_client).await.unwrap();
+        match diag_reply.body {
+            Some(proto::envelope::Body::DiagnosticsResp(r)) => {
+                assert!(r.extension_logs_jsonl.contains("vortex_core"));
+                assert!(!r.extension_logs_jsonl.contains("SUPER_SECRET_LOG_TOKEN"));
+            }
+            other => panic!("expected DiagnosticsResp, got {other:?}"),
+        }
+
+        // 2. Unnegotiated "cli" client with only ["health-check"]
+        let (mut cli_client, cli_server) = tokio::io::duplex(64 * 1024);
+        let cli_srv = tokio::spawn(serve_ipc_stream(
+            cli_server,
+            Arc::clone(&app),
+            Arc::clone(&bus_dyn),
+            cancel.child_token(),
+        ));
+        let _cli_ack = do_hello(&mut cli_client, "cli", &["health-check"]).await;
+
+        // Publish LinkRefreshRequested -> cli MUST receive 0 unsolicited LinkRefreshBegin pushes!
+        bus.publish(vortex_application::AppEvent::LinkRefreshRequested(
+            LinkRefreshBeginPayload {
+                download_id: DownloadId::new(),
+                referrer_url: "https://portal.test/dl".to_owned(),
+                expected_name: "a.bin".to_owned(),
+                expected_mime: "application/octet-stream".to_owned(),
+                expected_size_bytes: Some(1_024),
+                trace_id: TraceId::new(),
+            },
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), read_env(&mut cli_client))
+                .await
+                .is_err(),
+            "unnegotiated cli client must NOT receive unsolicited LinkRefreshBegin pushes"
+        );
+
+        // Unnegotiated DownloadBatch -> VTX-IPC-003
+        write_env(
+            &mut cli_client,
+            &make_env(
+                "cli-batch",
+                proto::envelope::Body::DownloadBatch(proto::DownloadBatch {
+                    items: vec![make_handoff(0)],
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let cli_reply = read_env(&mut cli_client).await.unwrap();
+        assert!(matches!(
+            cli_reply.body,
+            Some(proto::envelope::Body::Error(e)) if e.code == ErrorCode::IpcFrameInvalid.as_str()
+        ));
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), ext_srv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_srv).await;
+    }
 }

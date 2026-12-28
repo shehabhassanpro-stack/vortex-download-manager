@@ -51,6 +51,31 @@ fn forward_to_existing_instance_and_exit(sid: &str, cli_url: Option<String>) {
             .ok()
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
+        let hello = proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: TraceId::new().to_string(),
+            reply_to: String::new(),
+            trace_id: tid.to_string(),
+            timestamp_ms: now_ms,
+            body: Some(proto::envelope::Body::Hello(proto::HelloRequest {
+                client_kind: "desktop".to_owned(),
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                min_supported_v: PROTOCOL_VERSION,
+                max_supported_v: PROTOCOL_VERSION,
+                capabilities: vec!["bring-to-front".to_owned()],
+            })),
+        };
+        if client.send_envelope(&hello).is_err()
+            || !matches!(
+                client.recv_envelope(),
+                Ok(Some(proto::Envelope {
+                    body: Some(proto::envelope::Body::HelloAck(_)),
+                    ..
+                }))
+            )
+        {
+            return;
+        }
         let env = proto::Envelope {
             protocol_version: PROTOCOL_VERSION,
             message_id: TraceId::new().to_string(),

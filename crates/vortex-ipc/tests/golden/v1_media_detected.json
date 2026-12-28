@@ -1,0 +1,28 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000013",
+  "payload": {
+    "mediaKind": "hls",
+    "mediaUrl": "https://cdn.example.com/master.m3u8",
+    "mimeType": "application/vnd.apple.mpegurl",
+    "options": [
+      {
+        "approxSizeBytes": 420000000,
+        "audioOnly": false,
+        "container": "mp4",
+        "formatId": "2160p60-av1",
+        "fps": 60,
+        "height": 2160,
+        "label": "2160p60 4K"
+      }
+    ],
+    "pageUrl": "https://example.com/watch",
+    "sizeBytes": 250000000,
+    "tabId": 7,
+    "title": "Sample Stream"
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000110,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "media.detected",
+  "v": 1
+}

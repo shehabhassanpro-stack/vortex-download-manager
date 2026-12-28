@@ -1,7 +1,7 @@
-//! Server-side `media.*` IPC RPC handlers (`P2-T09` / `Protocol-Spec.md` §2.2).
+//! Server-side `media.*` IPC RPC handlers (`P2-T09`, `C3-061`).
 //!
 //! Validates all untrusted extension inputs (`VTX-SEC-001`), wraps `cookies` immediately into
-//! zeroized [`SecretString`] (`TH-28`), and dispatches to [`ApplicationService`].
+//! zeroized [`SecretString`] (`TH-28`), zeroizes rejected buffers, and dispatches to [`ApplicationService`].
 
 use vortex_application::{
     ApplicationService, MediaDetectedNoticeDto, MediaDownloadDispatchCommand, MediaInspectCommand,
@@ -9,6 +9,7 @@ use vortex_application::{
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_observability::SecretString;
+use zeroize::Zeroize;
 
 use crate::proto;
 use crate::server::{make_error_reply, make_reply, unix_now_ms};
@@ -52,14 +53,16 @@ pub(crate) fn handle_media_detected(
 pub(crate) async fn handle_media_inspect(
     req_msg_id: &str,
     trace_id: TraceId,
-    req: proto::MediaInspectRequest,
+    mut req: proto::MediaInspectRequest,
     app: &ApplicationService,
 ) -> proto::Envelope {
     if let Err(err) = validate_media_inspect(&req, trace_id) {
+        req.cookies.zeroize();
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     }
 
     let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
+        req.cookies.zeroize();
         let err = VortexError::coded(
             ErrorCode::SecPolicyViolation,
             trace_id,
@@ -67,7 +70,6 @@ pub(crate) async fn handle_media_inspect(
         );
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     };
-    // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
     let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
     let cmd = MediaInspectCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),
@@ -120,14 +122,16 @@ pub(crate) async fn handle_media_inspect(
 pub(crate) async fn handle_media_download(
     req_msg_id: &str,
     trace_id: TraceId,
-    req: proto::MediaDownloadRequest,
+    mut req: proto::MediaDownloadRequest,
     app: &ApplicationService,
 ) -> proto::Envelope {
     if let Err(err) = validate_media_download(&req, trace_id) {
+        req.cookies.zeroize();
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     }
 
     let Some(origin_key) = OriginPinnedCredentials::origin_key_from_url(&req.media_url) else {
+        req.cookies.zeroize();
         let err = VortexError::coded(
             ErrorCode::SecPolicyViolation,
             trace_id,
@@ -135,7 +139,6 @@ pub(crate) async fn handle_media_download(
         );
         return make_error_reply(req_msg_id, trace_id, err.as_api_error());
     };
-    // Wrap inbound normal + CHIPS cookies in zeroized `SecretString` immediately (`TH-28`).
     let secret_cookies = (!req.cookies.is_empty()).then(|| SecretString::from(req.cookies));
     let cmd = MediaDownloadDispatchCommand {
         page_url: (!req.page_url.is_empty()).then_some(req.page_url),

@@ -1,0 +1,11 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000023",
+  "payload": {
+    "openUrl": "https://example.com/release.iso"
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000200,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "bringToFront",
+  "v": 1
+}

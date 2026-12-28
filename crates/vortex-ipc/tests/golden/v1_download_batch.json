@@ -1,0 +1,29 @@
+{
+  "id": "0192f3a4-0000-7000-8000-000000000012",
+  "payload": {
+    "items": [
+      {
+        "autoStart": true,
+        "cookies": "sid=sample_cookie",
+        "finalUrl": "https://cdn.example.com/release.iso",
+        "headers": {
+          "Accept-Language": "ar,en;q=0.9"
+        },
+        "incognito": true,
+        "mimeType": "application/octet-stream",
+        "referrer": "https://example.com/downloads",
+        "sizeBytes": 1073741824,
+        "source": "determining-filename",
+        "suggestedName": "release.iso",
+        "topLevelSite": "https://example.com",
+        "url": "https://example.com/download?id=42",
+        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Brave/1.0"
+      }
+    ]
+  },
+  "replyTo": "",
+  "timestampMs": 1764094000100,
+  "traceId": "0192f3a4-0000-7000-8000-000000000001",
+  "type": "download.batch",
+  "v": 1
+}
