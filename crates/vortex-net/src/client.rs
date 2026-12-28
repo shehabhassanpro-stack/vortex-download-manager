@@ -459,7 +459,9 @@ impl HttpByteSource {
 }
 
 fn is_hyper_parse_error(err: &hyper::Error) -> bool {
-    err.is_parse() || err.is_parse_too_large() || err.is_parse_status()
+    // `hyper::Error::is_parse()` matches all `Kind::Parse(_)` variants (including
+    // `Parse::TooLarge` and `Parse::UriTooLong`) without requiring `hyper/server`.
+    err.is_parse() || err.is_parse_status()
 }
 
 #[async_trait]
@@ -609,5 +611,53 @@ impl ByteSource for HttpByteSource {
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             self.pool.quarantine_ip(ip);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vortex_domain::{DownloadId, SystemClock};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn client_only_hyper_parse_classification_rejects_header_bomb_without_server_feature() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                let pad = "H".repeat(1024);
+                for i in 0..90 {
+                    let _ = write!(resp, "X-Bomb-{i:02}: {pad}\r\n");
+                }
+                resp.push_str("Content-Length: 2\r\nConnection: close\r\n\r\nOK");
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = HttpByteSource::new(
+            Arc::new(SystemClock::new()),
+            HttpClientConfig::for_local_testing(),
+        )
+        .unwrap();
+        let req = ResourceRequest::new(
+            DownloadId::new(),
+            format!("http://127.0.0.1:{}/bomb", addr.port()),
+            TraceId::new(),
+        );
+        let err = client
+            .probe_and_stream(&req)
+            .await
+            .expect_err("90 KiB header bomb must classify as NetMalformedResponse");
+        assert_eq!(err.code(), ErrorCode::NetMalformedResponse);
+        server.abort();
     }
 }

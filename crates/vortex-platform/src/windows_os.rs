@@ -1,18 +1,23 @@
-//! Windows OS integration facade implementing [`PlatformIntegration`] (`P1-T22`, `P1-T29`, `R3-T10`).
+//! Windows OS integration facade implementing [`PlatformIntegration`] (`P1-T22`, `P1-T29`, `R3-T10`, `R3-T11`).
 //!
-//! Pure safe Rust facade delegating Win32 security primitives to [`crate::win32_security`],
-//! dedicated STA COM/Shell operations to [`crate::com_sta`], fail-closed MotW/AV scanning to
+//! Pure safe Rust facade (`0` `unsafe`) delegating Win32 security primitives to [`crate::win32_security`],
+//! dedicated STA COM/Shell operations to [`crate::com_sta`], dedicated `vortex-win32-power` sleep
+//! inhibition to [`crate::power_worker`], dedicated `vortex-win32-mta` metered-network polling &
+//! scoped-privilege power actions to [`crate::power_network`], fail-closed MotW/AV scanning to
 //! [`crate::motw`], and tamper-verified Native Host registration to [`crate::native_hosts`].
 
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 use vortex_application::{
-    AppResult, BrowserIntegrationStatusDto, ChildJobGuard, PlatformIntegration, SleepInhibitorGuard,
+    AppResult, BrowserIntegrationStatusDto, ChildJobGuard, ClipboardPollOutcome,
+    PlatformIntegration, SleepInhibitorGuard,
 };
-use vortex_error::TraceId;
+use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::SecretString;
 
 pub use crate::com_sta::query_free_disk_bytes;
@@ -26,6 +31,8 @@ pub use crate::native_hosts::{
     OFFICIAL_FIREFOX_EXTENSION_ID,
 };
 use crate::native_hosts::{check_native_hosts_impl, register_native_hosts_impl};
+use crate::power_network::{MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker};
+use crate::power_worker::PowerExecutionWorker;
 pub use crate::win32_security::{
     SingleInstanceGuard, SingleInstanceOutcome, ValidatedSid, WindowsSleepGuard,
     enforce_owner_only_directory_acl, query_current_user_sid, try_to_wide_nul,
@@ -34,15 +41,30 @@ pub use crate::win32_security::{
 #[cfg(windows)]
 pub use crate::win32_security::{create_owner_only_pipe_server, verify_connected_pipe_owner_sid};
 
-/// Production Windows [`PlatformIntegration`] adapter (`P1-T22`).
-#[derive(Debug, Clone)]
+type PowerHookFn = Arc<dyn Fn(TraceId) -> AppResult<()> + Send + Sync>;
+
+/// Production Windows [`PlatformIntegration`] adapter (`P1-T22`, `R3-T10`, `R3-T11`).
+#[derive(Clone)]
 pub struct WindowsPlatform {
     manifest_dir: PathBuf,
     installer_manifest_dirs: Vec<PathBuf>,
     registry_prefix_override: Option<String>,
     online_flag: Arc<AtomicBool>,
-    /// `0` = query Windows `INetworkCostManager` live, `1` = force unmetered, `2` = force metered (tests).
+    /// `0` = live `vortex-win32-mta` watch channel, `1` = force unmetered, `2` = force metered (tests).
     metered_override: Arc<AtomicU8>,
+    power_worker: Arc<OnceLock<PowerExecutionWorker>>,
+    mta_worker: Arc<OnceLock<MtaNetworkCostWorker>>,
+    pre_power_flush_hook: Arc<OnceLock<PowerHookFn>>,
+    app_exit_hook: Arc<OnceLock<PowerHookFn>>,
+}
+
+impl fmt::Debug for WindowsPlatform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsPlatform")
+            .field("manifest_dir", &self.manifest_dir)
+            .field("online", &self.online_flag.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl WindowsPlatform {
@@ -55,6 +77,10 @@ impl WindowsPlatform {
             registry_prefix_override: None,
             online_flag: Arc::new(AtomicBool::new(true)),
             metered_override: Arc::new(AtomicU8::new(0)),
+            power_worker: Arc::new(OnceLock::new()),
+            mta_worker: Arc::new(OnceLock::new()),
+            pre_power_flush_hook: Arc::new(OnceLock::new()),
+            app_exit_hook: Arc::new(OnceLock::new()),
         }
     }
 
@@ -80,10 +106,76 @@ impl WindowsPlatform {
         self
     }
 
+    /// Registers a pre-power flush hook invoked strictly BEFORE sleep/shutdown OS syscalls (`C3-075`).
+    pub fn register_pre_power_flush_hook(&self, hook: PowerHookFn) {
+        let _ = self.pre_power_flush_hook.set(hook);
+    }
+
+    /// Registers the graceful application exit callback invoked by [`PlatformIntegration::request_app_exit`] (`C3-075`).
+    pub fn register_app_exit_hook(&self, hook: PowerHookFn) {
+        let _ = self.app_exit_hook.set(hook);
+    }
+
     /// Shared atomic connectivity flag updated by [`crate::lifecycle::spawn_connectivity_monitor`].
     #[must_use]
     pub fn online_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.online_flag)
+    }
+
+    /// Subscribes to the dedicated `vortex-win32-mta` metered-network `watch::Receiver<bool>` (`C3-075`).
+    #[must_use]
+    pub fn subscribe_metered_network(&self) -> watch::Receiver<bool> {
+        match self.metered_override.load(Ordering::Relaxed) {
+            1 => watch::channel(false).1,
+            2 => watch::channel(true).1,
+            _ => self
+                .get_or_spawn_mta_worker()
+                .map_or_else(|| watch::channel(false).1, MtaNetworkCostWorker::subscribe),
+        }
+    }
+
+    /// Executes the registered pre-power flush hook strictly BEFORE invoking `power_action` (`C3-075`, `W3-T10`).
+    ///
+    /// # Errors
+    /// Aborts without invoking `power_action` if the pre-power flush hook returns an error.
+    pub fn execute_power_action_with_pre_flush<F>(
+        &self,
+        trace_id: TraceId,
+        power_action: F,
+    ) -> AppResult<()>
+    where
+        F: FnOnce(TraceId) -> AppResult<()>,
+    {
+        if let Some(flush_hook) = self.pre_power_flush_hook.get() {
+            flush_hook(trace_id)?;
+        }
+        power_action(trace_id)
+    }
+
+    fn get_or_spawn_power_worker(&self, trace_id: TraceId) -> AppResult<&PowerExecutionWorker> {
+        if let Some(existing) = self.power_worker.get() {
+            return Ok(existing);
+        }
+        let spawned = PowerExecutionWorker::spawn(trace_id)?;
+        let _ = self.power_worker.set(spawned);
+        self.power_worker.get().ok_or_else(|| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                "Failed initializing vortex-win32-power worker",
+            )
+        })
+    }
+
+    fn get_or_spawn_mta_worker(&self) -> Option<&MtaNetworkCostWorker> {
+        if let Some(existing) = self.mta_worker.get() {
+            return Some(existing);
+        }
+        let spawned =
+            MtaNetworkCostWorker::spawn(MTA_METERED_POLL_INTERVAL, TraceId::from_unix_ms(0))
+                .ok()?;
+        let _ = self.mta_worker.set(spawned);
+        self.mta_worker.get()
     }
 }
 
@@ -95,9 +187,12 @@ impl PlatformIntegration for WindowsPlatform {
 
     fn acquire_sleep_inhibitor(
         &self,
-        _trace_id: TraceId,
+        trace_id: TraceId,
     ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(WindowsSleepGuard::acquire()))
+        let guard = self
+            .get_or_spawn_power_worker(trace_id)?
+            .acquire_guard(trace_id)?;
+        Ok(Box::new(guard))
     }
 
     async fn apply_motw_and_av_scan(
@@ -141,20 +236,35 @@ impl PlatformIntegration for WindowsPlatform {
         match self.metered_override.load(Ordering::Relaxed) {
             1 => false,
             2 => true,
-            _ => crate::power_network::query_windows_metered_connection(),
+            _ => self
+                .get_or_spawn_mta_worker()
+                .is_some_and(MtaNetworkCostWorker::is_metered),
         }
     }
 
     fn request_system_sleep(&self, trace_id: TraceId) -> AppResult<()> {
-        crate::power_network::request_windows_sleep(trace_id)
+        self.execute_power_action_with_pre_flush(
+            trace_id,
+            crate::power_network::request_windows_sleep,
+        )
     }
 
     fn request_system_shutdown(&self, trace_id: TraceId) -> AppResult<()> {
-        crate::power_network::request_windows_shutdown(trace_id)
+        self.execute_power_action_with_pre_flush(
+            trace_id,
+            crate::power_network::request_windows_shutdown,
+        )
     }
 
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
+    fn request_app_exit(&self, trace_id: TraceId) -> AppResult<()> {
+        if let Some(hook) = self.app_exit_hook.get() {
+            return hook(trace_id);
+        }
+        Err(VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            trace_id,
+            "WindowsPlatform::request_app_exit invoked before app_exit_hook was wired",
+        ))
     }
 
     fn free_disk_bytes(&self, target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
@@ -208,6 +318,14 @@ impl PlatformIntegration for WindowsPlatform {
 
     fn read_clipboard_unprotected_text(&self, max_utf16_units: usize) -> Option<SecretString> {
         crate::clipboard::read_windows_clipboard_unprotected_text(max_utf16_units)
+    }
+
+    fn poll_clipboard_if_changed(
+        &self,
+        last_seq: Option<u32>,
+        max_utf16_units: usize,
+    ) -> ClipboardPollOutcome {
+        crate::clipboard::poll_windows_clipboard_if_changed(last_seq, max_utf16_units)
     }
 }
 

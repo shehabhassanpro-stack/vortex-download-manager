@@ -183,7 +183,9 @@ impl ByteStream for HyperBodyStream {
 }
 
 fn is_malformed_body_error(err: &hyper::Error) -> bool {
-    if err.is_parse() || err.is_parse_too_large() || err.is_parse_status() {
+    // `hyper::Error::is_parse()` already covers `Parse::TooLarge`/`Parse::UriTooLong`
+    // in client-only `hyper` builds where `is_parse_too_large()` is feature-gated out.
+    if err.is_parse() || err.is_parse_status() {
         return true;
     }
     let mut source = std::error::Error::source(err);

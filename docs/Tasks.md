@@ -754,13 +754,13 @@ flowchart LR
   - **Blueprints & Gates:** `BP01 §2.4` (`BP01 §4.3`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-platform --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `windows_os.rs` (`1,215` LOC `#6` God-File) completes decomposition into `win32/*` in Wave 5 (`C3-080`, `C3-081`); pre-extract `win32_security.rs` & `com_sta.rs` per `BP01 §2.4.4`.
-- [ ] **`R3-T11`** **Level 3 `vortex-platform` Top-Level `WM_QUERYENDSESSION` Window (`lifecycle.rs:267-280`), Safe Self-Healing, Power/MTA Threads, Zeroized Clipboard & Diagnostics ZIP** *(Tier: `Neon extra high`)*
+- [x] **`R3-T11`** **Level 3 `vortex-platform` Top-Level `WM_QUERYENDSESSION` Window (`lifecycle.rs:267-280`), Safe Self-Healing, Power/MTA Threads, Zeroized Clipboard & Diagnostics ZIP** *(Tier: `Neon extra high`)*
   - **Scope:** `crates/vortex-platform/src/{lifecycle,power_worker,power_network,clipboard,diagnostics}.rs`, `crates/vortex-platform/src/windows_os.rs` (sleep/power delegations), `crates/vortex-platform/tests/diagnostic_bundle_zero_leakage.rs`.
   - **Defects (`7`):** `C3-070`, `C3-072`, `C3-073`, `C3-075`, `C3-076`, `C3-077`, `C3-078`
   - **Blueprints & Gates:** `BP01 §2.1, §2.3` (`BP01 §4.3`); `BP02 §2.1.3, §2.4.3, §2.6.3, §2.6.4, §2.7.1` (`W3-T07`..`W3-T11`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; cargo clippy -p vortex-platform --all-targets --all-features --locked -- -D warnings`
   - **Cross-Wave Note:** `diagnostics.rs` (`502` LOC) & remaining `windows_os.rs` split finalize in Wave 5 (`C3-080`, `C3-081`).
-- [ ] **Wave 3 Exit Gate (`69 / 69` Defects Green — Unblocks Wave 4):**
+- [x] **Wave 3 Exit Gate (`69 / 69` Defects Green — Unblocks Wave 4):**
   ```powershell
   cargo check -p vortex-bridge --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
   cargo nextest run -p vortex-net -p vortex-proto-ftp -p vortex-media -p vortex-ipc -p vortex-bridge -p vortex-platform --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 34 | 0 | 24 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 36 | 0 | 22 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **170** | **3** | **56** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **172** | **3** | **54** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

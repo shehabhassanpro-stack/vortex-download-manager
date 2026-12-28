@@ -14,16 +14,13 @@ mod win_impl {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
-    use vortex_application::{AppResult, SleepInhibitorGuard};
+    use vortex_application::AppResult;
     use vortex_error::{ErrorCode, TraceId, VortexError};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GetLastError, HANDLE, WAIT_ABANDONED,
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::System::Power::{
-        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
-    };
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     use super::SingleInstanceOutcome;
@@ -146,42 +143,11 @@ mod win_impl {
             }
         }
     }
-
-    /// RAII sleep-prevention token calling `SetThreadExecutionState` (`§24.3` & `P1-T22`).
-    #[derive(Debug)]
-    pub struct WindowsSleepGuard {
-        active: bool,
-    }
-
-    impl WindowsSleepGuard {
-        #[allow(unsafe_code)]
-        pub(crate) fn acquire() -> Self {
-            // SAFETY: `SetThreadExecutionState` takes only a bitmask flag value.
-            unsafe {
-                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-            }
-            Self { active: true }
-        }
-    }
-
-    impl Drop for WindowsSleepGuard {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            if self.active {
-                // SAFETY: Clears `ES_SYSTEM_REQUIRED` while keeping `ES_CONTINUOUS`.
-                unsafe {
-                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
-                }
-            }
-        }
-    }
-
-    impl SleepInhibitorGuard for WindowsSleepGuard {}
 }
 
 #[cfg(not(windows))]
 mod non_win_impl {
-    use vortex_application::{AppResult, SleepInhibitorGuard};
+    use vortex_application::AppResult;
     use vortex_error::{ErrorCode, TraceId, VortexError};
 
     use super::SingleInstanceOutcome;
@@ -222,21 +188,10 @@ mod non_win_impl {
             Self::try_acquire(mutex_suffix, trace_id)
         }
     }
-
-    /// Non-Windows sleep inhibitor no-op guard (`C3-079`).
-    #[derive(Debug)]
-    pub struct WindowsSleepGuard;
-
-    impl WindowsSleepGuard {
-        pub(crate) const fn acquire() -> Self {
-            Self
-        }
-    }
-
-    impl SleepInhibitorGuard for WindowsSleepGuard {}
 }
 
+pub use crate::power_worker::WindowsSleepGuard;
 #[cfg(not(windows))]
-pub use non_win_impl::{SingleInstanceGuard, WindowsSleepGuard};
+pub use non_win_impl::SingleInstanceGuard;
 #[cfg(windows)]
-pub use win_impl::{SingleInstanceGuard, WindowsSleepGuard};
+pub use win_impl::SingleInstanceGuard;

@@ -1,173 +1,58 @@
-//! Startup Self-Healing (`§24.2`), Graceful Shutdown Coordinator (`<= 5s` flush +
-//! `PRAGMA wal_checkpoint(TRUNCATE)` + `WM_QUERYENDSESSION`/`WM_ENDSESSION` listener — `§24.3`),
-//! and Background Internet Connectivity Monitor (`P1-T22`).
+//! Startup Self-Healing (`§24.2`, `C3-073`), Graceful Shutdown Coordinator (`<= 5s` 6-stage
+//! flush + `PRAGMA wal_checkpoint(TRUNCATE)` + top-level `WM_QUERYENDSESSION`/`WM_ENDSESSION`
+//! listener — `§24.3`, `C3-072`), and Background Internet Connectivity Monitor (`P1-T22`).
 
-#![allow(unsafe_code)]
-
-use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::ptr;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use vortex_application::{
-    AppEvent, AppResult, DatabaseHealthPort, DownloadRepository, EngineControlPort, EventBus,
-    SidecarMetadata,
+use vortex_application::{AppEvent, AppResult, DatabaseHealthPort, EngineControlPort, EventBus};
+use vortex_error::{ErrorCode, TraceId, VortexError};
+
+pub use crate::self_healing::{
+    MAX_SELF_HEAL_SCAN_DEPTH, MAX_SELF_HEAL_SIDECAR_BYTES, SelfHealingSummary,
+    run_startup_self_healing,
 };
-use vortex_domain::{
-    CategorizationPolicy, Clock, Download, DownloadCommand, DownloadId, PersistedDownload,
-    Priority, QueueId, Resource, SegmentMap, Timestamps,
-};
-use vortex_error::TraceId;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-    RegisterClassW, TranslateMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
-};
+pub use crate::shutdown_window::{OS_SHUTDOWN_BARRIER_TIMEOUT, ShutdownWindowHandle};
 
-/// Summary returned by [`run_startup_self_healing`] (`§24.2` & `P1-T22`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SelfHealingSummary {
-    /// Downloads that were active during a prior crash and cleanly reconciled to `Paused`.
-    pub reconciled_dirty_ids: Vec<DownloadId>,
-    /// Orphan `.vortex.meta` sidecars re-imported into SQLite.
-    pub imported_sidecar_ids: Vec<DownloadId>,
-    /// Unrecoverable zero-byte/orphan `.vortex` files cleaned up.
-    pub cleaned_orphan_files: usize,
-}
+type PreWalHook = Arc<dyn Fn(TraceId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+type PostWalHook = Arc<dyn Fn() + Send + Sync>;
 
-/// Reconciles prior dirty active states to resumable `Paused` and audits `.vortex` / `.vortex.meta`
-/// files across `scan_dirs` (`§24.2` & `P1-T22`).
-///
-/// # Errors
-/// Returns an error if querying or saving reconciled downloads in SQLite fails.
-pub async fn run_startup_self_healing(
-    download_repo: &dyn DownloadRepository,
-    scan_dirs: &[PathBuf],
-    clock: &dyn Clock,
-    trace_id: TraceId,
-) -> AppResult<SelfHealingSummary> {
-    let mut summary = SelfHealingSummary::default();
-    let existing = download_repo.list_all(trace_id).await?;
-    let mut known_ids: HashSet<DownloadId> = HashSet::with_capacity(existing.len());
-    let mut known_temp_paths: HashSet<PathBuf> = HashSet::with_capacity(existing.len());
-    let now_ms = clock.now_unix_ms();
+const BG_TASK_JOIN_BUDGET: Duration = Duration::from_millis(300);
+const ENGINE_DRAIN_BUDGET: Duration = Duration::from_millis(4_400);
 
-    // 1. Reconcile any download that crashed while `Probing`, `Downloading`, `Retrying`, `PostProcessing`, or `Verifying`
-    for mut dl in existing {
-        known_ids.insert(dl.id());
-        known_temp_paths.insert(dl.temp_path());
-
-        if dl.state().is_active() {
-            dl.reconcile_crash_to_paused(now_ms);
-            let _ = dl.apply(DownloadCommand::Pause, now_ms, trace_id);
-            download_repo.save(&dl, trace_id).await?;
-            summary.reconciled_dirty_ids.push(dl.id());
-        }
-    }
-
-    // 2. Audit download directories for orphan `.vortex.meta` sidecars or dangling `0`-byte `.vortex` files
-    for dir in scan_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-
-            if name_str.ends_with(".vortex.meta") {
-                if let Ok(raw) = std::fs::read_to_string(&path)
-                    && let Ok(meta) = serde_json::from_str::<SidecarMetadata>(&raw)
-                    && !known_ids.contains(&meta.download_id)
-                {
-                    let temp_vortex = meta.save_dir.join(format!("{}.vortex", meta.file_name));
-                    if temp_vortex.exists() {
-                        let cat = CategorizationPolicy::classify(&meta.file_name, None).id;
-                        let Ok(segments) = SegmentMap::from_completed(
-                            meta.total_size,
-                            meta.supports_range,
-                            meta.completed_ranges,
-                            trace_id,
-                        ) else {
-                            continue;
-                        };
-                        let downloaded = segments.completed_bytes();
-                        let mut resource = Resource::new(meta.url);
-                        resource.final_url = meta.final_url;
-                        resource.validators = meta.validators;
-
-                        let Ok(recovered) = Download::from_persisted(
-                            PersistedDownload {
-                                id: meta.download_id,
-                                resource,
-                                save_dir: meta.save_dir,
-                                file_name: meta.file_name,
-                                state: vortex_domain::DownloadState::Paused {
-                                    paused_at_ms: now_ms,
-                                    downloaded_bytes: downloaded,
-                                },
-                                segments,
-                                priority: Priority::Normal,
-                                category_id: cat,
-                                queue_id: QueueId::main_queue(),
-                                expected_hash: meta.expected_hash,
-                                times: Timestamps::from_parts(
-                                    meta.updated_at_ms,
-                                    Some(meta.updated_at_ms),
-                                    now_ms.max(meta.updated_at_ms),
-                                    None,
-                                )
-                                .unwrap_or_else(|_| Timestamps::new(now_ms)),
-                            },
-                            trace_id,
-                        ) else {
-                            continue;
-                        };
-                        download_repo.save(&recovered, trace_id).await?;
-                        known_ids.insert(recovered.id());
-                        known_temp_paths.insert(recovered.temp_path());
-                        summary.imported_sidecar_ids.push(recovered.id());
-                    }
-                }
-            } else if std::path::Path::new(name_str)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("vortex"))
-                && !known_temp_paths.contains(&path)
-            {
-                let companion_meta = PathBuf::from(format!("{}.meta", path.display()));
-                let is_empty = std::fs::metadata(&path).map_or(true, |m| m.len() == 0);
-                if !companion_meta.exists() && is_empty && std::fs::remove_file(&path).is_ok() {
-                    summary.cleaned_orphan_files += 1;
-                }
-            }
-        }
-    }
-
-    Ok(summary)
-}
-
-/// Coordinates the `<= 5s` Graceful Shutdown sequence (`§24.3` & `ADR-017`):
+/// Coordinates the idempotent `<= 5s` 6-stage Graceful Shutdown sequence (`§24.3`, `ADR-017`, `C3-072`):
 /// 1. Cancels IPC & background monitors (`shutdown_token`).
-/// 2. Flushes all `DownloadActor` checkpoints (`EngineControlPort::shutdown_gracefully`).
-/// 3. Executes `PRAGMA wal_checkpoint(TRUNCATE)` (`DatabaseHealthPort::wal_checkpoint_truncate`).
+/// 2. Joins registered background tasks within a bounded slice.
+/// 3. Flushes all `DownloadActor` checkpoints (`EngineControlPort::shutdown_gracefully`, `<= 4.4s`).
+/// 4. Runs pre-WAL hooks (e.g., purging expired deletions).
+/// 5. Executes `PRAGMA wal_checkpoint(TRUNCATE)` (`DatabaseHealthPort::wal_checkpoint_truncate`).
+/// 6. Runs post-WAL hooks (e.g., flushing logs & notifying OS/UI exit barriers).
+///
+/// Every concurrent caller shares the exact same [`OnceCell`] completion barrier and never returns
+/// early while shutdown is mid-flight (`INV-LIFE-2`).
 pub struct GracefulShutdownCoordinator {
     engine: Arc<dyn EngineControlPort>,
     db_health: Arc<dyn DatabaseHealthPort>,
     shutdown_token: CancellationToken,
-    executed: AtomicBool,
+    completion_cell: OnceCell<Result<(), (ErrorCode, String)>>,
+    os_barrier: Arc<(Mutex<bool>, Condvar)>,
+    bg_tasks: Mutex<Vec<JoinHandle<()>>>,
+    pre_wal_hooks: Mutex<Vec<PreWalHook>>,
+    post_wal_hooks: Mutex<Vec<PostWalHook>>,
+    window_handle: Mutex<Option<ShutdownWindowHandle>>,
 }
 
-impl std::fmt::Debug for GracefulShutdownCoordinator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for GracefulShutdownCoordinator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GracefulShutdownCoordinator")
+            .field("completed", &self.is_completed())
             .finish_non_exhaustive()
     }
 }
@@ -184,7 +69,12 @@ impl GracefulShutdownCoordinator {
             engine,
             db_health,
             shutdown_token,
-            executed: AtomicBool::new(false),
+            completion_cell: OnceCell::new(),
+            os_barrier: Arc::new((Mutex::new(false), Condvar::new())),
+            bg_tasks: Mutex::new(Vec::new()),
+            pre_wal_hooks: Mutex::new(Vec::new()),
+            post_wal_hooks: Mutex::new(Vec::new()),
+            window_handle: Mutex::new(None),
         })
     }
 
@@ -194,103 +84,182 @@ impl GracefulShutdownCoordinator {
         self.shutdown_token.clone()
     }
 
-    /// Runs the complete idempotent Graceful Shutdown protocol within `<= 5 seconds`.
+    /// Returns `true` once all 6 shutdown stages have completed.
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.completion_cell.initialized()
+    }
+
+    /// Registers a background [`JoinHandle`] drained in Stage 2 after `shutdown_token.cancel()`.
+    pub fn register_background_task(&self, handle: JoinHandle<()>) {
+        let mut tasks = self
+            .bg_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.push(handle);
+    }
+
+    /// Registers an async Stage-4 hook invoked after engine drain and strictly before WAL truncation.
+    pub fn register_pre_wal_hook(&self, hook: PreWalHook) {
+        let mut hooks = self
+            .pre_wal_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks.push(hook);
+    }
+
+    /// Registers a synchronous Stage-6 hook invoked after WAL truncation (e.g., log flush / UI exit).
+    pub fn register_post_wal_hook(&self, hook: PostWalHook) {
+        let mut hooks = self
+            .post_wal_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks.push(hook);
+    }
+
+    /// Exposes the synchronous `Condvar` completion barrier waited by the `WM_ENDSESSION` thread.
+    #[must_use]
+    pub fn os_barrier(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.os_barrier)
+    }
+
+    /// Stores an owned [`ShutdownWindowHandle`] so dropping the coordinator tears down the window cleanly.
+    pub(crate) fn attach_shutdown_window(&self, handle: ShutdownWindowHandle) {
+        let mut slot = self
+            .window_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(handle);
+    }
+
+    /// Detaches and returns any attached [`ShutdownWindowHandle`] for explicit deterministic teardown.
+    #[must_use]
+    pub fn take_shutdown_window(&self) -> Option<ShutdownWindowHandle> {
+        let mut slot = self
+            .window_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take()
+    }
+
+    /// Runs the complete idempotent 6-stage Graceful Shutdown protocol within `<= 5 seconds`.
+    ///
+    /// Concurrent callers share the single in-flight execution and return only after all 6 stages
+    /// (including `PRAGMA wal_checkpoint(TRUNCATE)` and post-WAL hooks) finish (`C3-072`).
     ///
     /// # Errors
-    /// Returns an error only if `wal_checkpoint(TRUNCATE)` fails after actor flush.
+    /// Returns an error if `wal_checkpoint(TRUNCATE)` fails after actor flush.
     pub async fn execute(&self, trace_id: TraceId) -> AppResult<()> {
-        if self.executed.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        let outcome = self
+            .completion_cell
+            .get_or_init(|| async { self.run_six_stage_shutdown(trace_id).await })
+            .await;
+
+        match outcome {
+            Ok(()) => Ok(()),
+            Err((code, msg)) => Err(VortexError::coded(*code, trace_id, msg.clone())),
         }
-        tracing::info!(%trace_id, "Initiating Vortex Graceful Shutdown Protocol (<= 5s budget)");
+    }
+
+    async fn run_six_stage_shutdown(&self, trace_id: TraceId) -> Result<(), (ErrorCode, String)> {
+        tracing::info!(%trace_id, "Initiating Vortex 6-Stage Graceful Shutdown Protocol (<= 5s budget)");
+
+        // Stage 1: Cancel IPC, monitors, and child tokens
         self.shutdown_token.cancel();
 
-        // Flush all active actors & checkpoints within strict <= 4.5s budget
+        // Stage 2: Join registered background tasks within bounded slice
+        let bg_handles = {
+            let mut guard = self
+                .bg_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if !bg_handles.is_empty() {
+            let _ = tokio::time::timeout(BG_TASK_JOIN_BUDGET, async {
+                for handle in bg_handles {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+        }
+
+        // Stage 3: Flush all active DownloadActor checkpoints within <= 4.4s budget
         let _ = tokio::time::timeout(
-            Duration::from_millis(4_500),
+            ENGINE_DRAIN_BUDGET,
             self.engine.shutdown_gracefully(trace_id),
         )
         .await;
 
-        // Merge SQLite WAL cleanly into main DB file (`PRAGMA wal_checkpoint(TRUNCATE)`)
-        self.db_health.wal_checkpoint_truncate(trace_id).await?;
-        tracing::info!(%trace_id, "Graceful Shutdown completed cleanly (WAL truncated)");
-        Ok(())
-    }
-}
-
-static OS_SHUTDOWN_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
-
-// SAFETY: Win32 `WNDPROC` callback invoked exclusively by the OS message pump on our dedicated
-// message-only window thread; touches only lock-free `OS_SHUTDOWN_NOTIFY` or delegates to `DefWindowProcW`.
-unsafe extern "system" fn shutdown_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
-        if let Some(notify) = OS_SHUTDOWN_NOTIFY.get() {
-            notify.notify_waiters();
+        // Stage 4: Pre-WAL hooks (e.g., purge expired pending deletions)
+        let pre_hooks = {
+            let guard = self
+                .pre_wal_hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        for hook in pre_hooks {
+            hook(trace_id).await;
         }
-        return 1;
+
+        // Stage 5: Merge SQLite WAL cleanly into main DB file (`PRAGMA wal_checkpoint(TRUNCATE)`)
+        let wal_res = self
+            .db_health
+            .wal_checkpoint_truncate(trace_id)
+            .await
+            .map_err(|e| (e.code(), e.to_string()));
+
+        // Stage 6: Run post-WAL hooks (e.g., ObservabilityHandle::flush) and release OS barrier
+        let post_hooks = {
+            let guard = self
+                .post_wal_hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        for hook in post_hooks {
+            hook();
+        }
+        self.signal_os_barrier();
+
+        if wal_res.is_ok() {
+            tracing::info!(%trace_id, "Graceful Shutdown completed cleanly (WAL truncated)");
+        }
+        wal_res
     }
-    // SAFETY: Standard Win32 default window procedure forwarding.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+
+    fn signal_os_barrier(&self) {
+        let (lock, cv) = &*self.os_barrier;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done = true;
+        cv.notify_all();
+    }
 }
 
-/// Installs OS shutdown listeners (`WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `Ctrl+C`) that
-/// automatically invoke [`GracefulShutdownCoordinator::execute`] (`§24.3` & `P1-T22`).
+/// Installs OS shutdown listeners (hidden top-level `WM_QUERYENDSESSION`/`WM_ENDSESSION` window
+/// and `Ctrl+C`) wired to [`GracefulShutdownCoordinator::execute`] and stores the listener handle
+/// on `coordinator` for deterministic teardown (`§24.3`, `C3-072`, `W3-T08`).
 pub fn install_os_shutdown_listeners(coordinator: Arc<GracefulShutdownCoordinator>) {
-    let notify = Arc::clone(OS_SHUTDOWN_NOTIFY.get_or_init(|| Arc::new(Notify::new())));
+    let coord_slot = Arc::clone(&coordinator);
+    if let Some(handle) = install_os_shutdown_listeners_with_handle(coordinator) {
+        coord_slot.attach_shutdown_window(handle);
+    }
+}
 
-    // Spawn dedicated lightweight Win32 hidden window thread for `WM_QUERYENDSESSION` / `WM_ENDSESSION`
-    let _ = std::thread::Builder::new()
-        .name("vortex-wm-endsession".to_owned())
-        .spawn(|| {
-            let class_name: Vec<u16> = OsStr::new("VortexShutdownListenerWindow")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: Registers a minimal Win32 window class and pumps messages until thread exit.
-            unsafe {
-                let hinstance = GetModuleHandleW(ptr::null());
-                let wc = WNDCLASSW {
-                    style: 0,
-                    lpfnWndProc: Some(shutdown_wndproc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
-                    hInstance: hinstance,
-                    hIcon: ptr::null_mut(),
-                    hCursor: ptr::null_mut(),
-                    hbrBackground: ptr::null_mut(),
-                    lpszMenuName: ptr::null(),
-                    lpszClassName: class_name.as_ptr(),
-                };
-                let _ = RegisterClassW(&raw const wc);
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    class_name.as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    ptr::null_mut(),
-                    hinstance,
-                    ptr::null(),
-                );
-                if !hwnd.is_null() {
-                    let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
-                        let _ = TranslateMessage(&raw const msg);
-                        let _ = DispatchMessageW(&raw const msg);
-                    }
-                }
-            }
-        });
+/// Installs OS shutdown listeners and returns the owned [`ShutdownWindowHandle`] explicitly so
+/// callers/tests can inspect the top-level `HWND` and tear it down deterministically (`C3-072`).
+#[must_use]
+pub fn install_os_shutdown_listeners_with_handle(
+    coordinator: Arc<GracefulShutdownCoordinator>,
+) -> Option<ShutdownWindowHandle> {
+    let notify = Arc::new(Notify::new());
+    let window_handle = crate::shutdown_window::spawn_shutdown_window(
+        Arc::clone(&notify),
+        coordinator.os_barrier(),
+    );
 
     let cancel = coordinator.token();
     tokio::spawn(async move {
@@ -304,6 +273,8 @@ pub fn install_os_shutdown_listeners(coordinator: Arc<GracefulShutdownCoordinato
             () = cancel.cancelled() => {}
         }
     });
+
+    window_handle
 }
 
 /// Spawns a lightweight connectivity monitor publishing [`AppEvent::ConnectivityChanged`] on transitions (`P1-T22`).
@@ -313,7 +284,7 @@ pub fn spawn_connectivity_monitor(
     event_bus: Arc<dyn EventBus>,
     interval: Duration,
     cancel: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(100)));
         loop {
