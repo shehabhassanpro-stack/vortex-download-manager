@@ -96,6 +96,7 @@ export interface BackgroundRouterDeps {
       language: UiLanguage | undefined,
       traceId?: string,
     ) => boolean;
+    readonly sendLinkRefreshCancelIfConnected?: (downloadId: string, traceId?: string) => boolean;
   };
   readonly catalog: TabMediaCatalog;
   readonly ring: ExtensionRingBuffer;
@@ -105,6 +106,7 @@ export interface BackgroundRouterDeps {
   readonly setLanguage: (lang: ExtensionLocale) => void;
   readonly markAltBypass: (tabId?: number, pageUrl?: string) => void;
   readonly persistSessionState: () => void;
+  readonly persistLocalSettings?: (pendingSync: boolean) => void;
   readonly updateTabBadge: (tabId: number) => void;
   readonly broadcastSettings?: () => void;
   readonly linkRefresh?: LinkRefreshRegistry;
@@ -253,7 +255,11 @@ function handlePrivilegedUiMessage(
     const id = typeof msg.downloadId === "string" ? msg.downloadId.trim() : "";
     if (id.length > 0) {
       deps.linkRefresh?.cancel(id);
+      deps.bridge.sendLinkRefreshCancelIfConnected?.(id);
     } else {
+      for (const entry of deps.linkRefresh?.listActive() ?? []) {
+        deps.bridge.sendLinkRefreshCancelIfConnected?.(entry.downloadId);
+      }
       deps.linkRefresh?.cancelAll();
     }
     deps.onLinkRefreshChanged?.();
@@ -288,7 +294,8 @@ function handlePrivilegedUiMessage(
       return false;
     }
     deps.engine.updateRules(msg.rules);
-    deps.bridge.sendSettingsChangedIfConnected?.(msg.rules, deps.getLanguage());
+    const synced = deps.bridge.sendSettingsChangedIfConnected?.(msg.rules, deps.getLanguage());
+    deps.persistLocalSettings?.(synced === false);
     deps.persistSessionState();
     deps.broadcastSettings?.();
     sendResponse({ ok: true, rules: deps.engine.currentRules() });
@@ -298,7 +305,8 @@ function handlePrivilegedUiMessage(
   if (msg.kind === "vortex.setLanguage" && msg.language !== undefined) {
     const lang = normalizeLocale(msg.language);
     deps.setLanguage(lang);
-    deps.bridge.sendSettingsChangedIfConnected?.(deps.engine.currentRules(), lang);
+    const synced = deps.bridge.sendSettingsChangedIfConnected?.(deps.engine.currentRules(), lang);
+    deps.persistLocalSettings?.(synced === false);
     deps.persistSessionState();
     deps.broadcastSettings?.();
     sendResponse({ ok: true, language: lang });

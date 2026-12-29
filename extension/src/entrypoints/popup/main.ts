@@ -1,14 +1,16 @@
 import type {
   CaptureRules,
+  DownloadHandoffAck,
   MediaDownloadAck,
   MediaInspectResp,
   MediaKind,
   UiLanguage,
 } from "@vortex/protocol";
-import { DEFAULT_CAPTURE_RULES } from "../../lib/capture-engine";
+import { DEFAULT_CAPTURE_RULES, ReversedLabelRadixTrie } from "../../lib/capture-engine";
 import {
   DEFAULT_LOCALE,
   applyDocumentLocale,
+  formatLocalizedError,
   getMessages,
   normalizeLocale,
   type ExtensionLocale,
@@ -17,50 +19,65 @@ import {
 import { renderLinkRefreshBanner } from "../../lib/link-refresh-banner";
 import type { PendingLinkRefreshEntry } from "../../lib/link-refresh-state";
 import type { DetectedMediaItem } from "../../lib/media-detector";
+import { requestRequiredHostPermissions } from "../../lib/permissions";
+import { formatOptionSize, formatVideoDuration } from "../../lib/video-pill/pill-format";
 
 interface StatusReply {
   readonly connected: boolean;
   readonly rules: CaptureRules;
   readonly language?: UiLanguage;
   readonly pendingRefreshes?: readonly PendingLinkRefreshEntry[];
+  readonly hostPermissionsGranted?: boolean;
 }
-
 interface RefreshListReply {
   readonly ok: boolean;
   readonly entries: readonly PendingLinkRefreshEntry[];
 }
-
 interface GrabLinksReply {
   readonly ok: boolean;
   readonly sent: number;
+  readonly truncatedByCount?: boolean;
+  readonly truncatedBySize?: boolean;
   readonly error?: string;
 }
-
 interface TabMediaReply {
   readonly items: readonly DetectedMediaItem[];
   readonly language?: UiLanguage;
 }
-
 interface QuickReply {
   readonly ok: boolean;
+  readonly ack?: DownloadHandoffAck;
   readonly error?: string;
 }
-
 interface MediaInspectReply {
   readonly ok: boolean;
   readonly result?: MediaInspectResp;
   readonly error?: string;
 }
-
 interface MediaDownloadReply {
   readonly ok: boolean;
   readonly ack?: MediaDownloadAck;
   readonly error?: string;
 }
 
+const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
+  document.getElementById(id) as T | null;
+
+function mkEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  cls?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (cls !== undefined) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
 let currentRules: CaptureRules = DEFAULT_CAPTURE_RULES;
 let currentLocale: ExtensionLocale = DEFAULT_LOCALE;
 let currentConnected = false;
+let isHydrated = false;
 let activeTabHost: string | null = null;
 let activeTabId: number | null = null;
 let detectedMedia: readonly DetectedMediaItem[] = [];
@@ -68,27 +85,50 @@ let pendingRefreshes: readonly PendingLinkRefreshEntry[] = [];
 const inspectedByItemId = new Map<string, MediaInspectResp>();
 const busyItemIds = new Set<string>();
 
-const badgeEl = document.getElementById("status-badge");
-const statusTextEl = document.getElementById("status-text");
-const langToggleBtn = document.getElementById("lang-toggle") as HTMLButtonElement | null;
-const refreshCardEl = document.getElementById("refresh-card");
-const refreshListEl = document.getElementById("refresh-list");
-const toggleEl = document.getElementById("capture-toggle") as HTMLInputElement | null;
-const mediaCardEl = document.getElementById("media-card");
-const mediaCountPillEl = document.getElementById("media-count-pill");
-const mediaListEl = document.getElementById("media-list");
-const siteCardEl = document.getElementById("site-card");
-const currentHostEl = document.getElementById("current-host");
-const toggleSiteBtn = document.getElementById("toggle-site-btn") as HTMLButtonElement | null;
-const grabLinksBtn = document.getElementById("grab-links-btn") as HTMLButtonElement | null;
-const formEl = document.getElementById("quick-form") as HTMLFormElement | null;
-const urlInputEl = document.getElementById("quick-url") as HTMLInputElement | null;
-const feedbackEl = document.getElementById("feedback-msg");
-const optionsBtnEl = document.getElementById("open-options");
+const badgeEl = byId("status-badge");
+const statusTextEl = byId("status-text");
+const langToggleBtn = byId<HTMLButtonElement>("lang-toggle");
+const hostPermCardEl = byId("host-perm-card");
+const grantPermBtn = byId<HTMLButtonElement>("grant-perm-btn");
+const refreshCardEl = byId("refresh-card");
+const refreshListEl = byId("refresh-list");
+const toggleEl = byId<HTMLInputElement>("capture-toggle");
+const mediaCardEl = byId("media-card");
+const mediaCountPillEl = byId("media-count-pill");
+const mediaListEl = byId("media-list");
+const siteCardEl = byId("site-card");
+const currentHostEl = byId("current-host");
+const toggleSiteBtn = byId<HTMLButtonElement>("toggle-site-btn");
+const grabLinksBtn = byId<HTMLButtonElement>("grab-links-btn");
+const formEl = byId<HTMLFormElement>("quick-form");
+const urlInputEl = byId<HTMLInputElement>("quick-url");
+const feedbackEl = byId("feedback-msg");
+const optionsBtnEl = byId("open-options");
+
+const setFeedback = (text: string): void => {
+  if (feedbackEl !== null) feedbackEl.textContent = text;
+};
+
+async function safeSendMessage<T>(payload: unknown): Promise<T | undefined> {
+  try {
+    return (await chrome.runtime.sendMessage(payload)) as T | undefined;
+  } catch (err: unknown) {
+    setFeedback(
+      formatLocalizedError(err instanceof Error ? err.message : String(err), currentLocale),
+    );
+    return undefined;
+  }
+}
+
+function setHydrationControlsEnabled(ready: boolean): void {
+  isHydrated = ready;
+  for (const el of [toggleEl, toggleSiteBtn, grabLinksBtn, langToggleBtn]) {
+    if (el !== null) el.disabled = !ready;
+  }
+}
 
 function isHostExcluded(host: string, rules: CaptureRules): boolean {
-  const norm = host.toLowerCase();
-  return rules.excludedHosts.some((h) => h.toLowerCase() === norm);
+  return new ReversedLabelRadixTrie(rules.excludedHosts).isExcluded(host);
 }
 
 function kindLabel(kind: MediaKind, msg: ExtensionMessages): string {
@@ -102,38 +142,16 @@ function kindLabel(kind: MediaKind, msg: ExtensionMessages): string {
   return labels[kind];
 }
 
-function formatApproxSize(bytes?: number): string {
-  if (bytes === undefined || bytes <= 0) return "";
-  const mib = bytes / (1024 * 1024);
-  return mib >= 1024 ? ` ~${(mib / 1024).toFixed(1)} GB` : ` ~${Math.max(1, Math.round(mib))} MB`;
-}
-
-function formatDuration(secs?: number): string {
-  if (secs === undefined || secs <= 0) return "";
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = Math.floor(secs % 60);
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-}
-
-function formatFriendlyError(rawError: string | undefined, msg: ExtensionMessages): string {
-  if (rawError === undefined || rawError.length === 0) return msg.coreDisconnectedErr;
-  if (rawError.includes("VTX-SEC-002")) return msg.mediaDrmBlocked;
-  if (rawError.includes("not installed yet")) return msg.mediaToolchainMissing;
-  return rawError;
-}
-
 function applyLocale(locale: ExtensionLocale): void {
   currentLocale = locale;
   applyDocumentLocale(document, locale);
   renderConnectionBadge();
   renderRefreshBanner();
   renderSiteToggle();
-  renderMediaList();
+  renderMediaList(true);
 }
 
-function renderRefreshBanner(): void {
+function renderRefreshBanner(focusRestoreIdx?: number): void {
   renderLinkRefreshBanner(
     document,
     refreshCardEl,
@@ -141,32 +159,28 @@ function renderRefreshBanner(): void {
     pendingRefreshes,
     getMessages(currentLocale),
     (downloadId) => {
-      void chrome.runtime
-        .sendMessage({ kind: "vortex.cancelLinkRefresh", downloadId })
-        .then((resp: unknown) => {
-          const r = resp as RefreshListReply | undefined;
+      const idx = pendingRefreshes.findIndex((e) => e.downloadId === downloadId);
+      void safeSendMessage<RefreshListReply>({ kind: "vortex.cancelLinkRefresh", downloadId }).then(
+        (r) => {
           pendingRefreshes = Array.isArray(r?.entries) ? r.entries : [];
-          renderRefreshBanner();
-        })
-        .catch(() => undefined);
+          renderRefreshBanner(idx >= 0 ? idx : 0);
+        },
+      );
     },
+    focusRestoreIdx,
   );
 }
 
 function renderConnectionBadge(): void {
   const msg = getMessages(currentLocale);
-  if (badgeEl !== null) {
-    badgeEl.dataset["connected"] = currentConnected ? "true" : "false";
-  }
+  if (badgeEl !== null) badgeEl.dataset["connected"] = currentConnected ? "true" : "false";
   if (statusTextEl !== null) {
     statusTextEl.textContent = currentConnected ? msg.statusConnected : msg.statusFallback;
   }
 }
 
 function renderSiteToggle(): void {
-  if (siteCardEl === null || currentHostEl === null || toggleSiteBtn === null) {
-    return;
-  }
+  if (siteCardEl === null || currentHostEl === null || toggleSiteBtn === null) return;
   if (activeTabHost === null) {
     siteCardEl.hidden = true;
     return;
@@ -179,130 +193,186 @@ function renderSiteToggle(): void {
   toggleSiteBtn.textContent = excluded ? msg.reenableSiteBtn : msg.excludeSiteBtn;
 }
 
-function renderMediaList(): void {
-  if (mediaCardEl === null || mediaListEl === null || mediaCountPillEl === null) {
-    return;
+function buildMediaRow(item: DetectedMediaItem, msg: ExtensionMessages): HTMLDivElement {
+  const inspected = inspectedByItemId.get(item.id);
+  const isBusy = busyItemIds.has(item.id);
+  const row = mkEl("div", "media-item");
+  row.dataset["itemId"] = item.id;
+  row.dataset["inspected"] = inspected !== undefined ? "true" : "false";
+
+  const top = mkEl("div", "media-item-top");
+  const titleEl = mkEl("bdi", "media-item-title");
+  titleEl.dir = "auto";
+  const dur = formatVideoDuration(inspected?.durationSecs);
+  const baseTitle = inspected?.title ?? item.title;
+  titleEl.textContent = dur.length > 0 ? `${baseTitle} (${dur})` : baseTitle;
+  titleEl.title = item.mediaUrl;
+  top.append(mkEl("span", "media-kind-pill", kindLabel(item.kind, msg)), titleEl);
+
+  if (inspected === undefined) {
+    const inspectBtn = mkEl(
+      "button",
+      "btn-media-action",
+      isBusy ? msg.mediaInspecting : msg.mediaInspectBtn,
+    );
+    inspectBtn.type = "button";
+    inspectBtn.disabled = isBusy;
+    inspectBtn.addEventListener("click", (ev) => {
+      if (ev.isTrusted) void inspectMediaItem(item);
+    });
+    top.append(inspectBtn);
+    row.append(top);
+    return row;
   }
+
+  row.append(top);
+  if (inspected.isPlaylist && inspected.options.length === 0) {
+    row.append(mkEl("p", "media-note", msg.mediaPlaylistNotice(inspected.playlistCount)));
+    return row;
+  }
+  if (inspected.options.length === 0) {
+    const controls = mkEl("div", "media-controls");
+    const retryBtn = mkEl(
+      "button",
+      "btn-media-action",
+      isBusy ? msg.mediaInspecting : msg.mediaRetryInspectBtn,
+    );
+    retryBtn.type = "button";
+    retryBtn.disabled = isBusy;
+    retryBtn.addEventListener("click", (ev) => {
+      if (ev.isTrusted) void inspectMediaItem(item);
+    });
+    controls.append(mkEl("p", "media-note", msg.pillNoFormats), retryBtn);
+    row.append(controls);
+    return row;
+  }
+
+  const controls = mkEl("div", "media-controls");
+  const formatSelect = mkEl("select", "media-select");
+  formatSelect.setAttribute("aria-label", msg.mediaFormatSelectAria);
+  for (const opt of inspected.options) {
+    const approx = formatOptionSize(opt.approxSizeBytes);
+    const optEl = mkEl(
+      "option",
+      undefined,
+      `${opt.label} (${opt.container.toUpperCase()}${approx.length > 0 ? ` ${approx}` : ""})`,
+    );
+    optEl.value = opt.formatId;
+    formatSelect.append(optEl);
+  }
+  controls.append(formatSelect);
+
+  let subSelect: HTMLSelectElement | null = null;
+  if (inspected.subtitles.length > 0) {
+    subSelect = mkEl("select", "media-select media-select-sub");
+    subSelect.setAttribute("aria-label", msg.mediaSubtitlesLabel);
+    const noneOpt = mkEl(
+      "option",
+      undefined,
+      `${msg.mediaSubtitlesLabel}: ${msg.mediaNoSubtitles}`,
+    );
+    noneOpt.value = "";
+    subSelect.append(noneOpt);
+    for (const sub of inspected.subtitles) {
+      const sOpt = mkEl("option", undefined, `${sub.label} (${sub.language})`);
+      sOpt.value = sub.language;
+      subSelect.append(sOpt);
+    }
+    controls.append(subSelect);
+  }
+
+  const dlBtn = mkEl(
+    "button",
+    "btn-media-dl",
+    isBusy ? msg.mediaDownloading : msg.mediaDownloadBtn,
+  );
+  dlBtn.type = "button";
+  dlBtn.disabled = isBusy;
+  dlBtn.addEventListener("click", (ev) => {
+    if (!ev.isTrusted) return;
+    const selectedSub = subSelect?.value ?? "";
+    void downloadMediaItem(
+      item,
+      inspected,
+      formatSelect.value,
+      selectedSub.length > 0 ? [selectedSub] : [],
+    );
+  });
+  controls.append(dlBtn);
+  row.append(controls);
+  return row;
+}
+
+function patchMediaRowBusyState(itemId: string): boolean {
+  if (mediaListEl === null) return false;
+  const rows = mediaListEl.querySelectorAll<HTMLElement>(".media-item");
+  const msg = getMessages(currentLocale);
+  const isBusy = busyItemIds.has(itemId);
+  const inspected = inspectedByItemId.get(itemId);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row?.dataset["itemId"] !== itemId) continue;
+    if ((row.dataset["inspected"] === "true") !== (inspected !== undefined)) return false;
+    const actionBtn = row.querySelector<HTMLButtonElement>(".btn-media-action");
+    if (actionBtn !== null) {
+      actionBtn.disabled = isBusy;
+      actionBtn.textContent = isBusy
+        ? msg.mediaInspecting
+        : inspected !== undefined
+          ? msg.mediaRetryInspectBtn
+          : msg.mediaInspectBtn;
+    }
+    const dlBtn = row.querySelector<HTMLButtonElement>(".btn-media-dl");
+    if (dlBtn !== null) {
+      dlBtn.disabled = isBusy;
+      dlBtn.textContent = isBusy ? msg.mediaDownloading : msg.mediaDownloadBtn;
+    }
+    return true;
+  }
+  return false;
+}
+
+function renderMediaList(forceRebuild = false): void {
+  if (mediaCardEl === null || mediaListEl === null || mediaCountPillEl === null) return;
   const msg = getMessages(currentLocale);
   if (detectedMedia.length === 0) {
     mediaCardEl.hidden = true;
     mediaListEl.replaceChildren();
     return;
   }
-
   mediaCardEl.hidden = false;
   mediaCountPillEl.textContent = String(detectedMedia.length);
-  const frag = document.createDocumentFragment();
 
-  for (const item of detectedMedia) {
-    const inspected = inspectedByItemId.get(item.id);
-    const isBusy = busyItemIds.has(item.id);
-
-    const row = document.createElement("div");
-    row.className = "media-item";
-
-    const top = document.createElement("div");
-    top.className = "media-item-top";
-
-    const kindPill = document.createElement("span");
-    kindPill.className = "media-kind-pill";
-    kindPill.textContent = kindLabel(item.kind, msg);
-
-    const titleEl = document.createElement("span");
-    titleEl.className = "media-item-title";
-    const dur = formatDuration(inspected?.durationSecs);
-    titleEl.textContent =
-      dur.length > 0
-        ? `${inspected?.title ?? item.title} (${dur})`
-        : (inspected?.title ?? item.title);
-    titleEl.title = item.mediaUrl;
-
-    top.append(kindPill, titleEl);
-
-    if (inspected === undefined) {
-      const inspectBtn = document.createElement("button");
-      inspectBtn.type = "button";
-      inspectBtn.className = "btn-media-action";
-      inspectBtn.disabled = isBusy;
-      inspectBtn.textContent = isBusy ? msg.mediaInspecting : msg.mediaInspectBtn;
-      inspectBtn.addEventListener("click", () => {
-        void inspectMediaItem(item);
-      });
-      top.append(inspectBtn);
-      row.append(top);
-    } else {
-      row.append(top);
-      if (inspected.isPlaylist && inspected.options.length === 0) {
-        const note = document.createElement("p");
-        note.className = "media-note";
-        note.textContent = msg.mediaPlaylistNotice(inspected.playlistCount);
-        row.append(note);
-      } else if (inspected.options.length > 0) {
-        const controls = document.createElement("div");
-        controls.className = "media-controls";
-
-        const formatSelect = document.createElement("select");
-        formatSelect.className = "media-select";
-        for (const opt of inspected.options) {
-          const optEl = document.createElement("option");
-          optEl.value = opt.formatId;
-          optEl.textContent = `${opt.label} (${opt.container.toUpperCase()}${formatApproxSize(opt.approxSizeBytes)})`;
-          formatSelect.append(optEl);
+  if (!forceRebuild) {
+    const existingRows = mediaListEl.querySelectorAll<HTMLElement>(".media-item");
+    if (existingRows.length === detectedMedia.length) {
+      let allPatched = true;
+      for (let i = 0; i < detectedMedia.length; i += 1) {
+        const item = detectedMedia[i];
+        if (
+          item === undefined ||
+          existingRows[i]?.dataset["itemId"] !== item.id ||
+          !patchMediaRowBusyState(item.id)
+        ) {
+          allPatched = false;
+          break;
         }
-        controls.append(formatSelect);
-
-        let subSelect: HTMLSelectElement | null = null;
-        if (inspected.subtitles.length > 0) {
-          subSelect = document.createElement("select");
-          subSelect.className = "media-select media-select-sub";
-          subSelect.setAttribute("aria-label", msg.mediaSubtitlesLabel);
-          const noneOpt = document.createElement("option");
-          noneOpt.value = "";
-          noneOpt.textContent = `${msg.mediaSubtitlesLabel}: ${msg.mediaNoSubtitles}`;
-          subSelect.append(noneOpt);
-          for (const sub of inspected.subtitles) {
-            const sOpt = document.createElement("option");
-            sOpt.value = sub.language;
-            sOpt.textContent = `${sub.label} (${sub.language})`;
-            subSelect.append(sOpt);
-          }
-          controls.append(subSelect);
-        }
-
-        const dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.className = "btn-media-dl";
-        dlBtn.disabled = isBusy;
-        dlBtn.textContent = isBusy ? msg.mediaDownloading : msg.mediaDownloadBtn;
-        dlBtn.addEventListener("click", () => {
-          const selectedSub = subSelect?.value ?? "";
-          void downloadMediaItem(
-            item,
-            inspected,
-            formatSelect.value,
-            selectedSub.length > 0 ? [selectedSub] : [],
-          );
-        });
-        controls.append(dlBtn);
-        row.append(controls);
       }
+      if (allPatched) return;
     }
-
-    frag.append(row);
   }
 
+  const frag = document.createDocumentFragment();
+  for (const item of detectedMedia) frag.append(buildMediaRow(item, msg));
   mediaListEl.replaceChildren(frag);
 }
 
 async function inspectMediaItem(item: DetectedMediaItem): Promise<void> {
-  if (activeTabId === null) {
-    return;
-  }
-  const msg = getMessages(currentLocale);
+  if (activeTabId === null) return;
   busyItemIds.add(item.id);
-  renderMediaList();
+  if (!patchMediaRowBusyState(item.id)) renderMediaList(true);
   try {
-    const resp = (await chrome.runtime.sendMessage({
+    const resp = await safeSendMessage<MediaInspectReply>({
       kind: "vortex.mediaInspect",
       tabId: activeTabId,
       itemId: item.id,
@@ -310,25 +380,16 @@ async function inspectMediaItem(item: DetectedMediaItem): Promise<void> {
       pageUrl: item.pageUrl,
       mediaKind: item.kind,
       isPlaylist: item.isPlaylist,
-    })) as MediaInspectReply | undefined;
+    });
     if (resp?.ok === true && resp.result !== undefined) {
       inspectedByItemId.set(item.id, resp.result);
-      if (feedbackEl !== null) {
-        feedbackEl.textContent = "";
-      }
-    } else if (feedbackEl !== null) {
-      feedbackEl.textContent = formatFriendlyError(resp?.error, msg);
-    }
-  } catch (err: unknown) {
-    if (feedbackEl !== null) {
-      feedbackEl.textContent = formatFriendlyError(
-        err instanceof Error ? err.message : String(err),
-        msg,
-      );
+      setFeedback("");
+    } else if (resp !== undefined) {
+      setFeedback(formatLocalizedError(resp.error, currentLocale));
     }
   } finally {
     busyItemIds.delete(item.id);
-    renderMediaList();
+    renderMediaList(true);
   }
 }
 
@@ -338,14 +399,12 @@ async function downloadMediaItem(
   formatId: string,
   subtitleLangs: readonly string[],
 ): Promise<void> {
-  if (activeTabId === null) {
-    return;
-  }
+  if (activeTabId === null) return;
   const msg = getMessages(currentLocale);
   busyItemIds.add(item.id);
-  renderMediaList();
+  patchMediaRowBusyState(item.id);
   try {
-    const resp = (await chrome.runtime.sendMessage({
+    const resp = await safeSendMessage<MediaDownloadReply>({
       kind: "vortex.mediaDownload",
       tabId: activeTabId,
       itemId: item.id,
@@ -356,152 +415,155 @@ async function downloadMediaItem(
       formatId,
       subtitleLangs,
       isPlaylist: inspected.isPlaylist,
-    })) as MediaDownloadReply | undefined;
-    if (feedbackEl !== null) {
-      if (resp?.ok === true && resp.ack !== undefined) {
-        feedbackEl.textContent = msg.mediaQueued(resp.ack.title, resp.ack.formatId);
-      } else {
-        feedbackEl.textContent = formatFriendlyError(resp?.error, msg);
-      }
-    }
-  } catch (err: unknown) {
-    if (feedbackEl !== null) {
-      feedbackEl.textContent = formatFriendlyError(
-        err instanceof Error ? err.message : String(err),
-        msg,
+    });
+    if (resp !== undefined) {
+      setFeedback(
+        resp.ok && resp.ack !== undefined
+          ? msg.mediaQueued(resp.ack.title, resp.ack.formatId)
+          : formatLocalizedError(resp.error, currentLocale),
       );
     }
   } finally {
     busyItemIds.delete(item.id);
-    renderMediaList();
+    patchMediaRowBusyState(item.id);
   }
 }
 
 function renderStatus(status: StatusReply): void {
   currentRules = status.rules;
   currentConnected = status.connected;
-  if (Array.isArray(status.pendingRefreshes)) {
-    pendingRefreshes = status.pendingRefreshes;
-  }
-  if (status.language !== undefined) {
-    currentLocale = normalizeLocale(status.language);
-  }
-  if (toggleEl !== null) {
-    toggleEl.checked = status.rules.enabled;
-  }
+  if (Array.isArray(status.pendingRefreshes)) pendingRefreshes = status.pendingRefreshes;
+  if (status.language !== undefined) currentLocale = normalizeLocale(status.language);
+  if (toggleEl !== null) toggleEl.checked = status.rules.enabled;
+  if (hostPermCardEl !== null) hostPermCardEl.hidden = status.hostPermissionsGranted !== false;
+  setHydrationControlsEnabled(true);
   applyLocale(currentLocale);
 }
 
-// Initialize in clean English (LTR) default before async IPC status resolves
+setHydrationControlsEnabled(false);
 applyLocale(DEFAULT_LOCALE);
 
-void chrome.runtime
-  .sendMessage({ kind: "vortex.getStatus" })
-  .then((resp: unknown) => {
-    if (typeof resp === "object" && resp !== null && "connected" in resp) {
-      renderStatus(resp as StatusReply);
+void (async (): Promise<void> => {
+  const statusResp = await safeSendMessage<StatusReply>({ kind: "vortex.getStatus" });
+  renderStatus(
+    statusResp !== undefined && "connected" in statusResp
+      ? statusResp
+      : { connected: false, rules: DEFAULT_CAPTURE_RULES, language: DEFAULT_LOCALE },
+  );
+  if (typeof chrome.tabs?.query !== "function") return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id !== undefined && tab.id >= 0) {
+      activeTabId = tab.id;
+      const mediaResp = await safeSendMessage<TabMediaReply>({
+        kind: "vortex.getTabMedia",
+        tabId: tab.id,
+      });
+      if (mediaResp !== undefined && "items" in mediaResp) {
+        detectedMedia = mediaResp.items;
+        renderMediaList(true);
+      }
     }
-  })
-  .catch(() => {
-    renderStatus({ connected: false, rules: DEFAULT_CAPTURE_RULES, language: DEFAULT_LOCALE });
-  });
-
-if (typeof chrome.tabs !== "undefined" && typeof chrome.tabs.query === "function") {
-  void chrome.tabs
-    .query({ active: true, currentWindow: true })
-    .then((tabs) => {
-      const tab = tabs[0];
-      if (tab?.id !== undefined && tab.id >= 0) {
-        activeTabId = tab.id;
-        void chrome.runtime
-          .sendMessage({ kind: "vortex.getTabMedia", tabId: tab.id })
-          .then((resp: unknown) => {
-            if (typeof resp === "object" && resp !== null && "items" in resp) {
-              const r = resp as TabMediaReply;
-              detectedMedia = r.items;
-              if (r.language !== undefined) {
-                currentLocale = normalizeLocale(r.language);
-              }
-              applyLocale(currentLocale);
-            }
-          })
-          .catch(() => undefined);
+    if (tab?.url !== undefined) {
+      const parsed = new URL(tab.url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        activeTabHost = parsed.hostname.toLowerCase();
+        renderSiteToggle();
       }
-      const urlStr = tab?.url;
-      if (urlStr === undefined) return;
-      try {
-        const parsed = new URL(urlStr);
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-          activeTabHost = parsed.hostname.toLowerCase();
-          renderSiteToggle();
-        }
-      } catch {
-        // Non-HTTP browser internal tab
-      }
-    })
-    .catch(() => undefined);
-}
-
-langToggleBtn?.addEventListener("click", () => {
-  const nextLocale: ExtensionLocale = currentLocale === "en" ? "ar" : "en";
-  applyLocale(nextLocale);
-  void chrome.runtime.sendMessage({ kind: "vortex.setLanguage", language: nextLocale });
-});
-
-toggleEl?.addEventListener("change", () => {
-  const nextRules: CaptureRules = {
-    ...currentRules,
-    enabled: toggleEl.checked,
-  };
-  currentRules = nextRules;
-  void chrome.runtime.sendMessage({ kind: "vortex.updateRules", rules: nextRules });
-});
-
-toggleSiteBtn?.addEventListener("click", () => {
-  if (activeTabHost === null) return;
-  const msg = getMessages(currentLocale);
-  const excluded = isHostExcluded(activeTabHost, currentRules);
-  const nextExcluded = excluded
-    ? currentRules.excludedHosts.filter((h) => h.toLowerCase() !== activeTabHost)
-    : [...currentRules.excludedHosts, activeTabHost];
-
-  const nextRules: CaptureRules = {
-    ...currentRules,
-    excludedHosts: nextExcluded,
-  };
-  currentRules = nextRules;
-  renderSiteToggle();
-  void chrome.runtime.sendMessage({ kind: "vortex.updateRules", rules: nextRules });
-  if (feedbackEl !== null) {
-    feedbackEl.textContent = excluded
-      ? msg.siteReenabledFeedback(activeTabHost)
-      : msg.siteExcludedFeedback(activeTabHost);
+    }
+  } catch {
+    // Non-HTTP browser tab
   }
+})();
+
+grantPermBtn?.addEventListener("click", (ev) => {
+  if (!ev.isTrusted) return;
+  void requestRequiredHostPermissions(undefined, async () => {
+    await safeSendMessage({ kind: "vortex.permissionsUpdated" });
+  }).then((granted) => {
+    if (!granted) return;
+    if (hostPermCardEl !== null) hostPermCardEl.hidden = true;
+    setFeedback(getMessages(currentLocale).hostPermGrantedFeedback);
+  });
+});
+
+langToggleBtn?.addEventListener("click", (ev) => {
+  if (!ev.isTrusted || !isHydrated) return;
+  const prev = currentLocale;
+  const next: ExtensionLocale = prev === "en" ? "ar" : "en";
+  applyLocale(next);
+  void safeSendMessage<{ readonly ok?: boolean }>({
+    kind: "vortex.setLanguage",
+    language: next,
+  }).then((res) => {
+    if (res?.ok !== true) applyLocale(prev);
+  });
+});
+
+toggleEl?.addEventListener("change", (ev) => {
+  if (!ev.isTrusted || !isHydrated) return;
+  const prev = currentRules;
+  const next: CaptureRules = { ...currentRules, enabled: toggleEl.checked };
+  currentRules = next;
+  void safeSendMessage<{ readonly ok?: boolean }>({
+    kind: "vortex.updateRules",
+    rules: next,
+  }).then((res) => {
+    if (res?.ok !== true) {
+      currentRules = prev;
+      toggleEl.checked = prev.enabled;
+    }
+  });
+});
+
+toggleSiteBtn?.addEventListener("click", (ev) => {
+  if (!ev.isTrusted || !isHydrated || activeTabHost === null) return;
+  const host = activeTabHost;
+  const msg = getMessages(currentLocale);
+  const prev = currentRules;
+  const excluded = isHostExcluded(host, currentRules);
+  const nextExcluded = excluded
+    ? currentRules.excludedHosts.filter((p) => !new ReversedLabelRadixTrie([p]).isExcluded(host))
+    : [...currentRules.excludedHosts, host];
+  const next: CaptureRules = { ...currentRules, excludedHosts: nextExcluded };
+  currentRules = next;
+  renderSiteToggle();
+  void safeSendMessage<{ readonly ok?: boolean; readonly error?: string }>({
+    kind: "vortex.updateRules",
+    rules: next,
+  }).then((res) => {
+    if (res?.ok !== true) {
+      currentRules = prev;
+      renderSiteToggle();
+      if (res?.error !== undefined) setFeedback(formatLocalizedError(res.error, currentLocale));
+      return;
+    }
+    setFeedback(excluded ? msg.siteReenabledFeedback(host) : msg.siteExcludedFeedback(host));
+  });
 });
 
 grabLinksBtn?.addEventListener("click", (ev) => {
-  if (!ev.isTrusted || activeTabId === null) return;
+  if (!ev.isTrusted || !isHydrated || activeTabId === null) return;
   const msg = getMessages(currentLocale);
   grabLinksBtn.disabled = true;
-  if (feedbackEl !== null) feedbackEl.textContent = msg.grabScanning;
-  void chrome.runtime
-    .sendMessage({ kind: "vortex.grabTabLinks", tabId: activeTabId, scope: "page" })
-    .then((res: unknown) => {
-      const r = res as GrabLinksReply | undefined;
-      if (feedbackEl === null) return;
-      if (r?.ok === true) {
-        feedbackEl.textContent = r.sent > 0 ? msg.grabSentFeedback(r.sent) : msg.grabEmptyFeedback;
-      } else {
-        feedbackEl.textContent = formatFriendlyError(r?.error, msg);
+  setFeedback(msg.grabScanning);
+  void safeSendMessage<GrabLinksReply>({
+    kind: "vortex.grabTabLinks",
+    tabId: activeTabId,
+    scope: "page",
+  })
+    .then((r) => {
+      if (r === undefined) return;
+      if (!r.ok) {
+        setFeedback(formatLocalizedError(r.error, currentLocale));
+        return;
       }
-    })
-    .catch((err: unknown) => {
-      if (feedbackEl !== null) {
-        feedbackEl.textContent = formatFriendlyError(
-          err instanceof Error ? err.message : String(err),
-          msg,
-        );
-      }
+      const base = r.sent > 0 ? msg.grabSentFeedback(r.sent) : msg.grabEmptyFeedback;
+      const suffix =
+        r.truncatedByCount === true || r.truncatedBySize === true
+          ? ` ${msg.grabTruncatedNote}`
+          : "";
+      setFeedback(`${base}${suffix}`);
     })
     .finally(() => {
       grabLinksBtn.disabled = false;
@@ -510,29 +572,23 @@ grabLinksBtn?.addEventListener("click", (ev) => {
 
 formEl?.addEventListener("submit", (ev) => {
   ev.preventDefault();
+  if (!ev.isTrusted) return;
   const msg = getMessages(currentLocale);
   const rawUrl = urlInputEl?.value.trim() ?? "";
-  if (rawUrl.length === 0) {
-    return;
-  }
-  if (feedbackEl !== null) {
-    feedbackEl.textContent = msg.quickSending;
-  }
-  void chrome.runtime
-    .sendMessage({ kind: "vortex.quickDownload", url: rawUrl })
-    .then((res: unknown) => {
-      const r = res as QuickReply;
-      if (feedbackEl !== null) {
-        feedbackEl.textContent = r.ok
-          ? msg.quickSentOk
-          : msg.quickSendFailed(r.error ?? msg.coreDisconnectedErr);
-      }
-      if (r.ok && urlInputEl !== null) {
-        urlInputEl.value = "";
-      }
-    });
+  if (rawUrl.length === 0) return;
+  setFeedback(msg.quickSending);
+  void safeSendMessage<QuickReply>({ kind: "vortex.quickDownload", url: rawUrl }).then((r) => {
+    if (r === undefined) return;
+    if (r.ok) {
+      setFeedback(msg.quickSentOk);
+      if (urlInputEl !== null) urlInputEl.value = "";
+      return;
+    }
+    const reason = r.ack?.fallbackReason ? r.ack.fallbackReason : r.error;
+    setFeedback(msg.quickSendFailed(formatLocalizedError(reason, currentLocale)));
+  });
 });
 
-optionsBtnEl?.addEventListener("click", () => {
-  void chrome.runtime.openOptionsPage();
+optionsBtnEl?.addEventListener("click", (ev) => {
+  if (ev.isTrusted) void chrome.runtime.openOptionsPage().catch(() => undefined);
 });

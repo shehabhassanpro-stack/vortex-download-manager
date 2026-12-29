@@ -1,13 +1,10 @@
 /**
- * Closed Shadow DOM Floating Video Pill UI (`P2-T10` / `TH-13` / `SADD §8.8`).
+ * Closed Shadow DOM Floating Video Pill UI (`P2-T10` / `C4-054` / `TH-13` / `SADD §8.8`).
  *
- * Security & Compatibility Guarantees:
- * - Strictly isolates all UI inside `host.attachShadow({ mode: "closed" })`; the `ShadowRoot`
- *   is NEVER exposed on the host element, `window`, or any page-reachable object (`TH-13`).
- * - Enforces `event.isTrusted === true` on EVERY interactive action (`click`, `pointerdown`,
- *   `change`, `keydown`) so synthetic page events can NEVER trigger inspection or downloads.
- * - Uses ZERO `innerHTML` and ZERO external URLs (100% YouTube Trusted Types CSP & Brave Shields safe).
- * - Renders bilingual `en` (default LTR) and `ar` (RTL) via CSS Logical Properties.
+ * Isolates UI inside `attachShadow({ mode: "closed" })`, verifies `hostEl.isConnected` for
+ * auto-remount, stops composed pointer/click leakage, enforces `inert` + `aria-controls` +
+ * dialog focus trap + in-place disabled patching + `<bdi>` isolation + `https://`-only thumbnails,
+ * and uses zero `innerHTML` (YouTube Trusted Types CSP safe).
  */
 
 import type { MediaInspectResp, MediaStreamOption } from "@vortex/protocol";
@@ -38,6 +35,8 @@ import {
 } from "./pill-icons";
 import { VIDEO_PILL_HOST_CSS, VIDEO_PILL_SHADOW_CSS } from "./pill-styles";
 
+let nextPillUiInstanceId = 0;
+
 export type PillPopoverState =
   | { readonly status: "closed" }
   | { readonly status: "loading"; readonly fallbackTitle?: string }
@@ -63,26 +62,153 @@ export interface PillUiCallbacks {
   readonly onHoverChange: (hovered: boolean) => void;
 }
 
+function mk<K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  cls?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const el = doc.createElement(tag);
+  if (cls !== undefined) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function mkBtn(doc: Document, cls: string, text?: string): HTMLButtonElement {
+  const b = mk(doc, "button", cls, text);
+  b.type = "button";
+  return b;
+}
+
+function isSafeHttpsUrl(raw?: string): raw is string {
+  if (raw === undefined || raw.trim().length === 0) return false;
+  try {
+    return new URL(raw).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function bindTrusted(el: HTMLElement, onActivate: () => void): void {
+  el.addEventListener("pointerdown", (ev) => guardTrustedEvent(ev));
+  el.addEventListener("click", (ev) => {
+    if (!guardTrustedEvent(ev)) return;
+    ev.stopPropagation();
+    onActivate();
+  });
+  el.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if ((ev.key !== "Enter" && ev.key !== " ") || !guardTrustedEvent(ev)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    onActivate();
+  });
+}
+
+function getFocusableControls(root: HTMLElement): HTMLElement[] {
+  const nodes = root.querySelectorAll<HTMLElement>("button, input");
+  const out: HTMLElement[] = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const el = nodes[i] as (HTMLElement & { readonly disabled?: boolean }) | undefined;
+    if (el !== undefined && !el.hidden && el.disabled !== true && el.tabIndex >= 0) out.push(el);
+  }
+  return out;
+}
+
+function buildQualityListNode(
+  doc: Document,
+  options: readonly MediaStreamOption[],
+  downloadingFormatId: string | undefined,
+  onPick: (opt: MediaStreamOption) => void,
+): HTMLDivElement {
+  const list = mk(doc, "div", "vtx-quality-list");
+  for (const opt of rankMediaOptions(options)) {
+    const btn = mkBtn(doc, "vtx-quality-btn");
+    btn.dataset["formatId"] = opt.formatId;
+    btn.dataset["audio"] = opt.audioOnly ? "true" : "false";
+    btn.disabled = downloadingFormatId !== undefined;
+
+    const main = mk(doc, "span", "vtx-quality-main");
+    main.append(
+      opt.audioOnly ? createAudioIconSvg(doc, 14) : createVideoIconSvg(doc, 14),
+      mk(doc, "span", "vtx-quality-label", opt.label),
+    );
+
+    const meta = mk(doc, "span", "vtx-quality-meta");
+    meta.dir = "ltr";
+    const sizeStr = formatOptionSize(opt.approxSizeBytes);
+    if (sizeStr.length > 0) meta.append(mk(doc, "span", "vtx-size-text", sizeStr));
+    meta.append(mk(doc, "span", "vtx-container-badge", opt.container.toUpperCase()));
+
+    btn.append(main, meta);
+    bindTrusted(btn, () => onPick(opt));
+    list.append(btn);
+  }
+  return list;
+}
+
+function buildSubtitlesNode(
+  doc: Document,
+  subtitles: ReturnType<typeof selectDisplaySubtitles>,
+  selected: Set<string>,
+  msg: ExtensionMessages,
+): HTMLDivElement {
+  const sec = mk(doc, "div", "vtx-subtitles-section");
+  const list = mk(doc, "div", "vtx-subtitles-list");
+  for (const sub of subtitles) {
+    const chip = mk(doc, "label", "vtx-sub-chip");
+    const cb = mk(doc, "input");
+    cb.type = "checkbox";
+    cb.value = sub.language;
+    cb.checked = selected.has(sub.language);
+
+    cb.addEventListener("pointerdown", (ev) => {
+      guardTrustedEvent(ev);
+      ev.stopPropagation();
+    });
+    cb.addEventListener("click", (ev) => {
+      guardTrustedEvent(ev);
+      ev.stopPropagation();
+    });
+    cb.addEventListener("change", (ev) => {
+      if (!guardTrustedEvent(ev)) {
+        cb.checked = selected.has(sub.language);
+        return;
+      }
+      if (cb.checked) selected.add(sub.language);
+      else selected.delete(sub.language);
+    });
+
+    const text = mk(doc, "bdi", undefined, `${sub.label} (${sub.language})`);
+    text.dir = "auto";
+    chip.append(cb, text);
+    if (sub.isAutoGenerated) chip.append(mk(doc, "span", "vtx-sub-auto", msg.pillAutoSubTag));
+    list.append(chip);
+  }
+  sec.append(mk(doc, "span", "vtx-subtitles-heading", msg.mediaSubtitlesLabel), list);
+  return sec;
+}
+
 export class ClosedShadowPillUi {
   private readonly doc: Document;
-  private readonly callbacks: PillUiCallbacks;
+  private readonly cb: PillUiCallbacks;
   private readonly hostEl: HTMLDivElement;
-  // Strictly private Closed Shadow Root reference — NEVER exposed on host or window (`TH-13`)
   private readonly shadow: ShadowRoot;
-  private readonly viewportEl: HTMLDivElement;
+  private readonly vpEl: HTMLDivElement;
   private readonly anchorEl: HTMLDivElement;
-  private readonly triggerBtn: HTMLButtonElement;
-  private readonly triggerLabelEl: HTMLSpanElement;
-  private readonly popoverEl: HTMLDivElement;
+  private readonly trigBtn: HTMLButtonElement;
+  private readonly trigLbl: HTMLSpanElement;
+  private readonly popEl: HTMLDivElement;
+  private readonly hdrEl: HTMLDivElement;
   private readonly titleEl: HTMLParagraphElement;
-  private readonly metaRowEl: HTMLDivElement;
+  private readonly metaEl: HTMLDivElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly bodyEl: HTMLDivElement;
-  private readonly excludeBtn: HTMLButtonElement;
+  private readonly exclBtn: HTMLButtonElement;
 
+  private thumbEl: HTMLImageElement | null = null;
   private locale: ExtensionLocale;
-  private popoverState: PillPopoverState = { status: "closed" };
-  private readonly selectedSubtitles = new Set<string>();
+  private state: PillPopoverState = { status: "closed" };
+  private readonly subs = new Set<string>();
   private mounted = false;
   private visible = false;
 
@@ -92,83 +218,62 @@ export class ClosedShadowPillUi {
     initialLocale: ExtensionLocale = DEFAULT_LOCALE,
   ) {
     this.doc = doc;
-    this.callbacks = callbacks;
+    this.cb = callbacks;
     this.locale = initialLocale;
+    nextPillUiInstanceId += 1;
+    const popId = `vtx-popover-${nextPillUiInstanceId}`;
 
-    // Neutral host element with strict Closed Shadow DOM (`TH-13`)
-    this.hostEl = doc.createElement("div");
+    this.hostEl = mk(doc, "div");
     this.hostEl.style.cssText = VIDEO_PILL_HOST_CSS;
     this.shadow = this.hostEl.attachShadow({ mode: "closed" });
 
-    const styleEl = doc.createElement("style");
-    styleEl.textContent = VIDEO_PILL_SHADOW_CSS;
+    const styleEl = mk(doc, "style", undefined, VIDEO_PILL_SHADOW_CSS);
+    this.vpEl = mk(doc, "div", "vtx-viewport");
+    this.vpEl.lang = initialLocale;
+    this.vpEl.dir = localeDirection(initialLocale);
 
-    this.viewportEl = doc.createElement("div");
-    this.viewportEl.className = "vtx-viewport";
-    this.viewportEl.lang = initialLocale;
-    this.viewportEl.dir = localeDirection(initialLocale);
-
-    this.anchorEl = doc.createElement("div");
-    this.anchorEl.className = "vtx-anchor";
+    this.anchorEl = mk(doc, "div", "vtx-anchor");
     this.anchorEl.dataset["visible"] = "false";
+    this.anchorEl.setAttribute("aria-hidden", "true");
+    this.anchorEl.inert = true;
 
-    this.triggerBtn = doc.createElement("button");
-    this.triggerBtn.type = "button";
-    this.triggerBtn.className = "vtx-pill-btn";
-    this.triggerBtn.setAttribute("aria-haspopup", "dialog");
-    this.triggerBtn.setAttribute("aria-expanded", "false");
+    this.trigBtn = mkBtn(doc, "vtx-pill-btn");
+    this.trigBtn.tabIndex = -1;
+    this.trigBtn.setAttribute("aria-haspopup", "dialog");
+    this.trigBtn.setAttribute("aria-expanded", "false");
+    this.trigBtn.setAttribute("aria-controls", popId);
 
-    this.triggerLabelEl = doc.createElement("span");
-    this.triggerBtn.append(
-      createVortexMarkSvg(doc, 18),
-      createDownloadIconSvg(doc, 14),
-      this.triggerLabelEl,
-    );
+    this.trigLbl = mk(doc, "span");
+    this.trigBtn.append(createVortexMarkSvg(doc, 18), createDownloadIconSvg(doc, 14), this.trigLbl);
 
-    this.popoverEl = doc.createElement("div");
-    this.popoverEl.className = "vtx-popover";
-    this.popoverEl.setAttribute("role", "dialog");
-    this.popoverEl.hidden = true;
+    this.popEl = mk(doc, "div", "vtx-popover");
+    this.popEl.id = popId;
+    this.popEl.setAttribute("role", "dialog");
+    this.popEl.setAttribute("aria-modal", "false");
+    this.popEl.hidden = true;
 
-    const headerEl = doc.createElement("div");
-    headerEl.className = "vtx-popover-header";
+    this.hdrEl = mk(doc, "div", "vtx-popover-header");
+    const hdrMeta = mk(doc, "div", "vtx-header-meta");
+    this.titleEl = mk(doc, "p", "vtx-title");
+    this.metaEl = mk(doc, "div", "vtx-meta-row");
+    hdrMeta.append(this.titleEl, this.metaEl);
 
-    const headerMeta = doc.createElement("div");
-    headerMeta.className = "vtx-header-meta";
-
-    this.titleEl = doc.createElement("p");
-    this.titleEl.className = "vtx-title";
-
-    this.metaRowEl = doc.createElement("div");
-    this.metaRowEl.className = "vtx-meta-row";
-
-    headerMeta.append(this.titleEl, this.metaRowEl);
-
-    this.closeBtn = doc.createElement("button");
-    this.closeBtn.type = "button";
-    this.closeBtn.className = "vtx-icon-btn";
+    this.closeBtn = mkBtn(doc, "vtx-icon-btn");
     this.closeBtn.append(createCloseIconSvg(doc, 14));
+    this.hdrEl.append(hdrMeta, this.closeBtn);
 
-    headerEl.append(headerMeta, this.closeBtn);
+    this.bodyEl = mk(doc, "div", "vtx-body");
+    const footerEl = mk(doc, "div", "vtx-popover-footer");
+    this.exclBtn = mkBtn(doc, "vtx-action-btn");
+    footerEl.append(this.exclBtn);
 
-    this.bodyEl = doc.createElement("div");
-    this.bodyEl.className = "vtx-body";
+    this.popEl.append(this.hdrEl, this.bodyEl, footerEl);
+    this.anchorEl.append(this.trigBtn, this.popEl);
+    this.vpEl.append(this.anchorEl);
+    this.shadow.append(styleEl, this.vpEl);
 
-    const footerEl = doc.createElement("div");
-    footerEl.className = "vtx-popover-footer";
-
-    this.excludeBtn = doc.createElement("button");
-    this.excludeBtn.type = "button";
-    this.excludeBtn.className = "vtx-action-btn";
-    footerEl.append(this.excludeBtn);
-
-    this.popoverEl.append(headerEl, this.bodyEl, footerEl);
-    this.anchorEl.append(this.triggerBtn, this.popoverEl);
-    this.viewportEl.append(this.anchorEl);
-    this.shadow.append(styleEl, this.viewportEl);
-
-    this.bindEvents();
-    this.applyStaticTranslations();
+    this.bind();
+    this.applyI18n();
   }
 
   public getHostElement(): HTMLDivElement {
@@ -176,7 +281,16 @@ export class ClosedShadowPillUi {
   }
 
   public isMounted(): boolean {
+    if (this.mounted && !this.hostEl.isConnected) this.mounted = false;
     return this.mounted;
+  }
+
+  public markDetached(): void {
+    this.mounted = false;
+    this.setVisible(false);
+    this.state = { status: "closed" };
+    this.popEl.hidden = true;
+    this.trigBtn.setAttribute("aria-expanded", "false");
   }
 
   public isVisible(): boolean {
@@ -184,39 +298,36 @@ export class ClosedShadowPillUi {
   }
 
   public isPopoverOpen(): boolean {
-    return this.popoverState.status !== "closed";
+    return this.state.status !== "closed";
   }
 
   public mount(): void {
-    if (this.mounted) {
-      return;
-    }
+    if (this.mounted && this.hostEl.isConnected) return;
     const parent = this.doc.documentElement ?? this.doc.body;
-    if (parent === null) {
-      return;
-    }
+    if (parent === null) return;
     parent.append(this.hostEl);
     this.mounted = true;
   }
 
   public unmount(): void {
-    if (!this.mounted) {
-      return;
-    }
-    this.visible = false;
-    this.popoverState = { status: "closed" };
-    this.selectedSubtitles.clear();
-    this.anchorEl.dataset["visible"] = "false";
-    this.popoverEl.hidden = true;
-    this.triggerBtn.setAttribute("aria-expanded", "false");
+    if (!this.mounted && !this.hostEl.isConnected) return;
+    this.subs.clear();
     this.hostEl.remove();
-    this.mounted = false;
+    this.markDetached();
   }
 
   public setVisible(visible: boolean): void {
     this.visible = visible;
     this.anchorEl.dataset["visible"] = visible ? "true" : "false";
     this.anchorEl.setAttribute("aria-hidden", visible ? "false" : "true");
+    this.anchorEl.inert = !visible;
+    this.trigBtn.tabIndex = visible ? 0 : -1;
+    if (!visible) {
+      const active = (this.shadow.activeElement ?? this.doc.activeElement) as HTMLElement | null;
+      if (active !== null && this.anchorEl.contains(active) && typeof active.blur === "function") {
+        active.blur();
+      }
+    }
   }
 
   public setAnchorPosition(coords: PillAnchorCoords): void {
@@ -228,339 +339,221 @@ export class ClosedShadowPillUi {
   }
 
   public setLocale(locale: ExtensionLocale): void {
-    if (this.locale === locale && this.viewportEl.dir === localeDirection(locale)) {
-      return;
-    }
+    if (this.locale === locale && this.vpEl.dir === localeDirection(locale)) return;
     this.locale = locale;
-    this.viewportEl.lang = locale;
-    this.viewportEl.dir = localeDirection(locale);
-    this.applyStaticTranslations();
-    this.renderPopoverState();
+    this.vpEl.lang = locale;
+    this.vpEl.dir = localeDirection(locale);
+    this.applyI18n();
+    this.render();
   }
 
   public setPopoverState(nextState: PillPopoverState): void {
-    if (nextState.status === "closed") {
-      this.selectedSubtitles.clear();
+    const prev = this.state;
+    const wasOpen = prev.status !== "closed";
+    if (nextState.status === "closed") this.subs.clear();
+    this.state = nextState;
+
+    if (prev.status === "ready" && nextState.status === "ready" && prev.data === nextState.data) {
+      const btns = this.bodyEl.querySelectorAll<HTMLButtonElement>(".vtx-quality-btn");
+      for (let i = 0; i < btns.length; i += 1) {
+        const b = btns[i];
+        if (b !== undefined) b.disabled = nextState.downloadingFormatId !== undefined;
+      }
+      return;
     }
-    this.popoverState = nextState;
-    this.renderPopoverState();
+
+    this.render();
+    const isNowOpen = nextState.status !== "closed";
+    if (!wasOpen && isNowOpen) {
+      (getFocusableControls(this.popEl)[0] ?? this.closeBtn).focus?.();
+    } else if (wasOpen && !isNowOpen && this.visible) {
+      this.focusTrigger();
+    }
   }
 
   public focusTrigger(): void {
-    if (typeof this.triggerBtn.focus === "function") {
-      this.triggerBtn.focus();
-    }
+    if (this.visible && !this.anchorEl.inert) this.trigBtn.focus?.();
   }
 
-  private bindEvents(): void {
-    // Prevent page media players from hijacking clicks made inside the closed shadow root
-    this.anchorEl.addEventListener("pointerdown", (event) => {
-      event.stopPropagation();
-    });
-    this.anchorEl.addEventListener("mousedown", (event) => {
-      event.stopPropagation();
-    });
-    this.anchorEl.addEventListener("pointerenter", () => {
-      this.callbacks.onHoverChange(true);
-    });
-    this.anchorEl.addEventListener("pointerleave", () => {
-      this.callbacks.onHoverChange(false);
-    });
-    this.anchorEl.addEventListener("keydown", (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !guardTrustedEvent(event)) {
-        return;
-      }
-      if (this.isPopoverOpen()) {
-        event.stopPropagation();
-        this.callbacks.onClose();
+  private bind(): void {
+    for (const evt of ["click", "pointerdown", "mousedown", "mouseup"] as const) {
+      this.anchorEl.addEventListener(evt, (ev) => ev.stopPropagation());
+      this.popEl.addEventListener(evt, (ev) => ev.stopPropagation());
+    }
+    this.anchorEl.addEventListener("pointerenter", () => this.cb.onHoverChange(true));
+    this.anchorEl.addEventListener("pointerleave", () => this.cb.onHoverChange(false));
+    this.anchorEl.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (!guardTrustedEvent(ev)) return;
+      if (ev.key === "Escape" && this.isPopoverOpen()) {
+        ev.stopPropagation();
+        this.cb.onClose();
         this.focusTrigger();
+      } else if (ev.key === "Tab" && this.isPopoverOpen()) {
+        const list = getFocusableControls(this.popEl);
+        if (list.length === 0) return;
+        const active = (this.shadow.activeElement ?? this.doc.activeElement) as HTMLElement | null;
+        if (ev.shiftKey && active === list[0]) {
+          ev.preventDefault();
+          list[list.length - 1]?.focus();
+        } else if (!ev.shiftKey && active === list[list.length - 1]) {
+          ev.preventDefault();
+          list[0]?.focus();
+        }
       }
     });
 
-    this.bindTrustedActivation(this.triggerBtn, () => {
-      this.callbacks.onTriggerActivate();
-    });
-    this.bindTrustedActivation(this.closeBtn, () => {
-      this.callbacks.onClose();
+    bindTrusted(this.trigBtn, () => this.cb.onTriggerActivate());
+    bindTrusted(this.closeBtn, () => {
+      this.cb.onClose();
       this.focusTrigger();
     });
-    this.bindTrustedActivation(this.excludeBtn, () => {
-      this.callbacks.onExcludeSite();
-    });
+    bindTrusted(this.exclBtn, () => this.cb.onExcludeSite());
   }
 
-  private bindTrustedActivation(el: HTMLElement, onActivate: () => void): void {
-    el.addEventListener("pointerdown", (event) => {
-      guardTrustedEvent(event);
-    });
-    el.addEventListener("click", (event) => {
-      if (!guardTrustedEvent(event)) {
-        return;
-      }
-      event.stopPropagation();
-      onActivate();
-    });
-    el.addEventListener("keydown", (event: KeyboardEvent) => {
-      if (event.key !== "Enter" && event.key !== " ") {
-        return;
-      }
-      if (!guardTrustedEvent(event)) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      onActivate();
-    });
-  }
-
-  private applyStaticTranslations(): void {
+  private applyI18n(): void {
     const msg = getMessages(this.locale);
-    this.triggerLabelEl.textContent = msg.pillTriggerLabel;
-    this.triggerBtn.setAttribute("aria-label", msg.pillTriggerLabel);
-    this.popoverEl.setAttribute("aria-label", msg.pillPopoverAria);
+    this.trigLbl.textContent = msg.pillTriggerLabel;
+    this.trigBtn.setAttribute("aria-label", msg.pillTriggerLabel);
+    this.popEl.setAttribute("aria-label", msg.pillPopoverAria);
     this.closeBtn.setAttribute("aria-label", msg.pillCloseAria);
-    this.excludeBtn.textContent = msg.excludeSiteBtn;
+    this.exclBtn.textContent = msg.excludeSiteBtn;
   }
 
-  private renderPopoverState(): void {
+  private setThumb(url?: string): void {
+    if (!isSafeHttpsUrl(url)) {
+      this.thumbEl?.remove();
+      this.thumbEl = null;
+      return;
+    }
+    if (this.thumbEl === null) {
+      this.thumbEl = mk(this.doc, "img", "vtx-thumb");
+      this.thumbEl.alt = "";
+      this.thumbEl.setAttribute("referrerpolicy", "no-referrer");
+      const first = this.hdrEl.children[0] ?? null;
+      if (first !== null && typeof this.hdrEl.insertBefore === "function") {
+        this.hdrEl.insertBefore(this.thumbEl, first);
+      } else {
+        this.hdrEl.append(this.thumbEl);
+      }
+    }
+    this.thumbEl.src = url;
+  }
+
+  private setTitle(text: string): void {
+    const bdi = mk(this.doc, "bdi", undefined, text);
+    bdi.dir = "auto";
+    this.titleEl.replaceChildren(bdi);
+  }
+
+  private render(): void {
     const msg = getMessages(this.locale);
-    const state = this.popoverState;
-    const isOpen = state.status !== "closed";
-    this.popoverEl.hidden = !isOpen;
-    this.triggerBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    const st = this.state;
+    const isOpen = st.status !== "closed";
+    this.popEl.hidden = !isOpen;
+    this.trigBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
 
     if (!isOpen) {
+      this.setThumb(undefined);
       this.bodyEl.replaceChildren();
-      this.metaRowEl.replaceChildren();
+      this.metaEl.replaceChildren();
+      return;
+    }
+    if (st.status === "loading") {
+      this.setThumb(undefined);
+      this.setTitle(st.fallbackTitle ?? msg.pillTriggerLabel);
+      this.metaEl.replaceChildren();
+      const box = mk(this.doc, "div", "vtx-status-box");
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
+      const sp = mk(this.doc, "span", "vtx-spinner");
+      sp.setAttribute("aria-hidden", "true");
+      box.append(sp, mk(this.doc, "span", undefined, msg.pillInspecting));
+      this.bodyEl.replaceChildren(box);
+      return;
+    }
+    if (st.status === "error") {
+      this.setThumb(undefined);
+      this.setTitle(msg.pillTriggerLabel);
+      this.metaEl.replaceChildren();
+      const box = mk(this.doc, "div", "vtx-status-box");
+      box.dataset["tone"] = "error";
+      box.setAttribute("role", "alert");
+      const row = mk(this.doc, "div", "vtx-error-row");
+      row.append(
+        createAlertIconSvg(this.doc, 15),
+        mk(this.doc, "span", undefined, formatFriendlyPillError(st.message, msg)),
+      );
+      const retry = mkBtn(this.doc, "vtx-action-btn", msg.pillRetryBtn);
+      retry.dataset["variant"] = "primary";
+      bindTrusted(retry, () => this.cb.onRetry());
+      box.append(row, retry);
+      this.bodyEl.replaceChildren(box);
+      return;
+    }
+    if (st.status === "added") {
+      this.setThumb(undefined);
+      this.setTitle(st.title);
+      this.metaEl.replaceChildren();
+      const box = mk(this.doc, "div", "vtx-status-box");
+      box.dataset["tone"] = "success";
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
+      box.append(
+        createCheckIconSvg(this.doc, 15),
+        mk(this.doc, "span", undefined, `${msg.pillAddedToast} (${st.formatLabel})`),
+      );
+      this.bodyEl.replaceChildren(box);
       return;
     }
 
-    if (state.status === "loading") {
-      this.renderLoading(state.fallbackTitle, msg);
-      return;
-    }
-    if (state.status === "error") {
-      this.renderError(state.message, msg);
-      return;
-    }
-    if (state.status === "added") {
-      this.renderAdded(state.title, state.formatLabel, msg);
-      return;
-    }
-    this.renderReady(state.data, state.downloadingFormatId, msg);
-  }
+    const { data, downloadingFormatId } = st;
+    this.setThumb(data.thumbnailUrl);
+    this.setTitle(data.title.length > 0 ? data.title : msg.pillTriggerLabel);
 
-  private renderLoading(fallbackTitle: string | undefined, msg: ExtensionMessages): void {
-    this.titleEl.textContent = fallbackTitle ?? msg.pillTriggerLabel;
-    this.metaRowEl.replaceChildren();
-    const box = this.doc.createElement("div");
-    box.className = "vtx-status-box";
-    box.setAttribute("role", "status");
-    box.setAttribute("aria-live", "polite");
-    const spinner = this.doc.createElement("span");
-    spinner.className = "vtx-spinner";
-    spinner.setAttribute("aria-hidden", "true");
-    const text = this.doc.createElement("span");
-    text.textContent = msg.pillInspecting;
-    box.append(spinner, text);
-    this.bodyEl.replaceChildren(box);
-  }
-
-  private renderError(rawMessage: string, msg: ExtensionMessages): void {
-    this.titleEl.textContent = msg.pillTriggerLabel;
-    this.metaRowEl.replaceChildren();
-    const box = this.doc.createElement("div");
-    box.className = "vtx-status-box";
-    box.dataset["tone"] = "error";
-    box.setAttribute("role", "alert");
-
-    const row = this.doc.createElement("div");
-    row.className = "vtx-error-row";
-    const errText = this.doc.createElement("span");
-    errText.textContent = formatFriendlyPillError(rawMessage, msg);
-    row.append(createAlertIconSvg(this.doc, 15), errText);
-
-    const retryBtn = this.doc.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "vtx-action-btn";
-    retryBtn.dataset["variant"] = "primary";
-    retryBtn.textContent = msg.pillRetryBtn;
-    this.bindTrustedActivation(retryBtn, () => {
-      this.callbacks.onRetry();
-    });
-
-    box.append(row, retryBtn);
-    this.bodyEl.replaceChildren(box);
-  }
-
-  private renderAdded(title: string, formatLabel: string, msg: ExtensionMessages): void {
-    this.titleEl.textContent = title;
-    this.metaRowEl.replaceChildren();
-    const box = this.doc.createElement("div");
-    box.className = "vtx-status-box";
-    box.dataset["tone"] = "success";
-    box.setAttribute("role", "status");
-    box.setAttribute("aria-live", "polite");
-    const label = this.doc.createElement("span");
-    label.textContent = `${msg.pillAddedToast} (${formatLabel})`;
-    box.append(createCheckIconSvg(this.doc, 15), label);
-    this.bodyEl.replaceChildren(box);
-  }
-
-  private renderReady(
-    data: MediaInspectResp,
-    downloadingFormatId: string | undefined,
-    msg: ExtensionMessages,
-  ): void {
-    this.titleEl.textContent = data.title.length > 0 ? data.title : msg.pillTriggerLabel;
-
-    const metaNodes: Node[] = [];
-    const kindBadge = this.doc.createElement("span");
-    kindBadge.className = "vtx-kind-badge";
-    kindBadge.textContent = mediaKindLabel(data.resolvedKind, msg);
-    metaNodes.push(kindBadge);
-
+    const metaNodes: Node[] = [
+      mk(this.doc, "span", "vtx-kind-badge", mediaKindLabel(data.resolvedKind, msg)),
+    ];
     const dur = formatVideoDuration(data.durationSecs);
     if (dur.length > 0) {
-      const durEl = this.doc.createElement("span");
-      durEl.dir = "ltr";
-      durEl.textContent = dur;
-      metaNodes.push(durEl);
+      const d = mk(this.doc, "span", undefined, dur);
+      d.dir = "ltr";
+      metaNodes.push(d);
     }
     if (data.uploader !== undefined && data.uploader.length > 0) {
-      const upEl = this.doc.createElement("span");
-      upEl.textContent = data.uploader;
-      metaNodes.push(upEl);
+      const up = mk(this.doc, "bdi", undefined, data.uploader);
+      up.dir = "auto";
+      metaNodes.push(up);
     }
-    this.metaRowEl.replaceChildren(...metaNodes);
+    if (data.isPlaylist && data.playlistCount > 0) {
+      metaNodes.push(
+        mk(
+          this.doc,
+          "span",
+          "vtx-playlist-pill",
+          `${msg.mediaKindPlaylist} (${data.playlistCount})`,
+        ),
+      );
+    }
+    this.metaEl.replaceChildren(...metaNodes);
 
     const bodyNodes: Node[] = [];
     if (data.isPlaylist && data.options.length === 0) {
-      const note = this.doc.createElement("div");
-      note.className = "vtx-status-box";
-      note.textContent = msg.mediaPlaylistNotice(data.playlistCount);
-      bodyNodes.push(note);
+      bodyNodes.push(
+        mk(this.doc, "div", "vtx-status-box", msg.mediaPlaylistNotice(data.playlistCount)),
+      );
     } else if (data.options.length === 0) {
-      const empty = this.doc.createElement("div");
-      empty.className = "vtx-status-box";
-      empty.textContent = msg.pillNoFormats;
-      bodyNodes.push(empty);
+      bodyNodes.push(mk(this.doc, "div", "vtx-status-box", msg.pillNoFormats));
     } else {
-      bodyNodes.push(this.buildQualityList(data.options, downloadingFormatId));
+      bodyNodes.push(
+        buildQualityListNode(this.doc, data.options, downloadingFormatId, (opt) =>
+          this.cb.onSelectQuality(opt, [...this.subs]),
+        ),
+      );
     }
-
     const displaySubs = selectDisplaySubtitles(data.subtitles);
     if (displaySubs.length > 0) {
-      bodyNodes.push(this.buildSubtitlesSection(displaySubs, msg));
+      bodyNodes.push(buildSubtitlesNode(this.doc, displaySubs, this.subs, msg));
     }
     this.bodyEl.replaceChildren(...bodyNodes);
-  }
-
-  private buildQualityList(
-    options: readonly MediaStreamOption[],
-    downloadingFormatId: string | undefined,
-  ): HTMLDivElement {
-    const list = this.doc.createElement("div");
-    list.className = "vtx-quality-list";
-    for (const option of rankMediaOptions(options)) {
-      const btn = this.doc.createElement("button");
-      btn.type = "button";
-      btn.className = "vtx-quality-btn";
-      btn.dataset["formatId"] = option.formatId;
-      btn.dataset["audio"] = option.audioOnly ? "true" : "false";
-      btn.disabled = downloadingFormatId !== undefined;
-
-      const main = this.doc.createElement("span");
-      main.className = "vtx-quality-main";
-      const icon = option.audioOnly
-        ? createAudioIconSvg(this.doc, 14)
-        : createVideoIconSvg(this.doc, 14);
-      const label = this.doc.createElement("span");
-      label.className = "vtx-quality-label";
-      label.textContent = option.label;
-      main.append(icon, label);
-
-      const meta = this.doc.createElement("span");
-      meta.className = "vtx-quality-meta";
-      meta.dir = "ltr";
-
-      const sizeStr = formatOptionSize(option.approxSizeBytes);
-      if (sizeStr.length > 0) {
-        const sizeSpan = this.doc.createElement("span");
-        sizeSpan.className = "vtx-size-text";
-        sizeSpan.textContent = sizeStr;
-        meta.append(sizeSpan);
-      }
-
-      const badge = this.doc.createElement("span");
-      badge.className = "vtx-container-badge";
-      badge.textContent = option.container.toUpperCase();
-      meta.append(badge);
-
-      btn.append(main, meta);
-      this.bindTrustedActivation(btn, () => {
-        this.callbacks.onSelectQuality(option, [...this.selectedSubtitles]);
-      });
-      list.append(btn);
-    }
-    return list;
-  }
-
-  private buildSubtitlesSection(
-    subtitles: ReturnType<typeof selectDisplaySubtitles>,
-    msg: ExtensionMessages,
-  ): HTMLDivElement {
-    const subSection = this.doc.createElement("div");
-    subSection.className = "vtx-subtitles-section";
-
-    const heading = this.doc.createElement("span");
-    heading.className = "vtx-subtitles-heading";
-    heading.textContent = msg.mediaSubtitlesLabel;
-
-    const subList = this.doc.createElement("div");
-    subList.className = "vtx-subtitles-list";
-
-    for (const sub of subtitles) {
-      const chip = this.doc.createElement("label");
-      chip.className = "vtx-sub-chip";
-
-      const checkbox = this.doc.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.value = sub.language;
-      checkbox.checked = this.selectedSubtitles.has(sub.language);
-
-      checkbox.addEventListener("pointerdown", (event) => {
-        guardTrustedEvent(event);
-      });
-      checkbox.addEventListener("click", (event) => {
-        guardTrustedEvent(event);
-      });
-      checkbox.addEventListener("change", (event) => {
-        if (!guardTrustedEvent(event)) {
-          checkbox.checked = this.selectedSubtitles.has(sub.language);
-          return;
-        }
-        if (checkbox.checked) {
-          this.selectedSubtitles.add(sub.language);
-        } else {
-          this.selectedSubtitles.delete(sub.language);
-        }
-      });
-
-      const text = this.doc.createElement("span");
-      text.textContent = `${sub.label} (${sub.language})`;
-      chip.append(checkbox, text);
-
-      if (sub.isAutoGenerated) {
-        const autoTag = this.doc.createElement("span");
-        autoTag.className = "vtx-sub-auto";
-        autoTag.textContent = msg.pillAutoSubTag;
-        chip.append(autoTag);
-      }
-      subList.append(chip);
-    }
-
-    subSection.append(heading, subList);
-    return subSection;
   }
 }

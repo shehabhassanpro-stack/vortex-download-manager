@@ -11,6 +11,9 @@ import type { PillAnchorCoords } from "./pill-ui";
 export const MIN_VIDEO_WIDTH_PX = 240;
 export const MIN_VIDEO_HEIGHT_PX = 135;
 export const POINTER_PROXIMITY_PX = 24;
+const POPOVER_MAX_WIDTH_PX = 320;
+const POPOVER_MAX_HEIGHT_PX = 420;
+const MIN_VISIBILITY_OPACITY = 0.05;
 
 export interface VideoRectLike {
   readonly top: number;
@@ -26,6 +29,7 @@ export interface VideoTrackerCallbacks {
   readonly onQualifyingVisible: (video: HTMLVideoElement) => void;
   readonly onVideoHiddenOrRemoved: (video: HTMLVideoElement) => void;
   readonly onVideoResized: (video: HTMLVideoElement, rect: VideoRectLike) => void;
+  readonly onHostDetached?: () => void;
 }
 
 export function isQualifyingVideoRect(rect: VideoRectLike): boolean {
@@ -68,19 +72,22 @@ export function isFullscreenOrPipActive(doc: Document): boolean {
 /**
  * Computes CSS Logical anchor coordinates (`inset-block-start` & `inset-inline-end`)
  * placing the floating pill neatly at the top-inline-end corner of the active `<video>` rect
- * in both LTR (`en`) and RTL (`ar`).
+ * in both LTR (`en`) and RTL (`ar`), clamping open `320x420` popovers inside viewport client bounds (`C4-053`).
  */
 export function computePillAnchorCoords(
   rect: VideoRectLike,
   viewportWidth: number,
   viewportHeight: number,
   direction: "ltr" | "rtl",
+  popoverOpen = false,
 ): PillAnchorCoords {
   const safeVw = Math.max(120, viewportWidth);
   const safeVh = Math.max(120, viewportHeight);
-  const blockStartPx = clamp(rect.top + 12, 8, Math.max(8, safeVh - 48));
+  const reservedH = popoverOpen ? Math.min(POPOVER_MAX_HEIGHT_PX, safeVh - 16) : 48;
+  const reservedW = popoverOpen ? Math.min(POPOVER_MAX_WIDTH_PX, safeVw - 16) : 48;
+  const blockStartPx = clamp(rect.top + 12, 8, Math.max(8, safeVh - reservedH));
   const rawInlineEnd = direction === "rtl" ? rect.left + 12 : safeVw - rect.right + 12;
-  const inlineEndPx = clamp(rawInlineEnd, 8, Math.max(8, safeVw - 48));
+  const inlineEndPx = clamp(rawInlineEnd, 8, Math.max(8, safeVw - reservedW));
   return { blockStartPx, inlineEndPx };
 }
 
@@ -124,8 +131,22 @@ export function isElementVisuallyRendered(win: Window, el: Element): boolean {
   if (typeof win.getComputedStyle !== "function") {
     return true;
   }
-  const cs = win.getComputedStyle(el);
-  return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  let cursor: Element | null = el;
+  let hops = 0;
+  while (cursor !== null && hops < 32) {
+    const cs = win.getComputedStyle(cursor);
+    const opacity = Number.parseFloat(cs.opacity || "1");
+    if (
+      cs.display === "none" ||
+      cs.visibility === "hidden" ||
+      (Number.isFinite(opacity) && opacity < MIN_VISIBILITY_OPACITY)
+    ) {
+      return false;
+    }
+    cursor = cursor.parentElement ?? null;
+    hops += 1;
+  }
+  return true;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -148,18 +169,18 @@ function isPointNearRect(x: number, y: number, rect: VideoRectLike, marginPx: nu
 export class VideoCandidateTracker {
   private readonly win: Window;
   private readonly doc: Document;
-  private readonly callbacks: VideoTrackerCallbacks;
-  private readonly trackedVideos = new Set<HTMLVideoElement>();
-  private readonly intersectingVideos = new Set<HTMLVideoElement>();
-  private mutationObserver: MutationObserver | null = null;
-  private intersectionObserver: IntersectionObserver | null = null;
-  private resizeObserver: ResizeObserver | null = null;
+  private readonly cb: VideoTrackerCallbacks;
+  private readonly tracked = new Set<HTMLVideoElement>();
+  private readonly visible = new Set<HTMLVideoElement>();
+  private mo: MutationObserver | null = null;
+  private io: IntersectionObserver | null = null;
+  private ro: ResizeObserver | null = null;
   private active = false;
 
   public constructor(win: Window, doc: Document, callbacks: VideoTrackerCallbacks) {
     this.win = win;
     this.doc = doc;
-    this.callbacks = callbacks;
+    this.cb = callbacks;
   }
 
   public isRunning(): boolean {
@@ -167,73 +188,58 @@ export class VideoCandidateTracker {
   }
 
   public isIntersecting(video: HTMLVideoElement): boolean {
-    return this.intersectingVideos.has(video);
+    return this.visible.has(video);
   }
 
   public start(): void {
-    if (this.active) {
-      return;
-    }
+    if (this.active) return;
     this.active = true;
-
-    const IntersectionObsCtor = (
-      this.win as unknown as { readonly IntersectionObserver?: typeof IntersectionObserver }
-    ).IntersectionObserver;
-    if (typeof IntersectionObsCtor === "function") {
-      this.intersectionObserver = new IntersectionObsCtor(
-        (entries) => this.handleIntersectionEntries(entries),
-        { threshold: [0, 0.15, 0.5] },
-      );
+    const w = this.win as unknown as {
+      readonly IntersectionObserver?: typeof IntersectionObserver;
+      readonly ResizeObserver?: typeof ResizeObserver;
+      readonly MutationObserver?: typeof MutationObserver;
+    };
+    if (typeof w.IntersectionObserver === "function") {
+      this.io = new w.IntersectionObserver((e) => this.onIo(e), { threshold: [0, 0.15, 0.5] });
     }
-
-    const ResizeObsCtor = (
-      this.win as unknown as { readonly ResizeObserver?: typeof ResizeObserver }
-    ).ResizeObserver;
-    if (typeof ResizeObsCtor === "function") {
-      this.resizeObserver = new ResizeObsCtor((entries) => this.handleResizeEntries(entries));
+    if (typeof w.ResizeObserver === "function") {
+      this.ro = new w.ResizeObserver((e) => this.onRo(e));
     }
-
-    const MutationObsCtor = (
-      this.win as unknown as { readonly MutationObserver?: typeof MutationObserver }
-    ).MutationObserver;
     const rootNode = this.doc.documentElement ?? this.doc.body;
-    if (typeof MutationObsCtor === "function" && rootNode !== null) {
-      this.mutationObserver = new MutationObsCtor((records) => this.handleMutations(records));
-      this.mutationObserver.observe(rootNode, { childList: true, subtree: true });
+    if (typeof w.MutationObserver === "function" && rootNode !== null) {
+      this.mo = new w.MutationObserver((r) => this.onMo(r));
+      this.mo.observe(rootNode, { childList: true, subtree: true });
     }
-
     this.scan();
   }
 
   public stop(): void {
     this.active = false;
-    this.mutationObserver?.disconnect();
-    this.mutationObserver = null;
-    this.intersectionObserver?.disconnect();
-    this.intersectionObserver = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.trackedVideos.clear();
-    this.intersectingVideos.clear();
+    this.mo?.disconnect();
+    this.mo = null;
+    this.io?.disconnect();
+    this.io = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.tracked.clear();
+    this.visible.clear();
   }
 
   public scan(): void {
-    if (!this.active || typeof this.doc.querySelectorAll !== "function") {
-      return;
-    }
-    for (const el of this.doc.querySelectorAll("video")) {
-      this.trackVideo(el as HTMLVideoElement);
+    if (!this.active) return;
+    const rootNode = this.doc.documentElement ?? this.doc.body;
+    if (rootNode !== null) {
+      collectVideosFromNode(rootNode, (v) => this.track(v));
+    } else if (typeof this.doc.querySelectorAll === "function") {
+      for (const el of this.doc.querySelectorAll("video")) this.track(el as HTMLVideoElement);
     }
   }
 
   public findQualifyingVideoNear(clientX: number, clientY: number): HTMLVideoElement | null {
     let best: HTMLVideoElement | null = null;
     let bestArea = -1;
-
-    for (const video of this.intersectingVideos) {
-      if (!isElementVisuallyRendered(this.win, video)) {
-        continue;
-      }
+    for (const video of this.visible) {
+      if (!isElementVisuallyRendered(this.win, video)) continue;
       const rect = video.getBoundingClientRect();
       if (
         !isQualifyingVideoRect(rect) ||
@@ -251,86 +257,79 @@ export class VideoCandidateTracker {
     return best;
   }
 
-  private trackVideo(video: HTMLVideoElement): void {
-    if (this.trackedVideos.has(video)) {
-      return;
-    }
-    this.trackedVideos.add(video);
-    if (this.intersectionObserver !== null) {
-      this.intersectionObserver.observe(video);
+  private track(video: HTMLVideoElement): void {
+    if (this.tracked.has(video)) return;
+    this.tracked.add(video);
+    if (this.io !== null) {
+      this.io.observe(video);
     } else {
       const rect = video.getBoundingClientRect();
       if (isRectInViewport(rect, this.win.innerWidth, this.win.innerHeight)) {
-        this.intersectingVideos.add(video);
-        if (isQualifyingVideoRect(rect)) {
-          this.callbacks.onQualifyingVisible(video);
-        }
+        this.visible.add(video);
+        if (isQualifyingVideoRect(rect)) this.cb.onQualifyingVisible(video);
       }
     }
-    this.resizeObserver?.observe(video);
+    this.ro?.observe(video);
   }
 
-  private untrackVideo(video: HTMLVideoElement): void {
-    if (!this.trackedVideos.delete(video)) {
-      return;
-    }
-    this.intersectingVideos.delete(video);
-    this.intersectionObserver?.unobserve(video);
-    this.resizeObserver?.unobserve(video);
-    this.callbacks.onVideoHiddenOrRemoved(video);
+  private untrack(video: HTMLVideoElement): void {
+    if (!this.tracked.delete(video)) return;
+    this.visible.delete(video);
+    this.io?.unobserve(video);
+    this.ro?.unobserve(video);
+    this.cb.onVideoHiddenOrRemoved(video);
   }
 
-  private handleMutations(records: readonly MutationRecord[]): void {
-    const host = this.callbacks.getHostElement();
-    for (const record of records) {
-      for (const node of record.addedNodes) {
-        if (node !== host) {
-          collectVideosFromNode(node, (v) => this.trackVideo(v));
-        }
+  private onMo(records: readonly MutationRecord[]): void {
+    const host = this.cb.getHostElement();
+    for (const r of records) {
+      for (const n of r.addedNodes) {
+        if (n !== host) collectVideosFromNode(n, (v) => this.track(v));
       }
-      for (const node of record.removedNodes) {
-        if (node !== host) {
-          collectVideosFromNode(node, (v) => this.untrackVideo(v));
-        }
+      for (const n of r.removedNodes) {
+        if (n === host) this.cb.onHostDetached?.();
+        else collectVideosFromNode(n, (v) => this.untrack(v));
       }
     }
   }
 
-  private handleIntersectionEntries(entries: readonly IntersectionObserverEntry[]): void {
-    for (const entry of entries) {
-      const video = entry.target as HTMLVideoElement;
-      if (!this.trackedVideos.has(video)) {
-        continue;
-      }
-      if (entry.isIntersecting && entry.intersectionRatio > 0) {
-        this.intersectingVideos.add(video);
-        if (isQualifyingVideoRect(video.getBoundingClientRect())) {
-          this.callbacks.onQualifyingVisible(video);
-        }
+  private onIo(entries: readonly IntersectionObserverEntry[]): void {
+    for (const e of entries) {
+      const v = e.target as HTMLVideoElement;
+      if (!this.tracked.has(v)) continue;
+      if (e.isIntersecting && e.intersectionRatio > 0) {
+        this.visible.add(v);
+        if (isQualifyingVideoRect(v.getBoundingClientRect())) this.cb.onQualifyingVisible(v);
       } else {
-        this.intersectingVideos.delete(video);
-        this.callbacks.onVideoHiddenOrRemoved(video);
+        this.visible.delete(v);
+        this.cb.onVideoHiddenOrRemoved(v);
       }
     }
   }
 
-  private handleResizeEntries(entries: readonly ResizeObserverEntry[]): void {
-    for (const entry of entries) {
-      const video = entry.target as HTMLVideoElement;
-      if (!this.trackedVideos.has(video)) {
-        continue;
-      }
-      const rect = video.getBoundingClientRect();
-      if (this.intersectingVideos.has(video) && isQualifyingVideoRect(rect)) {
-        this.callbacks.onQualifyingVisible(video);
-      }
-      this.callbacks.onVideoResized(video, rect);
+  private onRo(entries: readonly ResizeObserverEntry[]): void {
+    for (const e of entries) {
+      const v = e.target as HTMLVideoElement;
+      if (!this.tracked.has(v)) continue;
+      const rect = v.getBoundingClientRect();
+      if (this.visible.has(v) && isQualifyingVideoRect(rect)) this.cb.onQualifyingVisible(v);
+      this.cb.onVideoResized(v, rect);
     }
   }
 }
 
-function collectVideosFromNode(node: Node, visit: (video: HTMLVideoElement) => void): void {
-  const elem = node as Partial<Element>;
+function collectVideosFromNode(
+  node: Node,
+  visit: (video: HTMLVideoElement) => void,
+  depth = 0,
+): void {
+  if (depth > 8) {
+    return;
+  }
+  const elem = node as Partial<Element> & {
+    readonly shadowRoot?: ShadowRoot | null;
+    readonly children?: ArrayLike<Element>;
+  };
   if (typeof elem.tagName === "string" && elem.tagName.toUpperCase() === "VIDEO") {
     visit(node as HTMLVideoElement);
     return;
@@ -338,6 +337,44 @@ function collectVideosFromNode(node: Node, visit: (video: HTMLVideoElement) => v
   if (typeof elem.querySelectorAll === "function") {
     for (const nested of elem.querySelectorAll("video")) {
       visit(nested as HTMLVideoElement);
+    }
+  }
+  // `C4-053`: Traverse open Shadow Roots inside web components without touching closed shadow roots
+  if (elem.shadowRoot != null) {
+    collectVideosFromNode(elem.shadowRoot, visit, depth + 1);
+  }
+  if (elem.children !== undefined) {
+    for (let i = 0; i < elem.children.length; i += 1) {
+      const child = elem.children[i];
+      if (child !== undefined) {
+        const childShadow = (child as Element & { readonly shadowRoot?: ShadowRoot | null })
+          .shadowRoot;
+        if (childShadow != null) {
+          collectVideosFromNode(childShadow, visit, depth + 1);
+        } else if (child.children !== undefined && child.children.length > 0 && depth < 6) {
+          collectOpenShadowVideos(child, visit, depth + 1);
+        }
+      }
+    }
+  }
+}
+
+function collectOpenShadowVideos(
+  root: Element,
+  visit: (video: HTMLVideoElement) => void,
+  depth: number,
+): void {
+  if (depth > 8 || root.children === undefined) {
+    return;
+  }
+  for (let i = 0; i < root.children.length; i += 1) {
+    const child = root.children[i];
+    if (child === undefined) continue;
+    const childShadow = (child as Element & { readonly shadowRoot?: ShadowRoot | null }).shadowRoot;
+    if (childShadow != null) {
+      collectVideosFromNode(childShadow, visit, depth + 1);
+    } else if (child.children !== undefined && child.children.length > 0) {
+      collectOpenShadowVideos(child, visit, depth + 1);
     }
   }
 }

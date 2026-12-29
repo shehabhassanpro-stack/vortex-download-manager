@@ -3,13 +3,25 @@
  * MV3 background message router (`P2-T09` / `P2-T10`).
  */
 
-import { isAllowedTransferUrl, type CaptureRules, type MediaKind } from "@vortex/protocol";
+import {
+  MAX_MEDIA_FORMAT_ID_BYTES,
+  MAX_SUBTITLE_LANGS,
+  hasAsciiControlChar,
+  isAllowedTransferUrl,
+  utf8ByteLength,
+  type CaptureRules,
+  type MediaKind,
+} from "@vortex/protocol";
 import { ReversedLabelRadixTrie } from "./capture-engine";
-import { detectPageMedia, isNoiseMediaSegment, type TabMediaCatalog } from "./media-detector";
+import {
+  canonicalizePageUrl,
+  detectPageMedia,
+  isNoiseMediaSegment,
+  type TabMediaCatalog,
+} from "./media-detector";
 
 const SAFE_SUBTITLE_LANG_RE = /^[A-Za-z0-9_-]{2,32}$/;
-const MAX_SUBTITLE_LANGS = 12;
-const MAX_FORMAT_ID_LEN = 128;
+const WHITESPACE_RE = /\s/;
 
 export interface ResolvedMediaTarget {
   readonly pageUrl: string;
@@ -94,7 +106,25 @@ export function selectBestTabMediaTarget(
     };
   }
 
-  const items = catalog.getTabItems(tabId);
+  const canonicalPage = canonicalizePageUrl(pageUrl);
+  const items = catalog.getTabItems(tabId).filter((it) => {
+    const itPage = canonicalizePageUrl(it.pageUrl);
+    return itPage.length === 0 || itPage === canonicalPage;
+  });
+
+  if (typeof fallbackVideoSrc === "string" && isAllowedTransferUrl(fallbackVideoSrc)) {
+    const exactMatch = items.find((it) => it.mediaUrl === fallbackVideoSrc);
+    if (exactMatch !== undefined) {
+      return {
+        pageUrl,
+        mediaUrl: exactMatch.mediaUrl,
+        isPlaylist: exactMatch.isPlaylist,
+        mediaKind: exactMatch.kind,
+        title: pageTitle ?? exactMatch.title,
+      };
+    }
+  }
+
   if (items.length > 0) {
     const sorted = [...items].sort((a, b) => {
       const prioDiff = mediaKindPriority(b.kind) - mediaKindPriority(a.kind);
@@ -108,8 +138,8 @@ export function selectBestTabMediaTarget(
         if (masterDiff !== 0) {
           return masterDiff;
         }
-        // Players request master playlists before individual variant playlists
-        return a.detectedAtMs - b.detectedAtMs;
+        // `C4-051`: Prefer newest manifest over stale pre-roll ad streams
+        return b.detectedAtMs - a.detectedAtMs;
       }
       const sizeDiff = (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
       if (sizeDiff !== 0) {
@@ -226,9 +256,10 @@ export function sanitizeFormatId(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (
     trimmed.length === 0 ||
-    trimmed.length > MAX_FORMAT_ID_LEN ||
     trimmed.startsWith("-") ||
-    /[\r\n\0]/.test(trimmed)
+    WHITESPACE_RE.test(trimmed) ||
+    hasAsciiControlChar(trimmed) ||
+    utf8ByteLength(trimmed) > MAX_MEDIA_FORMAT_ID_BYTES
   ) {
     return null;
   }
@@ -240,9 +271,12 @@ export function sanitizeSubtitleLangs(raw: unknown): readonly string[] {
     return [];
   }
   const clean: string[] = [];
+  const seenLower = new Set<string>();
   for (const item of raw) {
     if (typeof item === "string" && SAFE_SUBTITLE_LANG_RE.test(item)) {
-      if (!clean.includes(item)) {
+      const lower = item.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
         clean.push(item);
       }
       if (clean.length >= MAX_SUBTITLE_LANGS) {

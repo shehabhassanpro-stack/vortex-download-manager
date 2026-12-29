@@ -1,5 +1,10 @@
-import type { DownloadHandoffAck, Envelope, ProtocolMessageMap } from "@vortex/protocol";
-import { describe, expect, it, vi } from "vitest";
+import {
+  ERROR_CODES,
+  type DownloadHandoffAck,
+  type Envelope,
+  type ProtocolMessageMap,
+} from "@vortex/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AhoCorasickMatcher,
   CONTEXT_MENU_GRAB_ALL_ID,
@@ -15,6 +20,7 @@ import {
   MAX_PENDING_LINK_REFRESHES,
   NativeBridgeClient,
   TabMediaCatalog,
+  applyDocumentLocale,
   buildOriginSafeBatchItems,
   createBackgroundMessageHandler,
   createBatchLinkMatcher,
@@ -31,6 +37,20 @@ import {
   type ContextMenusApiLike,
   type TabsApiLike,
 } from "../src/index";
+
+async function flushMicrotasks(rounds = 16): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function makeUuid(seq: number): string {
+  return `0192f3a4-7000-7000-8000-${String(seq).padStart(12, "0")}`;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 interface FakeEl {
   readonly tagName: string;
@@ -337,9 +357,9 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
       MAX_PENDING_LINK_REFRESHES,
       () => now,
     );
-    for (let i = 0; i < 18; i += 1) {
+    for (let i = 1; i <= 18; i += 1) {
       registry.begin({
-        downloadId: `dl-${i}`,
+        downloadId: makeUuid(i),
         referrerUrl: `https://mirror.example/page-${i}`,
         expectedName: `file-${i}.iso`,
         expectedMime: "application/x-iso9660-image",
@@ -347,8 +367,8 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
       });
     }
     expect(registry.countActive()).toBe(16);
-    expect(registry.listActive().some((e) => e.downloadId === "dl-0")).toBe(false);
-    expect(registry.listActive().some((e) => e.downloadId === "dl-17")).toBe(true);
+    expect(registry.listActive().some((e) => e.downloadId === makeUuid(1))).toBe(false);
+    expect(registry.listActive().some((e) => e.downloadId === makeUuid(18))).toBe(true);
 
     const snap = registry.toSessionSnapshot();
     expect(JSON.stringify(snap)).not.toContain("cookie");
@@ -380,6 +400,8 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
   });
 
   it("handles linkRefresh.begin -> size/origin/name matching -> linkRefresh.candidate -> correlated download.handoffAck & timeout fallback", async () => {
+    vi.useFakeTimers();
+    const REFRESH_UUID = makeUuid(1001);
     const SECRET_COOKIE = "REFRESH_TOP_SECRET_COOKIE";
     const CHIPS_COOKIE = "REFRESH_CHIPS_COOKIE";
     const sentEnvelopes: Envelope[] = [];
@@ -418,7 +440,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
               payload:
                 ackMode === "accept"
                   ? {
-                      downloadId: "dl-refresh-001",
+                      downloadId: REFRESH_UUID,
                       accepted: true,
                       duplicateFound: false,
                       fallbackToBrowser: false,
@@ -469,7 +491,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
         timestampMs: Date.now(),
         type: "linkRefresh.begin",
         payload: {
-          downloadId: "dl-refresh-001",
+          downloadId: REFRESH_UUID,
           referrerUrl: "https://drive.example.com/folder/42",
           expectedName: "ubuntu-26.04.iso",
           expectedMime: "application/x-iso9660-image",
@@ -506,7 +528,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
         mime: "application/octet-stream",
         fileSize: 250_000_000,
       })?.downloadId,
-    ).toBe("dl-refresh-001");
+    ).toBe(REFRESH_UUID);
     expect(
       registry.findMatchingEntry({
         url: "https://cdn-new.example.net/readme.pdf",
@@ -558,7 +580,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
         downloadsApi: { search: async () => [item], cancel: cancelFb, erase: async () => [] },
       }),
     ).toBe(true);
-    await new Promise((r) => setTimeout(r, 25));
+    await flushMicrotasks();
     expect(suggestFb).toHaveBeenCalledTimes(1);
     expect(cancelFb).not.toHaveBeenCalled();
     expect(registry.countActive()).toBe(1);
@@ -571,7 +593,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
       guardTimeoutMs: 25,
       downloadsApi: { search: async () => [item], cancel: cancelTimeout, erase: async () => [] },
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.advanceTimersByTimeAsync(50);
     expect(suggestTimeout).toHaveBeenCalledTimes(1);
     expect(cancelTimeout).not.toHaveBeenCalled();
 
@@ -585,12 +607,12 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
       downloadsApi: { search: async () => [item], cancel: cancelOk, erase: eraseOk },
       onLinkRefreshChanged: onChanged,
     });
-    await new Promise((r) => setTimeout(r, 25));
+    await flushMicrotasks();
 
     const refreshMsgs = sentEnvelopes.filter((e) => e.type === "linkRefresh.candidate");
     expect(refreshMsgs.length).toBe(3);
     const lastPayload = refreshMsgs[2]?.payload as ProtocolMessageMap["linkRefresh.candidate"];
-    expect(lastPayload.downloadId).toBe("dl-refresh-001");
+    expect(lastPayload.downloadId).toBe(REFRESH_UUID);
     expect(lastPayload.candidate.cookies).toContain(SECRET_COOKIE);
     expect(lastPayload.candidate.cookies).toContain(CHIPS_COOKIE);
     expect(suggestOk).not.toHaveBeenCalled();
@@ -604,9 +626,10 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
 
   it("exposes TH-33-guarded Popup cancel & renders isTrusted-guarded bilingual refresh banner", async () => {
     const RUNTIME_ID = "mpmpknhplomcjbdkbaopakoihjmhpbop";
+    const UI_UUID = makeUuid(2001);
     const registry = new LinkRefreshRegistry();
     registry.begin({
-      downloadId: "dl-ui-1",
+      downloadId: UI_UUID,
       referrerUrl: "https://cdn.example/page",
       expectedName: "archive.7z",
       expectedMime: "application/x-7z-compressed",
@@ -645,7 +668,7 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     const blocked = vi.fn();
     expect(
       handler(
-        { kind: "vortex.cancelLinkRefresh", downloadId: "dl-ui-1" },
+        { kind: "vortex.cancelLinkRefresh", downloadId: UI_UUID },
         { id: RUNTIME_ID, origin: "https://evil.example", url: "https://evil.example/" },
         blocked,
       ),
@@ -666,17 +689,29 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     expect(grabTabLinks).toHaveBeenCalledWith(3, "page");
 
     const cancelListeners: Array<(ev: { isTrusted: boolean }) => void> = [];
-    const createdNodes: Array<{ textContent: string }> = [];
+    const createdNodes: Array<{
+      tag: string;
+      textContent: string;
+      dir: string;
+      attrs: Record<string, string>;
+    }> = [];
     const cardEl = { hidden: true } as unknown as HTMLElement;
     const listEl = { replaceChildren: vi.fn() } as unknown as HTMLElement;
     const fakeDoc = {
       createDocumentFragment: () => ({ append: vi.fn() }),
-      createElement: () => {
+      createElement: (tag: string) => {
+        const attrs: Record<string, string> = {};
         const node = {
+          tag,
           className: "",
           textContent: "",
           title: "",
           type: "",
+          dir: "",
+          attrs,
+          setAttribute: (k: string, v: string) => {
+            attrs[k] = v;
+          },
           append: vi.fn(),
           addEventListener: (_: string, cb: (ev: { isTrusted: boolean }) => void) =>
             cancelListeners.push(cb),
@@ -700,12 +735,197 @@ describe("Link-Refresh End-to-End State Machine, Wire Protocol & Popup Cancel (P
     cancelListeners[0]?.({ isTrusted: false });
     expect(cancelledIds).toEqual([]);
     cancelListeners[0]?.({ isTrusted: true });
-    expect(cancelledIds).toEqual(["dl-ui-1"]);
+    expect(cancelledIds).toEqual([UI_UUID]);
 
     const cancelResp = vi.fn();
-    handler({ kind: "vortex.cancelLinkRefresh", downloadId: "dl-ui-1" }, popupSender, cancelResp);
+    handler({ kind: "vortex.cancelLinkRefresh", downloadId: UI_UUID }, popupSender, cancelResp);
     expect(cancelResp).toHaveBeenCalledWith({ ok: true, entries: [] });
     expect(registry.countActive()).toBe(0);
     expect(onRefreshChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("LinkRefresh coordinates single tab, syncs cancel, isolates RTLO filenames and localizes all 29 ErrorCodes and 6-form Arabic plurals", async () => {
+    // 1. UUID validation + TTL/maxEntries clamp on LinkRefreshRegistry
+    const reg = new LinkRefreshRegistry(Number.NaN, -3, () => 10_000);
+    expect(
+      reg.begin({
+        downloadId: "not-a-uuid",
+        referrerUrl: "https://files.example/dl",
+        expectedName: "a.zip",
+        expectedMime: "application/zip",
+      }),
+    ).toBeNull();
+    expect(
+      reg.begin({
+        downloadId: "00000000-0000-0000-0000-000000000000",
+        referrerUrl: "https://files.example/dl",
+        expectedName: "a.zip",
+        expectedMime: "application/zip",
+      }),
+    ).toBeNull();
+    const validId = makeUuid(52);
+    const armed = reg.begin({
+      downloadId: validId,
+      referrerUrl: "https://files.example/dl",
+      expectedName: "evil_\u202Efdp.exe",
+      expectedMime: "application/octet-stream",
+    });
+    expect(armed).not.toBeNull();
+    expect(armed?.expiresAtMs).toBe(10_000 + LINK_REFRESH_TTL_MS);
+
+    // 2. Single-tab normalized URL matching (ignoring trailing slash, #hash, http->https) + window focus
+    const tabUpdate = vi.fn(async () => undefined);
+    const tabCreate = vi.fn(async () => ({ id: 99 }) as chrome.tabs.Tab);
+    const winUpdate = vi.fn(async () => undefined);
+    const normTabsApi: TabsApiLike = {
+      query: async () => [
+        { id: 42, windowId: 7, url: "http://files.example/dl/#section" } as chrome.tabs.Tab,
+      ],
+      update: tabUpdate,
+      create: tabCreate,
+    };
+    const focused = await (
+      openOrFocusReferrerTab as (
+        t: TabsApiLike,
+        u: string,
+        w?: { update(id: number, props: { focused: boolean }): Promise<unknown> },
+      ) => Promise<boolean>
+    )(normTabsApi, "https://files.example/dl", { update: winUpdate });
+    expect(focused).toBe(true);
+    expect(tabCreate).not.toHaveBeenCalled();
+    expect(tabUpdate).toHaveBeenCalledWith(42, { active: true });
+    expect(winUpdate).toHaveBeenCalledWith(7, { focused: true });
+
+    // 3. Popup cancel syncs to Core via bridge.sendLinkRefreshCancelIfConnected
+    const sendCancelToCore = vi.fn(() => true);
+    const RUNTIME_ID = "mpmpknhplomcjbdkbaopakoihjmhpbop";
+    const handler = createBackgroundMessageHandler({
+      runtimeId: RUNTIME_ID,
+      engine: new CaptureDecisionEngine(DEFAULT_CAPTURE_RULES),
+      bridge: {
+        ensureHandshake: vi.fn(),
+        sendDownloadHandoff: vi.fn(),
+        sendMediaInspect: vi.fn(),
+        sendMediaDownload: vi.fn(),
+        ...({ sendLinkRefreshCancelIfConnected: sendCancelToCore } as Record<string, unknown>),
+      },
+      catalog: new TabMediaCatalog(),
+      ring: new ExtensionRingBuffer(20),
+      cookiesApi: { getAll: async () => [] },
+      userAgent: "VortexTest/1.0",
+      getLanguage: () => "ar",
+      setLanguage: vi.fn(),
+      markAltBypass: vi.fn(),
+      persistSessionState: vi.fn(),
+      updateTabBadge: vi.fn(),
+      linkRefresh: reg,
+      onLinkRefreshChanged: vi.fn(),
+    });
+    const cancelResp = vi.fn();
+    handler(
+      { kind: "vortex.cancelLinkRefresh", downloadId: validId },
+      {
+        id: RUNTIME_ID,
+        origin: `chrome-extension://${RUNTIME_ID}`,
+        url: `chrome-extension://${RUNTIME_ID}/popup.html`,
+      },
+      cancelResp,
+    );
+    expect(sendCancelToCore).toHaveBeenCalledWith(validId);
+
+    // 4. Bidi isolation (<bdi dir="auto">), RTLO strip (\u202E), and contextual Cancel aria-label
+    const bannerNodes: Array<{
+      tag: string;
+      dir: string;
+      textContent: string;
+      attrs: Record<string, string>;
+    }> = [];
+    const fakeDoc = {
+      createDocumentFragment: () => ({ append: vi.fn() }),
+      createElement: (tag: string) => {
+        const attrs: Record<string, string> = {};
+        const node = {
+          tag: tag.toLowerCase(),
+          className: "",
+          textContent: "",
+          title: "",
+          type: "",
+          dir: "",
+          attrs,
+          setAttribute: (k: string, v: string) => {
+            attrs[k] = v;
+          },
+          append: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+        bannerNodes.push(node);
+        return node;
+      },
+    } as unknown as Document;
+
+    if (armed === null) {
+      throw new Error("Expected LinkRefreshRegistry.begin to return entry");
+    }
+    renderLinkRefreshBanner(
+      fakeDoc,
+      { hidden: true } as unknown as HTMLElement,
+      { replaceChildren: vi.fn() } as unknown as HTMLElement,
+      [armed],
+      getMessages("ar"),
+      vi.fn(),
+    );
+    const bdiNode = bannerNodes.find((n) => n.tag === "bdi");
+    expect(bdiNode).toBeDefined();
+    expect(bdiNode?.dir).toBe("auto");
+    expect(bdiNode?.textContent).toBe("evil_fdp.exe");
+    expect(bdiNode?.textContent).not.toContain("\u202E");
+    const cancelBtn = bannerNodes.find((n) => n.tag === "button");
+    expect(cancelBtn?.attrs["aria-label"]).toContain("evil_fdp.exe");
+
+    // 5. All 29/29 ErrorCodes localized in EN & AR + 6-form Arabic plurals + Object.hasOwn guard
+    const enMsg = getMessages("en") as unknown as {
+      errorMessage?: (code: string) => string;
+      grabSentFeedback: (n: number) => string;
+      mediaPlaylistNotice: (n: number) => string;
+    };
+    const arMsg = getMessages("ar") as unknown as {
+      errorMessage?: (code: string) => string;
+      grabSentFeedback: (n: number) => string;
+      mediaPlaylistNotice: (n: number) => string;
+    };
+    expect(typeof enMsg.errorMessage).toBe("function");
+    expect(typeof arMsg.errorMessage).toBe("function");
+    for (const code of ERROR_CODES) {
+      const enText = enMsg.errorMessage?.(code) ?? "";
+      const arText = arMsg.errorMessage?.(code) ?? "";
+      expect(enText.length, `en ${code}`).toBeGreaterThan(5);
+      expect(arText.length, `ar ${code}`).toBeGreaterThan(5);
+      expect(enText, `distinct ${code}`).not.toBe(arText);
+    }
+
+    // 6-form CLDR Arabic plurals: 0 (zero), 1 (one), 2 (two), 5 (few), 11 (many), 100 (other)
+    const arGrabForms = new Set([0, 1, 2, 5, 11, 100].map((n) => arMsg.grabSentFeedback(n)));
+    expect(arGrabForms.size).toBe(6);
+    expect(arMsg.grabSentFeedback(2)).toContain("رابطين");
+    expect(arMsg.grabSentFeedback(5)).toContain("روابط");
+    expect(arMsg.grabSentFeedback(11)).toContain("رابطاً");
+
+    const arPlaylistForms = new Set([0, 1, 2, 5, 11, 100].map((n) => arMsg.mediaPlaylistNotice(n)));
+    expect(arPlaylistForms.size).toBe(6);
+
+    // `applyDocumentLocale` MUST NOT read Object.prototype properties (`toString`, `constructor`)
+    const protoEl = {
+      dataset: { i18n: "toString" } as Record<string, string>,
+      textContent: "keep",
+      setAttribute: vi.fn(),
+    };
+    applyDocumentLocale(
+      {
+        documentElement: { lang: "en", dir: "ltr" },
+        querySelectorAll: (sel: string) => (sel === "[data-i18n]" ? [protoEl] : []),
+      },
+      "en",
+    );
+    expect(protoEl.textContent).toBe("keep");
   });
 });

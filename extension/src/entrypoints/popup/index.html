@@ -10,68 +10,28 @@
     <main class="popup-shell">
       <header class="popup-header">
         <div class="brand-row">
-          <svg
+          <img
             class="brand-svg"
-            viewBox="0 0 512 512"
+            src="/icon/32.png"
             width="28"
             height="28"
-            fill="none"
+            alt=""
             aria-hidden="true"
-          >
-            <defs>
-              <linearGradient
-                id="p-bg"
-                x1="48"
-                y1="32"
-                x2="464"
-                y2="480"
-                gradientUnits="userSpaceOnUse"
-              >
-                <stop offset="0%" stop-color="#1E2438" />
-                <stop offset="100%" stop-color="#0B0E18" />
-              </linearGradient>
-              <linearGradient id="p-blade" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#4338CA" />
-                <stop offset="45%" stop-color="#6366F1" />
-                <stop offset="85%" stop-color="#22D3EE" />
-                <stop offset="100%" stop-color="#CFFAFE" />
-              </linearGradient>
-            </defs>
-            <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#p-bg)" />
-            <g transform="translate(256 256)">
-              <path
-                d="M -18 -56 C -8 -126, 66 -174, 146 -152 C 102 -128, 72 -96, 60 -42 C 52 -6, 32 16, 4 22 C 26 -6, 20 -36, -18 -56 Z"
-                fill="url(#p-blade)"
-              />
-              <path
-                transform="rotate(120)"
-                d="M -18 -56 C -8 -126, 66 -174, 146 -152 C 102 -128, 72 -96, 60 -42 C 52 -6, 32 16, 4 22 C 26 -6, 20 -36, -18 -56 Z"
-                fill="url(#p-blade)"
-              />
-              <path
-                transform="rotate(240)"
-                d="M -18 -56 C -8 -126, 66 -174, 146 -152 C 102 -128, 72 -96, 60 -42 C 52 -6, 32 16, 4 22 C 26 -6, 20 -36, -18 -56 Z"
-                fill="url(#p-blade)"
-              />
-              <circle cx="0" cy="0" r="54" fill="#0E1320" stroke="#22D3EE" stroke-width="10" />
-              <path
-                d="M 0 -24 L 0 18 M -18 2 L 0 21 L 18 2"
-                stroke="#E0F2FE"
-                stroke-width="12"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </g>
-          </svg>
+          />
           <div>
-            <strong class="brand-title">Vortex</strong>
-            <div class="brand-sub" data-i18n="popupBrandSub">
-              Smart capture &amp; ad-burst shield
-            </div>
+            <h1 class="brand-title">Vortex</h1>
+            <div class="brand-sub" data-i18n="popupBrandSub">Smart capture</div>
           </div>
         </div>
         <div class="header-actions">
-          <button id="lang-toggle" type="button" class="btn-lang" data-i18n="langToggleLabel">
+          <button
+            id="lang-toggle"
+            type="button"
+            class="btn-lang"
+            data-i18n="langToggleLabel"
+            data-i18n-aria="langToggleAria"
+            aria-label="Switch language to Arabic"
+          >
             AR
           </button>
           <span id="status-badge" class="status-badge" data-connected="false">
@@ -81,22 +41,29 @@
         </div>
       </header>
 
+      <section id="host-perm-card" class="card-row host-perm-card" hidden>
+        <div class="host-perm-heading" data-i18n="hostPermHeading"></div>
+        <p class="refresh-hint" data-i18n="hostPermHint"></p>
+        <button
+          id="grant-perm-btn"
+          type="button"
+          class="btn-grant-perm"
+          data-i18n="hostPermGrantBtn"
+        ></button>
+      </section>
+
       <section id="refresh-card" class="card-row refresh-card" hidden>
         <div class="refresh-heading">
           <span aria-hidden="true">↻</span>
-          <span data-i18n="linkRefreshHeading">Link Refresh Active</span>
+          <span data-i18n="linkRefreshHeading"></span>
         </div>
-        <p class="refresh-hint" data-i18n="linkRefreshHint">
-          Click the download link on the source page to resume.
-        </p>
+        <p class="refresh-hint" data-i18n="linkRefreshHint"></p>
         <div id="refresh-list" class="refresh-list"></div>
       </section>
 
       <section id="media-card" class="card-row media-card" hidden>
         <div class="media-header">
-          <span class="media-heading" data-i18n="mediaSectionTitle"
-            >Detected media on this tab</span
-          >
+          <span class="media-heading" data-i18n="mediaSectionTitle"></span>
           <span id="media-count-pill" class="media-count-pill">0</span>
         </div>
         <div id="media-list" class="media-list"></div>
@@ -104,31 +71,37 @@
 
       <section class="card-row">
         <label class="toggle-row" for="capture-toggle">
-          <span data-i18n="captureToggleLabel">Smart download capture</span>
-          <input id="capture-toggle" type="checkbox" checked />
+          <span data-i18n="captureToggleLabel"></span>
+          <input id="capture-toggle" type="checkbox" checked disabled />
         </label>
         <p class="hint-text">
-          <span data-i18n="hintBeforeAlt"
-            >Captured links open in Vortex for confirmation. Hold</span
-          >
+          <span data-i18n="hintBeforeAlt"></span>
           <kbd>Alt</kbd>
-          <span data-i18n="hintAfterAlt">while clicking to bypass Vortex temporarily.</span>
+          <span data-i18n="hintAfterAlt"></span>
         </p>
       </section>
 
       <section id="site-card" class="card-row site-card" hidden>
         <div class="site-top">
           <div class="site-meta">
-            <span class="site-label" data-i18n="currentSiteLabel">Current site</span>
+            <span class="site-label" data-i18n="currentSiteLabel"></span>
             <code id="current-host" class="site-host" dir="ltr"></code>
           </div>
-          <button id="toggle-site-btn" type="button" class="btn-site" data-i18n="excludeSiteBtn">
-            Exclude this site
-          </button>
+          <button
+            id="toggle-site-btn"
+            type="button"
+            class="btn-site"
+            data-i18n="excludeSiteBtn"
+            disabled
+          ></button>
         </div>
-        <button id="grab-links-btn" type="button" class="btn-grab" data-i18n="grabPageLinksBtn">
-          Grab Page Links
-        </button>
+        <button
+          id="grab-links-btn"
+          type="button"
+          class="btn-grab"
+          data-i18n="grabPageLinksBtn"
+          disabled
+        ></button>
       </section>
 
       <form id="quick-form" class="quick-form">
@@ -141,17 +114,23 @@
           aria-label="Download URL"
           required
         />
-        <button id="quick-submit" type="submit" class="btn-primary" data-i18n="quickSubmitBtn">
-          Send to Vortex
-        </button>
+        <button
+          id="quick-submit"
+          type="submit"
+          class="btn-primary"
+          data-i18n="quickSubmitBtn"
+        ></button>
       </form>
 
       <p id="feedback-msg" class="feedback-msg" role="status" aria-live="polite"></p>
 
       <footer class="popup-footer">
-        <button id="open-options" type="button" class="btn-secondary" data-i18n="openOptionsBtn">
-          Settings &amp; Event Log
-        </button>
+        <button
+          id="open-options"
+          type="button"
+          class="btn-secondary"
+          data-i18n="openOptionsBtn"
+        ></button>
       </footer>
     </main>
     <script type="module" src="./main.ts"></script>

@@ -1,11 +1,18 @@
 import type { CaptureRules, UiLanguage } from "@vortex/protocol";
 import { defineContentScript } from "wxt/utils/define-content-script";
 import { scanLinksInScope, type BatchScanScope } from "../lib/batch-grabber";
-import { DEFAULT_CAPTURE_RULES } from "../lib/capture-engine";
 import { isYouTubeHostname } from "../lib/sender-guard";
 import { VideoPillController } from "../lib/video-pill";
 
 const SPA_NAV_THROTTLE_MS = 250;
+const BASE_SCOPED_RULES: CaptureRules = {
+  enabled: true,
+  minFileSizeBytes: 1_048_576,
+  extensions: [],
+  mimeTypes: [],
+  excludedHosts: ["localhost", "127.0.0.1", "[::1]"],
+  captureInIncognito: false,
+};
 
 interface SettingsChangedPush {
   readonly kind: "vortex.settingsChanged";
@@ -44,7 +51,7 @@ function buildTabScopedRules(
     host = "";
   }
   return {
-    ...DEFAULT_CAPTURE_RULES,
+    ...BASE_SCOPED_RULES,
     enabled,
     excludedHosts: siteExcluded && host.length > 0 ? [host] : [],
   };
@@ -61,6 +68,7 @@ function buildTabScopedRules(
  */
 export default defineContentScript({
   matches: ["http://*/*", "https://*/*"],
+  allFrames: true,
   runAt: "document_start",
   main() {
     const sendAltBypass = (): void => {
@@ -90,7 +98,7 @@ export default defineContentScript({
     );
 
     const pill = new VideoPillController();
-    let currentRules: CaptureRules = DEFAULT_CAPTURE_RULES;
+    let currentRules: CaptureRules = BASE_SCOPED_RULES;
 
     const applyScopedOrFullSettings = (msg: {
       readonly enabled?: boolean;

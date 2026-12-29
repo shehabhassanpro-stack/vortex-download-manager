@@ -62,21 +62,24 @@ export interface NativeBridgeTransport {
 
 export class NativeBridgeClient {
   private port: chrome.runtime.Port | undefined;
-  private handshakePromise: Promise<HelloAck> | undefined;
+  private hsP: Promise<HelloAck> | undefined;
   private readonly pending = new Map<string, PendingRpc>();
-  private readonly timedOutHandoffIds = new Map<string, number>();
-  private negotiatedCapabilities = new Set<string>();
-  private inFlightLongRpcCount = 0;
-  private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly toIds = new Map<string, number>();
+  private caps = new Set<string>();
+  private pendSync: {
+    readonly captureRules: CaptureRules;
+    readonly language: UiLanguage | undefined;
+  } | null = null;
+  private longRpcs = 0;
+  private hbT: ReturnType<typeof setInterval> | undefined;
   private connected = false;
-  private readonly transport: NativeBridgeTransport;
-  private readonly engine: CaptureDecisionEngine;
+  private readonly tx: NativeBridgeTransport;
+  private readonly eng: CaptureDecisionEngine;
   private readonly ring: ExtensionRingBuffer;
-  private readonly onRulesUpdated: ((rules: CaptureRules) => void) | undefined;
-  private readonly onLanguageUpdated: ((language: UiLanguage) => void) | undefined;
-  private readonly onLinkRefreshBegin:
-    ((req: LinkRefreshBegin, traceId: string) => void) | undefined;
-  private readonly clientKind: HelloRequest["clientKind"];
+  private readonly onRules: ((rules: CaptureRules) => void) | undefined;
+  private readonly onLang: ((language: UiLanguage) => void) | undefined;
+  private readonly onRef: ((req: LinkRefreshBegin, traceId: string) => void) | undefined;
+  private readonly kind: HelloRequest["clientKind"];
 
   public constructor(
     transport: NativeBridgeTransport,
@@ -87,13 +90,13 @@ export class NativeBridgeClient {
     onLinkRefreshBegin?: (req: LinkRefreshBegin, traceId: string) => void,
     clientKind: HelloRequest["clientKind"] = detectExtensionClientKind(),
   ) {
-    this.transport = transport;
-    this.engine = engine;
+    this.tx = transport;
+    this.eng = engine;
     this.ring = ring;
-    this.onRulesUpdated = onRulesUpdated;
-    this.onLanguageUpdated = onLanguageUpdated;
-    this.onLinkRefreshBegin = onLinkRefreshBegin;
-    this.clientKind = clientKind;
+    this.onRules = onRulesUpdated;
+    this.onLang = onLanguageUpdated;
+    this.onRef = onLinkRefreshBegin;
+    this.kind = clientKind;
   }
 
   public isConnected(): boolean {
@@ -101,18 +104,18 @@ export class NativeBridgeClient {
   }
 
   public hasCapability(cap: string): boolean {
-    return this.negotiatedCapabilities.has(cap);
+    return this.caps.has(cap);
   }
 
   public async ensureHandshake(traceId: string, signal?: AbortSignal): Promise<HelloAck> {
-    if (this.handshakePromise !== undefined) {
-      return raceWithAbortSignal(this.handshakePromise, signal);
+    if (this.hsP !== undefined) {
+      return raceWithAbortSignal(this.hsP, signal);
     }
 
     const promise = (async (): Promise<HelloAck> => {
       const port = this.openPort();
-      const helloEnv = this.makeEnvelope("hello", traceId, {
-        clientKind: this.clientKind,
+      const helloEnv = this.mkEnv("hello", traceId, {
+        clientKind: this.kind,
         clientVersion: "0.1.1",
         minSupportedV: PROTOCOL_VERSION,
         maxSupportedV: PROTOCOL_VERSION,
@@ -127,33 +130,49 @@ export class NativeBridgeClient {
         ],
       });
 
-      const ack = await this.awaitExpectedReply(port, helloEnv, "hello.ack", 1_600);
+      const ack = await this.awaitReply(port, helloEnv, "hello.ack", 1_600);
       if (this.port !== port) {
         throw new Error("VTX-IPC-001: Native port replaced during handshake");
       }
       this.connected = true;
-      this.negotiatedCapabilities = new Set(
+      this.caps = new Set(
         Array.isArray(ack.capabilities)
           ? ack.capabilities.filter((c): c is string => typeof c === "string")
           : [],
       );
-      if (isValidCaptureRules(ack.captureRules)) {
-        this.engine.updateRules(ack.captureRules);
-        this.onRulesUpdated?.(ack.captureRules);
+      if (this.pendSync !== null) {
+        // `C4-041`: Flush local offline user edits to Core BEFORE applying stale `HelloAck`!
+        const pending = this.pendSync;
+        this.pendSync = null;
+        this.eng.updateRules(pending.captureRules);
+        const env = this.mkEnv("settings.changed", traceId, {
+          captureRules: pending.captureRules,
+          ...(pending.language !== undefined ? { language: pending.language } : {}),
+        });
+        try {
+          port.postMessage(env);
+        } catch {
+          this.pendSync = pending;
+        }
       } else {
-        this.ring.push("WARN", traceId, "hello.invalid_rules", "Ignored malformed captureRules");
+        if (isValidCaptureRules(ack.captureRules)) {
+          this.eng.updateRules(ack.captureRules);
+          this.onRules?.(ack.captureRules);
+        } else {
+          this.ring.push("WARN", traceId, "hello.invalid_rules", "Ignored malformed captureRules");
+        }
+        if (ack.language === "en" || ack.language === "ar") {
+          this.onLang?.(ack.language);
+        }
       }
-      if (ack.language === "en" || ack.language === "ar") {
-        this.onLanguageUpdated?.(ack.language);
-      }
-      this.startHeartbeat(port);
+      this.startHb(port);
       return ack;
     })();
 
-    this.handshakePromise = promise;
+    this.hsP = promise;
     const managed = promise.catch((err: unknown) => {
-      if (this.handshakePromise === promise) {
-        this.teardownPort(err instanceof Error ? err : new Error(String(err)));
+      if (this.hsP === promise) {
+        this.teardown(err instanceof Error ? err : new Error(String(err)));
       }
       throw err;
     });
@@ -168,7 +187,7 @@ export class NativeBridgeClient {
     timeoutMs: number = PROBE_BUDGET_MS + 350,
     signal?: AbortSignal,
   ): Promise<DownloadHandoffAck> {
-    return this.sendTypedRpc(
+    return this.rpc(
       "download.handoff",
       handoff,
       "download.handoffAck",
@@ -188,17 +207,17 @@ export class NativeBridgeClient {
     if (this.port === undefined) {
       throw new Error("VTX-IPC-001: Native port unavailable");
     }
-    if (!this.negotiatedCapabilities.has("batch-grabber")) {
+    if (!this.caps.has("batch-grabber")) {
       throw new Error("VTX-IPC-003: Core did not negotiate batch-grabber capability");
     }
-    const env = this.makeEnvelope("download.batch", traceId, { items });
+    const env = this.mkEnv("download.batch", traceId, { items });
     const serializedBytes = new TextEncoder().encode(JSON.stringify(env)).byteLength;
     if (serializedBytes > MAX_BATCH_ENVELOPE_BYTES) {
       throw new Error(
         `VTX-IPC-003: Batch envelope (${serializedBytes} bytes) exceeds 900 KiB ceiling`,
       );
     }
-    return this.awaitExpectedReply(this.port, env, "download.handoffAck", timeoutMs);
+    return this.awaitReply(this.port, env, "download.handoffAck", timeoutMs);
   }
 
   public async sendLinkRefreshCandidate(
@@ -207,7 +226,7 @@ export class NativeBridgeClient {
     timeoutMs: number = PROBE_BUDGET_MS + 350,
     signal?: AbortSignal,
   ): Promise<DownloadHandoffAck> {
-    return this.sendTypedRpc(
+    return this.rpc(
       "linkRefresh.candidate",
       candidate,
       "download.handoffAck",
@@ -242,20 +261,58 @@ export class NativeBridgeClient {
     }
   }
 
+  public queuePendingSettingsSync(
+    captureRules: CaptureRules,
+    language: UiLanguage | undefined,
+  ): void {
+    this.pendSync = { captureRules, language };
+  }
+
+  public hasPendingSettingsSync(): boolean {
+    return this.pendSync !== null;
+  }
+
   public sendSettingsChangedIfConnected(
     captureRules: CaptureRules,
     language: UiLanguage | undefined,
     traceId: string = generateUuidV7(),
   ): boolean {
     if (!this.connected || this.port === undefined) {
+      this.pendSync = { captureRules, language };
       return false;
     }
-    const env = this.makeEnvelope("settings.changed", traceId, {
+    const env = this.mkEnv("settings.changed", traceId, {
       captureRules,
       ...(language !== undefined ? { language } : {}),
     });
     try {
       this.port.postMessage(env);
+      this.pendSync = null;
+      return true;
+    } catch {
+      this.pendSync = { captureRules, language };
+      return false;
+    }
+  }
+
+  public sendLinkRefreshCancelIfConnected(
+    downloadId: string,
+    traceId: string = generateUuidV7(),
+  ): boolean {
+    const cleanId = downloadId.trim();
+    if (!this.connected || this.port === undefined || cleanId.length === 0) {
+      return false;
+    }
+    try {
+      this.port.postMessage({
+        v: PROTOCOL_VERSION,
+        id: generateUuidV7(),
+        replyTo: "",
+        traceId,
+        timestampMs: Date.now(),
+        type: "linkRefresh.cancel",
+        payload: { downloadId: cleanId },
+      });
       return true;
     } catch {
       return false;
@@ -266,9 +323,8 @@ export class NativeBridgeClient {
     if (!this.connected || this.port === undefined) {
       return;
     }
-    const env = this.makeEnvelope("media.detected", traceId, detected);
     try {
-      this.port.postMessage(env);
+      this.port.postMessage(this.mkEnv("media.detected", traceId, detected));
     } catch {
       // Ignore transient disconnected port for passive notifications
     }
@@ -279,17 +335,11 @@ export class NativeBridgeClient {
     traceId: string,
     timeoutMs = 20_000,
   ): Promise<MediaInspectResp> {
-    this.inFlightLongRpcCount += 1;
+    this.longRpcs += 1;
     try {
-      return await this.sendTypedRpc(
-        "media.inspect",
-        request,
-        "media.inspectResp",
-        traceId,
-        timeoutMs,
-      );
+      return await this.rpc("media.inspect", request, "media.inspectResp", traceId, timeoutMs);
     } finally {
-      this.inFlightLongRpcCount = Math.max(0, this.inFlightLongRpcCount - 1);
+      this.longRpcs = Math.max(0, this.longRpcs - 1);
     }
   }
 
@@ -298,21 +348,15 @@ export class NativeBridgeClient {
     traceId: string,
     timeoutMs = 15_000,
   ): Promise<MediaDownloadAck> {
-    this.inFlightLongRpcCount += 1;
+    this.longRpcs += 1;
     try {
-      return await this.sendTypedRpc(
-        "media.download",
-        request,
-        "media.downloadAck",
-        traceId,
-        timeoutMs,
-      );
+      return await this.rpc("media.download", request, "media.downloadAck", traceId, timeoutMs);
     } finally {
-      this.inFlightLongRpcCount = Math.max(0, this.inFlightLongRpcCount - 1);
+      this.longRpcs = Math.max(0, this.longRpcs - 1);
     }
   }
 
-  private async sendTypedRpc<TReq extends ProtocolMessageType, TResp extends ProtocolMessageType>(
+  private async rpc<TReq extends ProtocolMessageType, TResp extends ProtocolMessageType>(
     reqType: TReq,
     payload: ProtocolMessageMap[TReq],
     expectedRespType: TResp,
@@ -325,18 +369,11 @@ export class NativeBridgeClient {
     if (this.port === undefined) {
       throw new Error("VTX-IPC-001: Native port unavailable");
     }
-    const env = this.makeEnvelope(reqType, traceId, payload);
-    return this.awaitExpectedReply(
-      this.port,
-      env,
-      expectedRespType,
-      timeoutMs,
-      signal,
-      trackLateDiscard,
-    );
+    const env = this.mkEnv(reqType, traceId, payload);
+    return this.awaitReply(this.port, env, expectedRespType, timeoutMs, signal, trackLateDiscard);
   }
 
-  private async awaitExpectedReply<TResp extends ProtocolMessageType>(
+  private async awaitReply<TResp extends ProtocolMessageType>(
     port: chrome.runtime.Port,
     env: Envelope,
     expectedRespType: TResp,
@@ -344,7 +381,7 @@ export class NativeBridgeClient {
     signal?: AbortSignal,
     trackLateDiscard = false,
   ): Promise<ProtocolMessageMap[TResp]> {
-    const reply = await this.sendRpcOverPort(port, env, timeoutMs, signal, trackLateDiscard);
+    const reply = await this.rpcPort(port, env, timeoutMs, signal, trackLateDiscard);
     if (reply.type === "error") {
       const apiErr = reply.payload as ProtocolMessageMap["error"];
       throw new Error(`${apiErr.code}: ${apiErr.technicalDetail}`);
@@ -359,38 +396,32 @@ export class NativeBridgeClient {
     if (this.port !== undefined) {
       return this.port;
     }
-    const p = this.transport.connect();
+    const p = this.tx.connect();
     p.onMessage.addListener((raw: unknown) => {
-      if (this.port !== p) {
-        return;
-      }
-      this.onIncomingMessage(raw);
+      if (this.port === p) this.onMsg(raw);
     });
     p.onDisconnect.addListener(() => {
       // Stale-port guard (`C4-044`): ignore late disconnect from a previously replaced Port
-      if (this.port !== p) {
-        return;
-      }
+      if (this.port !== p) return;
       const portErr = (p as { readonly error?: { readonly message?: string } }).error?.message;
       const runtimeErr =
         typeof chrome !== "undefined" ? chrome.runtime?.lastError?.message : undefined;
-      const lastErr = portErr ?? runtimeErr ?? "Native host disconnected";
-      this.teardownPort(new Error(`VTX-IPC-001: ${lastErr}`));
+      this.teardown(
+        new Error(`VTX-IPC-001: ${portErr ?? runtimeErr ?? "Native host disconnected"}`),
+      );
     });
     this.port = p;
     return p;
   }
 
-  private onIncomingMessage(raw: unknown): void {
-    if (typeof raw !== "object" || raw === null) {
-      return;
-    }
+  private onMsg(raw: unknown): void {
+    if (typeof raw !== "object" || raw === null) return;
     const env = raw as Envelope;
     if (env.type === "settings.changed") {
       const payload = env.payload as ProtocolMessageMap["settings.changed"];
       if (isValidCaptureRules(payload?.captureRules)) {
-        this.engine.updateRules(payload.captureRules);
-        this.onRulesUpdated?.(payload.captureRules);
+        this.eng.updateRules(payload.captureRules);
+        this.onRules?.(payload.captureRules);
       } else {
         this.ring.push(
           "WARN",
@@ -400,27 +431,28 @@ export class NativeBridgeClient {
         );
       }
       if (payload?.language === "en" || payload?.language === "ar") {
-        this.onLanguageUpdated?.(payload.language);
+        this.onLang?.(payload.language);
       }
       this.ring.push("INFO", env.traceId, "settings.changed", "Updated live CaptureRules");
       return;
     }
     if (env.type === "linkRefresh.begin") {
       const payload = env.payload as ProtocolMessageMap["linkRefresh.begin"];
-      this.onLinkRefreshBegin?.(payload, env.traceId);
+      this.onRef?.(payload, env.traceId);
       this.ring.push("INFO", env.traceId, "linkRefresh.begin", `downloadId=${payload.downloadId}`);
       return;
     }
     if (env.type === "diagnostics.dumpReq" && this.port !== undefined) {
       const req = env.payload as ProtocolMessageMap["diagnostics.dumpReq"];
-      const resp = this.makeEnvelope(
-        "diagnostics.dumpResp",
-        env.traceId,
-        { extensionLogsJsonl: this.ring.toJsonl(req.maxEntries) },
-        env.id,
-      );
       try {
-        this.port.postMessage(resp);
+        this.port.postMessage(
+          this.mkEnv(
+            "diagnostics.dumpResp",
+            env.traceId,
+            { extensionLogsJsonl: this.ring.toJsonl(req.maxEntries) },
+            env.id,
+          ),
+        );
       } catch {
         // Ignore broken port
       }
@@ -438,8 +470,8 @@ export class NativeBridgeClient {
       }
 
       // Late Core `accepted: true` after `SafeSuggestGuard`/deadline release -> discard staged probe!
-      if (this.timedOutHandoffIds.has(env.replyTo) && env.type === "download.handoffAck") {
-        this.timedOutHandoffIds.delete(env.replyTo);
+      if (this.toIds.has(env.replyTo) && env.type === "download.handoffAck") {
+        this.toIds.delete(env.replyTo);
         const ack = env.payload as DownloadHandoffAck;
         if (ack.accepted && typeof ack.downloadId === "string" && ack.downloadId.length > 0) {
           this.discardStagedQuietly(ack.downloadId, env.traceId);
@@ -448,20 +480,20 @@ export class NativeBridgeClient {
     }
   }
 
-  private recordTimedOutHandoff(messageId: string): void {
+  private markTo(messageId: string): void {
     const now = Date.now();
-    for (const [id, exp] of this.timedOutHandoffIds.entries()) {
-      if (exp <= now) this.timedOutHandoffIds.delete(id);
+    for (const [id, exp] of this.toIds.entries()) {
+      if (exp <= now) this.toIds.delete(id);
     }
-    this.timedOutHandoffIds.set(messageId, now + TIMED_OUT_HANDOFF_TTL_MS);
-    while (this.timedOutHandoffIds.size > MAX_TIMED_OUT_HANDOFF_IDS) {
-      const oldest = this.timedOutHandoffIds.keys().next().value;
+    this.toIds.set(messageId, now + TIMED_OUT_HANDOFF_TTL_MS);
+    while (this.toIds.size > MAX_TIMED_OUT_HANDOFF_IDS) {
+      const oldest = this.toIds.keys().next().value;
       if (oldest === undefined) break;
-      this.timedOutHandoffIds.delete(oldest);
+      this.toIds.delete(oldest);
     }
   }
 
-  private sendRpcOverPort(
+  private rpcPort(
     port: chrome.runtime.Port,
     env: Envelope,
     timeoutMs: number,
@@ -473,31 +505,21 @@ export class NativeBridgeClient {
     }
     return new Promise<Envelope>((resolve, reject) => {
       let settled = false;
-      const onAbort = (): void => {
+      const fail = (err: Error): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.pending.delete(env.id);
-        if (trackLateDiscard) {
-          this.recordTimedOutHandoff(env.id);
-        }
-        reject(new Error("VTX-IPC-001: Native Messaging deadline aborted"));
-      };
-
-      const cleanupAbort = (): void => {
-        signal?.removeEventListener("abort", onAbort);
-      };
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
         cleanupAbort();
         this.pending.delete(env.id);
-        if (trackLateDiscard) {
-          this.recordTimedOutHandoff(env.id);
-        }
-        reject(new Error(`VTX-IPC-001: Native Messaging timeout after ${timeoutMs}ms`));
-      }, timeoutMs);
+        if (trackLateDiscard) this.markTo(env.id);
+        reject(err);
+      };
+      const onAbort = (): void => fail(new Error("VTX-IPC-001: Native Messaging deadline aborted"));
+      const cleanupAbort = (): void => signal?.removeEventListener("abort", onAbort);
+      const timer = setTimeout(
+        () => fail(new Error(`VTX-IPC-001: Native Messaging timeout after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
 
       signal?.addEventListener("abort", onAbort, { once: true });
       this.pending.set(env.id, {
@@ -525,31 +547,26 @@ export class NativeBridgeClient {
     });
   }
 
-  private startHeartbeat(activePort: chrome.runtime.Port): void {
-    if (this.heartbeatTimer !== undefined) {
-      clearInterval(this.heartbeatTimer);
-    }
-    this.heartbeatTimer = setInterval(() => {
-      if (!this.connected || this.port !== activePort || this.inFlightLongRpcCount > 0) {
-        return;
-      }
-      const tid = generateUuidV7();
-      const ping = this.makeEnvelope("ping", tid, { sentAtMs: Date.now() });
-      void this.sendRpcOverPort(activePort, ping, 5_000).catch(() => {
-        if (this.port === activePort && this.inFlightLongRpcCount === 0) {
-          this.teardownPort(new Error("Heartbeat ping timed out"));
+  private startHb(activePort: chrome.runtime.Port): void {
+    if (this.hbT !== undefined) clearInterval(this.hbT);
+    this.hbT = setInterval(() => {
+      if (!this.connected || this.port !== activePort || this.longRpcs > 0) return;
+      const ping = this.mkEnv("ping", generateUuidV7(), { sentAtMs: Date.now() });
+      void this.rpcPort(activePort, ping, 5_000).catch(() => {
+        if (this.port === activePort && this.longRpcs === 0) {
+          this.teardown(new Error("Heartbeat ping timed out"));
         }
       });
     }, 30_000);
   }
 
-  private teardownPort(reason: Error): void {
+  private teardown(reason: Error): void {
     this.connected = false;
-    this.handshakePromise = undefined;
-    this.negotiatedCapabilities.clear();
-    if (this.heartbeatTimer !== undefined) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = undefined;
+    this.hsP = undefined;
+    this.caps.clear();
+    if (this.hbT !== undefined) {
+      clearInterval(this.hbT);
+      this.hbT = undefined;
     }
     if (this.port !== undefined) {
       const closing = this.port;
@@ -568,7 +585,7 @@ export class NativeBridgeClient {
     }
   }
 
-  private makeEnvelope<T extends ProtocolMessageType>(
+  private mkEnv<T extends ProtocolMessageType>(
     type: T,
     traceId: string,
     payload: ProtocolMessageMap[T],

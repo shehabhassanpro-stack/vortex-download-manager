@@ -72,14 +72,15 @@ function minifyHtml(html: string): string {
     .trim();
 }
 
-// Popup/Options-only i18n properties unused by content-script Video Pill (stripped ONLY in content build)
+// Popup/Options/ContextMenu-only i18n properties unused by content-script Video Pill (stripped ONLY in content build)
 const CONTENT_UNUSED_I18N_PROP_RE =
-  /^ {2}(?:options[A-Z]\w*|grab[A-Z]\w*|linkRefresh[A-Z]\w*|quick[A-Z]\w*|popupBrandSub|status[A-Z]\w*|hint[A-Z]\w*|currentSiteLabel|site[A-Z]\w*Feedback|openOptionsBtn|langToggleLabel|reenableSiteBtn|captureToggleLabel):[\s\S]*?,\r?\n/gm;
+  /^ {2}(?:\.\.\.CONTEXT_MENU_LABELS\.(?:en|ar)|options[A-Z]\w*|grab[A-Z]\w*|hostPerm[A-Z]\w*|linkRefresh[A-Z]\w*|quick[A-Z]\w*|popupBrandSub|status[A-Z]\w*|hint[A-Z]\w*|currentSiteLabel|site[A-Z]\w*Feedback|openOptionsBtn|langToggle\w*|reenableSiteBtn|captureToggleLabel|mediaSectionTitle|mediaInspectBtn|mediaInspecting|mediaRetryInspectBtn|mediaFormatSelectAria|mediaDownloadBtn|mediaDownloading|mediaQueued|mediaNoSubtitles):?[\s\S]*?,\r?\n/gm;
 
 function vortexContentBuildOptimizePlugin(): {
   readonly name: string;
   readonly enforce: "pre";
   configResolved(config: {
+    readonly esbuild?: { charset?: string } | false;
     readonly build?: {
       readonly lib?: { readonly entry?: unknown } | false;
       readonly rollupOptions?: { readonly input?: unknown };
@@ -92,6 +93,10 @@ function vortexContentBuildOptimizePlugin(): {
     name: "vortex-content-build-optimize",
     enforce: "pre",
     configResolved(config): void {
+      // Override WXT's hardcoded `charset = "ascii"` (which 3x-bloats Arabic UTF-8 to `\u06XX` escapes)
+      if (config.esbuild !== undefined && config.esbuild !== false) {
+        config.esbuild.charset = "utf8";
+      }
       const entryDesc = JSON.stringify([
         config.build?.rollupOptions?.input ?? "",
         config.build?.lib ? config.build.lib.entry : "",
@@ -105,11 +110,17 @@ function vortexContentBuildOptimizePlugin(): {
     transform(code: string, id: string): string | null {
       const norm = id.replace(/\\/g, "/");
       if (norm.endsWith("/lib/video-pill/pill-styles.ts")) {
-        return code.replace(
-          /export const VIDEO_PILL_SHADOW_CSS = `([\s\S]*?)`;/,
-          (_match: string, css: string) =>
-            `export const VIDEO_PILL_SHADOW_CSS = ${JSON.stringify(minifyCssLiteral(css))};`,
-        );
+        return code
+          .replace(
+            /export const VIDEO_PILL_HOST_CSS =\s*"([^"]+)";/,
+            (_match: string, css: string) =>
+              `export const VIDEO_PILL_HOST_CSS = ${JSON.stringify(minifyCssLiteral(css))};`,
+          )
+          .replace(
+            /export const VIDEO_PILL_SHADOW_CSS = `([\s\S]*?)`;/,
+            (_match: string, css: string) =>
+              `export const VIDEO_PILL_SHADOW_CSS = ${JSON.stringify(minifyCssLiteral(css))};`,
+          );
       }
       if (isContentEntryBuild && norm.endsWith("/lib/i18n.ts")) {
         return code.replace(CONTENT_UNUSED_I18N_PROP_RE, "");
@@ -158,9 +169,11 @@ export default defineConfig({
     plugins: [vortexContentBuildOptimizePlugin(), vortexBundleTreeShakePlugin()],
     esbuild: {
       legalComments: "none",
+      charset: "utf8",
     },
     build: {
       target: "es2022",
+      modulePreload: { polyfill: false },
       rollupOptions: {
         treeshake: {
           propertyReadSideEffects: false,

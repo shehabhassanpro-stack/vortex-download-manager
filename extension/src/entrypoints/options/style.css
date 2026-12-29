@@ -1,148 +1,161 @@
 :root {
   color-scheme: dark;
-  --vtx-bg: #13151a;
-  --vtx-surface: #1b1e26;
-  --vtx-elevated: #232732;
-  --vtx-text: #eceff4;
-  --vtx-muted: #9aa3b2;
-  --vtx-accent: #6366f1;
-  --vtx-cyan: #22d3ee;
-  --vtx-ok: #4ade80;
-  --vtx-border: rgba(255, 255, 255, 0.1);
+  --bg: #13151a;
+  --s: #1b1e26;
+  --e: #232732;
+  --t: #eceff4;
+  --m: #9aa3b2;
+  --cy: #22d3ee;
+  --ok: #4ade80;
+  --w: #fbbf24;
+  --d: #fca5a5;
+  --b: rgba(255, 255, 255, 0.12);
 }
-
 * {
   box-sizing: border-box;
 }
-
 body {
   margin: 0;
   background:
     radial-gradient(ellipse 65% 32% at 50% -10%, rgba(99, 102, 241, 0.2), transparent 72%),
-    var(--vtx-bg);
-  color: var(--vtx-text);
+    var(--bg);
+  color: var(--t);
   font-family: "Segoe UI Variable", system-ui, "IBM Plex Sans Arabic", sans-serif;
 }
-
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--cy);
+  outline-offset: 2px;
+}
+[dir="ltr"] {
+  unicode-bidi: isolate;
+}
+.options-container,
+.card,
+.field {
+  display: flex;
+  flex-direction: column;
+}
 .options-container {
   max-inline-size: 760px;
   margin-inline: auto;
   padding-block: 32px;
   padding-inline: 20px;
-  display: flex;
-  flex-direction: column;
   gap: 20px;
 }
-
-.options-header {
+.options-header,
+.checkbox-row,
+.actions-row,
+.logs-header {
   display: flex;
   align-items: center;
+}
+.options-header {
   gap: 14px;
 }
-
 .options-header h1 {
   margin: 0;
   font-size: 20px;
 }
-
 .brand-svg {
   flex-shrink: 0;
 }
-
 .subtitle {
-  color: var(--vtx-muted);
+  color: var(--m);
   margin-block: 4px 0;
   font-size: 13px;
 }
-
 .card {
-  background: var(--vtx-surface);
-  border: 1px solid var(--vtx-border);
+  background: var(--s);
+  border: 1px solid var(--b);
   border-radius: 12px;
   padding-block: 20px;
   padding-inline: 20px;
-  display: flex;
-  flex-direction: column;
   gap: 14px;
 }
-
+.host-perm-card {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(217, 119, 6, 0.12);
+}
+.host-perm-heading {
+  font-size: 14px;
+  color: var(--w);
+}
+.btn-grant-perm {
+  border: none;
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+  padding-block: 8px;
+  padding-inline: 14px;
+  background: #f59e0b;
+  color: #0f1117;
+  font-weight: 700;
+}
 .field {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
   font-weight: 500;
 }
-
 .field input,
 .field textarea,
 .field select {
   padding-block: 9px;
   padding-inline: 11px;
   border-radius: 8px;
-  border: 1px solid var(--vtx-border);
-  background: var(--vtx-bg);
-  color: var(--vtx-text);
+  border: 1px solid var(--b);
+  background: var(--bg);
+  color: var(--t);
   font-family: ui-monospace, monospace;
 }
-
 .field select {
   font-family: inherit;
 }
-
 .field input:focus,
 .field textarea:focus,
 .field select:focus {
-  outline: none;
-  border-color: var(--vtx-accent);
+  border-color: var(--cy);
 }
-
 .checkbox-row {
-  display: flex;
-  align-items: center;
   gap: 8px;
   cursor: pointer;
 }
-
 .actions-row {
-  display: flex;
-  align-items: center;
   gap: 12px;
 }
-
 .btn-save {
-  padding-block: 9px;
-  padding-inline: 18px;
   border: none;
   border-radius: 8px;
-  background: linear-gradient(135deg, #6366f1 0%, #0891b2 100%);
-  color: #ffffff;
   font: inherit;
-  font-weight: 600;
   cursor: pointer;
+  padding-block: 9px;
+  padding-inline: 18px;
+  background: linear-gradient(135deg, #4338ca 0%, #0e7490 100%);
+  color: #ffffff;
+  font-weight: 600;
 }
-
+.btn-save:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
 .btn-outline {
   padding-block: 7px;
   padding-inline: 12px;
   border-radius: 8px;
-  border: 1px solid var(--vtx-border);
-  background: var(--vtx-elevated);
-  color: var(--vtx-text);
+  border: 1px solid var(--b);
+  background: var(--e);
+  color: var(--t);
   font: inherit;
   cursor: pointer;
 }
-
 .logs-header {
-  display: flex;
-  align-items: center;
   justify-content: space-between;
 }
-
 .logs-header h2 {
   margin: 0;
   font-size: 15px;
 }
-
 .logs-pre {
   margin: 0;
   max-block-size: 260px;
@@ -150,14 +163,16 @@ body {
   padding-block: 10px;
   padding-inline: 12px;
   border-radius: 8px;
-  background: var(--vtx-bg);
-  border: 1px solid var(--vtx-border);
+  background: var(--bg);
+  border: 1px solid var(--b);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-
 #save-status {
-  color: var(--vtx-ok);
+  color: var(--ok);
   font-size: 12px;
   font-weight: 600;
+}
+#save-status[data-tone="error"] {
+  color: var(--d);
 }

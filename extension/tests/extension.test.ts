@@ -1,6 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
-import type { Envelope, ProtocolMessageMap } from "@vortex/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CaptureRules, Envelope, ProtocolMessageMap } from "@vortex/protocol";
 import {
   CaptureDecisionEngine,
   DEFAULT_CAPTURE_RULES,
@@ -13,6 +13,19 @@ import {
   generateUuidV7,
   handleDeterminingFilename,
 } from "../src/index";
+import { MockDomEvent, MockNode, createMockBrowserEnv } from "./video_pill_dom_mock";
+
+async function flushMicrotasks(rounds = 32): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+});
 
 describe("ReversedLabelRadixTrie & CaptureDecisionEngine (P1-T27)", () => {
   it("matches exact and wildcard subdomains without false-matching sibling suffixes (property-based)", () => {
@@ -241,7 +254,7 @@ describe("SafeSuggestGuard, CHIPS Cookies & Live-Stream Hold without downloads.p
       isAltBypassActive: () => false,
     });
     expect(heldA).toBe(true);
-    await new Promise((r) => setTimeout(r, 30));
+    await flushMicrotasks();
     expect(cancelFn).toHaveBeenCalledWith(42);
     expect(eraseFn).toHaveBeenCalledWith({ id: 42 });
     expect(suggestAccepted).not.toHaveBeenCalled();
@@ -265,12 +278,239 @@ describe("SafeSuggestGuard, CHIPS Cookies & Live-Stream Hold without downloads.p
       userAgent: "BraveTest/1.0",
       isAltBypassActive: () => false,
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await flushMicrotasks();
     expect(suggestFallback).toHaveBeenCalledTimes(1);
     expect(cancelFallback).not.toHaveBeenCalled();
 
     // Verify unused ProtocolMessageMap type stays valid
     const _check: ProtocolMessageMap["ping"] = { sentAtMs: 1 };
     expect(_check.sentAtMs).toBe(1);
+  });
+});
+
+describe("C4-041 (W4-R4-23) — Popup/Options Core Settings Sync, Validation & Wildcard Host Toggles", () => {
+  it("Popup/Options settings sync to Core surviving HelloAck, reject NaN minFileSizeBytes and match wildcard hosts", async () => {
+    // 1. Offline settings edit queued on NativeBridgeClient flushes `settings.changed` on reconnect
+    //    and survives a stale Core `HelloAck` without reverting user edits!
+    const editedRules: CaptureRules = {
+      ...DEFAULT_CAPTURE_RULES,
+      minFileSizeBytes: 2 * 1024 * 1024,
+      excludedHosts: ["localhost", "127.0.0.1", "[::1]", "*.example.com"],
+    };
+    const sentEnvelopes: Envelope[] = [];
+    const portListeners: Array<(msg: unknown) => void> = [];
+    const fakePort = {
+      name: "com.vortex.bridge",
+      postMessage: (env: Envelope) => {
+        sentEnvelopes.push(env);
+        if (env.type === "hello") {
+          queueMicrotask(() => {
+            for (const l of portListeners) {
+              l({
+                v: 1,
+                id: generateUuidV7(),
+                replyTo: env.id,
+                traceId: env.traceId,
+                timestampMs: Date.now(),
+                type: "hello.ack",
+                payload: {
+                  negotiatedVersion: 1,
+                  coreVersion: "0.1.1",
+                  capabilities: ["handoff", "settings-sync"],
+                  captureRules: DEFAULT_CAPTURE_RULES, // stale Core defaults!
+                  language: "en",
+                },
+              });
+            }
+          });
+        }
+      },
+      disconnect: vi.fn(),
+      onMessage: { addListener: (cb: (msg: unknown) => void) => portListeners.push(cb) },
+      onDisconnect: { addListener: vi.fn() },
+    } as unknown as chrome.runtime.Port;
+
+    const engine = new CaptureDecisionEngine(editedRules);
+    const seenLangs: string[] = [];
+    const bridge = new NativeBridgeClient(
+      { connect: () => fakePort },
+      engine,
+      new ExtensionRingBuffer(30),
+      undefined,
+      (lang) => seenLangs.push(lang),
+    );
+
+    // Edit occurs while Core is offline -> queued for reconnect flush
+    expect(bridge.sendSettingsChangedIfConnected(editedRules, "ar")).toBe(false);
+
+    // Core reconnects sending stale HelloAck -> bridge MUST flush user edits and preserve them!
+    await bridge.ensureHandshake(generateUuidV7());
+    const flushed = sentEnvelopes.find((e) => e.type === "settings.changed");
+    expect(flushed).toBeDefined();
+    expect(flushed?.payload).toMatchObject({
+      captureRules: editedRules,
+      language: "ar",
+    });
+    expect(engine.currentRules().excludedHosts).toContain("*.example.com");
+    expect(engine.currentRules().minFileSizeBytes).toBe(2 * 1024 * 1024);
+    expect(seenLangs).not.toContain("en");
+
+    // 2. Options page rejects `"abc"` in `#min-size-mb` (never sends `null`/`NaN`) & shows validation error
+    const optEnv = createMockBrowserEnv("chrome-extension://test/options.html");
+    const mk = (tag: string, id: string): MockNode => {
+      const n = optEnv.doc.createElement(tag) as unknown as MockNode;
+      n.id = id;
+      optEnv.body.append(n);
+      return n;
+    };
+    const langSel = mk("select", "language-select");
+    const minSizeInput = mk("input", "min-size-mb");
+    const extInput = mk("textarea", "extensions-input");
+    const hostsInput = mk("textarea", "excluded-hosts");
+    const incogToggle = mk("input", "incognito-toggle");
+    const optForm = mk("form", "options-form");
+    const saveBtn = mk("button", "options-save-btn");
+    optForm.append(saveBtn);
+    const saveStatus = mk("span", "save-status");
+    const logsView = mk("pre", "logs-view");
+    const refreshLogs = mk("button", "refresh-logs");
+    const optHostPermCard = mk("section", "host-perm-card");
+    optHostPermCard.hidden = true;
+    const optGrantBtn = mk("button", "grant-perm-btn");
+    optHostPermCard.append(optGrantBtn);
+
+    const optSent: unknown[] = [];
+    vi.stubGlobal("document", optEnv.doc);
+    vi.stubGlobal("window", optEnv.win);
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: vi.fn(async (msg: { kind: string }) => {
+          optSent.push(msg);
+          if (msg.kind === "vortex.getStatus") {
+            return {
+              connected: true,
+              rules: editedRules,
+              language: "en",
+              hostPermissionsGranted: true,
+            };
+          }
+          if (msg.kind === "vortex.getLogs") {
+            return { logs: [] };
+          }
+          return { ok: true };
+        }),
+      },
+    });
+
+    await import("../src/entrypoints/options/main");
+    await flushMicrotasks();
+
+    expect(langSel.value).toBe("en");
+    expect(minSizeInput.value).toBe("2");
+    expect(extInput.value).toContain("zip");
+    expect(hostsInput.value).toContain("*.example.com");
+    expect(incogToggle.checked).toBe(false);
+    expect(logsView.textContent.length).toBeGreaterThan(0);
+    expect(refreshLogs.id).toBe("refresh-logs");
+
+    optSent.length = 0;
+    minSizeInput.value = "abc";
+    optForm.dispatchEvent(new MockDomEvent("submit", { isTrusted: true }));
+    await flushMicrotasks();
+    expect(optSent.some((m) => (m as { kind?: string }).kind === "vortex.updateRules")).toBe(false);
+    expect(saveStatus.textContent.trim().length).toBeGreaterThan(0);
+
+    // 3. Popup matches wildcard `*.example.com` for `cdn.example.com` via radix trie -> shows "Re-enable site"
+    //    AND disables controls until hydration completes + shows Firefox host-permission banner when revoked!
+    vi.resetModules();
+    const popEnv = createMockBrowserEnv("chrome-extension://test/popup.html");
+    const mkPop = (tag: string, id: string): MockNode => {
+      const n = popEnv.doc.createElement(tag) as unknown as MockNode;
+      n.id = id;
+      popEnv.body.append(n);
+      return n;
+    };
+    mkPop("span", "status-badge");
+    mkPop("span", "status-text");
+    mkPop("button", "lang-toggle");
+    const popHostPermCard = mkPop("section", "host-perm-card");
+    popHostPermCard.hidden = true;
+    const popGrantBtn = mkPop("button", "grant-perm-btn");
+    popHostPermCard.append(popGrantBtn);
+    mkPop("section", "refresh-card").hidden = true;
+    mkPop("div", "refresh-list");
+    const captureToggle = mkPop("input", "capture-toggle");
+    mkPop("section", "media-card").hidden = true;
+    mkPop("span", "media-count-pill");
+    mkPop("div", "media-list");
+    const siteCard = mkPop("section", "site-card");
+    siteCard.hidden = true;
+    mkPop("code", "current-host");
+    const toggleSiteBtn = mkPop("button", "toggle-site-btn");
+    mkPop("button", "grab-links-btn");
+    mkPop("form", "quick-form");
+    mkPop("input", "quick-url");
+    mkPop("p", "feedback-msg");
+    mkPop("button", "open-options");
+
+    let resolveStatus!: (val: unknown) => void;
+    const permRequestSpy = vi.fn(async () => true);
+    const popSent: unknown[] = [];
+
+    vi.stubGlobal("document", popEnv.doc);
+    vi.stubGlobal("window", popEnv.win);
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: vi.fn((msg: { kind: string }) => {
+          popSent.push(msg);
+          if (msg.kind === "vortex.getStatus") {
+            return new Promise((resolve) => {
+              resolveStatus = resolve;
+            });
+          }
+          if (msg.kind === "vortex.getTabMedia") {
+            return Promise.resolve({ items: [], language: "en" });
+          }
+          return Promise.resolve({ ok: true });
+        }),
+        openOptionsPage: vi.fn(async () => undefined),
+      },
+      tabs: {
+        query: vi.fn(async () => [{ id: 7, url: "https://cdn.example.com/archive.zip" }]),
+      },
+      permissions: {
+        contains: vi.fn(async () => false),
+        request: permRequestSpy,
+      },
+    });
+
+    await import("../src/entrypoints/popup/main");
+    // Pre-hydration: controls MUST be disabled so clicks cannot clobber persisted rules!
+    expect(captureToggle.disabled).toBe(true);
+    expect(toggleSiteBtn.disabled).toBe(true);
+
+    resolveStatus({
+      connected: true,
+      rules: editedRules,
+      language: "en",
+      pendingRefreshes: [],
+      hostPermissionsGranted: false,
+    });
+    await flushMicrotasks();
+
+    expect(captureToggle.disabled).toBe(false);
+    expect(toggleSiteBtn.disabled).toBe(false);
+    expect(toggleSiteBtn.dataset["excluded"]).toBe("true");
+    expect(toggleSiteBtn.textContent).toBe("Re-enable site");
+    expect(popHostPermCard.hidden).toBe(false);
+
+    // Trusted click on Grant Site Access triggers chrome.permissions.request
+    popGrantBtn.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
+    await flushMicrotasks();
+    expect(permRequestSpy).toHaveBeenCalledTimes(1);
+    expect(popHostPermCard.hidden).toBe(true);
+    expect(popSent.some((m) => (m as { kind?: string }).kind === "vortex.permissionsUpdated")).toBe(
+      true,
+    );
   });
 });

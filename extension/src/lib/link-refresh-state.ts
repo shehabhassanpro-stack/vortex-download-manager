@@ -11,7 +11,7 @@
  * - Enforces `10-minute` TTL and `MAX_PENDING_LINK_REFRESHES = 16` bounded capacity.
  */
 
-import { isAllowedTransferUrl, type LinkRefreshBegin } from "@vortex/protocol";
+import { isAllowedTransferUrl, isNonNilUuid, type LinkRefreshBegin } from "@vortex/protocol";
 import { deriveFilenameFromUrl } from "./batch-grabber";
 
 export const SESSION_LINK_REFRESH_KEY = "vortexLinkRefreshPending";
@@ -49,6 +49,10 @@ export interface TabsApiLike {
     updateProperties: chrome.tabs.UpdateProperties,
   ): Promise<chrome.tabs.Tab | undefined>;
   create(createProperties: chrome.tabs.CreateProperties): Promise<chrome.tabs.Tab>;
+}
+
+export interface WindowsFocusApiLike {
+  update(windowId: number, updateInfo: { readonly focused?: boolean }): Promise<unknown>;
 }
 
 export interface SanitizedNameParts {
@@ -215,34 +219,32 @@ function resolveCandidateSizeBytes(candidate: LinkRefreshMatchInput): number {
  * Bounded, TTL-expiring, secret-free registry of active `linkRefresh.begin` requests.
  */
 export class LinkRefreshRegistry {
-  private readonly entries = new Map<string, PendingLinkRefreshEntry>();
-  private readonly ttlMs: number;
-  private readonly maxEntries: number;
-  private readonly clock: () => number;
+  private readonly map = new Map<string, PendingLinkRefreshEntry>();
+  private readonly ttl: number;
+  private readonly max: number;
+  private readonly clk: () => number;
 
   public constructor(
     ttlMs: number = LINK_REFRESH_TTL_MS,
     maxEntries: number = MAX_PENDING_LINK_REFRESHES,
     clock: () => number = () => Date.now(),
   ) {
-    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : LINK_REFRESH_TTL_MS;
-    this.maxEntries =
+    this.ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : LINK_REFRESH_TTL_MS;
+    this.max =
       Number.isFinite(maxEntries) && maxEntries > 0
         ? Math.min(Math.floor(maxEntries), MAX_PENDING_LINK_REFRESHES)
         : MAX_PENDING_LINK_REFRESHES;
-    this.clock = clock;
+    this.clk = clock;
   }
 
   public begin(
     req: LinkRefreshBegin,
-    nowMs: number = this.clock(),
+    nowMs: number = this.clk(),
     incognito = false,
   ): PendingLinkRefreshEntry | null {
     this.pruneExpired(nowMs);
-    const downloadId = req.downloadId.trim().slice(0, 128);
-    if (downloadId.length === 0) {
-      return null;
-    }
+    const downloadId = req.downloadId.trim();
+    if (!isNonNilUuid(downloadId)) return null;
 
     const rawReferrer = req.referrerUrl.trim();
     const referrerUrl = isAllowedTransferUrl(rawReferrer) ? rawReferrer : "";
@@ -263,57 +265,60 @@ export class LinkRefreshRegistry {
       ...(size !== undefined ? { expectedSizeBytes: size } : {}),
       incognito,
       createdAtMs: nowMs,
-      expiresAtMs: nowMs + this.ttlMs,
+      expiresAtMs: nowMs + this.ttl,
     };
 
-    // Re-insert so updated entry moves to most-recent position
-    this.entries.delete(downloadId);
-    this.entries.set(downloadId, entry);
+    this.map.delete(downloadId);
+    this.map.set(downloadId, entry);
 
-    while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
-      this.entries.delete(oldestKey);
+    while (this.map.size > this.max) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.map.delete(oldestKey);
     }
 
     return entry;
   }
 
-  public cancel(downloadId: string, nowMs: number = this.clock()): boolean {
+  public cancel(downloadId: string, nowMs: number = this.clk()): boolean {
     this.pruneExpired(nowMs);
-    return this.entries.delete(downloadId);
+    return this.map.delete(downloadId);
   }
 
   public cancelAll(): boolean {
-    if (this.entries.size === 0) {
-      return false;
-    }
-    this.entries.clear();
+    if (this.map.size === 0) return false;
+    this.map.clear();
     return true;
   }
 
-  public pruneExpired(nowMs: number = this.clock()): boolean {
+  public pruneExpired(nowMs: number = this.clk()): boolean {
     let removed = false;
-    for (const [id, entry] of this.entries.entries()) {
+    for (const [id, entry] of this.map.entries()) {
       if (entry.expiresAtMs <= nowMs) {
-        this.entries.delete(id);
+        this.map.delete(id);
         removed = true;
       }
     }
     return removed;
   }
 
-  public listActive(nowMs: number = this.clock()): readonly PendingLinkRefreshEntry[] {
+  public listActive(nowMs: number = this.clk()): readonly PendingLinkRefreshEntry[] {
     this.pruneExpired(nowMs);
-    // Most-recently-registered first for calm UI ordering and match priority
-    return Array.from(this.entries.values()).reverse();
+    return Array.from(this.map.values()).reverse();
   }
 
-  public countActive(nowMs: number = this.clock()): number {
+  public countActive(nowMs: number = this.clk()): number {
     this.pruneExpired(nowMs);
-    return this.entries.size;
+    return this.map.size;
+  }
+
+  public nextExpiryMs(nowMs: number = this.clk()): number | null {
+    this.pruneExpired(nowMs);
+    let soonest: number | null = null;
+    for (const entry of this.map.values()) {
+      if (soonest === null || entry.expiresAtMs < soonest) soonest = entry.expiresAtMs;
+    }
+    return soonest;
   }
 
   /**
@@ -326,12 +331,10 @@ export class LinkRefreshRegistry {
    */
   public findMatchingEntry(
     candidate: LinkRefreshMatchInput,
-    nowMs: number = this.clock(),
+    nowMs: number = this.clk(),
   ): PendingLinkRefreshEntry | null {
     const active = this.listActive(nowMs);
-    if (active.length === 0) {
-      return null;
-    }
+    if (active.length === 0) return null;
 
     const candIncognito = candidate.incognito === true;
     const candSize = resolveCandidateSizeBytes(candidate);
@@ -346,10 +349,7 @@ export class LinkRefreshRegistry {
     const primaryCandParts = candFileParts.base.length > 0 ? candFileParts : candUrlParts;
 
     for (const entry of active) {
-      if ((entry.incognito === true) !== candIncognito) {
-        continue;
-      }
-
+      if ((entry.incognito === true) !== candIncognito) continue;
       if (
         entry.expectedSizeBytes !== undefined &&
         entry.expectedSizeBytes > 0 &&
@@ -368,21 +368,14 @@ export class LinkRefreshRegistry {
         primaryCandParts,
         candMime,
       );
+      if (!nameMatch || !typeCompatible) continue;
 
-      if (!nameMatch || !typeCompatible) {
-        continue;
-      }
-
-      const sameOrigin = entryOrigin.length > 0 && candRefOrigin === entryOrigin;
-      if (sameOrigin) {
-        return entry;
-      }
-
-      const exactKnownSizeMatch =
+      if (entryOrigin.length > 0 && candRefOrigin === entryOrigin) return entry;
+      if (
         entry.expectedSizeBytes !== undefined &&
         entry.expectedSizeBytes > 0 &&
-        candSize === entry.expectedSizeBytes;
-      if (exactKnownSizeMatch) {
+        candSize === entry.expectedSizeBytes
+      ) {
         return entry;
       }
     }
@@ -393,10 +386,10 @@ export class LinkRefreshRegistry {
   /**
    * Serializes strictly secret-free pending entries for `chrome.storage.session` (`TH-08`/`TH-28`).
    */
-  public toSessionSnapshot(nowMs: number = this.clock()): readonly PendingLinkRefreshEntry[] {
+  public toSessionSnapshot(nowMs: number = this.clk()): readonly PendingLinkRefreshEntry[] {
     this.pruneExpired(nowMs);
     const out: PendingLinkRefreshEntry[] = [];
-    for (const e of this.entries.values()) {
+    for (const e of this.map.values()) {
       out.push({
         downloadId: e.downloadId,
         referrerUrl: e.referrerUrl,
@@ -411,20 +404,16 @@ export class LinkRefreshRegistry {
     return out;
   }
 
-  public hydrateFromSession(raw: unknown, nowMs: number = this.clock()): void {
-    this.entries.clear();
-    if (!Array.isArray(raw)) {
-      return;
-    }
+  public hydrateFromSession(raw: unknown, nowMs: number = this.clk()): void {
+    this.map.clear();
+    if (!Array.isArray(raw)) return;
     for (const item of raw) {
-      if (typeof item !== "object" || item === null) {
-        continue;
-      }
+      if (typeof item !== "object" || item === null) continue;
       const rec = item as Record<string, unknown>;
       const downloadId = typeof rec["downloadId"] === "string" ? rec["downloadId"].trim() : "";
       const expiresAtMs = typeof rec["expiresAtMs"] === "number" ? rec["expiresAtMs"] : 0;
       const createdAtMs = typeof rec["createdAtMs"] === "number" ? rec["createdAtMs"] : nowMs;
-      if (downloadId.length === 0 || expiresAtMs <= nowMs) {
+      if (!isNonNilUuid(downloadId) || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
         continue;
       }
       const rawRef = typeof rec["referrerUrl"] === "string" ? rec["referrerUrl"].trim() : "";
@@ -440,7 +429,7 @@ export class LinkRefreshRegistry {
           ? Math.floor(rec["expectedSizeBytes"])
           : undefined;
 
-      this.entries.set(downloadId, {
+      this.map.set(downloadId, {
         downloadId: downloadId.slice(0, 128),
         referrerUrl,
         expectedName,
@@ -451,29 +440,61 @@ export class LinkRefreshRegistry {
         expiresAtMs,
       });
 
-      if (this.entries.size >= this.maxEntries) {
-        break;
-      }
+      if (this.map.size >= this.max) break;
     }
+  }
+}
+
+function normalizeTabMatchUrl(rawUrl?: string): string {
+  if (rawUrl === undefined) {
+    return "";
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.host.toLowerCase()}${cleanPath}${parsed.search}`;
+  } catch {
+    return "";
   }
 }
 
 /**
  * Opens or focuses `referrerUrl` ONLY when it passes the `http:` / `https:` allowlist (`TH-03`).
+ * Matches existing tabs via normalized URL (ignoring `http:`/`https:`, trailing slash, and `#hash`)
+ * and brings background windows to focus (`C4-052`).
  */
 export async function openOrFocusReferrerTab(
   tabsApi: TabsApiLike | undefined,
   referrerUrl: string,
+  windowsApi?: WindowsFocusApiLike,
 ): Promise<boolean> {
   const trimmed = referrerUrl.trim();
   if (tabsApi === undefined || !isAllowedTransferUrl(trimmed)) {
     return false;
   }
+  const targetNorm = normalizeTabMatchUrl(trimmed);
+  if (targetNorm.length === 0) {
+    return false;
+  }
+  const effectiveWindows =
+    windowsApi ??
+    (typeof chrome !== "undefined" && typeof chrome.windows?.update === "function"
+      ? (chrome.windows as unknown as WindowsFocusApiLike)
+      : undefined);
+
   try {
     const existing = await tabsApi.query({});
-    const match = existing.find((t) => t.url === trimmed && t.id !== undefined && t.id >= 0);
+    const match = existing.find(
+      (t) => t.id !== undefined && t.id >= 0 && normalizeTabMatchUrl(t.url) === targetNorm,
+    );
     if (match?.id !== undefined) {
       await tabsApi.update(match.id, { active: true });
+      if (effectiveWindows !== undefined && match.windowId !== undefined && match.windowId >= 0) {
+        await effectiveWindows.update(match.windowId, { focused: true }).catch(() => undefined);
+      }
       return true;
     }
     await tabsApi.create({ url: trimmed, active: true });

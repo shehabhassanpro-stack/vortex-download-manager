@@ -6,6 +6,7 @@
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+let nextVortexMarkId = 0;
 
 function createSvgElement(
   doc: Document,
@@ -19,8 +20,12 @@ function createSvgElement(
   return el;
 }
 
-/** Compact Kinetic Vortex 3-blade emblem (matches `popup/index.html`, inline-only). */
+/** Compact Kinetic Vortex 3-blade emblem (matches `popup/index.html`, inline-only with unique IDs). */
 export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
+  nextVortexMarkId += 1;
+  const bgId = `vtx-pill-bg-${nextVortexMarkId}`;
+  const bladeId = `vtx-pill-blade-${nextVortexMarkId}`;
+  const pathId = `vtx-pill-p-${nextVortexMarkId}`;
   const svg = createSvgElement(doc, "svg", {
     class: "vtx-brand-icon",
     viewBox: "0 0 512 512",
@@ -32,7 +37,7 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
 
   const defs = createSvgElement(doc, "defs", {});
   const bgGrad = createSvgElement(doc, "linearGradient", {
-    id: "vtx-pill-bg",
+    id: bgId,
     x1: "48",
     y1: "32",
     x2: "464",
@@ -45,7 +50,7 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
   );
 
   const bladeGrad = createSvgElement(doc, "linearGradient", {
-    id: "vtx-pill-blade",
+    id: bladeId,
     x1: "0%",
     y1: "100%",
     x2: "100%",
@@ -57,7 +62,15 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
     createSvgElement(doc, "stop", { offset: "85%", "stop-color": "#22D3EE" }),
     createSvgElement(doc, "stop", { offset: "100%", "stop-color": "#CFFAFE" }),
   );
-  defs.append(bgGrad, bladeGrad);
+  defs.append(
+    bgGrad,
+    bladeGrad,
+    createSvgElement(doc, "path", {
+      id: pathId,
+      d: "M -18 -56 C -8 -126, 66 -174, 146 -152 C 102 -128, 72 -96, 60 -42 C 52 -6, 32 16, 4 22 C 26 -6, 20 -36, -18 -56 Z",
+      fill: `url(#${bladeId})`,
+    }),
+  );
 
   const bgRect = createSvgElement(doc, "rect", {
     x: "20",
@@ -65,24 +78,14 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
     width: "472",
     height: "472",
     rx: "112",
-    fill: "url(#vtx-pill-bg)",
+    fill: `url(#${bgId})`,
   });
 
   const group = createSvgElement(doc, "g", { transform: "translate(256 256)" });
-  const bladeD =
-    "M -18 -56 C -8 -126, 66 -174, 146 -152 C 102 -128, 72 -96, 60 -42 C 52 -6, 32 16, 4 22 C 26 -6, 20 -36, -18 -56 Z";
   group.append(
-    createSvgElement(doc, "path", { d: bladeD, fill: "url(#vtx-pill-blade)" }),
-    createSvgElement(doc, "path", {
-      d: bladeD,
-      transform: "rotate(120)",
-      fill: "url(#vtx-pill-blade)",
-    }),
-    createSvgElement(doc, "path", {
-      d: bladeD,
-      transform: "rotate(240)",
-      fill: "url(#vtx-pill-blade)",
-    }),
+    createSvgElement(doc, "use", { href: `#${pathId}` }),
+    createSvgElement(doc, "use", { href: `#${pathId}`, transform: "rotate(120)" }),
+    createSvgElement(doc, "use", { href: `#${pathId}`, transform: "rotate(240)" }),
     createSvgElement(doc, "circle", {
       cx: "0",
       cy: "0",

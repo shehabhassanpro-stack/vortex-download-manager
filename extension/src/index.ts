@@ -82,14 +82,17 @@ export {
 } from "./lib/firefox-capture";
 export {
   DEFAULT_LOCALE,
+  ERROR_CODE_TRANSLATIONS,
   applyDocumentLocale,
+  formatLocalizedError,
+  getLocalizedErrorMessage,
   getMessages,
   localeDirection,
   normalizeLocale,
   type ExtensionLocale,
   type ExtensionMessages,
 } from "./lib/i18n";
-export { renderLinkRefreshBanner } from "./lib/link-refresh-banner";
+export { renderLinkRefreshBanner, stripBidiControls } from "./lib/link-refresh-banner";
 export {
   LINK_REFRESH_BADGE_BG,
   LINK_REFRESH_BADGE_TEXT,
@@ -128,6 +131,7 @@ export {
   type WebRequestHeaderLike,
   type WebRequestHeadersInput,
 } from "./lib/media-detector";
+export { sanitizeFormatId, sanitizeSubtitleLangs } from "./lib/media-target-selector";
 export {
   HOST_PERMISSION_BADGE_BG,
   HOST_PERMISSION_BADGE_TEXT,

@@ -44,6 +44,8 @@ const SESSION_RULES_KEY = "vortexCaptureRules";
 const SESSION_LOGS_KEY = "vortexRingLogs";
 const SESSION_LANGUAGE_KEY = "vortexUiLanguage";
 const SESSION_ALT_BYPASS_KEY = "vortexAltBypassTabs";
+const LOCAL_PENDING_SYNC_KEY = "vortexPendingSettingsSync";
+const LINK_REFRESH_ALARM_NAME = "vortex.linkRefreshExpiry";
 const MEDIA_BADGE_BG = "#6366f1";
 
 export default defineBackground(() => {
@@ -59,6 +61,32 @@ export default defineBackground(() => {
 
   let currentLanguage: ExtensionLocale = DEFAULT_LOCALE;
   let hostPermissionsGranted = true;
+  let refreshExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleRefreshExpiryCheck = (): void => {
+    if (refreshExpiryTimer !== null) {
+      clearTimeout(refreshExpiryTimer);
+      refreshExpiryTimer = null;
+    }
+    const nextExpiry = linkRefresh.nextExpiryMs();
+    if (nextExpiry === null) {
+      void chrome.alarms?.clear?.(LINK_REFRESH_ALARM_NAME).catch(() => undefined);
+      return;
+    }
+    const delayMs = Math.max(50, nextExpiry - Date.now() + 25);
+    if (typeof chrome.alarms?.create === "function") {
+      chrome.alarms.create(LINK_REFRESH_ALARM_NAME, { when: Date.now() + delayMs });
+    }
+    refreshExpiryTimer = setTimeout(() => {
+      refreshExpiryTimer = null;
+      if (linkRefresh.pruneExpired()) {
+        syncRefreshBadge();
+        persistSessionState();
+      } else {
+        scheduleRefreshExpiryCheck();
+      }
+    }, delayMs);
+  };
 
   const updateContextMenuTitle = (): void => {
     void updateVortexContextMenuTitles(chrome.contextMenus, currentLanguage);
@@ -99,6 +127,7 @@ export default defineBackground(() => {
   };
 
   const syncRefreshBadge = (): void => {
+    scheduleRefreshExpiryCheck();
     if (typeof chrome.action === "undefined") {
       return;
     }
@@ -154,23 +183,51 @@ export default defineBackground(() => {
       .catch(() => undefined);
   };
 
-  // Single-flight MV3 cold-wake hydration barrier & coalescing session write queue (`C4-039`)
-  const sessionGate = new CoalescingSessionGate(async () => {
-    const stored = await chrome.storage.session.get([
-      SESSION_RULES_KEY,
-      SESSION_LOGS_KEY,
-      SESSION_LANGUAGE_KEY,
-      SESSION_MEDIA_CATALOG_KEY,
-      SESSION_LINK_REFRESH_KEY,
-      SESSION_ALT_BYPASS_KEY,
-    ]);
-    if (isValidCaptureRules(stored[SESSION_RULES_KEY])) {
-      engine.updateRules(stored[SESSION_RULES_KEY]);
+  const persistLocalSettings = (pendingSync: boolean): void => {
+    if (typeof chrome.storage?.local?.set !== "function") {
+      return;
     }
-    if (stored[SESSION_LANGUAGE_KEY] !== undefined) {
-      currentLanguage = normalizeLocale(stored[SESSION_LANGUAGE_KEY]);
+    void chrome.storage.local
+      .set({
+        [SESSION_RULES_KEY]: engine.currentRules(),
+        [SESSION_LANGUAGE_KEY]: currentLanguage,
+        [LOCAL_PENDING_SYNC_KEY]: pendingSync,
+      })
+      .catch(() => undefined);
+  };
+
+  // Single-flight MV3 cold-wake hydration barrier & coalescing session write queue (`C4-039`)
+  let pendingSyncFromLocal = false;
+  const sessionGate = new CoalescingSessionGate(async () => {
+    const [localStored, stored] = await Promise.all([
+      typeof chrome.storage?.local?.get === "function"
+        ? chrome.storage.local
+            .get([SESSION_RULES_KEY, SESSION_LANGUAGE_KEY, LOCAL_PENDING_SYNC_KEY])
+            .catch(() => ({}) as Record<string, unknown>)
+        : Promise.resolve({} as Record<string, unknown>),
+      chrome.storage.session.get([
+        SESSION_RULES_KEY,
+        SESSION_LOGS_KEY,
+        SESSION_LANGUAGE_KEY,
+        SESSION_MEDIA_CATALOG_KEY,
+        SESSION_LINK_REFRESH_KEY,
+        SESSION_ALT_BYPASS_KEY,
+      ]),
+    ]);
+    const rulesSource = isValidCaptureRules(stored[SESSION_RULES_KEY])
+      ? stored[SESSION_RULES_KEY]
+      : isValidCaptureRules(localStored[SESSION_RULES_KEY])
+        ? localStored[SESSION_RULES_KEY]
+        : undefined;
+    if (rulesSource !== undefined) {
+      engine.updateRules(rulesSource);
+    }
+    const langSource = stored[SESSION_LANGUAGE_KEY] ?? localStored[SESSION_LANGUAGE_KEY];
+    if (langSource !== undefined) {
+      currentLanguage = normalizeLocale(langSource);
       updateContextMenuTitle();
     }
+    pendingSyncFromLocal = localStored[LOCAL_PENDING_SYNC_KEY] === true;
     const savedLogs = stored[SESSION_LOGS_KEY] as readonly ExtensionLogEvent[] | undefined;
     if (Array.isArray(savedLogs)) {
       mergeHydratedRingLogs(ring, savedLogs);
@@ -204,12 +261,14 @@ export default defineBackground(() => {
     engine,
     ring,
     () => {
+      persistLocalSettings(false);
       persistSessionState();
       broadcastSettingsToTabs();
     },
     (lang) => {
       currentLanguage = normalizeLocale(lang);
       updateContextMenuTitle();
+      persistLocalSettings(false);
       persistSessionState();
       broadcastSettingsToTabs();
     },
@@ -219,13 +278,31 @@ export default defineBackground(() => {
         if (entry === null) return;
         syncRefreshBadge();
         persistSessionState();
-        if (entry.referrerUrl.length > 0 && typeof chrome.tabs !== "undefined") {
+        const alreadyOpened =
+          (req as { readonly alreadyOpenedByCore?: boolean }).alreadyOpenedByCore === true;
+        if (!alreadyOpened && entry.referrerUrl.length > 0 && typeof chrome.tabs !== "undefined") {
           void openOrFocusReferrerTab(chrome.tabs, entry.referrerUrl).catch(() => undefined);
         }
         ring.push("INFO", traceId, "linkRefresh.armed", `downloadId=${entry.downloadId}`);
       });
     },
   );
+
+  void sessionGate.whenHydrated().then(() => {
+    if (pendingSyncFromLocal) {
+      bridge.queuePendingSettingsSync(engine.currentRules(), currentLanguage);
+    }
+  });
+
+  chrome.alarms?.onAlarm?.addListener((alarm) => {
+    if (alarm.name === LINK_REFRESH_ALARM_NAME) {
+      void sessionGate.whenHydrated().then(() => {
+        linkRefresh.pruneExpired();
+        syncRefreshBadge();
+        persistSessionState();
+      });
+    }
+  });
 
   const observerDeps = {
     engine,
@@ -411,6 +488,7 @@ export default defineBackground(() => {
       persistSessionState();
     },
     persistSessionState,
+    persistLocalSettings,
     updateTabBadge,
     broadcastSettings: broadcastSettingsToTabs,
     linkRefresh,

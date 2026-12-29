@@ -28,6 +28,9 @@ import {
   type BackgroundSenderLike,
 } from "./sender-guard";
 
+const ERR_CROSS_ORIGIN = "VTX-SEC-001: Cross-origin media target rejected";
+const ERR_INCOGNITO_OFF = "VTX-SEC-001: Incognito capture disabled";
+
 export async function resolvePopupTabContext(
   deps: BackgroundRouterDeps,
   tabId: number | undefined,
@@ -85,10 +88,13 @@ export function handleContentPillMessage(
       (host) => host.trim().toLowerCase() === excludedHost,
     );
     if (!alreadyExcluded) {
-      deps.engine.updateRules({
+      const nextRules = {
         ...cur,
         excludedHosts: [...cur.excludedHosts, excludedHost],
-      });
+      };
+      deps.engine.updateRules(nextRules);
+      const synced = deps.bridge.sendSettingsChangedIfConnected?.(nextRules, deps.getLanguage());
+      deps.persistLocalSettings?.(synced === false);
       deps.persistSessionState();
       deps.broadcastSettings?.();
     }
@@ -105,7 +111,7 @@ export function handleContentPillMessage(
   const rules = deps.engine.currentRules();
   // `C4-043`: Enforce `captureInIncognito` on content-script media inspect & download
   if (ctx.incognito && !rules.captureInIncognito) {
-    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    sendResponse({ ok: false, error: ERR_INCOGNITO_OFF });
     return false;
   }
 
@@ -131,7 +137,7 @@ export function handleContentPillMessage(
       rawVideoSrc.length > 0 &&
       !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
     ) {
-      sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+      sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
       return false;
     }
     const target = selectBestTabMediaTarget(
@@ -168,7 +174,7 @@ export function handleContentPillMessage(
     explicitMediaUrl.length > 0 &&
     !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, explicitMediaUrl, deps.catalog)
   ) {
-    sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+    sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
     return false;
   }
   const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
@@ -176,7 +182,7 @@ export function handleContentPillMessage(
     rawVideoSrc.length > 0 &&
     !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
   ) {
-    sendResponse({ ok: false, error: "VTX-SEC-001: Cross-origin media target rejected" });
+    sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
     return false;
   }
 
@@ -215,7 +221,7 @@ export function executeMediaInspect(
 ): void {
   const rules = deps.engine.currentRules();
   if (cookieCtx.incognito && !rules.captureInIncognito) {
-    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    sendResponse({ ok: false, error: ERR_INCOGNITO_OFF });
     return;
   }
   const tid = generateUuidV7();
@@ -264,7 +270,7 @@ export function executeMediaDownload(
 ): void {
   const rules = deps.engine.currentRules();
   if (cookieCtx.incognito && !rules.captureInIncognito) {
-    sendResponse({ ok: false, error: "VTX-SEC-001: Incognito capture disabled" });
+    sendResponse({ ok: false, error: ERR_INCOGNITO_OFF });
     return;
   }
   const tid = generateUuidV7();

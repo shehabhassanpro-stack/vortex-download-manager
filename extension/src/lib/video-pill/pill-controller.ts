@@ -1,12 +1,12 @@
 /**
- * Floating Video Pill Lifecycle & Zero-Jank Geometry Controller (`P2-T10` / `TH-13` / `SADD §8.8`).
+ * Floating Video Pill Lifecycle & Zero-Jank Geometry Controller (`P2-T10` / `C4-053` / `TH-13` / `SADD §8.8`).
  *
  * Coordinates:
- * - Zero-polling `VideoCandidateTracker` (`>= 240x135`, visible in viewport, respecting `excludedHosts`).
- * - `requestAnimationFrame`-coalesced logical positioning (recomputed ONLY while visible).
- * - Calm `2,500 ms` idle auto-hide when popover is closed, staying visible on hover or expanded popover.
- * - Immediate hide on Fullscreen (`fullscreenchange`) or Picture-in-Picture (`pictureInPictureElement`).
- * - Clean SPA state reset on URL transitions & live bilingual `en` LTR / `ar` RTL sync on `settings.changed`.
+ * - Zero-polling `VideoCandidateTracker` (`>= 240x135`, open Shadow-Root traversal, `excludedHosts`).
+ * - Deferred host mount until first trusted hover (`event.isTrusted === true`, zero premature DOM fingerprint).
+ * - `requestAnimationFrame`-coalesced viewport-clamped positioning (`clientWidth`/`clientHeight` + `320x420` popover).
+ * - `interactionEpoch` guards across URL transitions, video switches, and post-close `runDownload` settlements.
+ * - Full listener detach on excluded sites & immediate hide on Fullscreen (`mozfullscreenchange`) / PiP.
  */
 
 import type {
@@ -15,7 +15,6 @@ import type {
   MediaInspectResp,
   MediaStreamOption,
 } from "@vortex/protocol";
-import { DEFAULT_CAPTURE_RULES } from "../capture-engine";
 import { DEFAULT_LOCALE, localeDirection, normalizeLocale, type ExtensionLocale } from "../i18n";
 import {
   VideoCandidateTracker,
@@ -28,6 +27,15 @@ import {
   isRectInViewport,
 } from "./pill-geometry";
 import { ClosedShadowPillUi } from "./pill-ui";
+
+const PILL_DEFAULT_RULES: CaptureRules = {
+  enabled: true,
+  minFileSizeBytes: 1_048_576,
+  extensions: [],
+  mimeTypes: [],
+  excludedHosts: ["localhost", "127.0.0.1", "[::1]"],
+  captureInIncognito: false,
+};
 
 export const IDLE_AUTO_HIDE_MS = 2_500;
 export const CONFIRM_COLLAPSE_MS = 1_600;
@@ -66,149 +74,121 @@ export interface VideoPillControllerOptions {
 export class VideoPillController {
   private readonly win: Window;
   private readonly doc: Document;
-  private readonly transport: PillMessageTransport;
-  private readonly getLocationHref: () => string;
+  private readonly tx: PillMessageTransport;
+  private readonly getHref: () => string;
   private readonly ui: ClosedShadowPillUi;
-  private readonly tracker: VideoCandidateTracker;
+  private readonly trk: VideoCandidateTracker;
 
   private rules: CaptureRules;
   private locale: ExtensionLocale;
-  private currentUrl: string;
-  private pageEligible: boolean;
+  private curUrl: string;
+  private eligible: boolean;
   private disposed = false;
 
-  private activeVideo: HTMLVideoElement | null = null;
-  private isPointerOverPill = false;
-  private navigationEpoch = 0;
-  private cachedInspect: MediaInspectResp | null = null;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private collapseTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeVid: HTMLVideoElement | null = null;
+  private overPill = false;
+  private epoch = 0;
+  private cached: MediaInspectResp | null = null;
+  private idleT: ReturnType<typeof setTimeout> | null = null;
+  private colT: ReturnType<typeof setTimeout> | null = null;
   private rafId: number | null = null;
-  private listenersAttached = false;
+  private bound = false;
 
   public constructor(options: VideoPillControllerOptions = {}) {
     this.win = options.win ?? window;
     this.doc = options.doc ?? document;
-    this.transport = options.transport ?? {
-      sendMessage: (msg) => chrome.runtime.sendMessage(msg),
-    };
-    this.getLocationHref = options.getLocationHref ?? (() => this.win.location.href);
-    this.rules = options.initialRules ?? DEFAULT_CAPTURE_RULES;
+    this.tx = options.transport ?? { sendMessage: (msg) => chrome.runtime.sendMessage(msg) };
+    this.getHref = options.getLocationHref ?? (() => this.win.location.href);
+    this.rules = options.initialRules ?? PILL_DEFAULT_RULES;
     this.locale = normalizeLocale(options.initialLocale ?? DEFAULT_LOCALE);
-    this.currentUrl = this.getLocationHref();
-    this.pageEligible = isPageEligibleForPill(this.rules, this.currentUrl);
+    this.curUrl = this.getHref();
+    this.eligible = isPageEligibleForPill(this.rules, this.curUrl);
 
     this.ui = new ClosedShadowPillUi(
       this.doc,
       {
-        onTriggerActivate: () => this.handleTriggerActivate(),
-        onClose: () => this.closePopover(),
-        onRetry: () => {
-          void this.runInspect(true);
-        },
-        onSelectQuality: (option, subtitleLangs) => {
-          void this.runDownload(option, subtitleLangs);
-        },
-        onExcludeSite: () => {
-          void this.runExcludeSite();
-        },
-        onHoverChange: (hovered) => this.handlePillHoverChange(hovered),
+        onTriggerActivate: () => this.onTrig(),
+        onClose: () => this.close(),
+        onRetry: () => void this.inspect(true),
+        onSelectQuality: (opt, subs) => void this.dl(opt, subs),
+        onExcludeSite: () => void this.excludeSite(),
+        onHoverChange: (h) => this.onHover(h),
       },
       this.locale,
     );
 
-    this.tracker = new VideoCandidateTracker(this.win, this.doc, {
+    this.trk = new VideoCandidateTracker(this.win, this.doc, {
       getHostElement: () => this.ui.getHostElement(),
-      onQualifyingVisible: (video) => this.ensureMountedIfQualifying(video),
+      onQualifyingVisible: () => undefined,
+      onHostDetached: () => {
+        this.clrTimers();
+        this.overPill = false;
+        this.ui.markDetached();
+      },
       onVideoHiddenOrRemoved: (video) => {
-        if (this.activeVideo === video) {
-          this.activeVideo = null;
-          if (!this.ui.isPopoverOpen()) {
-            this.clearIdleTimer();
-            this.ui.setVisible(false);
-          }
-        }
+        if (this.activeVid !== video) return;
+        this.activeVid = null;
+        this.epoch += 1;
+        this.close();
+        this.clrIdle();
+        this.ui.setVisible(false);
       },
       onVideoResized: (video, rect) => {
-        if (video !== this.activeVideo) {
-          return;
-        }
+        if (video !== this.activeVid) return;
         if (!isQualifyingVideoRect(rect)) {
-          this.closePopover();
-          this.clearIdleTimer();
+          this.close();
+          this.clrIdle();
           this.ui.setVisible(false);
         } else if (this.ui.isVisible() || this.ui.isPopoverOpen()) {
-          this.scheduleReposition();
+          this.schedPos();
         }
       },
     });
   }
 
   public start(): void {
-    if (this.disposed) {
-      return;
-    }
-    this.attachGlobalListeners();
-    if (this.pageEligible) {
-      this.tracker.start();
-    }
+    if (this.disposed || !this.eligible) return;
+    this.attach();
+    this.trk.start();
   }
 
-  /**
-   * Synchronizes live `CaptureRules` and UI language (`en` LTR / `ar` RTL) from Core
-   * `settings.changed` or Extension Popup/Options updates.
-   */
   public applySettings(nextRules: CaptureRules, nextLocale?: ExtensionLocale): void {
-    if (this.disposed) {
-      return;
-    }
+    if (this.disposed) return;
     this.rules = nextRules;
     if (nextLocale !== undefined) {
       this.locale = normalizeLocale(nextLocale);
       this.ui.setLocale(this.locale);
     }
-    this.pageEligible = isPageEligibleForPill(this.rules, this.currentUrl);
-
-    if (!this.pageEligible) {
-      this.teardownActiveState();
+    this.eligible = isPageEligibleForPill(this.rules, this.curUrl);
+    if (!this.eligible) {
+      this.teardown();
       return;
     }
-    if (!this.tracker.isRunning()) {
-      this.tracker.start();
-    } else if (this.ui.isVisible() || this.ui.isPopoverOpen()) {
-      this.scheduleReposition();
-    }
+    this.attach();
+    if (!this.trk.isRunning()) this.trk.start();
+    else if (this.ui.isVisible() || this.ui.isPopoverOpen()) this.schedPos();
   }
 
-  /**
-   * Resets inspected media state cleanly on SPA transitions (`yt-navigate-finish`, `popstate`, etc.).
-   */
   public handleUrlChange(nextUrl: string): void {
-    if (this.disposed || nextUrl === this.currentUrl) {
-      return;
-    }
-    this.currentUrl = nextUrl;
-    this.navigationEpoch += 1;
-    this.cachedInspect = null;
-    this.clearCollapseTimer();
+    if (this.disposed || nextUrl === this.curUrl) return;
+    this.curUrl = nextUrl;
+    this.epoch += 1;
+    this.cached = null;
+    this.clrCol();
     this.ui.setPopoverState({ status: "closed" });
 
-    this.pageEligible = isPageEligibleForPill(this.rules, this.currentUrl);
-    if (!this.pageEligible) {
-      this.teardownActiveState();
+    this.eligible = isPageEligibleForPill(this.rules, this.curUrl);
+    if (!this.eligible) {
+      this.teardown();
       return;
     }
-    if (!this.tracker.isRunning()) {
-      this.tracker.start();
-    } else {
-      this.tracker.scan();
-    }
+    this.attach();
+    if (!this.trk.isRunning()) this.trk.start();
+    else this.trk.scan();
   }
 
   public rescanVideos(): void {
-    if (!this.disposed && this.pageEligible) {
-      this.tracker.scan();
-    }
+    if (!this.disposed && this.eligible) this.trk.scan();
   }
 
   public isMounted(): boolean {
@@ -228,230 +208,214 @@ export class VideoPillController {
   }
 
   public dispose(): void {
-    if (this.disposed) {
-      return;
-    }
+    if (this.disposed) return;
     this.disposed = true;
-    this.detachGlobalListeners();
-    this.teardownActiveState();
+    this.teardown();
   }
 
-  private teardownActiveState(): void {
-    this.tracker.stop();
-    this.clearAllTimers();
-    this.isPointerOverPill = false;
-    this.activeVideo = null;
-    this.cachedInspect = null;
+  private teardown(): void {
+    this.detach();
+    this.trk.stop();
+    this.clrTimers();
+    this.overPill = false;
+    this.activeVid = null;
+    this.cached = null;
     this.ui.unmount();
   }
 
-  private readonly onPointerMove = (event: PointerEvent): void => {
-    if (!this.pageEligible || isFullscreenOrPipActive(this.doc) || this.isPointerOverPill) {
+  private vpDims(): { readonly w: number; readonly h: number } {
+    const de = this.doc.documentElement as
+      (HTMLElement & { readonly clientWidth?: number; readonly clientHeight?: number }) | null;
+    return {
+      w:
+        typeof de?.clientWidth === "number" && de.clientWidth > 0
+          ? de.clientWidth
+          : this.win.innerWidth,
+      h:
+        typeof de?.clientHeight === "number" && de.clientHeight > 0
+          ? de.clientHeight
+          : this.win.innerHeight,
+    };
+  }
+
+  private readonly onMove = (ev: PointerEvent): void => {
+    if (!ev.isTrusted || !this.eligible || isFullscreenOrPipActive(this.doc) || this.overPill)
       return;
-    }
-    const matched = this.tracker.findQualifyingVideoNear(event.clientX, event.clientY);
-    if (matched === null) {
-      return;
-    }
-    if (this.activeVideo !== matched) {
-      this.activeVideo = matched;
-      if (!this.ui.isPopoverOpen()) {
-        this.cachedInspect = null;
+    const matched = this.trk.findQualifyingVideoNear(ev.clientX, ev.clientY);
+    if (matched === null) return;
+    if (this.activeVid !== matched) {
+      this.activeVid = matched;
+      this.epoch += 1;
+      this.cached = null;
+      if (this.ui.isPopoverOpen()) {
+        this.clrCol();
+        this.ui.setPopoverState({ status: "closed" });
       }
     }
-    this.ensureMountedIfQualifying(matched);
-    if (!this.ui.isMounted()) {
-      return;
-    }
+    this.mountIfOk(matched);
+    if (!this.ui.isMounted()) return;
     this.ui.setVisible(true);
-    this.scheduleReposition();
-    if (!this.ui.isPopoverOpen()) {
-      this.resetIdleTimer();
+    this.schedPos();
+    if (!this.ui.isPopoverOpen()) this.armIdle();
+  };
+
+  private readonly onOutDown = (ev: Event): void => {
+    if (ev.isTrusted && this.ui.isPopoverOpen() && ev.target !== this.ui.getHostElement()) {
+      this.close();
     }
   };
 
-  private readonly onOutsidePointerDown = (event: Event): void => {
-    if (this.ui.isPopoverOpen() && event.target !== this.ui.getHostElement()) {
-      this.closePopover();
-    }
+  private readonly onFsPip = (): void => {
+    if (isFullscreenOrPipActive(this.doc)) this.hideImm();
   };
 
-  private readonly onFullscreenOrPipChange = (): void => {
-    if (isFullscreenOrPipActive(this.doc)) {
-      this.hideImmediatelyForImmersiveMode();
-    }
+  private readonly onVp = (): void => {
+    if (this.ui.isVisible() || this.ui.isPopoverOpen()) this.schedPos();
   };
 
-  private readonly onViewportTransform = (): void => {
-    if (this.ui.isVisible() || this.ui.isPopoverOpen()) {
-      this.scheduleReposition();
+  private setBound(on: boolean): void {
+    if (this.bound === on) return;
+    this.bound = on;
+    const toggle = (
+      target: Pick<EventTarget, "addEventListener" | "removeEventListener"> | null | undefined,
+      type: string,
+      fn: EventListener,
+      addOpts?: AddEventListenerOptions | boolean,
+      remOpts?: EventListenerOptions | boolean,
+    ): void => {
+      if (target === null || target === undefined) return;
+      if (on) target.addEventListener(type, fn, addOpts);
+      else target.removeEventListener(type, fn, remOpts);
+    };
+    const move = this.onMove as EventListener;
+    toggle(this.win, "pointermove", move, { passive: true });
+    toggle(this.win, "pointerdown", this.onOutDown, { capture: true }, { capture: true });
+    toggle(this.win, "scroll", this.onVp, { capture: true, passive: true }, { capture: true });
+    toggle(this.win, "resize", this.onVp, { passive: true });
+    toggle(this.win.visualViewport, "resize", this.onVp);
+    toggle(this.win.visualViewport, "scroll", this.onVp);
+    for (const e of ["fullscreenchange", "webkitfullscreenchange", "mozfullscreenchange"]) {
+      toggle(this.doc, e, this.onFsPip);
     }
-  };
-
-  private attachGlobalListeners(): void {
-    if (this.listenersAttached) {
-      return;
+    for (const e of ["enterpictureinpicture", "leavepictureinpicture"]) {
+      toggle(this.doc, e, this.onFsPip, true, true);
     }
-    this.listenersAttached = true;
-    this.win.addEventListener("pointermove", this.onPointerMove, { passive: true });
-    this.win.addEventListener("pointerdown", this.onOutsidePointerDown, { capture: true });
-    this.win.addEventListener("scroll", this.onViewportTransform, { capture: true, passive: true });
-    this.win.addEventListener("resize", this.onViewportTransform, { passive: true });
-    this.doc.addEventListener("fullscreenchange", this.onFullscreenOrPipChange);
-    this.doc.addEventListener("webkitfullscreenchange", this.onFullscreenOrPipChange);
-    this.doc.addEventListener("enterpictureinpicture", this.onFullscreenOrPipChange, true);
-    this.doc.addEventListener("leavepictureinpicture", this.onFullscreenOrPipChange, true);
   }
 
-  private detachGlobalListeners(): void {
-    if (!this.listenersAttached) {
-      return;
-    }
-    this.listenersAttached = false;
-    this.win.removeEventListener("pointermove", this.onPointerMove);
-    this.win.removeEventListener("pointerdown", this.onOutsidePointerDown, { capture: true });
-    this.win.removeEventListener("scroll", this.onViewportTransform, { capture: true });
-    this.win.removeEventListener("resize", this.onViewportTransform);
-    this.doc.removeEventListener("fullscreenchange", this.onFullscreenOrPipChange);
-    this.doc.removeEventListener("webkitfullscreenchange", this.onFullscreenOrPipChange);
-    this.doc.removeEventListener("enterpictureinpicture", this.onFullscreenOrPipChange, true);
-    this.doc.removeEventListener("leavepictureinpicture", this.onFullscreenOrPipChange, true);
+  private attach(): void {
+    this.setBound(true);
   }
 
-  private ensureMountedIfQualifying(video: HTMLVideoElement): void {
-    if (!this.pageEligible || this.ui.isMounted() || isFullscreenOrPipActive(this.doc)) {
-      return;
-    }
-    if (!this.tracker.isIntersecting(video) || !isElementVisuallyRendered(this.win, video)) {
-      return;
-    }
-    if (!isQualifyingVideoRect(video.getBoundingClientRect())) {
-      return;
-    }
+  private detach(): void {
+    this.setBound(false);
+  }
+
+  private mountIfOk(video: HTMLVideoElement): void {
+    if (!this.eligible || this.ui.isMounted() || isFullscreenOrPipActive(this.doc)) return;
+    if (!this.trk.isIntersecting(video) || !isElementVisuallyRendered(this.win, video)) return;
+    if (!isQualifyingVideoRect(video.getBoundingClientRect())) return;
     this.ui.mount();
-    if (this.activeVideo === null) {
-      this.activeVideo = video;
-    }
+    if (this.activeVid === null) this.activeVid = video;
   }
 
-  private scheduleReposition(): void {
-    if (this.rafId !== null || (!this.ui.isVisible() && !this.ui.isPopoverOpen())) {
-      return;
-    }
-    const requestFrame =
+  private schedPos(): void {
+    if (this.rafId !== null || (!this.ui.isVisible() && !this.ui.isPopoverOpen())) return;
+    const req =
       typeof this.win.requestAnimationFrame === "function"
         ? (cb: FrameRequestCallback) => this.win.requestAnimationFrame(cb)
         : (cb: FrameRequestCallback) =>
             this.win.setTimeout(() => cb(Date.now()), 0) as unknown as number;
-
-    this.rafId = requestFrame(() => {
+    this.rafId = req(() => {
       this.rafId = null;
-      this.applyAnchorGeometry();
+      this.pos();
     });
   }
 
-  private applyAnchorGeometry(): void {
-    if (this.disposed || this.activeVideo === null || !this.ui.isMounted()) {
-      return;
-    }
+  private pos(): void {
+    if (this.disposed || this.activeVid === null || !this.ui.isMounted()) return;
     if (isFullscreenOrPipActive(this.doc)) {
-      this.hideImmediatelyForImmersiveMode();
+      this.hideImm();
       return;
     }
-    const rect = this.activeVideo.getBoundingClientRect();
-    if (
-      !isQualifyingVideoRect(rect) ||
-      !isRectInViewport(rect, this.win.innerWidth, this.win.innerHeight)
-    ) {
-      if (!this.ui.isPopoverOpen()) {
-        this.clearIdleTimer();
-        this.ui.setVisible(false);
-      }
+    const { w, h } = this.vpDims();
+    const rect = this.activeVid.getBoundingClientRect();
+    if (!isQualifyingVideoRect(rect) || !isRectInViewport(rect, w, h)) {
+      this.close();
+      this.clrIdle();
+      this.ui.setVisible(false);
       return;
     }
     this.ui.setAnchorPosition(
-      computePillAnchorCoords(
-        rect,
-        this.win.innerWidth,
-        this.win.innerHeight,
-        localeDirection(this.locale),
-      ),
+      computePillAnchorCoords(rect, w, h, localeDirection(this.locale), this.ui.isPopoverOpen()),
     );
   }
 
-  private handlePillHoverChange(hovered: boolean): void {
-    this.isPointerOverPill = hovered;
-    if (hovered) {
-      this.clearIdleTimer();
-    } else if (this.ui.isVisible() && !this.ui.isPopoverOpen()) {
-      this.resetIdleTimer();
-    }
+  private onHover(hovered: boolean): void {
+    this.overPill = hovered;
+    if (hovered) this.clrIdle();
+    else if (this.ui.isVisible() && !this.ui.isPopoverOpen()) this.armIdle();
   }
 
-  private handleTriggerActivate(): void {
+  private onTrig(): void {
     if (isFullscreenOrPipActive(this.doc)) {
-      this.hideImmediatelyForImmersiveMode();
+      this.hideImm();
       return;
     }
-    this.clearCollapseTimer();
+    this.clrCol();
     if (this.ui.isPopoverOpen()) {
-      this.closePopover();
+      this.close();
       return;
     }
-    this.clearIdleTimer();
+    this.clrIdle();
     this.ui.setVisible(true);
-    this.scheduleReposition();
-    void this.runInspect(false);
+    void this.inspect(false);
+    this.pos();
+    this.schedPos();
   }
 
-  private closePopover(): void {
-    this.clearCollapseTimer();
+  private close(): void {
+    this.clrCol();
     this.ui.setPopoverState({ status: "closed" });
-    if (this.ui.isVisible() && !this.isPointerOverPill) {
-      this.resetIdleTimer();
+    if (this.ui.isVisible()) {
+      this.pos();
+      if (!this.overPill) this.armIdle();
     }
   }
 
-  private hideImmediatelyForImmersiveMode(): void {
-    this.clearAllTimers();
-    this.isPointerOverPill = false;
-    this.ui.setPopoverState({ status: "closed" });
+  private hideImm(): void {
+    this.clrTimers();
+    this.overPill = false;
     this.ui.setVisible(false);
+    this.ui.setPopoverState({ status: "closed" });
   }
 
-  private async runInspect(forceRefresh: boolean): Promise<void> {
-    if (!forceRefresh && this.cachedInspect !== null) {
-      this.ui.setPopoverState({ status: "ready", data: this.cachedInspect });
+  private async inspect(force: boolean): Promise<void> {
+    if (!force && this.cached !== null) {
+      this.ui.setPopoverState({ status: "ready", data: this.cached });
       return;
     }
-    const epoch = this.navigationEpoch;
+    const ep = this.epoch;
     this.ui.setPopoverState({
       status: "loading",
       ...(this.doc.title.length > 0 ? { fallbackTitle: this.doc.title } : {}),
     });
-
-    const videoSrc = extractDirectVideoSrc(this.activeVideo);
+    const videoSrc = extractDirectVideoSrc(this.activeVid);
     try {
-      const resp = (await this.transport.sendMessage({
+      const resp = (await this.tx.sendMessage({
         kind: "vortex.pillInspect",
-        pageUrl: this.currentUrl,
+        pageUrl: this.curUrl,
         title: this.doc.title,
         ...(videoSrc !== undefined ? { videoSrc } : {}),
       })) as PillInspectReply | undefined;
-
-      if (this.disposed || epoch !== this.navigationEpoch || !this.ui.isPopoverOpen()) {
-        return;
-      }
+      if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen()) return;
       if (resp?.ok === true && resp.result !== undefined) {
-        this.cachedInspect = resp.result;
+        this.cached = resp.result;
         this.ui.setPopoverState({ status: "ready", data: resp.result });
       } else {
         this.ui.setPopoverState({ status: "error", message: resp?.error ?? "" });
       }
     } catch (err: unknown) {
-      if (this.disposed || epoch !== this.navigationEpoch || !this.ui.isPopoverOpen()) {
-        return;
-      }
+      if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen()) return;
       this.ui.setPopoverState({
         status: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -459,23 +423,17 @@ export class VideoPillController {
     }
   }
 
-  private async runDownload(
-    option: MediaStreamOption,
-    subtitleLangs: readonly string[],
-  ): Promise<void> {
-    const inspected = this.cachedInspect;
-    if (inspected === null) {
-      return;
-    }
-    const epoch = this.navigationEpoch;
+  private async dl(option: MediaStreamOption, subtitleLangs: readonly string[]): Promise<void> {
+    const inspected = this.cached;
+    if (inspected === null) return;
+    const ep = this.epoch;
     this.ui.setPopoverState({
       status: "ready",
       data: inspected,
       downloadingFormatId: option.formatId,
     });
-
     try {
-      const resp = (await this.transport.sendMessage({
+      const resp = (await this.tx.sendMessage({
         kind: "vortex.pillDownload",
         pageUrl: inspected.pageUrl,
         mediaUrl: inspected.mediaUrl,
@@ -485,8 +443,7 @@ export class VideoPillController {
         mediaKind: inspected.resolvedKind,
         isPlaylist: inspected.isPlaylist,
       })) as PillDownloadReply | undefined;
-
-      if (this.disposed || epoch !== this.navigationEpoch) {
+      if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen() || !this.ui.isVisible()) {
         return;
       }
       if (resp?.ok === true) {
@@ -495,18 +452,16 @@ export class VideoPillController {
           title: resp.ack?.title ?? inspected.title,
           formatLabel: option.label,
         });
-        this.clearCollapseTimer();
-        this.collapseTimer = setTimeout(() => {
-          this.collapseTimer = null;
-          if (!this.disposed && epoch === this.navigationEpoch) {
-            this.closePopover();
-          }
+        this.clrCol();
+        this.colT = setTimeout(() => {
+          this.colT = null;
+          if (!this.disposed && ep === this.epoch) this.close();
         }, CONFIRM_COLLAPSE_MS);
       } else {
         this.ui.setPopoverState({ status: "error", message: resp?.error ?? "" });
       }
     } catch (err: unknown) {
-      if (this.disposed || epoch !== this.navigationEpoch) {
+      if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen() || !this.ui.isVisible()) {
         return;
       }
       this.ui.setPopoverState({
@@ -516,51 +471,47 @@ export class VideoPillController {
     }
   }
 
-  private async runExcludeSite(): Promise<void> {
+  private async excludeSite(): Promise<void> {
     try {
-      await this.transport.sendMessage({ kind: "vortex.pillExcludeSite" });
+      await this.tx.sendMessage({ kind: "vortex.pillExcludeSite" });
     } catch {
-      // Dismiss cleanly even if the background service worker was transiently busy
+      // Dismiss cleanly
     }
     if (!this.disposed) {
-      this.pageEligible = false;
-      this.teardownActiveState();
+      this.eligible = false;
+      this.teardown();
     }
   }
 
-  private resetIdleTimer(): void {
-    this.clearIdleTimer();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (!this.disposed && !this.ui.isPopoverOpen() && !this.isPointerOverPill) {
-        this.ui.setVisible(false);
-      }
+  private armIdle(): void {
+    this.clrIdle();
+    this.idleT = setTimeout(() => {
+      this.idleT = null;
+      if (!this.disposed && !this.ui.isPopoverOpen() && !this.overPill) this.ui.setVisible(false);
     }, IDLE_AUTO_HIDE_MS);
   }
 
-  private clearIdleTimer(): void {
-    if (this.idleTimer !== null) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
+  private clrIdle(): void {
+    if (this.idleT !== null) {
+      clearTimeout(this.idleT);
+      this.idleT = null;
     }
   }
 
-  private clearCollapseTimer(): void {
-    if (this.collapseTimer !== null) {
-      clearTimeout(this.collapseTimer);
-      this.collapseTimer = null;
+  private clrCol(): void {
+    if (this.colT !== null) {
+      clearTimeout(this.colT);
+      this.colT = null;
     }
   }
 
-  private clearAllTimers(): void {
-    this.clearIdleTimer();
-    this.clearCollapseTimer();
+  private clrTimers(): void {
+    this.clrIdle();
+    this.clrCol();
     if (this.rafId !== null) {
-      if (typeof this.win.cancelAnimationFrame === "function") {
+      if (typeof this.win.cancelAnimationFrame === "function")
         this.win.cancelAnimationFrame(this.rafId);
-      } else {
-        clearTimeout(this.rafId as unknown as ReturnType<typeof setTimeout>);
-      }
+      else clearTimeout(this.rafId as unknown as ReturnType<typeof setTimeout>);
       this.rafId = null;
     }
   }

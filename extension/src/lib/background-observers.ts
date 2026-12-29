@@ -254,6 +254,7 @@ export function createPassiveWebRequestObserver(
           method: details.method,
           statusCode: details.statusCode,
           ...(details.initiator !== undefined ? { initiator: details.initiator } : {}),
+          ...(details.documentUrl !== undefined ? { documentUrl: details.documentUrl } : {}),
           ...(details.responseHeaders !== undefined
             ? { responseHeaders: details.responseHeaders }
             : {}),

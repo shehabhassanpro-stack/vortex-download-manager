@@ -1,12 +1,13 @@
 /**
  * Trusted-event security guard (`TH-13`) and pure media quality / subtitle / error
- * formatters for the Closed Shadow DOM Floating Video Pill (`P2-T10`).
+ * formatters for the Closed Shadow DOM Floating Video Pill (`P2-T10` / `C4-052` / `C4-053`).
  */
 
 import type { MediaKind, MediaStreamOption, MediaSubtitleOption } from "@vortex/protocol";
-import type { ExtensionMessages } from "../i18n";
+import { isKnownErrorCode, type ExtensionMessages } from "../i18n";
 
 const MAX_SUBTITLE_CHIPS = 6;
+const VTX_CODE_RE = /\b(VTX-[A-Z]+-\d{3})\b/;
 
 /**
  * Mandatory `TH-13` trusted-event gate: blocks any page-synthesized DOM event
@@ -76,24 +77,30 @@ export function selectDisplaySubtitles(
     .map((entry) => entry.sub);
 }
 
+/** Formats byte sizes using honest IEC binary units (`KiB` / `MiB` / `GiB`) without 1024 rollover (`C4-053`). */
 export function formatOptionSize(bytes?: number): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
     return "";
   }
   const kib = bytes / 1024;
   if (kib < 1024) {
-    return `~${Math.max(1, Math.round(kib))} KB`;
+    const rounded = Math.max(1, Math.round(kib));
+    return rounded >= 1024 ? "~1 MiB" : `~${rounded} KiB`;
   }
   const mib = kib / 1024;
-  if (mib >= 1024) {
-    return `~${(mib / 1024).toFixed(1)} GB`;
+  if (mib < 1024) {
+    const rounded = Math.max(1, Math.round(mib));
+    return rounded >= 1024 ? "~1.0 GiB" : `~${rounded} MiB`;
   }
-  return `~${Math.max(1, Math.round(mib))} MB`;
+  return `~${(mib / 1024).toFixed(1)} GiB`;
 }
 
 export function formatVideoDuration(secs?: number): string {
   if (secs === undefined || !Number.isFinite(secs) || secs <= 0) {
     return "";
+  }
+  if (secs < 1) {
+    return "< 1s";
   }
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
@@ -109,13 +116,14 @@ export function formatFriendlyPillError(
   if (rawError === undefined || rawError.trim().length === 0) {
     return msg.coreDisconnectedErr;
   }
-  if (rawError.includes("VTX-SEC-002")) {
-    return msg.mediaDrmBlocked;
+  const codeMatch = VTX_CODE_RE.exec(rawError);
+  if (codeMatch?.[1] !== undefined && isKnownErrorCode(codeMatch[1])) {
+    return msg.errorMessage(codeMatch[1]);
   }
-  if (rawError.includes("not installed yet")) {
+  if (rawError.toLowerCase().includes("not installed yet")) {
     return msg.mediaToolchainMissing;
   }
-  if (rawError.includes("VTX-IPC-001") || rawError.toLowerCase().includes("disconnected")) {
+  if (rawError.toLowerCase().includes("disconnected")) {
     return msg.coreDisconnectedErr;
   }
   return rawError;

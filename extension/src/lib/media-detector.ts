@@ -9,7 +9,12 @@
  * - Re-exports bounded secret-free `TabMediaCatalog` (`chrome.storage.session`, zero cookies).
  */
 
-import { isAllowedTransferUrl, type MediaKind } from "@vortex/protocol";
+import {
+  MAX_SUGGESTED_NAME_BYTES,
+  isAllowedTransferUrl,
+  truncateUtf8Safe,
+  type MediaKind,
+} from "@vortex/protocol";
 
 export {
   MAX_MEDIA_ITEMS_PER_TAB,
@@ -54,16 +59,34 @@ const NOISE_SEGMENT_EXTS = new Set([
   "key",
 ]);
 
-const VOLATILE_QUERY_PARAMS = new Set(["_", "cb", "rnd", "rand", "cachebust", "timestamp"]);
+const VOLATILE_QUERY_PARAMS = new Set([
+  "_",
+  "cb",
+  "rnd",
+  "rand",
+  "cachebust",
+  "timestamp",
+  "token",
+  "sig",
+  "hdnts",
+  "expires",
+  "x-amz-signature",
+  "policy",
+  "key-pair-id",
+]);
 
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
   "m.youtube.com",
   "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
 ]);
 
-const SAFE_YT_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+const SAFE_YT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const STRICT_CONTENT_RANGE_RE = /^bytes\s+\d+-\d+\/(\d+)$/i;
+const STRICT_POS_INT_RE = /^\d+$/;
 
 /**
  * Secret-free metadata for a single detected media stream or video page.
@@ -138,35 +161,49 @@ function parseContentRangeTotal(rawHeader?: string): number | undefined {
   if (rawHeader === undefined) {
     return undefined;
   }
-  const slashIdx = rawHeader.lastIndexOf("/");
-  if (slashIdx < 0) {
+  const match = STRICT_CONTENT_RANGE_RE.exec(rawHeader.trim());
+  if (match?.[1] === undefined) {
     return undefined;
   }
-  const totalStr = rawHeader.slice(slashIdx + 1).trim();
-  if (totalStr === "*" || totalStr.length === 0) {
-    return undefined;
-  }
-  const parsed = Number.parseInt(totalStr, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function parsePositiveInt(raw?: string): number | undefined {
-  if (raw === undefined || raw.length === 0) {
+  if (raw === undefined) {
     return undefined;
   }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  const trimmed = raw.trim();
+  if (!STRICT_POS_INT_RE.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function stripNulAndCtl(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += input[i] ?? "";
+    }
+  }
+  return out;
 }
 
 function cleanTabTitle(rawTitle: string | undefined, fallback: string): string {
   if (rawTitle === undefined) {
-    return fallback;
+    return truncateUtf8Safe(stripNulAndCtl(fallback), MAX_SUGGESTED_NAME_BYTES);
   }
-  const cleaned = rawTitle
+  const cleaned = stripNulAndCtl(rawTitle)
     .replace(/^\(\d+\)\s*/, "")
-    .replace(/\s*-\s*YouTube\s*$/i, "")
+    .replace(/\s*-\s*YouTube(?:\s+Music)?\s*$/i, "")
     .trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 200) : fallback;
+  return truncateUtf8Safe(
+    cleaned.length > 0 ? cleaned : stripNulAndCtl(fallback),
+    MAX_SUGGESTED_NAME_BYTES,
+  );
 }
 
 function deriveStreamTitle(parsedUrl: URL, tabTitle?: string): string {
@@ -199,7 +236,7 @@ export function canonicalizePageUrl(rawUrl: string): string {
     if (u.protocol !== "http:" && u.protocol !== "https:") {
       return "";
     }
-    return `${u.origin}${u.pathname}${u.search}`;
+    return `${u.origin}${u.pathname}${u.search}${u.hash}`;
   } catch {
     return "";
   }
@@ -262,10 +299,6 @@ export function classifyWebRequestMedia(
   }
 
   const mimeType = normalizeMime(getResponseHeader(details.responseHeaders, "content-type"));
-  if (isNoiseMediaSegment(parsedUrl, mimeType)) {
-    return null;
-  }
-
   const ext = extractPathExtension(parsedUrl.pathname);
   const contentLength = parsePositiveInt(
     getResponseHeader(details.responseHeaders, "content-length"),
@@ -275,17 +308,22 @@ export function classifyWebRequestMedia(
   );
   const effectiveSize = contentRangeTotal ?? contentLength;
 
+  // `C4-051`: Check `.m3u8`/`.mpd` & explicit manifest MIMEs BEFORE `application/octet-stream` noise guard!
   let kind: MediaKind | null = null;
   if (ext === "m3u8" || HLS_MIME_TYPES.has(mimeType)) {
     kind = "hls";
   } else if (ext === "mpd" || DASH_MIME_TYPES.has(mimeType)) {
     kind = "dash";
-  } else if (
-    (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) &&
-    effectiveSize !== undefined &&
-    effectiveSize >= minDirectBytes
-  ) {
-    kind = "direct";
+  } else {
+    if (isNoiseMediaSegment(parsedUrl, mimeType)) {
+      return null;
+    }
+    if (
+      (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) &&
+      (effectiveSize === undefined || effectiveSize >= minDirectBytes)
+    ) {
+      kind = "direct";
+    }
   }
 
   if (kind === null) {
@@ -338,6 +376,9 @@ export function detectPageMedia(
   }
 
   const host = parsed.hostname.toLowerCase();
+  const rawList = (parsed.searchParams.get("list") ?? "").trim();
+  const listSuffix = SAFE_YT_ID_RE.test(rawList) ? `&list=${rawList}` : "";
+
   if (host === "youtu.be") {
     const videoId = (parsed.pathname.split("/").filter((s) => s.length > 0)[0] ?? "").trim();
     if (!SAFE_YT_ID_RE.test(videoId)) {
@@ -347,7 +388,7 @@ export function detectPageMedia(
       id: `yt:${videoId}`,
       tabId,
       pageUrl: rawUrl,
-      mediaUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      mediaUrl: `https://www.youtube.com/watch?v=${videoId}${listSuffix}`,
       title: cleanTabTitle(rawTitle, `YouTube Video (${videoId})`),
       mimeType: "text/html",
       kind: "youtube",
@@ -360,7 +401,10 @@ export function detectPageMedia(
     return null;
   }
 
+  const canonicalOrigin =
+    host === "music.youtube.com" ? "https://music.youtube.com" : "https://www.youtube.com";
   const path = parsed.pathname.replace(/\/+$/, "");
+
   if (path === "/watch") {
     const videoId = (parsed.searchParams.get("v") ?? "").trim();
     if (!SAFE_YT_ID_RE.test(videoId)) {
@@ -370,7 +414,7 @@ export function detectPageMedia(
       id: `yt:${videoId}`,
       tabId,
       pageUrl: rawUrl,
-      mediaUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      mediaUrl: `${canonicalOrigin}/watch?v=${videoId}${listSuffix}`,
       title: cleanTabTitle(rawTitle, `YouTube Video (${videoId})`),
       mimeType: "text/html",
       kind: "youtube",
@@ -388,7 +432,7 @@ export function detectPageMedia(
       id: `yt:${videoId}`,
       tabId,
       pageUrl: rawUrl,
-      mediaUrl: `https://www.youtube.com/shorts/${videoId}`,
+      mediaUrl: `${canonicalOrigin}/shorts/${videoId}`,
       title: cleanTabTitle(rawTitle, `YouTube Short (${videoId})`),
       mimeType: "text/html",
       kind: "youtube",
@@ -397,8 +441,45 @@ export function detectPageMedia(
     };
   }
 
+  if (path.startsWith("/live/")) {
+    const videoId = (path.slice("/live/".length).split("/")[0] ?? "").trim();
+    if (!SAFE_YT_ID_RE.test(videoId)) {
+      return null;
+    }
+    return {
+      id: `yt:${videoId}`,
+      tabId,
+      pageUrl: rawUrl,
+      mediaUrl: `${canonicalOrigin}/live/${videoId}`,
+      title: cleanTabTitle(rawTitle, `YouTube Live (${videoId})`),
+      mimeType: "text/html",
+      kind: "youtube",
+      isPlaylist: false,
+      detectedAtMs: nowMs,
+    };
+  }
+
+  if (path.startsWith("/embed/") || path.startsWith("/v/")) {
+    const prefix = path.startsWith("/embed/") ? "/embed/" : "/v/";
+    const videoId = (path.slice(prefix.length).split("/")[0] ?? "").trim();
+    if (!SAFE_YT_ID_RE.test(videoId)) {
+      return null;
+    }
+    return {
+      id: `yt:${videoId}`,
+      tabId,
+      pageUrl: rawUrl,
+      mediaUrl: `${canonicalOrigin}/watch?v=${videoId}${listSuffix}`,
+      title: cleanTabTitle(rawTitle, `YouTube Video (${videoId})`),
+      mimeType: "text/html",
+      kind: "youtube",
+      isPlaylist: false,
+      detectedAtMs: nowMs,
+    };
+  }
+
   if (path === "/playlist") {
-    const listId = (parsed.searchParams.get("list") ?? "").trim();
+    const listId = rawList;
     if (!SAFE_YT_ID_RE.test(listId)) {
       return null;
     }
@@ -406,7 +487,7 @@ export function detectPageMedia(
       id: `ytpl:${listId}`,
       tabId,
       pageUrl: rawUrl,
-      mediaUrl: `https://www.youtube.com/playlist?list=${listId}`,
+      mediaUrl: `${canonicalOrigin}/playlist?list=${listId}`,
       title: cleanTabTitle(rawTitle, `YouTube Playlist (${listId})`),
       mimeType: "text/html",
       kind: "playlist",

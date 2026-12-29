@@ -20,6 +20,39 @@ import {
   normalizeLocale,
   type ExtensionLocale,
 } from "../src/index";
+import { sanitizeFormatId, sanitizeSubtitleLangs } from "../src/lib/media-target-selector";
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace(/^#/, "");
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  return [r, g, b];
+}
+
+function relLuminance([r, g, b]: [number, number, number]): number {
+  const lin = (c: number): number => {
+    const s = c / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function contrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relLuminance(hexToRgb(fgHex));
+  const l2 = relLuminance(hexToRgb(bgHex));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function alphaBlend(fgHex: string, alpha: number, bgHex: string): string {
+  const [fr, fg, fb] = hexToRgb(fgHex);
+  const [br, bg, bb] = hexToRgb(bgHex);
+  const mix = (f: number, b: number): string =>
+    Math.round(f * alpha + b * (1 - alpha))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${mix(fr, br)}${mix(fg, bg)}${mix(fb, bb)}`;
+}
 
 describe("Media Stream & YouTube/SPA Detector (P2-T09)", () => {
   it("detects HLS (.m3u8), DASH (.mpd), and large direct streams while ignoring .ts/.m4s/googlevideo chunk noise", () => {
@@ -514,5 +547,199 @@ describe("Bilingual Extension (Default 'en' LTR + 'ar' RTL) & Core Language Sync
     };
     for (const l of listeners) l(push);
     expect(seenLanguages).toEqual(["en", "ar"]);
+  });
+});
+
+describe("C4-042 (W4-R4-24) — Popup & Options WCAG 2.2 AA Contrast, Focus-Visible, Heading & Bidi Isolation", () => {
+  it("Popup and Options stylesheets meet WCAG 2.2 AA contrast, focus-visible, heading and bidi isolation", () => {
+    const popupCss = readFileSync(resolve(__dirname, "../src/entrypoints/popup/style.css"), "utf8");
+    const optionsCss = readFileSync(
+      resolve(__dirname, "../src/entrypoints/options/style.css"),
+      "utf8",
+    );
+    const popupHtml = readFileSync(
+      resolve(__dirname, "../src/entrypoints/popup/index.html"),
+      "utf8",
+    );
+    const popupMain = readFileSync(resolve(__dirname, "../src/entrypoints/popup/main.ts"), "utf8");
+    const optionsMain = readFileSync(
+      resolve(__dirname, "../src/entrypoints/options/main.ts"),
+      "utf8",
+    );
+    const bannerSrc = readFileSync(resolve(__dirname, "../src/lib/link-refresh-banner.ts"), "utf8");
+
+    // 1. Zero `outline: none` rules; explicit `:focus-visible` present in both stylesheets
+    expect(popupCss).not.toMatch(/outline\s*:\s*none/i);
+    expect(optionsCss).not.toMatch(/outline\s*:\s*none/i);
+    expect(popupCss).toContain(":focus-visible");
+    expect(optionsCss).toContain(":focus-visible");
+
+    // 2. Mathematically verified >= 4.5:1 button contrast ratios
+    const mediaBtnBlock = /\.btn-media-action\b[^{]*\{[^}]*\}/.exec(popupCss)?.[0] ?? "";
+    expect(mediaBtnBlock).toContain("#4f46e5");
+    expect(contrastRatio("#ffffff", "#4f46e5")).toBeGreaterThanOrEqual(6.2);
+
+    const primaryBlock = /\.btn-primary\b[^{]*\{[^}]*\}/.exec(popupCss)?.[0] ?? "";
+    expect(primaryBlock).toContain("#4338ca");
+    expect(primaryBlock).toContain("#0e7490");
+    expect(contrastRatio("#ffffff", "#4338ca")).toBeGreaterThanOrEqual(7.8);
+    expect(contrastRatio("#ffffff", "#0e7490")).toBeGreaterThanOrEqual(5.3);
+
+    const saveBlock = /\.btn-save\b[^{]*\{[^}]*\}/.exec(optionsCss)?.[0] ?? "";
+    expect(saveBlock).toContain("#4338ca");
+    expect(saveBlock).toContain("#0e7490");
+
+    const cancelBlock = /\.btn-refresh-cancel\b[^{]*\{[^}]*\}/.exec(popupCss)?.[0] ?? "";
+    expect(cancelBlock).toContain("#fca5a5");
+    const cancelBg = alphaBlend("#f87171", 0.14, "#232732");
+    expect(contrastRatio("#fca5a5", cancelBg)).toBeGreaterThanOrEqual(6.0);
+
+    // 3. Semantic `<h1>` heading & accessible labels on `#lang-toggle` and `formatSelect`
+    expect(popupHtml).toMatch(/<h1\b[^>]*class="brand-title"/);
+    expect(popupHtml).toMatch(/id="lang-toggle"[^>]*data-i18n-aria=/);
+    expect(popupMain).toMatch(/formatSelect\.setAttribute\("aria-label"/);
+
+    // 4. Bidi isolation on `dir="ltr"` elements in both Popup & Options
+    expect(popupCss).toContain("unicode-bidi: isolate");
+    expect(optionsCss).toContain("unicode-bidi: isolate");
+
+    // 5. Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML` across Popup, Options & Banner
+    for (const src of [popupMain, optionsMain, bannerSrc]) {
+      expect(src).not.toMatch(/\.innerHTML\b|insertAdjacentHTML\b|outerHTML\b/);
+    }
+  });
+});
+
+describe("C4-051 (W4-R4-28) — Resilient Media Detector, Hash-SPA Catalog & Strict formatId Grammar", () => {
+  it("media detector accepts octet-stream manifests, YouTube live/embed/music routes, clears hash-SPA streams and enforces formatId grammar", () => {
+    // 1. S3/CloudFront `.m3u8` & `.mpd` served with `application/octet-stream` MUST be detected!
+    const octetHls = classifyWebRequestMedia(
+      {
+        tabId: 11,
+        url: "https://cdn.test/master.m3u8",
+        method: "GET",
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }],
+      },
+      { pageUrl: "https://watch.test/v/1" },
+      undefined,
+      1_000,
+    );
+    expect(octetHls?.kind).toBe("hls");
+
+    const octetDash = classifyWebRequestMedia(
+      {
+        tabId: 11,
+        url: "https://cdn.test/manifest.mpd",
+        method: "GET",
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }],
+      },
+      { pageUrl: "https://watch.test/v/1" },
+      undefined,
+      1_010,
+    );
+    expect(octetDash?.kind).toBe("dash");
+
+    // Chunked direct video stream without Content-Length is accepted
+    const chunkedDirect = classifyWebRequestMedia(
+      {
+        tabId: 11,
+        url: "https://stream.test/live-feed.mp4",
+        method: "GET",
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+      },
+      { pageUrl: "https://watch.test/v/1" },
+      undefined,
+      1_020,
+    );
+    expect(chunkedDirect?.kind).toBe("direct");
+
+    // 2. YouTube `/embed`, `/live`, `youtube-nocookie.com`, and `music.youtube.com` origin preservation
+    const nocookieEmbed = detectPageMedia(
+      11,
+      "https://www.youtube-nocookie.com/embed/abc",
+      "Embedded Clip - YouTube",
+    );
+    expect(nocookieEmbed?.kind).toBe("youtube");
+
+    const ytLive = detectPageMedia(11, "https://www.youtube.com/live/xyz", "Live Stream - YouTube");
+    expect(ytLive?.kind).toBe("youtube");
+    expect(ytLive?.mediaUrl).toContain("/live/xyz");
+
+    const ytMusic = detectPageMedia(
+      11,
+      "https://music.youtube.com/watch?v=1&list=PL",
+      "Ambient Track - YouTube Music",
+    );
+    expect(ytMusic?.kind).toBe("youtube");
+    expect(ytMusic?.mediaUrl.startsWith("https://music.youtube.com/watch?v=1")).toBe(true);
+    expect(ytMusic?.mediaUrl).toContain("list=PL");
+    expect(ytMusic?.title).toBe("Ambient Track");
+
+    // 3. Hash-SPA navigation `#/v/1` -> `#/v/2` clears stale streams
+    const catalog = new TabMediaCatalog();
+    catalog.handleNavigation(20, "https://spa.test/#/v/1", "Video 1", 100);
+    const stream1 = classifyWebRequestMedia(
+      {
+        tabId: 20,
+        url: "https://cdn.test/v1/master.m3u8?token=tok1",
+        method: "GET",
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }],
+      },
+      { pageUrl: "https://spa.test/#/v/1" },
+      undefined,
+      110,
+    );
+    expect(stream1).not.toBeNull();
+    if (stream1 !== null) catalog.addDetected(stream1);
+    expect(catalog.getTabCount(20)).toBe(1);
+
+    // Rotated CDN token updates mediaUrl in-place without duplicating
+    const stream1Rotated = classifyWebRequestMedia(
+      {
+        tabId: 20,
+        url: "https://cdn.test/v1/master.m3u8?token=tok2",
+        method: "GET",
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }],
+      },
+      { pageUrl: "https://spa.test/#/v/1" },
+      undefined,
+      120,
+    );
+    if (stream1Rotated !== null) catalog.addDetected(stream1Rotated);
+    expect(catalog.getTabCount(20)).toBe(1);
+    expect(catalog.getTabItems(20)[0]?.mediaUrl).toContain("token=tok2");
+
+    catalog.handleNavigation(20, "https://spa.test/#/v/2", "Video 2", 200);
+    expect(catalog.getTabCount(20)).toBe(0);
+
+    // 4. Hydrating `lastAccessMs: NaN` MUST still enforce MAX_TRACKED_TABS = 32!
+    const poisonedTabs: Record<string, unknown> = {};
+    for (let i = 1; i <= 40; i += 1) {
+      poisonedTabs[String(i)] = {
+        pageUrl: `https://site.test/p/${i}`,
+        lastAccessMs: Number.NaN,
+        items: [],
+      };
+    }
+    const hydrated = new TabMediaCatalog();
+    hydrated.hydrateFromSession({ version: 1, tabs: poisonedTabs });
+    expect(Object.keys(hydrated.toSessionSnapshot().tabs).length).toBeLessThanOrEqual(32);
+
+    // 5. Strict `sanitizeFormatId` grammar & `MAX_SUBTITLE_LANGS = 16` case-insensitive dedupe
+    expect(sanitizeFormatId("best --exec")).toBeNull();
+    expect(sanitizeFormatId("split-299+140")).toBe("split-299+140");
+    const manyLangs = [
+      "en",
+      "EN",
+      ...Array.from({ length: 18 }, (_, i) => `l${String(i).padStart(2, "0")}`),
+    ];
+    const cleanLangs = sanitizeSubtitleLangs(manyLangs);
+    expect(cleanLangs).toHaveLength(16);
+    expect(cleanLangs.filter((l) => l.toLowerCase() === "en")).toHaveLength(1);
   });
 });

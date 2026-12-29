@@ -371,9 +371,10 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
 
   it("intercepts active linkRefresh.begin via onHeadersReceived, emits linkRefresh.candidate, and resolves { cancel: true } on accept", async () => {
     const now = 1_765_000_000_000;
+    const fxRefreshId = "0192f3a4-7000-7000-8000-00000000f001";
     const registry = new LinkRefreshRegistry(10 * 60 * 1_000, 16, () => now);
     registry.begin({
-      downloadId: "dl-firefox-refresh-1",
+      downloadId: fxRefreshId,
       referrerUrl: "https://mirror.example.org/files",
       expectedName: "vortex-sdk-2.0.tar.gz",
       expectedMime: "application/gzip",
@@ -381,7 +382,7 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
     });
 
     const traffic = createMockFirefoxBridge({
-      downloadId: "dl-firefox-refresh-1",
+      downloadId: fxRefreshId,
       accepted: true,
       duplicateFound: false,
       fallbackToBrowser: false,
@@ -447,7 +448,7 @@ describe("Firefox MV3 Blocking onHeadersReceived Live-Stream Hold (P2-T12)", () 
     expect(refreshEnv).toBeDefined();
     expect(traffic.sentEnvelopes.some((e) => e.type === "download.handoff")).toBe(false);
     const refreshPayload = refreshEnv?.payload as ProtocolMessageMap["linkRefresh.candidate"];
-    expect(refreshPayload.downloadId).toBe("dl-firefox-refresh-1");
+    expect(refreshPayload.downloadId).toBe(fxRefreshId);
     expect(refreshPayload.candidate.url).toBe("https://cdn-fresh.example.org/dl/signed-url-v2");
     expect(refreshPayload.candidate.cookies).toBe("auth=fresh_cookie");
     expect(refreshPayload.candidate.sizeBytes).toBe(64_000_000);
@@ -681,17 +682,25 @@ describe("Multi-Browser WXT Manifest, Native Host JSON & Bundle Budget Verificat
 
     expect(firefoxHost["allowed_extensions"]).toEqual([VORTEX_FIREFOX_EXTENSION_ID]);
     expect(firefoxHost["allowed_origins"]).toBeUndefined();
+  });
 
-    // Verify built WXT bundles whenever `.output/{chrome,firefox}-mv3` exist
-    const extRoot = resolve(import.meta.dirname, "..");
-    const chromeOut = resolve(extRoot, ".output/chrome-mv3");
-    const firefoxOut = resolve(extRoot, ".output/firefox-mv3");
+  const extRoot = resolve(import.meta.dirname, "..");
+  const chromeOut = resolve(extRoot, ".output/chrome-mv3");
+  const firefoxOut = resolve(extRoot, ".output/firefox-mv3");
+  const hasBuiltOutputs =
+    existsSync(join(chromeOut, "manifest.json")) && existsSync(join(firefoxOut, "manifest.json"));
 
-    if (existsSync(join(chromeOut, "manifest.json"))) {
+  it.skipIf(!hasBuiltOutputs && process.env["VORTEX_REQUIRE_EXT_OUTPUT"] !== "1")(
+    "verifies built chrome-mv3 and firefox-mv3 manifests, tree-shaking, and < 200 KiB bundle budgets without silent skips",
+    () => {
+      expect(existsSync(join(chromeOut, "manifest.json"))).toBe(true);
+      expect(existsSync(join(firefoxOut, "manifest.json"))).toBe(true);
+
       const builtChrome = JSON.parse(
         readFileSync(join(chromeOut, "manifest.json"), "utf8"),
       ) as Record<string, unknown>;
       expect(builtChrome["permissions"]).not.toContain("webRequestBlocking");
+      expect(builtChrome["permissions"]).not.toContain("notifications");
       expect(builtChrome["browser_specific_settings"]).toBeUndefined();
       expect(builtChrome["key"]).toBe(VORTEX_EXTENSION_PUBLIC_KEY);
       expect(sumDirectoryBytes(chromeOut)).toBeLessThan(MAX_BUNDLE_BYTES);
@@ -699,13 +708,13 @@ describe("Multi-Browser WXT Manifest, Native Host JSON & Bundle Budget Verificat
       // Confirm Firefox-only blocking capture was tree-shaken out of chrome-mv3/background.js
       const chromeBg = readFileSync(join(chromeOut, "background.js"), "utf8");
       expect(chromeBg).not.toContain("Firefox blocking hold");
-    }
+      expect(chromeBg).not.toContain("registerFirefoxBlockingCapture");
 
-    if (existsSync(join(firefoxOut, "manifest.json"))) {
       const builtFirefox = JSON.parse(
         readFileSync(join(firefoxOut, "manifest.json"), "utf8"),
       ) as Record<string, unknown>;
       expect(builtFirefox["permissions"]).toContain("webRequestBlocking");
+      expect(builtFirefox["permissions"]).not.toContain("notifications");
       expect(builtFirefox["browser_specific_settings"]).toEqual({
         gecko: {
           id: VORTEX_FIREFOX_EXTENSION_ID,
@@ -716,6 +725,6 @@ describe("Multi-Browser WXT Manifest, Native Host JSON & Bundle Budget Verificat
       const fxBgMeta = builtFirefox["background"] as { readonly scripts?: string[] } | undefined;
       expect(fxBgMeta?.scripts).toContain("background.js");
       expect(sumDirectoryBytes(firefoxOut)).toBeLessThan(MAX_BUNDLE_BYTES);
-    }
-  });
+    },
+  );
 });

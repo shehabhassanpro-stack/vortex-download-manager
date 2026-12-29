@@ -1,10 +1,11 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { MediaDownloadAck, MediaInspectRequest, MediaInspectResp } from "@vortex/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONFIRM_COLLAPSE_MS,
   CaptureDecisionEngine,
+  ClosedShadowPillUi,
   DEFAULT_CAPTURE_RULES,
   ExtensionRingBuffer,
   IDLE_AUTO_HIDE_MS,
@@ -15,6 +16,8 @@ import {
   classifyWebRequestMedia,
   computePillAnchorCoords,
   createBackgroundMessageHandler,
+  formatOptionSize,
+  formatVideoDuration,
   generateUuidV7,
   selectBestTabMediaTarget,
   type ExtensionLocale,
@@ -103,7 +106,11 @@ describe("P2-T10 Closed Shadow DOM Isolation, CSP Safety & Logical CSS (TH-13)",
     });
     controller.start();
     env.emitIntersection(video, true, 0.9);
-
+    // Deferred mount (`C4-053`): zero DOM fingerprint before first trusted hover!
+    expect(controller.isMounted()).toBe(false);
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
     expect(controller.isMounted()).toBe(true);
     expect(env.capturedShadowRoots).toHaveLength(1);
     expect(env.capturedShadowRoots[0]?.mode).toBe("closed");
@@ -131,10 +138,19 @@ describe("P2-T10 Closed Shadow DOM Isolation, CSP Safety & Logical CSS (TH-13)",
     expect(allCss).not.toMatch(/@import/i);
     expect(allCss).not.toMatch(/url\(/i);
 
-    // Zero `.innerHTML` / `insertAdjacentHTML` / `outerHTML` across video-pill modules (YouTube Trusted Types CSP safe)
-    for (const rel of ["pill-ui.ts", "pill-icons.ts", "pill-controller.ts"]) {
+    // Zero `.innerHTML` / `insertAdjacentHTML` / `outerHTML` across ALL 7/7 video-pill modules (`C4-055`)
+    const pillFiles = [
+      "index.ts",
+      "pill-controller.ts",
+      "pill-ui.ts",
+      "pill-styles.ts",
+      "pill-icons.ts",
+      "pill-geometry.ts",
+      "pill-format.ts",
+    ];
+    for (const rel of pillFiles) {
       const src = readFileSync(resolve(__dirname, "../src/lib/video-pill", rel), "utf8");
-      expect(src).not.toMatch(/\.innerHTML\b|insertAdjacentHTML\b|outerHTML\b/);
+      expect(src, rel).not.toMatch(/\.innerHTML\b|insertAdjacentHTML\b|outerHTML\b/);
     }
 
     controller.dispose();
@@ -231,7 +247,9 @@ describe("P2-T10 Untrusted Event Rejection (TH-13) & One-Click Quality/Subtitle 
     env.emitIntersection(video, true, 0.9);
 
     // Move pointer over video to reveal pill
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 400, clientY: 200 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
     vi.advanceTimersByTime(20);
     expect(controller.isVisible()).toBe(true);
 
@@ -354,7 +372,9 @@ describe("P2-T10 Untrusted Event Rejection (TH-13) & One-Click Quality/Subtitle 
     });
     controller.start();
     env.emitIntersection(video, true, 0.9);
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 400, clientY: 200 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
 
     const shadowRoot = env.capturedShadowRoots[0]?.root;
     shadowRoot
@@ -456,7 +476,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     env.emitIntersection(video, true, 0.8);
 
     // Pointer moves over video -> visible
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 300, clientY: 200 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 300, clientY: 200 }),
+    );
     vi.advanceTimersByTime(10);
     expect(controller.isVisible()).toBe(true);
 
@@ -469,7 +491,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     expect(controller.isVisible()).toBe(false);
 
     // Hovering over the pill keeps it visible past 2,500 ms even with popover closed; leaving resumes auto-hide
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 310, clientY: 210 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 310, clientY: 210 }),
+    );
     const shadowRoot = env.capturedShadowRoots[0]?.root;
     const anchorEl = shadowRoot?.querySelector(".vtx-anchor");
     anchorEl?.dispatchEvent(new MockDomEvent("pointerenter", { isTrusted: true, bubbles: false }));
@@ -480,7 +504,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     expect(controller.isVisible()).toBe(false);
 
     // Move pointer again and open popover -> stays visible well past 2,500 ms!
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 320, clientY: 220 }),
+    );
     shadowRoot
       ?.querySelector(".vtx-pill-btn")
       ?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
@@ -502,13 +528,17 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     expect(controller.isPopoverOpen()).toBe(false);
 
     // Pointer move while in Fullscreen must NOT re-show pill
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 320, clientY: 220 }),
+    );
     expect(controller.isVisible()).toBe(false);
 
     // Exit Fullscreen, enter PiP -> hides immediately on PiP too
     env.setFullscreenElement(null);
     env.dispatchDocumentEvent(new MockDomEvent("fullscreenchange"));
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 320, clientY: 220 }),
+    );
     expect(controller.isVisible()).toBe(true);
 
     env.setPictureInPictureElement(video);
@@ -519,7 +549,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     env.setPictureInPictureElement(null);
     env.setLocationHref("https://www.youtube.com/watch?v=nextVideo999");
     controller.handleUrlChange("https://www.youtube.com/watch?v=nextVideo999");
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 320, clientY: 220 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 320, clientY: 220 }),
+    );
     shadowRoot
       ?.querySelector(".vtx-pill-btn")
       ?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
@@ -551,7 +583,9 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     });
     tinyController.start();
     tinyEnv.emitIntersection(tinyAd, true, 1.0);
-    tinyEnv.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 100, clientY: 90 }));
+    tinyEnv.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 100, clientY: 90 }),
+    );
     expect(tinyController.isMounted()).toBe(false);
     expect(tinyController.isVisible()).toBe(false);
     tinyController.dispose();
@@ -571,7 +605,7 @@ describe("P2-T10 Auto-Hide (2.5s), Fullscreen/PiP Guards, Candidate Filtering & 
     excludedController.start();
     excludedEnv.emitIntersection(bigVideo, true, 1.0);
     excludedEnv.dispatchWindowEvent(
-      new MockDomEvent("pointermove", { clientX: 400, clientY: 200 }),
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
     );
     expect(excludedController.isMounted()).toBe(false);
     excludedController.dispose();
@@ -590,7 +624,9 @@ describe("P2-T10 Bilingual 'en' LTR / 'ar' RTL Dynamic Sync on settings.changed"
     });
     controller.start();
     env.emitIntersection(video, true, 0.9);
-    env.dispatchWindowEvent(new MockDomEvent("pointermove", { clientX: 400, clientY: 200 }));
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
     vi.advanceTimersByTime(10);
 
     const shadowRoot = env.capturedShadowRoots[0]?.root;
@@ -618,5 +654,280 @@ describe("P2-T10 Bilingual 'en' LTR / 'ar' RTL Dynamic Sync on settings.changed"
     expect(anchor?.style.getPropertyValue("--vtx-anchor-inline-end")).toBe("112px");
 
     controller.dispose();
+  });
+});
+
+describe("C4-053, C4-054, C4-055 (W4-R4-30, W4-R4-31, W4-R4-32) — Hardened Video Pill & W3C Mock", () => {
+  it("VideoPillController ignores untrusted pointer events, guards post-close runDownload, detaches listeners and clamps popover", async () => {
+    vi.useFakeTimers();
+    const env = createMockBrowserEnv("https://www.youtube.com/watch?v=c4053", 1280, 720);
+    env.setClientDimensions(1263, 703); // 17px Windows scrollbar!
+
+    const video1 = env.createVideo({
+      top: 400,
+      bottom: 680,
+      left: 860,
+      right: 1260,
+      width: 400,
+      height: 280,
+    });
+    const video2 = env.createVideo({
+      top: 40,
+      bottom: 240,
+      left: 40,
+      right: 440,
+      width: 400,
+      height: 200,
+    });
+
+    let resolveInspect: ((val: unknown) => void) | undefined;
+    let resolveDownload: ((val: unknown) => void) | undefined;
+    let inspectCount = 0;
+
+    const transport = {
+      sendMessage: vi.fn((msg: unknown) => {
+        const m = msg as { kind: string };
+        if (m.kind === "vortex.pillInspect") {
+          inspectCount += 1;
+          if (inspectCount === 1) {
+            return Promise.resolve({ ok: true, result: SAMPLE_INSPECT_RESP });
+          }
+          return new Promise((r) => {
+            resolveInspect = r;
+          });
+        }
+        if (m.kind === "vortex.pillDownload") {
+          return new Promise((r) => {
+            resolveDownload = r;
+          });
+        }
+        return Promise.resolve({ ok: true });
+      }),
+    };
+
+    const controller = new VideoPillController({ win: env.win, doc: env.doc, transport });
+    controller.start();
+    env.emitIntersection(video1, true, 0.9);
+    env.emitIntersection(video2, true, 0.9);
+
+    // 1. Untrusted `window` `pointermove` MUST NOT mount or show pill (`TH-13`)!
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: false, clientX: 950, clientY: 500 }),
+    );
+    expect(controller.isMounted()).toBe(false);
+    expect(controller.isVisible()).toBe(false);
+
+    // Trusted hover reveals & mounts pill; open popover
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 950, clientY: 500 }),
+    );
+    vi.advanceTimersByTime(10);
+    expect(controller.isMounted()).toBe(true);
+    expect(controller.isVisible()).toBe(true);
+
+    const shadowRoot = env.capturedShadowRoots[0]?.root;
+    const triggerBtn = shadowRoot?.querySelector(".vtx-pill-btn");
+    triggerBtn?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
+    await flushMicrotasks();
+    vi.advanceTimersByTime(10);
+    expect(controller.isPopoverOpen()).toBe(true);
+
+    // 2. Popover clamped inside `clientWidth` (1263) x `clientHeight` (703) so 320x420 never clips!
+    const anchorEl = shadowRoot?.querySelector(".vtx-anchor");
+    const blockPx = Number.parseInt(
+      anchorEl?.style.getPropertyValue("--vtx-anchor-block") ?? "999",
+      10,
+    );
+    const inlineEndPx = Number.parseInt(
+      anchorEl?.style.getPropertyValue("--vtx-anchor-inline-end") ?? "999",
+      10,
+    );
+    expect(blockPx).toBeLessThanOrEqual(703 - 420);
+    expect(inlineEndPx).toBeGreaterThanOrEqual(8);
+    expect(inlineEndPx + 320).toBeLessThanOrEqual(1263);
+
+    // 3. Untrusted outside `pointerdown` MUST NOT close popover (`TH-13`)!
+    env.dispatchWindowEvent(new MockDomEvent("pointerdown", { isTrusted: false }));
+    expect(controller.isPopoverOpen()).toBe(true);
+
+    // 4. Close popover before `runDownload` settles -> MUST NOT wedge `isPopoverOpen() === true`!
+    const firstQuality = shadowRoot?.querySelector(".vtx-quality-btn");
+    firstQuality?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
+    await flushMicrotasks();
+    env.dispatchWindowEvent(new MockDomEvent("pointerdown", { isTrusted: true }));
+    expect(controller.isPopoverOpen()).toBe(false);
+
+    resolveDownload?.({
+      ok: true,
+      ack: { jobId: generateUuidV7(), accepted: true, formatId: "fmt-2160p60", title: "Demo" },
+    });
+    await flushMicrotasks();
+    expect(controller.isPopoverOpen()).toBe(false);
+
+    // 5. Switching active video mid-inspect discards stale inspect response!
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 120, clientY: 120 }),
+    );
+    triggerBtn?.dispatchEvent(new MockDomEvent("click", { isTrusted: true }));
+    await flushMicrotasks();
+    expect(resolveInspect).toBeDefined();
+    // Switch back to video1 before inspect #2 resolves
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 950, clientY: 500 }),
+    );
+    resolveInspect?.({ ok: true, result: { ...SAMPLE_INSPECT_RESP, title: "Stale Video 2" } });
+    await flushMicrotasks();
+    expect(shadowRoot?.querySelector(".vtx-title")?.textContent).not.toBe("Stale Video 2");
+
+    // 6. Honest IEC formatting & <1s duration formatting
+    expect(formatOptionSize(2048)).toBe("~2 KiB");
+    expect(formatOptionSize(5 * 1024 * 1024)).toBe("~5 MiB");
+    expect(formatOptionSize(2 * 1024 * 1024 * 1024)).toBe("~2.0 GiB");
+    expect(formatVideoDuration(0.4)).toBe("< 1s");
+
+    // 7. Excluding site MUST detach all global window/document listeners (0 callbacks remaining!)
+    controller.applySettings({
+      ...DEFAULT_CAPTURE_RULES,
+      excludedHosts: ["youtube.com", "*.youtube.com"],
+    });
+    expect(env.getWindowListenerCount()).toBe(0);
+    expect(env.getDocumentListenerCount()).toBe(0);
+
+    controller.dispose();
+  });
+
+  it("ClosedShadowPillUi auto-remounts after host removal, isolates !important styles, blocks composed click leaks and enforces inert/contrast", async () => {
+    vi.useFakeTimers();
+    const env = createMockBrowserEnv("https://www.youtube.com/watch?v=c4054");
+    const video = env.createVideo(PRIMARY_VIDEO_RECT);
+    const controller = new VideoPillController({
+      win: env.win,
+      doc: env.doc,
+      transport: {
+        sendMessage: vi.fn(async () => ({
+          ok: true,
+          result: {
+            ...SAMPLE_INSPECT_RESP,
+            thumbnailUrl: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+          },
+        })),
+      },
+    });
+    controller.start();
+    env.emitIntersection(video, true, 0.9);
+
+    // Hover to mount & open
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
+    expect(controller.isMounted()).toBe(true);
+
+    // 1. Removing hostEl from DOM makes `isMounted() === false` and next hover auto-remounts!
+    const hostEl = controller.getHostElement() as unknown as MockNode;
+    hostEl.remove();
+    expect(controller.isMounted()).toBe(false);
+    env.dispatchWindowEvent(
+      new MockDomEvent("pointermove", { isTrusted: true, clientX: 400, clientY: 200 }),
+    );
+    expect(controller.isMounted()).toBe(true);
+    expect(hostEl.isConnected).toBe(true);
+
+    // 2. Composed `click` on subtitle checkbox MUST leak 0 clicks to `window`!
+    const windowClicks: MockDomEvent[] = [];
+    env.win.addEventListener("click", (ev) => windowClicks.push(ev as unknown as MockDomEvent));
+
+    const shadowRoot = env.capturedShadowRoots[0]?.root;
+    const triggerBtn = shadowRoot?.querySelector(".vtx-pill-btn");
+    const popoverEl = shadowRoot?.querySelector(".vtx-popover");
+    expect(triggerBtn?.getAttribute("aria-controls")).toBe(popoverEl?.id);
+
+    triggerBtn?.dispatchEvent(new MockDomEvent("click", { isTrusted: true, composed: true }));
+    await flushMicrotasks();
+
+    const subCheckbox = shadowRoot?.querySelector('input[type="checkbox"]');
+    expect(subCheckbox).not.toBeNull();
+    subCheckbox?.dispatchEvent(new MockDomEvent("click", { isTrusted: true, composed: true }));
+    expect(windowClicks).toHaveLength(0);
+
+    // 3. `VIDEO_PILL_HOST_CSS` has `!important` on EVERY declaration
+    const hostDecls = VIDEO_PILL_HOST_CSS.split(";")
+      .map((d) => d.trim())
+      .filter((d) => d.length > 0);
+    expect(hostDecls.length).toBeGreaterThanOrEqual(8);
+    for (const decl of hostDecls) {
+      expect(decl, decl).toMatch(/!important$/);
+    }
+
+    // 4. Primary button contrast >= 6.58:1 (`#0f1117` on `#8d8cff`)
+    expect(VIDEO_PILL_SHADOW_CSS).toContain("#8d8cff");
+    expect(VIDEO_PILL_SHADOW_CSS).toContain("#0f1117");
+
+    // 5. Hidden `anchorEl.inert === true` blocks `triggerBtn.focus()`
+    env.setFullscreenElement(video);
+    env.dispatchDocumentEvent(new MockDomEvent("fullscreenchange"));
+    const anchorEl = shadowRoot?.querySelector(".vtx-anchor");
+    expect(anchorEl?.inert).toBe(true);
+    triggerBtn?.focus();
+    expect(env.doc.activeElement).not.toBe(triggerBtn);
+
+    // 6. Distinct SVG gradient IDs across multiple instances
+    const ui2 = new ClosedShadowPillUi(env.doc, {
+      onTriggerActivate: vi.fn(),
+      onClose: vi.fn(),
+      onRetry: vi.fn(),
+      onSelectQuality: vi.fn(),
+      onExcludeSite: vi.fn(),
+      onHoverChange: vi.fn(),
+    });
+    const shadow2 = env.capturedShadowRoots[1]?.root;
+    const grad1 = shadowRoot?.querySelector("linearGradient")?.getAttribute("id");
+    const grad2 = shadow2?.querySelector("linearGradient")?.getAttribute("id");
+    expect(grad1).toBeTruthy();
+    expect(grad2).toBeTruthy();
+    expect(grad1).not.toBe(grad2);
+    ui2.unmount();
+    controller.dispose();
+  });
+
+  it("W3C shadow-to-window mock propagates composed events, runs MutationObserver and executes with zero wall-clock sleeps", () => {
+    const env = createMockBrowserEnv("https://example.com/test");
+    const host = env.doc.createElement("div") as unknown as MockNode;
+    env.body.append(host);
+    const closedRoot = host.attachShadow({ mode: "closed" });
+    expect(host.shadowRoot).toBeNull();
+
+    const innerBtn = env.doc.createElement("button") as unknown as MockNode;
+    closedRoot.append(innerBtn);
+
+    // 1. Composed event without stopPropagation retargets `event.target` to `host` and reaches `win`!
+    const receivedAtWin: Array<{ target: unknown }> = [];
+    env.win.addEventListener("click", (ev) => {
+      receivedAtWin.push({ target: ev.target });
+    });
+    innerBtn.dispatchEvent(new MockDomEvent("click", { isTrusted: true, composed: true }));
+    expect(receivedAtWin).toHaveLength(1);
+    expect(receivedAtWin[0]?.target).toBe(host);
+
+    // 2. FakeMutationObserver delivers `removedNodes` on `removeChild` / `remove`
+    const removedBatches: MockNode[][] = [];
+    const MoCtor = (env.win as unknown as { readonly MutationObserver: typeof MutationObserver })
+      .MutationObserver;
+    const mo = new MoCtor((records: MutationRecord[]) => {
+      for (const r of records) {
+        removedBatches.push(Array.from(r.removedNodes) as unknown as MockNode[]);
+      }
+    });
+    mo.observe(env.docElement as unknown as Node, { childList: true, subtree: true });
+    env.body.removeChild(host);
+    mo.disconnect();
+    expect(removedBatches.flat()).toContain(host);
+
+    // 3. Zero wall-clock `await new Promise((r) => setTimeout(r, ...))` sleeps remain in `extension/tests/`!
+    const testDir = resolve(__dirname);
+    const testFiles = readdirSync(testDir).filter((f) => f.endsWith(".test.ts"));
+    for (const file of testFiles) {
+      const src = readFileSync(resolve(testDir, file), "utf8");
+      expect(src, file).not.toMatch(/new Promise\([^)]*setTimeout\(/);
+    }
   });
 });

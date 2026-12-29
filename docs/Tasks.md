@@ -801,13 +801,13 @@ flowchart LR
   - **Blueprints & Gates:** `BP01 §2.7` (`BP01 §4.4`); `BP02 §2.7.3` (`W4-T03`); `BP04 §2.4.3..§2.4.5, §2.4.7` (`W4-R4-21`, `W4-R4-22`, `W4-R4-25`..`W4-R4-27`)
   - **Verify (PS 5.1):** `pnpm --dir extension typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir extension test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext:firefox`
   - **Cross-Wave Note:** `background-router.ts` (`585` LOC) & `live-handoff.ts` (`584` LOC) finish modular split & type-guard cleanup in Wave 5 (`C4-048`, `C4-049`).
-- [ ] **`R4-T06`** **Level 4 `extension/` Popup/Options Core Sync & WCAG 2.2 AA, Media Catalog, Link-Refresh UX, Closed Shadow DOM Video Pill & W3C Test Harness** *(Tier: `Neon high`)*
+- [x] **`R4-T06`** **Level 4 `extension/` Popup/Options Core Sync & WCAG 2.2 AA, Media Catalog, Link-Refresh UX, Closed Shadow DOM Video Pill & W3C Test Harness** *(Tier: `Neon high`)*
   - **Scope:** `extension/src/entrypoints/{popup,options}/{main.ts,style.css,index.html}`, `extension/src/lib/{media-detector,tab-media-catalog,media-target-selector,link-refresh-banner,i18n}.ts`, `extension/src/lib/video-pill/{pill-controller,pill-ui,pill-styles,pill-icons,pill-geometry,pill-format}.ts`, `extension/tests/*`.
   - **Defects (`7`):** `C4-041`, `C4-042`, `C4-051`, `C4-052`, `C4-053`, `C4-054`, `C4-055`
   - **Blueprints & Gates:** `BP04 §2.4.4, §2.4.6, §2.4.7` (`W4-R4-23`, `W4-R4-24`, `W4-R4-28`..`W4-R4-32`)
   - **Verify (PS 5.1):** `pnpm --dir extension typecheck; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir extension test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ext:firefox`
   - **Cross-Wave Note:** `popup/main.ts` (`537` LOC), `pill-controller.ts` (`572` LOC) & `pill-ui.ts` (`569` LOC) finish modular split in Wave 5 (`C4-048`, `C4-056`, `C4-057`).
-- [ ] **Wave 4 Exit Gate (`44 / 44` Defects Green — Unblocks Wave 5):**
+- [x] **Wave 4 Exit Gate (`44 / 44` Defects Green — Unblocks Wave 5):**
   ```powershell
   cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
   cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 41 | 0 | 17 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 43 | 0 | 15 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **177** | **3** | **49** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **179** | **3** | **47** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
