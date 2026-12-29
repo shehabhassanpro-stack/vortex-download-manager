@@ -250,7 +250,7 @@ async fn dispatch_app_event(
 ) {
     match ev {
         AppEvent::ProgressBatch(batch) => handle_progress_batch(sink, st, &batch),
-        AppEvent::Domain(env) => handle_domain_event(sink, &st.lang, env).await,
+        AppEvent::Domain(env) => handle_domain_event(sink, &st.lang, *env).await,
         AppEvent::StagedDownloadsChanged {
             pending_count,
             latest_staged_id,
@@ -313,10 +313,10 @@ fn dispatch_system_event(
         AppEvent::ClipboardUrlDetected(payload) => {
             if sink.has_window(EventTargetWindow::Main) {
                 let event =
-                    DesktopTypedEvent::ClipboardUrlDetected(ClipboardUrlDetectedEvent(payload));
+                    DesktopTypedEvent::ClipboardUrlDetected(ClipboardUrlDetectedEvent(*payload));
                 sink.emit_event(EventTargetWindow::Main, &event);
             } else {
-                pending_urls.store_pending_clipboard(payload);
+                pending_urls.store_pending_clipboard(*payload);
             }
         }
         AppEvent::LowDiskSpace {
@@ -347,7 +347,7 @@ fn dispatch_system_event(
         }
         AppEvent::MediaDetected(notice) => {
             let event =
-                DesktopTypedEvent::MediaDetected(MediaDetectedEvent(redact_media_notice(notice)));
+                DesktopTypedEvent::MediaDetected(MediaDetectedEvent(redact_media_notice(*notice)));
             sink.emit_event(EventTargetWindow::Main, &event);
         }
         AppEvent::LinkRefreshRequested(_)
@@ -503,14 +503,14 @@ mod tests {
             });
         }
         let dl_id = DownloadId::new();
-        bus.publish(AppEvent::Domain(DomainEventEnvelope::new(
+        bus.publish(AppEvent::Domain(Box::new(DomainEventEnvelope::new(
             dl_id,
             TraceId::new(),
             10_000,
             DomainEvent::DownloadCompleted {
                 final_size_bytes: 4096,
             },
-        )));
+        ))));
         bus.publish(AppEvent::BringToFront {
             open_url: Some("https://cdn.example/after-lag.iso".to_owned()),
         });
@@ -591,15 +591,15 @@ mod tests {
             bins: Vec::new(),
         }]));
         let dl_id = DownloadId::new();
-        bus.publish(AppEvent::Domain(DomainEventEnvelope::new(
+        bus.publish(AppEvent::Domain(Box::new(DomainEventEnvelope::new(
             dl_id,
             TraceId::new(),
             20_000,
             DomainEvent::DownloadCompleted {
                 final_size_bytes: 4096,
             },
-        )));
-        bus.publish(AppEvent::MediaDetected(MediaDetectedNoticeDto {
+        ))));
+        bus.publish(AppEvent::MediaDetected(Box::new(MediaDetectedNoticeDto {
             page_url: "https://watch.example/v?token=SECRET_PAGE".to_owned(),
             media_url: "https://cdn.example/m.m3u8?X-Amz-Signature=SECRET_SIG".to_owned(),
             title: "Clip".to_owned(),
@@ -607,7 +607,7 @@ mod tests {
             media_kind: None,
             size_bytes: None,
             tab_id: Some(7),
-        }));
+        })));
 
         drop(bus);
         tokio::time::timeout(Duration::from_secs(2), loop_task)

@@ -19,7 +19,10 @@ pub struct BrowserIntegrationStatusDto {
 /// System-wide Self-Health Check report (`Design-System.md` §4.4 & `P1-T23`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Frozen flat boolean tauri-specta wire contract in apps/desktop/ui/src/bindings/generated.ts"
+)]
 pub struct HealthStatusDto {
     /// Core actor supervisor healthy.
     pub core_ok: bool,
@@ -137,4 +140,39 @@ pub struct PostActionCountdownDto {
     pub action: PostCompleteAction,
     /// Seconds remaining before execution (`0..=30`).
     pub seconds_remaining: u32,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_and_post_action_dtos_roundtrip_json() {
+        let status = HealthStatusDto {
+            core_ok: true,
+            db_ok: true,
+            pipe_ok: true,
+            free_disk_bytes: SafeJsUint::from(1_048_576_u32),
+            quarantined_records: SafeJsUint::from(0_u32),
+            debug_mode_active: false,
+            browsers: vec![BrowserIntegrationStatusDto {
+                browser: "Brave".to_owned(),
+                registered: true,
+                manifest_path: "<LOCALAPPDATA>/manifest.json".to_owned(),
+            }],
+        };
+        let encoded = serde_json::to_string(&status).unwrap();
+        let decoded: HealthStatusDto = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, status);
+
+        let countdown = PostActionCountdownDto {
+            queue_id: QueueId::main_queue(),
+            action: PostCompleteAction::SleepSystem,
+            seconds_remaining: 30,
+        };
+        let dec_cd: PostActionCountdownDto =
+            serde_json::from_str(&serde_json::to_string(&countdown).unwrap()).unwrap();
+        assert_eq!(dec_cd, countdown);
+    }
 }

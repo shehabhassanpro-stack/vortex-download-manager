@@ -29,18 +29,21 @@ use bytes::Bytes;
 use tokio::sync::{Barrier, Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ApplicationService, BrowserIntegrationStatusDto, ByteSource,
-    ByteStream, CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, CategoryRecord,
-    CategoryRepository, ClipboardDuplicateChecker, ClipboardMonitor, ClipboardPollOutcome,
-    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadListFilter, DownloadRepository,
-    EngineControlPort, EventBus, EventLogRepository, HealthStatusDto, LINK_REFRESH_AUTO_TIMEOUT,
-    LINK_REFRESH_MANUAL_TIMEOUT, LINK_REFRESH_SESSION_TTL_MS, LinkRefreshCandidateCommand,
-    LogEntryDto, MediaDetectedNoticeDto, MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand,
-    MediaEnginePort, MediaFormatChoice, MediaInspectCommand, MediaInspectResultDto,
-    MediaSourceKind, OriginPinnedCredentials, PlatformIntegration, PostActionCountdownDto,
-    PrepareAddInput, ProbeOutcome, ProgressSnapshotDto, QueueRecord, QueueRepository, ResourceInfo,
-    ResourceRequest, SecretStore, SleepInhibitorGuard, TransportMetrics, UpsertQueueCommand,
-    normalize_url_for_dedupe, spawn_clipboard_monitor_with_interval,
+    AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService, BandwidthControlPort,
+    BrowserIntegrationStatusDto, ByteSource, ByteStream, CLIPBOARD_DEDUPE_CAPACITY,
+    CLIPBOARD_DEDUPE_TTL_MS, CategoryRecord, CategoryRepository, ClipboardDuplicateChecker,
+    ClipboardMonitor, ClipboardPollOutcome, ConfigPort, DesktopShellPort,
+    DiagnosticBundleReportDto, DiagnosticsPort, DiskInspectionPort, DownloadLifecyclePort,
+    DownloadListFilter, DownloadRepository, EngineControlPort, EventBus, EventLogRepository,
+    HealthStatusDto, LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_MANUAL_TIMEOUT,
+    LINK_REFRESH_SESSION_TTL_MS, LinkRefreshCandidateCommand, LogEntryDto, MediaDetectedNoticeDto,
+    MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand, MediaEnginePort, MediaFormatChoice,
+    MediaInspectCommand, MediaInspectResultDto, MediaSourceKind, NativeHostRegistryPort,
+    OriginPinnedCredentials, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, PlatformIntegration, PrepareAddInput, ProbeOutcome, ProgressSnapshotDto,
+    QueueRecord, QueueRepository, QueueSchedulingPort, ResourceInfo, ResourceRequest, SecretStore,
+    SleepInhibitorGuard, TransportMetrics, UpsertQueueCommand, normalize_url_for_dedupe,
+    spawn_clipboard_monitor_with_interval,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Clock, DomainEventEnvelope, Download, DownloadCommand,
@@ -527,7 +530,7 @@ impl SpyEngine {
 }
 
 #[async_trait]
-impl EngineControlPort for SpyEngine {
+impl DownloadLifecyclePort for SpyEngine {
     async fn start_download(
         &self,
         dl: Download,
@@ -576,10 +579,20 @@ impl EngineControlPort for SpyEngine {
             })
             .collect()
     }
+    async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl BandwidthControlPort for SpyEngine {
     fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
     fn set_queue_speed_limit(&self, q: QueueId, l: Option<u64>) {
         self.queue_speed_limits.lock().unwrap().push((q, l));
     }
+}
+
+#[async_trait]
+impl QueueSchedulingPort for SpyEngine {
     async fn sync_queue(&self, _q: Queue, _t: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -628,9 +641,10 @@ impl EngineControlPort for SpyEngine {
     async fn queue_runtime_stats(&self, _q: &QueueId) -> (u32, u32, Option<u32>) {
         (0, 0, None)
     }
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        Vec::new()
-    }
+}
+
+#[async_trait]
+impl DiskInspectionPort for SpyEngine {
     async fn compute_file_hash(
         &self,
         _p: &Path,
@@ -649,9 +663,6 @@ impl EngineControlPort for SpyEngine {
     ) -> AppResult<Bytes> {
         let data = self.partial_bytes.lock().unwrap().clone();
         Ok(data.slice(..len.min(data.len())))
-    }
-    async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
-        Ok(())
     }
 }
 
@@ -748,39 +759,14 @@ impl SpyPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for SpyPlatform {
+impl OsIdentityPort for SpyPlatform {
     fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-TEST".to_owned())
     }
+}
+impl OsPowerPort for SpyPlatform {
     fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(DummySleep))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _f: &Path,
-        _u: &str,
-        _r: Option<&str>,
-        _t: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _b: &Path,
-        _e: &[String],
-        _t: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
     }
     fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
         Ok(())
@@ -791,20 +777,16 @@ impl PlatformIntegration for SpyPlatform {
     fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
         Ok(())
     }
-    fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
-        Some(50 * 1024 * 1024 * 1024)
-    }
-    fn pick_folder(&self, d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-        Ok(d.map(Path::to_path_buf))
-    }
-    fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, url: &str, _t: TraceId) -> AppResult<()> {
-        self.opened_urls.lock().unwrap().push(url.to_owned());
+}
+#[async_trait]
+impl OsSecurityPort for SpyPlatform {
+    async fn apply_motw_and_av_scan(
+        &self,
+        _f: &Path,
+        _u: &str,
+        _r: Option<&str>,
+        _t: TraceId,
+    ) -> AppResult<()> {
         Ok(())
     }
     fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
@@ -827,6 +809,47 @@ impl PlatformIntegration for SpyPlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
+impl NativeHostRegistryPort for SpyPlatform {
+    fn register_native_hosts(
+        &self,
+        _b: &Path,
+        _e: &[String],
+        _t: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+impl OsNetworkProbePort for SpyPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+impl DesktopShellPort for SpyPlatform {
+    fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
+        Some(50 * 1024 * 1024 * 1024)
+    }
+    fn pick_folder(&self, d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+        Ok(d.map(Path::to_path_buf))
+    }
+    fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, url: &str, _t: TraceId) -> AppResult<()> {
+        self.opened_urls.lock().unwrap().push(url.to_owned());
+        Ok(())
+    }
+}
+impl OsClipboardPort for SpyPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         self.seq.load(Ordering::SeqCst)
     }
@@ -835,6 +858,10 @@ impl PlatformIntegration for SpyPlatform {
         let raw = guard.as_deref()?;
         let truncated: String = raw.chars().take(max_utf16_units).collect();
         Some(SecretString::from(truncated))
+    }
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0x55);
+        Ok(())
     }
 }
 
@@ -990,19 +1017,19 @@ impl R1T10Harness {
         let bus = Arc::new(MemEventBus(bus_tx));
 
         let app = Arc::new(
-            ApplicationService::new(
-                Arc::clone(&byte_source) as Arc<dyn ByteSource>,
-                Arc::clone(&engine) as Arc<dyn EngineControlPort>,
-                Arc::clone(&repo) as Arc<dyn DownloadRepository>,
-                Arc::new(NoopCatRepo),
-                Arc::new(NoopEventRepo),
-                Arc::clone(&secrets) as Arc<dyn SecretStore>,
-                Arc::new(MemConfigPort(cfg_tx)),
-                Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
-                Arc::new(NoopDiag),
-                Arc::clone(&bus) as Arc<dyn EventBus>,
-                Arc::clone(&clock) as Arc<dyn Clock>,
-            )
+            ApplicationService::new(ApplicationDeps {
+                byte_source: Arc::clone(&byte_source) as Arc<dyn ByteSource>,
+                engine: Arc::clone(&engine) as Arc<dyn EngineControlPort>,
+                download_repo: Arc::clone(&repo) as Arc<dyn DownloadRepository>,
+                category_repo: Arc::new(NoopCatRepo),
+                event_repo: Arc::new(NoopEventRepo),
+                secret_store: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+                config_port: Arc::new(MemConfigPort(cfg_tx)),
+                platform: Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+                diagnostics: Arc::new(NoopDiag),
+                event_bus: Arc::clone(&bus) as Arc<dyn EventBus>,
+                clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            })
             .with_queue_repo(Arc::clone(&queue_repo) as Arc<dyn QueueRepository>)
             .with_media_engine(Arc::clone(&media) as Arc<dyn MediaEnginePort>),
         );
@@ -1737,8 +1764,8 @@ impl DynamicDupChecker {
 
 #[async_trait]
 impl ClipboardDuplicateChecker for DynamicDupChecker {
-    async fn is_active_queued_or_staged(&self, url: &str, _trace_id: TraceId) -> bool {
-        self.blocked.lock().unwrap().iter().any(|u| u == url)
+    async fn is_active_queued_or_staged(&self, url: &str, _trace_id: TraceId) -> AppResult<bool> {
+        Ok(self.blocked.lock().unwrap().iter().any(|u| u == url))
     }
 }
 
@@ -1762,13 +1789,15 @@ async fn c1_091_w1_t16_case_sensitive_path_post_dedupe_lru_monotonic_ttl_and_zer
     assert!(
         h.app
             .is_active_queued_or_staged("https://CDN.EXAMPLE.COM:443/FileA.zip#frag", trace)
-            .await,
+            .await
+            .unwrap(),
         "C1-091: normalized scheme/host/port/fragment match should detect active FileA.zip"
     );
     assert!(
         !h.app
             .is_active_queued_or_staged("https://cdn.example.com/filea.zip", trace)
-            .await,
+            .await
+            .unwrap(),
         "C1-091: case-distinct path `filea.zip` MUST NOT falsely deduplicate against `FileA.zip`"
     );
     assert_eq!(
@@ -1786,7 +1815,7 @@ async fn c1_091_w1_t16_case_sensitive_path_post_dedupe_lru_monotonic_ttl_and_zer
         "https://cdn.example.com/staged-cancel.zip",
     ]));
     let mut monitor = ClipboardMonitor::new(
-        Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+        Arc::clone(&platform) as Arc<dyn OsClipboardPort>,
         Arc::new(AppConfig::default()),
         Arc::clone(&h.bus) as Arc<dyn EventBus>,
         Arc::clone(&h.clock) as Arc<dyn Clock>,
@@ -1839,7 +1868,7 @@ async fn c1_091_clipboard_adversarial_payloads_bounded_lru_shutdown_and_zero_sec
     let dup = Arc::new(DynamicDupChecker::new(&[]));
 
     let mut monitor = ClipboardMonitor::new(
-        Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+        Arc::clone(&platform) as Arc<dyn OsClipboardPort>,
         Arc::new(AppConfig::default()),
         Arc::clone(&bus) as Arc<dyn EventBus>,
         Arc::clone(&clock) as Arc<dyn Clock>,
@@ -1894,7 +1923,7 @@ async fn c1_091_clipboard_adversarial_payloads_bounded_lru_shutdown_and_zero_sec
     // Clean cancellation shutdown with zero orphan tasks
     let cancel = CancellationToken::new();
     let handle = spawn_clipboard_monitor_with_interval(
-        Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+        Arc::clone(&platform) as Arc<dyn OsClipboardPort>,
         Arc::new(MemConfigPort(cfg_tx)),
         bus,
         clock,
@@ -1966,11 +1995,13 @@ async fn c1_090_media_detected_validates_urls_and_sanitizes_title() {
         h.app
             .is_active_queued_or_staged("https://cdn.example.com/StagedCase.zip", trace)
             .await
+            .unwrap()
     );
     assert!(
         !h.app
             .is_active_queued_or_staged("https://cdn.example.com/stagedcase.zip", trace)
-            .await,
+            .await
+            .unwrap(),
         "C1-091: staged URL check must preserve path case"
     );
     let _ = AtomicBool::new(false);
@@ -1981,84 +2012,8 @@ async fn c1_091_clipboard_poll_offloads_to_spawn_blocking_and_retries_transient_
     struct BlockingBusyPlatform {
         calls: AtomicUsize,
     }
-    #[async_trait]
-    impl PlatformIntegration for BlockingBusyPlatform {
-        fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
-            Ok("S-1-5-21-TEST".to_owned())
-        }
-        fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-            Ok(Box::new(DummySleep))
-        }
-        async fn apply_motw_and_av_scan(
-            &self,
-            _f: &Path,
-            _u: &str,
-            _r: Option<&str>,
-            _t: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-        fn register_native_hosts(
-            &self,
-            _b: &Path,
-            _e: &[String],
-            _t: TraceId,
-        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-            Ok(Vec::new())
-        }
-        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-            Vec::new()
-        }
-        fn is_internet_available(&self) -> bool {
-            true
-        }
-        fn is_metered_connection(&self) -> bool {
-            false
-        }
-        fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn request_system_shutdown(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
-            None
-        }
-        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-            Ok(None)
-        }
-        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn verify_open_file_handle(
-            &self,
-            _f: &std::fs::File,
-            anchor: &Path,
-            _t: TraceId,
-        ) -> AppResult<PathBuf> {
-            Ok(anchor.to_path_buf())
-        }
-        fn bind_pid_to_kill_on_close_job(
-            &self,
-            _pid: u32,
-            _t: TraceId,
-        ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
-            struct NoopJob;
-            impl vortex_application::ChildJobGuard for NoopJob {}
-            Ok(Box::new(NoopJob))
-        }
+    // ISP (`C1-075`): clipboard test double implements ONLY `OsClipboardPort`!
+    impl OsClipboardPort for BlockingBusyPlatform {
         fn clipboard_sequence_number(&self) -> u32 {
             42
         }
@@ -2084,6 +2039,10 @@ async fn c1_091_clipboard_poll_offloads_to_spawn_blocking_and_retries_transient_
                 text: Some(SecretString::from("https://cdn.example.com/AfterLock.zip")),
             }
         }
+        fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+            dest.fill(0x55);
+            Ok(())
+        }
     }
 
     let platform = Arc::new(BlockingBusyPlatform {
@@ -2093,7 +2052,7 @@ async fn c1_091_clipboard_poll_offloads_to_spawn_blocking_and_retries_transient_
     let clock = Arc::new(FakeClock::new(1_765_000_000_000));
     let dup = Arc::new(DynamicDupChecker::new(&[]));
     let mut monitor = ClipboardMonitor::new(
-        Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+        Arc::clone(&platform) as Arc<dyn OsClipboardPort>,
         Arc::new(AppConfig::default()),
         Arc::new(MemEventBus(bus_tx)),
         clock,

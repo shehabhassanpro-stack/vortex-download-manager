@@ -205,12 +205,6 @@ pub trait FileSink: Send + Sync {
     /// NTFS refusal), closes handle, retries `ERROR_SHARING_VIOLATION` with jitter, atomically
     /// renames `.vortex` -> `final_path`, deletes `.vortex.meta`, and returns final file size.
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64>;
-
-    /// Total OS positional write syscalls executed by this sink (verifies `Per-Worker Coalescing` — `P1.7-T02`).
-    fn write_syscall_count(&self) -> u64;
-
-    /// Total payload bytes written by this sink across `write_at` calls (`P1.7-T02`).
-    fn total_bytes_written(&self) -> u64;
 }
 
 /// Factory creating [`FileSink`] instances and exposing the shared [`VolumeSpaceLedger`].
@@ -253,4 +247,73 @@ pub trait FileSinkFactory: Send + Sync {
         len: usize,
         trace_id: TraceId,
     ) -> AppResult<Bytes>;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    struct VecSlab {
+        cap: usize,
+        buf: Vec<u8>,
+    }
+
+    impl WriteSlabMut for VecSlab {
+        fn capacity(&self) -> usize {
+            self.cap
+        }
+        fn len(&self) -> usize {
+            self.buf.len()
+        }
+        fn try_append(&mut self, src: &[u8]) -> bool {
+            if src.len() > self.remaining_capacity() {
+                return false;
+            }
+            self.buf.extend_from_slice(src);
+            true
+        }
+        fn truncate(&mut self, new_len: usize) {
+            self.buf.truncate(new_len);
+        }
+        fn clear(&mut self) {
+            self.buf.clear();
+        }
+        fn freeze(self: Box<Self>) -> Bytes {
+            Bytes::from(self.buf)
+        }
+    }
+
+    #[test]
+    fn write_slab_defaults_and_sidecar_serde_roundtrip() {
+        let mut slab = Box::new(VecSlab {
+            cap: 8,
+            buf: Vec::new(),
+        });
+        assert!(slab.is_empty());
+        assert_eq!(slab.remaining_capacity(), 8);
+        assert!(slab.try_append(b"abcd"));
+        assert!(!slab.is_empty());
+        assert_eq!(slab.remaining_capacity(), 4);
+        assert!(!slab.try_append(b"12345"));
+        assert_eq!(slab.freeze(), Bytes::from_static(b"abcd"));
+
+        let sidecar = SidecarMetadata {
+            version: 1,
+            download_id: DownloadId::new(),
+            url: "https://cdn.example.com/file.bin".to_owned(),
+            final_url: None,
+            file_name: "file.bin".to_owned(),
+            save_dir: PathBuf::from("C:/Downloads"),
+            total_size: Some(4096),
+            supports_range: true,
+            validators: ResumeValidators::default(),
+            completed_ranges: RangeSet::new(),
+            expected_hash: None,
+            updated_at_ms: 1_000,
+        };
+        let encoded = serde_json::to_string(&sidecar).unwrap();
+        let decoded: SidecarMetadata = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, sidecar);
+    }
 }

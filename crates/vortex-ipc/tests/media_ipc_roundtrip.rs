@@ -111,14 +111,16 @@ mod server_media_e2e {
     use tokio::sync::{broadcast, watch};
     use tokio_util::sync::CancellationToken;
     use vortex_application::{
-        AppConfig, AppEvent, AppResult, ApplicationService, BrowserIntegrationStatusDto,
-        ByteSource, ByteStream, CategoryRecord, CategoryRepository, ConfigPort,
-        DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
-        EventBus, EventLogRepository, HealthStatusDto, LogEntryDto, MediaDownloadDispatchAckDto,
+        AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService, BandwidthControlPort,
+        BrowserIntegrationStatusDto, ByteSource, ByteStream, CategoryRecord, CategoryRepository,
+        ConfigPort, DesktopShellPort, DiagnosticBundleReportDto, DiagnosticsPort,
+        DiskInspectionPort, DownloadLifecyclePort, DownloadRepository, EventBus,
+        EventLogRepository, HealthStatusDto, LogEntryDto, MediaDownloadDispatchAckDto,
         MediaDownloadDispatchCommand, MediaEnginePort, MediaInspectCommand, MediaInspectResultDto,
-        MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, OriginPinnedCredentials,
-        PlatformIntegration, ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest,
-        SecretStore, SleepInhibitorGuard, TransportMetrics,
+        MediaSourceKind, MediaStreamOptionDto, MediaSubtitleOptionDto, NativeHostRegistryPort,
+        OriginPinnedCredentials, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+        OsSecurityPort, ProbeOutcome, ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo,
+        ResourceRequest, SecretStore, SleepInhibitorGuard, TransportMetrics,
     };
     use vortex_domain::{
         ByteRange, CategoryId, DomainEventEnvelope, Download, DownloadId, DownloadState, RangeSet,
@@ -277,7 +279,7 @@ mod server_media_e2e {
 
     struct NoopEngine;
     #[async_trait]
-    impl EngineControlPort for NoopEngine {
+    impl DownloadLifecyclePort for NoopEngine {
         async fn start_download(
             &self,
             _d: Download,
@@ -301,8 +303,16 @@ mod server_media_e2e {
         async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
             Vec::new()
         }
+        async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl BandwidthControlPort for NoopEngine {
         fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
         fn set_queue_speed_limit(&self, _q: vortex_domain::QueueId, _l: Option<u64>) {}
+    }
+    #[async_trait]
+    impl QueueSchedulingPort for NoopEngine {
         async fn sync_queue(&self, _q: vortex_domain::Queue, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
@@ -347,11 +357,9 @@ mod server_media_e2e {
         ) -> (u32, u32, Option<u32>) {
             (0, 0, None)
         }
-        async fn active_post_action_countdowns(
-            &self,
-        ) -> Vec<vortex_application::PostActionCountdownDto> {
-            Vec::new()
-        }
+    }
+    #[async_trait]
+    impl DiskInspectionPort for NoopEngine {
         async fn compute_file_hash(
             &self,
             _p: &Path,
@@ -377,9 +385,6 @@ mod server_media_e2e {
                 t,
                 "unused",
             ))
-        }
-        async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
         }
     }
 
@@ -538,39 +543,14 @@ mod server_media_e2e {
     impl SleepInhibitorGuard for NoopSleepGuard {}
 
     struct NoopPlatform;
-    #[async_trait]
-    impl PlatformIntegration for NoopPlatform {
+    impl OsIdentityPort for NoopPlatform {
         fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
             Ok("S-1-5-21-TEST".to_owned())
         }
+    }
+    impl OsPowerPort for NoopPlatform {
         fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
             Ok(Box::new(NoopSleepGuard))
-        }
-        async fn apply_motw_and_av_scan(
-            &self,
-            _p: &Path,
-            _u: &str,
-            _r: Option<&str>,
-            _t: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-        fn register_native_hosts(
-            &self,
-            _b: &Path,
-            _ids: &[String],
-            _t: TraceId,
-        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-            Ok(Vec::new())
-        }
-        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-            Vec::new()
-        }
-        fn is_internet_available(&self) -> bool {
-            true
-        }
-        fn is_metered_connection(&self) -> bool {
-            false
         }
         fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
@@ -581,19 +561,16 @@ mod server_media_e2e {
         fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
-        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
-            None
-        }
-        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-            Ok(None)
-        }
-        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+    }
+    #[async_trait]
+    impl OsSecurityPort for NoopPlatform {
+        async fn apply_motw_and_av_scan(
+            &self,
+            _p: &Path,
+            _u: &str,
+            _r: Option<&str>,
+            _t: TraceId,
+        ) -> AppResult<()> {
             Ok(())
         }
         fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
@@ -616,6 +593,46 @@ mod server_media_e2e {
             impl vortex_application::ChildJobGuard for NoopJob {}
             Ok(Box::new(NoopJob))
         }
+    }
+    impl NativeHostRegistryPort for NoopPlatform {
+        fn register_native_hosts(
+            &self,
+            _b: &Path,
+            _ids: &[String],
+            _t: TraceId,
+        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+            Ok(Vec::new())
+        }
+        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+            Vec::new()
+        }
+    }
+    impl OsNetworkProbePort for NoopPlatform {
+        fn is_internet_available(&self) -> bool {
+            true
+        }
+        fn is_metered_connection(&self) -> bool {
+            false
+        }
+    }
+    impl DesktopShellPort for NoopPlatform {
+        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
+            None
+        }
+        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl OsClipboardPort for NoopPlatform {
         fn clipboard_sequence_number(&self) -> u32 {
             0
         }
@@ -624,6 +641,10 @@ mod server_media_e2e {
             _m: usize,
         ) -> Option<vortex_observability::SecretString> {
             None
+        }
+        fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+            dest.fill(0xA5);
+            Ok(())
         }
     }
 
@@ -721,19 +742,19 @@ mod server_media_e2e {
         let cfg_port = Arc::new(MemConfigPort::new(temp_dir.clone()));
 
         let app = Arc::new(
-            ApplicationService::new(
-                Arc::new(NoopByteSource),
-                Arc::new(NoopEngine),
-                Arc::new(NoopDownloadRepo),
-                Arc::new(NoopCategoryRepo),
-                Arc::new(NoopEventRepo),
-                Arc::new(NoopSecretStore),
-                cfg_port,
-                Arc::new(NoopPlatform),
-                Arc::new(NoopDiagnostics),
-                bus.clone(),
-                Arc::new(SystemClock::new()),
-            )
+            ApplicationService::new(ApplicationDeps {
+                byte_source: Arc::new(NoopByteSource),
+                engine: Arc::new(NoopEngine),
+                download_repo: Arc::new(NoopDownloadRepo),
+                category_repo: Arc::new(NoopCategoryRepo),
+                event_repo: Arc::new(NoopEventRepo),
+                secret_store: Arc::new(NoopSecretStore),
+                config_port: cfg_port,
+                platform: Arc::new(NoopPlatform),
+                diagnostics: Arc::new(NoopDiagnostics),
+                event_bus: bus.clone(),
+                clock: Arc::new(SystemClock::new()),
+            })
             .with_media_engine(media_port),
         );
 

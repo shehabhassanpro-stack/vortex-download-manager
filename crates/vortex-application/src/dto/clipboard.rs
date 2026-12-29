@@ -225,3 +225,44 @@ impl ClipboardUrlDetectedDto {
         self.detected_at_ms
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn always_false_and_clipboard_dto_fail_closed_on_auto_start_true_and_userinfo() {
+        assert!(!AlwaysFalse.as_bool());
+        assert_eq!(serde_json::to_string(&AlwaysFalse).unwrap(), "false");
+        assert!(serde_json::from_str::<AlwaysFalse>("false").is_ok());
+        assert!(serde_json::from_str::<AlwaysFalse>("true").is_err());
+
+        let tid = TraceId::new();
+        let dto = ClipboardUrlDetectedDto::try_new(
+            "https://cdn.example.com/pkg.zip?token=SECRET123",
+            ClipboardDetectedKind::DirectFile,
+            Some("pkg.zip".to_owned()),
+            Some("zip".to_owned()),
+            None,
+            SafeJsInt::saturating_new(5_000),
+            tid,
+        )
+        .unwrap();
+        assert!(!dto.auto_start());
+        assert!(!dto.display_url().contains("SECRET123"));
+        assert!(!format!("{dto:?}").contains("SECRET123"));
+
+        let err = ClipboardUrlDetectedDto::try_new(
+            "https://user:pass@cdn.example.com/pkg.zip",
+            ClipboardDetectedKind::DirectFile,
+            None,
+            None,
+            None,
+            SafeJsInt::saturating_new(5_000),
+            tid,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::SecPolicyViolation);
+    }
+}

@@ -274,14 +274,14 @@ mod batch_and_capabilities {
 
         // Publish LinkRefreshRequested -> cli MUST receive 0 unsolicited LinkRefreshBegin pushes!
         bus.publish(vortex_application::AppEvent::LinkRefreshRequested(
-            LinkRefreshBeginPayload {
+            Box::new(LinkRefreshBeginPayload {
                 download_id: DownloadId::new(),
                 referrer_url: "https://portal.test/dl".to_owned(),
                 expected_name: "a.bin".to_owned(),
                 expected_mime: "application/octet-stream".to_owned(),
                 expected_size_bytes: Some(1_024),
                 trace_id: TraceId::new(),
-            },
+            }),
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(120), read_env(&mut cli_client))

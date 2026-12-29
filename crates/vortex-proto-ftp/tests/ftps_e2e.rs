@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use vortex_application::{
-    AppEvent, ByteSource, ConfigPort, DownloadRepository, EngineControlPort, EventBus,
+    AppEvent, ByteSource, ConfigPort, DownloadLifecyclePort, DownloadRepository, EventBus,
     ProbeOutcome, ProtocolRouterByteSource, ResourceRequest,
 };
 use vortex_domain::{

@@ -91,9 +91,7 @@ pub(super) async fn resolve_probe_stream(
             let code = match reason {
                 FallbackReason::WafTlsBound => ErrorCode::ResQuotaOrCaptcha,
                 FallbackReason::AuthChallenge => ErrorCode::AuthRequired,
-                FallbackReason::SingleUseToken | FallbackReason::BrowserNearlyDone => {
-                    ErrorCode::ResLinkExpired
-                }
+                FallbackReason::SingleUseToken => ErrorCode::ResLinkExpired,
             };
             mark_needs_attention(
                 download,

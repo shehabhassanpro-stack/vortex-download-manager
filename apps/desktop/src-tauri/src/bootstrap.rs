@@ -14,8 +14,8 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, ApplicationService, ByteSource, ConfigPort, EventBus, FileSinkFactory,
-    MediaEnginePort, PlatformIntegration, spawn_clipboard_monitor,
+    AppConfig, AppResult, ApplicationDeps, ApplicationService, ByteSource, ConfigPort, EventBus,
+    FileSinkFactory, MediaEnginePort, NativeHostRegistryPort, spawn_clipboard_monitor,
 };
 use vortex_domain::SystemClock;
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
@@ -285,24 +285,31 @@ async fn assemble_core_services(
         dev_allow_private,
     ));
     let app = Arc::new(
-        ApplicationService::new(
+        ApplicationService::new(ApplicationDeps {
             byte_source,
-            engine.clone(),
-            st.dl_repo,
-            st.cat_repo,
-            st.ev_repo,
-            st.secrets,
-            st.cfg_mgr,
-            platform.clone(),
-            diagnostics.clone(),
-            bus_dyn,
-            clock.clone(),
-        )
+            engine: engine.clone(),
+            download_repo: st.dl_repo,
+            category_repo: st.cat_repo,
+            event_repo: st.ev_repo,
+            secret_store: st.secrets,
+            config_port: st.cfg_mgr,
+            platform: platform.clone(),
+            diagnostics: diagnostics.clone(),
+            event_bus: bus_dyn,
+            clock: clock.clone(),
+        })
         .with_queue_repo(st.queue_repo)
         .with_media_engine(media_engine)
         .with_sink_factory(sink_factory.clone()),
     );
     app.sync_queues_to_engine(boot_trace).await?;
+    if let Err(err) = app.prune_expired_event_logs(boot_trace).await {
+        tracing::warn!(
+            trace_id = %boot_trace,
+            error_code = %err.code(),
+            "Startup 90-day audit event log retention prune failed"
+        );
+    }
     let shutdown = GracefulShutdownCoordinator::new(engine.clone(), Arc::new(st.db), root_cancel);
     wire_shutdown_hooks(&shutdown, &app, platform, obs.observability.as_ref());
     install_os_shutdown_listeners(Arc::clone(&shutdown));

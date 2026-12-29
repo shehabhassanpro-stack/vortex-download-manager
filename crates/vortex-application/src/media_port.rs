@@ -447,3 +447,60 @@ pub trait MediaEnginePort: Send + Sync {
         trace_id: TraceId,
     ) -> AppResult<MediaDownloadDispatchAckDto>;
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_source_kind_format_choice_and_redacted_debug_invariants() {
+        assert_eq!(
+            MediaSourceKind::from_wire(" HLS "),
+            Some(MediaSourceKind::Hls)
+        );
+        assert_eq!(
+            MediaSourceKind::from_wire("dash"),
+            Some(MediaSourceKind::Dash)
+        );
+        assert_eq!(
+            MediaSourceKind::from_wire("youtube"),
+            Some(MediaSourceKind::Youtube)
+        );
+        assert_eq!(MediaSourceKind::from_wire("unknown"), None);
+        assert!(MediaFormatChoice::AudioOnlyOpus.is_audio_only());
+        assert!(!MediaFormatChoice::BestVideo.is_audio_only());
+        assert_eq!(
+            MediaFormatChoice::MaxHeight { max_height: 1080 }.to_format_id(),
+            "best-1080p"
+        );
+
+        let notice = MediaDetectedNoticeDto {
+            page_url: "https://video.example.com/watch?token=PAGE_TOK".to_owned(),
+            media_url: "https://cdn.example.com/index.m3u8?sig=MEDIA_SIG".to_owned(),
+            title: "Sample".to_owned(),
+            mime_type: "application/vnd.apple.mpegurl".to_owned(),
+            media_kind: Some(MediaSourceKind::Hls),
+            size_bytes: None,
+            tab_id: Some(1),
+        };
+        let dbg = format!("{notice:?}");
+        assert!(!dbg.contains("PAGE_TOK"));
+        assert!(!dbg.contains("MEDIA_SIG"));
+
+        let inspect_cmd = MediaInspectCommand {
+            page_url: None,
+            media_url: "https://video.example.com/v?token=CMD_TOK".to_owned(),
+            origin_key: OriginKey::from_url("https://video.example.com/v").unwrap(),
+            referrer: None,
+            user_agent: None,
+            cookies: Some(SecretString::from("SID=COOKIE_SECRET")),
+            top_level_site: None,
+            is_playlist: false,
+            media_kind: None,
+        };
+        let cmd_dbg = format!("{inspect_cmd:?}");
+        assert!(!cmd_dbg.contains("COOKIE_SECRET"));
+        assert!(!cmd_dbg.contains("CMD_TOK"));
+    }
+}

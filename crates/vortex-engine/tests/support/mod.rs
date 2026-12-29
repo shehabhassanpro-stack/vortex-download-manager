@@ -22,9 +22,10 @@ use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-    DownloadRepository, EngineControlPort, FileSink, FileSinkFactory, PlatformIntegration,
-    ProbeOutcome, ResourceRequest, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId,
-    TransportMetrics, VolumeSpaceLedger, WriteSlabPort,
+    DesktopShellPort, DownloadLifecyclePort, DownloadRepository, FileSink, FileSinkFactory,
+    NativeHostRegistryPort, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, ProbeOutcome, ResourceRequest, SidecarMetadata, SleepInhibitorGuard,
+    SpaceReservationId, TransportMetrics, VolumeSpaceLedger, WriteSlabPort,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Clock, Download, DownloadId, DownloadState, HashAlgorithm, Priority,
@@ -32,7 +33,7 @@ use vortex_domain::{
 };
 use vortex_engine::{BroadcastEventBus, EngineSupervisor};
 use vortex_error::{SafeJsUint, TraceId};
-use vortex_io::SparseFileSinkFactory;
+use vortex_io::{SparseFileSink, SparseFileSinkFactory};
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::SecretString;
 use vortex_storage::{
@@ -108,57 +109,18 @@ impl StubPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for StubPlatform {
+impl OsIdentityPort for StubPlatform {
     fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-TEST".to_owned())
     }
+}
 
+impl OsPowerPort for StubPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         _trace_id: TraceId,
     ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        trace_id: TraceId,
-    ) -> AppResult<()> {
-        self.motw_calls.fetch_add(1, Ordering::SeqCst);
-        let fail = self.motw_fail_code.lock().ok().and_then(|g| *g);
-        if let Some(code) = fail {
-            return Err(vortex_error::VortexError::coded(
-                code,
-                trace_id,
-                format!("Injected MotW/AV scan error: {code}"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        self.metered.load(Ordering::SeqCst)
     }
 
     fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
@@ -175,30 +137,25 @@ impl PlatformIntegration for StubPlatform {
         self.exit_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
 
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-
-    fn pick_folder(
+#[async_trait]
+impl OsSecurityPort for StubPlatform {
+    async fn apply_motw_and_av_scan(
         &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, url: &str, _trace_id: TraceId) -> AppResult<()> {
-        if let Ok(mut guard) = self.opened_urls.lock() {
-            guard.push(url.to_owned());
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        self.motw_calls.fetch_add(1, Ordering::SeqCst);
+        let fail = self.motw_fail_code.lock().ok().and_then(|g| *g);
+        if let Some(code) = fail {
+            return Err(vortex_error::VortexError::coded(
+                code,
+                trace_id,
+                format!("Injected MotW/AV scan error: {code}"),
+            ));
         }
         Ok(())
     }
@@ -225,13 +182,74 @@ impl PlatformIntegration for StubPlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
 
+impl NativeHostRegistryPort for StubPlatform {
+    fn register_native_hosts(
+        &self,
+        _bridge_exe: &Path,
+        _allowed_extension_ids: &[String],
+        _trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for StubPlatform {
+    fn is_internet_available(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+
+    fn is_metered_connection(&self) -> bool {
+        self.metered.load(Ordering::SeqCst)
+    }
+}
+
+impl DesktopShellPort for StubPlatform {
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, url: &str, _trace_id: TraceId) -> AppResult<()> {
+        if let Ok(mut guard) = self.opened_urls.lock() {
+            guard.push(url.to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl OsClipboardPort for StubPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
 
     fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
         None
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 
@@ -323,9 +341,9 @@ impl VolumeSpaceLedger for TrackedSpaceLedger {
 /// - Every `(offset, len)` written so tests can assert `4 KiB` offset/length alignment,
 /// - Live [`TrackedSpaceLedger`] reservation balance (`0` on clean exit).
 pub struct AuditedSinkFactory {
-    inner: Arc<dyn FileSinkFactory>,
+    inner: Arc<SparseFileSinkFactory>,
     ledger: Arc<TrackedSpaceLedger>,
-    sinks: Mutex<Vec<Arc<dyn FileSink>>>,
+    sinks: Mutex<Vec<Arc<SparseFileSink>>>,
     written_ranges: Arc<Mutex<Vec<(u64, u64)>>>,
     overlap_bytes: Arc<AtomicU64>,
     wrapper_write_calls: Arc<AtomicU64>,
@@ -337,7 +355,7 @@ impl AuditedSinkFactory {
         Self::wrap(Arc::new(SparseFileSinkFactory::default()))
     }
 
-    pub fn wrap(inner: Arc<dyn FileSinkFactory>) -> Arc<Self> {
+    pub fn wrap(inner: Arc<SparseFileSinkFactory>) -> Arc<Self> {
         let ledger = TrackedSpaceLedger::wrap(inner.space_ledger());
         Arc::new(Self {
             inner,
@@ -465,14 +483,6 @@ impl FileSink for AuditedSink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
     }
-
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
-    }
 }
 
 #[async_trait]
@@ -483,10 +493,15 @@ impl FileSinkFactory for AuditedSinkFactory {
         meta_path: &Path,
         trace_id: TraceId,
     ) -> AppResult<Arc<dyn FileSink>> {
-        let inner = self.inner.open(temp_path, meta_path, trace_id).await?;
+        let anchor = temp_path.parent().unwrap_or_else(|| Path::new("."));
+        let concrete = self
+            .inner
+            .open_concrete_in_anchor(anchor, temp_path, meta_path, trace_id)
+            .await?;
         if let Ok(mut guard) = self.sinks.lock() {
-            guard.push(Arc::clone(&inner));
+            guard.push(Arc::clone(&concrete));
         }
+        let inner: Arc<dyn FileSink> = concrete;
         Ok(Arc::new(AuditedSink {
             inner,
             written_ranges: Arc::clone(&self.written_ranges),

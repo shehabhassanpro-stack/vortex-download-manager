@@ -14,7 +14,8 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use vortex_application::ClipboardPollOutcome;
+use vortex_application::{AppResult, ClipboardPollOutcome};
+use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::SecretString;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -531,6 +532,68 @@ pub async fn read_windows_clipboard_unprotected_text_async(
         .await
         .ok()
         .flatten()
+}
+
+/// Fills `dest` with cryptographically strong OS entropy (`BCryptGenRandom` on Windows /
+/// `/dev/urandom` on Unix) for ephemeral clipboard deduplication keying (`C1-078`).
+///
+/// # Errors
+/// Returns `VTX-BUG-001` if the OS CSPRNG call fails.
+pub fn fill_windows_clipboard_salt(dest: &mut [u8]) -> AppResult<()> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        let len = u32::try_from(dest.len()).map_err(|_| {
+            VortexError::coded(
+                ErrorCode::SecPolicyViolation,
+                TraceId::new(),
+                "Clipboard salt buffer exceeds u32::MAX",
+            )
+        })?;
+        // SAFETY: `dest` is a valid, uniquely borrowed mutable slice of `len` bytes; passing
+        // `NULL` algorithm handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is documented by Win32
+        // CNG to fill `dest` using the OS system-preferred CSPRNG and return NTSTATUS `0` on success.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                dest.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                TraceId::new(),
+                format!("BCryptGenRandom failed with NTSTATUS 0x{status:08X}"),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                TraceId::new(),
+                format!("Failed opening /dev/urandom for clipboard salt: {e}"),
+            )
+        })?;
+        f.read_exact(dest).map_err(|e| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                TraceId::new(),
+                format!("Failed reading /dev/urandom for clipboard salt: {e}"),
+            )
+        })
+    }
 }
 
 #[cfg(test)]

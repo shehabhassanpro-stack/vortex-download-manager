@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 specta = ["dep:specta", "vortex-error/specta", "vortex-domain/specta"]
+test-utils = []
 
 [dependencies]
 vortex-error.workspace = true
@@ -22,8 +23,7 @@ serde_json.workspace = true
 bytes.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
-ring.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "fs"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util.workspace = true
 tracing.workspace = true
 ahash.workspace = true
@@ -34,3 +34,11 @@ specta = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber.workspace = true
 vortex-domain = { workspace = true, features = ["test-utils"] }
+
+[[test]]
+name = "clipboard_monitor"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r1_t10_app_harness"
+required-features = ["test-utils"]

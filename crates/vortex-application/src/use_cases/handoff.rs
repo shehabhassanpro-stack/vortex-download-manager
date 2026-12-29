@@ -24,9 +24,17 @@ use crate::use_cases::filename_reservation::{
 use crate::use_cases::staging::{StagedProbeEntry, summarize_browser_staged};
 use crate::use_cases::{
     ApplicationService, BURST_WINDOW_NS, BrowserHandoffCommand, HANDOFF_TOTAL_BUDGET,
-    MAGIC_PEEK_BYTES, MAGIC_PEEK_TIMEOUT, MAX_STAGED_PROBES, STAGED_PROBE_TTL_MS,
-    STAGED_PROBE_TTL_NS, basename_from_url, peek_stream_header,
+    MAGIC_PEEK_BYTES, MAGIC_PEEK_TIMEOUT, MAX_RECENT_HANDOFF_TIMESTAMPS, MAX_STAGED_PROBES,
+    STAGED_PROBE_TTL_MS, STAGED_PROBE_TTL_NS, basename_from_url, peek_stream_header,
 };
+
+struct ProbedHandoff {
+    id: DownloadId,
+    initial_origin: OriginKey,
+    info: Box<ResourceInfo>,
+    header_bytes: Vec<u8>,
+    stream: Box<dyn ByteStream>,
+}
 
 enum HandoffProbeStep {
     Transferable {
@@ -100,12 +108,14 @@ impl ApplicationService {
 
         let assessed = self
             .assess_handoff_candidate(
-                id,
-                initial_origin,
                 &cmd,
-                info,
-                &header_bytes,
-                stream,
+                ProbedHandoff {
+                    id,
+                    initial_origin,
+                    info,
+                    header_bytes,
+                    stream,
+                },
                 trace_id,
             )
             .await?;
@@ -179,17 +189,19 @@ impl ApplicationService {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn assess_handoff_candidate(
         &self,
-        id: DownloadId,
-        initial_origin: OriginKey,
         cmd: &BrowserHandoffCommand,
-        info: Box<ResourceInfo>,
-        header_bytes: &[u8],
-        stream: Box<dyn ByteStream>,
+        probed: ProbedHandoff,
         trace_id: TraceId,
     ) -> AppResult<AssessedHandoff> {
+        let ProbedHandoff {
+            id,
+            initial_origin,
+            info,
+            header_bytes,
+            stream,
+        } = probed;
         let raw_name = info
             .raw_suggested_filename
             .clone()
@@ -213,7 +225,7 @@ impl ApplicationService {
             mime_ref,
             &info.final_url,
             referrer_or_site,
-            header_bytes,
+            &header_bytes,
         );
         let (file_name, filename_guard) = self
             .filename_registry
@@ -362,6 +374,9 @@ impl ApplicationService {
             } else {
                 break;
             }
+        }
+        while recent.len() >= MAX_RECENT_HANDOFF_TIMESTAMPS {
+            let _ = recent.pop_front();
         }
         recent.push_back(now_mono);
         recent.len()

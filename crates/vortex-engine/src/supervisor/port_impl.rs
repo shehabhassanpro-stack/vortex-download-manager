@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ByteStream, EngineControlPort, PostActionCountdownDto, ProgressSnapshotDto,
-    ResourceInfo,
+    AppResult, BandwidthControlPort, ByteStream, DiskInspectionPort, DownloadLifecyclePort,
+    ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo,
 };
 use vortex_domain::{
     DomainEventEnvelope, Download, DownloadCommand, DownloadId, DownloadState, Priority, Queue,
@@ -274,7 +274,7 @@ fn apply_resume_transition(
 }
 
 #[async_trait]
-impl EngineControlPort for EngineSupervisor {
+impl DownloadLifecyclePort for EngineSupervisor {
     async fn start_download(
         &self,
         download: Download,
@@ -313,6 +313,12 @@ impl EngineControlPort for EngineSupervisor {
         self.core.collect_snapshots()
     }
 
+    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()> {
+        self.execute_tiered_shutdown(trace_id).await
+    }
+}
+
+impl BandwidthControlPort for EngineSupervisor {
     fn set_download_speed_limit(&self, id: DownloadId, limit_bps: Option<u64>) {
         self.core.ctx.rate_limiter.set_download_limit(id, limit_bps);
     }
@@ -323,7 +329,10 @@ impl EngineControlPort for EngineSupervisor {
             .rate_limiter
             .set_queue_limit(queue_id, limit_bps);
     }
+}
 
+#[async_trait]
+impl QueueSchedulingPort for EngineSupervisor {
     async fn sync_queue(&self, queue: Queue, trace_id: TraceId) -> AppResult<()> {
         self.core.run_sync_queue(queue, trace_id).await
     }
@@ -373,11 +382,10 @@ impl EngineControlPort for EngineSupervisor {
     async fn queue_runtime_stats(&self, queue_id: &QueueId) -> (u32, u32, Option<u32>) {
         self.core.run_queue_runtime_stats(queue_id)
     }
+}
 
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        self.core.run_active_post_action_countdowns()
-    }
-
+#[async_trait]
+impl DiskInspectionPort for EngineSupervisor {
     async fn compute_file_hash(
         &self,
         path: &std::path::Path,
@@ -404,9 +412,5 @@ impl EngineControlPort for EngineSupervisor {
             .sink_factory
             .read_existing_slice(temp_path, meta_path, offset, len, trace_id)
             .await
-    }
-
-    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()> {
-        self.execute_tiered_shutdown(trace_id).await
     }
 }

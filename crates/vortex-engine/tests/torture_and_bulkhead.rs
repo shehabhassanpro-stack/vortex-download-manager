@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, ProbeOutcome, ResourceInfo, ResourceRequest, TransportMetrics,
+    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadLifecyclePort,
+    DownloadRepository, EventBus, ProbeOutcome, ResourceInfo, ResourceRequest, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,

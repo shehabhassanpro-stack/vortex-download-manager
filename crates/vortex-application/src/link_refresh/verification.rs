@@ -35,6 +35,15 @@ pub(super) struct ValidatedCandidateUrls {
     pub(super) probe_origin: OriginKey,
 }
 
+struct PrefixCheckInput<'a> {
+    download: &'a Download,
+    info: &'a ResourceInfo,
+    probe_req: &'a ResourceRequest,
+    window: ByteRange,
+    expected_disk_bytes: &'a Bytes,
+    cross_origin_redirected: bool,
+}
+
 impl ApplicationService {
     pub(super) async fn load_refreshable_download(
         &self,
@@ -125,13 +134,15 @@ impl ApplicationService {
         if let Some((window, expected_disk_bytes)) = expected_window_bytes {
             warm_stream = self
                 .verify_candidate_prefix_bytes(
-                    &original_download,
-                    &info,
-                    &probe_req,
+                    PrefixCheckInput {
+                        download: &original_download,
+                        info: &info,
+                        probe_req: &probe_req,
+                        window,
+                        expected_disk_bytes: &expected_disk_bytes,
+                        cross_origin_redirected: crossed_origin,
+                    },
                     warm_stream,
-                    window,
-                    &expected_disk_bytes,
-                    crossed_origin,
                     trace_id,
                 )
                 .await?;
@@ -253,27 +264,28 @@ impl ApplicationService {
         Ok(req)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn verify_candidate_prefix_bytes(
         &self,
-        download: &Download,
-        info: &ResourceInfo,
-        probe_req: &ResourceRequest,
+        check: PrefixCheckInput<'_>,
         mut warm_stream: Box<dyn ByteStream>,
-        window: ByteRange,
-        expected_disk_bytes: &Bytes,
-        cross_origin_redirected: bool,
         trace_id: TraceId,
     ) -> AppResult<Box<dyn ByteStream>> {
-        validate_candidate_size_and_range(download, info, trace_id)?;
-        let expected_len = expected_disk_bytes.len();
-        let candidate_bytes = if window.start() == 0 {
+        validate_candidate_size_and_range(check.download, check.info, trace_id)?;
+        let expected_len = check.expected_disk_bytes.len();
+        let candidate_bytes = if check.window.start() == 0 {
             let (bytes, rewound) = read_stream_slice(warm_stream, expected_len, true).await?;
             warm_stream = rewound;
             bytes
         } else {
-            let range_req = build_range_check_request(probe_req, info, cross_origin_redirected);
-            let (range_stream, _) = self.byte_source.open_range(&range_req, window).await?;
+            let range_req = build_range_check_request(
+                check.probe_req,
+                check.info,
+                check.cross_origin_redirected,
+            );
+            let (range_stream, _) = self
+                .byte_source
+                .open_range(&range_req, check.window)
+                .await?;
             let (bytes, _) = read_stream_slice(range_stream, expected_len, false).await?;
             bytes
         };
@@ -292,12 +304,13 @@ impl ApplicationService {
             ));
         }
 
-        if !slices_equal_ct(&candidate_bytes, expected_disk_bytes) {
+        if !slices_equal_ct(&candidate_bytes, check.expected_disk_bytes) {
             return Err(VortexError::coded(
                 ErrorCode::ResResourceChanged,
                 trace_id,
                 format!(
-                    "Link Refresh 64 KiB byte-prefix sanity check failed at {window} (candidate bytes differ from partial .vortex file)"
+                    "Link Refresh 64 KiB byte-prefix sanity check failed at {} (candidate bytes differ from partial .vortex file)",
+                    check.window
                 ),
             ));
         }

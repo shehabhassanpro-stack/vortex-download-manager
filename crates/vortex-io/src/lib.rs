@@ -64,7 +64,7 @@ mod tests {
     use tempfile::tempdir;
     #[cfg(feature = "failpoints")]
     use vortex_application::SidecarMetadata;
-    use vortex_application::{FileSinkFactory, VolumeSpaceLedger};
+    use vortex_application::{FileSink, FileSinkFactory, VolumeSpaceLedger};
     #[cfg(feature = "failpoints")]
     use vortex_domain::{ByteRange, DownloadId, HashAlgorithm, RangeSet, ResumeValidators};
     use vortex_error::{ErrorCode, TraceId};
@@ -79,7 +79,10 @@ mod tests {
         let trace = TraceId::new();
 
         let factory = SparseFileSinkFactory::default();
-        let sink = factory.open(&temp_path, &meta_path, trace).await.unwrap();
+        let sink = factory
+            .open_concrete_in_anchor(dir.path(), &temp_path, &meta_path, trace)
+            .await
+            .unwrap();
 
         let twenty_gib: u64 = 20 * 1024 * 1024 * 1024;
         let last_mib_offset = twenty_gib - (1024 * 1024);
@@ -280,7 +283,10 @@ mod tests {
         let trace = TraceId::new();
 
         let factory = SparseFileSinkFactory::default();
-        let sink = factory.open(&temp_path, &meta_path, trace).await.unwrap();
+        let sink = factory
+            .open_concrete_in_anchor(dir.path(), &temp_path, &meta_path, trace)
+            .await
+            .unwrap();
         let slab_size: usize = 2 * 1024 * 1024;
         let workers: usize = 8;
         let total = (slab_size * workers) as u64;

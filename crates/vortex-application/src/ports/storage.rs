@@ -352,3 +352,55 @@ pub trait ConfigPort: Send + Sync {
     /// Validates and atomically persists `new_config` (`tmp -> fsync -> .bak -> rename`) and broadcasts it.
     async fn update(&self, new_config: AppConfig, trace_id: TraceId) -> AppResult<Arc<AppConfig>>;
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_record_roundtrip_and_fail_closed_validation() {
+        let tid = TraceId::new();
+        let main = Queue::main_default();
+        let rec = QueueRecord::from_domain(&main, tid).unwrap();
+        assert_eq!(rec.to_domain(tid).unwrap(), main);
+
+        let zero_speed = Queue {
+            speed_limit_bps: Some(0),
+            ..main.clone()
+        };
+        assert_eq!(
+            QueueRecord::from_domain(&zero_speed, tid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let corrupt_sched = QueueRecord {
+            schedule_json: Some("{not-json".to_owned()),
+            ..rec.clone()
+        };
+        assert_eq!(
+            corrupt_sched.to_domain(tid).unwrap_err().code(),
+            ErrorCode::DbCorruptOrIncompatible
+        );
+
+        let corrupt_action = QueueRecord {
+            post_action: Some("rm -rf /".to_owned()),
+            ..rec.clone()
+        };
+        assert_eq!(
+            corrupt_action.to_domain(tid).unwrap_err().code(),
+            ErrorCode::DbCorruptOrIncompatible
+        );
+
+        let zero_row_speed = QueueRecord {
+            speed_limit_bps: Some(SafeJsUint::from(0_u32)),
+            ..rec
+        };
+        assert_eq!(
+            zero_row_speed.to_domain(tid).unwrap_err().code(),
+            ErrorCode::DbCorruptOrIncompatible
+        );
+    }
+}

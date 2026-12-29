@@ -1,22 +1,23 @@
 //! Application layer ports (traits), configuration contracts, DTOs, and CQRS-lite use cases
-//! (`crates/vortex-application` — Level 2, `P1-T06` & `P1-T21`).
+//! (`crates/vortex-application` — Level 2, `P1-T06`, `P1-T21`, `R5-T05`).
 //!
 //! Strictly depends only on Level 0 (`vortex-error`) and Level 1 (`vortex-domain`, `vortex-observability`).
+//! Organizes internal submodules privately behind a curated crate-root public surface (`C1-086`).
 
 #![forbid(unsafe_code)]
 
-pub mod clipboard_monitor;
-pub mod config;
-pub mod dto;
-pub mod link_refresh;
+mod clipboard_monitor;
+mod config;
+mod dto;
+mod link_refresh;
 mod link_refresh_session;
-pub mod media_port;
+mod media_port;
 mod media_use_cases;
-pub mod origin_credentials;
-pub mod ports;
+mod origin_credentials;
+mod ports;
 mod queue_use_cases;
-pub mod router;
-pub mod use_cases;
+mod router;
+mod use_cases;
 
 /// Canonical result alias for application use cases and ports.
 pub type AppResult<T> = Result<T, vortex_error::VortexError>;
@@ -29,16 +30,16 @@ pub const fn layer_name() -> &'static str {
 }
 
 pub use bytes::Bytes;
+#[cfg(any(test, feature = "test-utils"))]
 pub use clipboard_monitor::{
-    CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, CLIPBOARD_DEDUPE_TTL_NS,
-    CLIPBOARD_POLL_INTERVAL, ClipboardDuplicateChecker, ClipboardMonitor,
-    MAX_CLIPBOARD_LOCK_RETRIES, MAX_CLIPBOARD_UTF16_UNITS, normalize_url_for_dedupe,
-    spawn_clipboard_monitor, spawn_clipboard_monitor_with_interval,
+    CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS, ClipboardMonitor,
+    spawn_clipboard_monitor_with_interval,
+};
+pub use clipboard_monitor::{
+    ClipboardDuplicateChecker, normalize_url_for_dedupe, spawn_clipboard_monitor,
 };
 pub use config::{
-    AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, CaptureRulesConfig, DEFAULT_MIN_CAPTURE_BYTES,
-    DEFAULT_MIN_FREE_DISK_BYTES, FeatureFlags, MAX_CAPTURE_EXCLUDED_HOSTS, MAX_CAPTURE_EXTENSIONS,
-    MAX_CAPTURE_MIME_TYPES, MAX_CAPTURE_MIN_FILE_SIZE_BYTES, ThemePreference,
+    AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, CaptureRulesConfig, FeatureFlags, ThemePreference,
 };
 pub use dto::{
     AddDownloadPreviewDto, AlwaysFalse, BrowserHandoffResultDto, BrowserIntegrationStatusDto,
@@ -48,10 +49,11 @@ pub use dto::{
     PostActionCountdownDto, ProgressSnapshotDto, QueueDto, StagedDownloadDto, UpsertQueueCommand,
     sanitize_speed_bps,
 };
+pub use link_refresh::LinkRefreshCandidateCommand;
+#[cfg(any(test, feature = "test-utils"))]
 pub use link_refresh::{
-    LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_CANDIDATE_BUDGET, LINK_REFRESH_MANUAL_TIMEOUT,
-    LINK_REFRESH_SESSION_TTL_MS, LINK_REFRESH_SESSION_TTL_NS, LinkRefreshCandidateCommand,
-    LinkRefreshCoordinator, LinkRefreshSession, MAX_ACTIVE_LINK_REFRESH_SESSIONS,
+    LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_MANUAL_TIMEOUT, LINK_REFRESH_SESSION_TTL_MS,
+    LinkRefreshSession,
 };
 pub use media_port::{
     MediaBatchDispatchRequestDto, MediaDetectedNoticeDto, MediaDownloadDispatchAckDto,
@@ -61,19 +63,23 @@ pub use media_port::{
 };
 pub use origin_credentials::OriginPinnedCredentials;
 pub use ports::{
-    AppEvent, ByteSource, ByteStream, ByteStreamExt, CategoryRecord, CategoryRepository,
-    ChildJobGuard, ClipboardPollOutcome, ConfigPort, DatabaseHealthPort, DiagnosticsPort,
+    AppEvent, BandwidthControlPort, ByteSource, ByteStream, ByteStreamExt, CategoryRecord,
+    CategoryRepository, ChildJobGuard, ClipboardPollOutcome, ConfigPort, DatabaseHealthPort,
+    DesktopShellPort, DiagnosticsPort, DiskInspectionPort, DownloadLifecyclePort,
     DownloadListFilter, DownloadRepository, EngineControlPort, EventBus, EventLogRepository,
-    FallbackReason, FileSink, FileSinkFactory, LinkRefreshBeginPayload, NextChunkFuture,
-    PlatformIntegration, ProbeOutcome, QueueRecord, QueueRepository, ResourceInfo, ResourceRequest,
-    SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId, TransportMetrics,
-    VolumeSpaceLedger, WriteSlabMut, WriteSlabPort, next_stream_chunk,
+    FallbackReason, FileSink, FileSinkFactory, LinkRefreshBeginPayload, NativeHostRegistryPort,
+    NextChunkFuture, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, PlatformIntegration, ProbeOutcome, QueueRecord, QueueRepository,
+    QueueSchedulingPort, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
+    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger, WriteSlabMut,
+    WriteSlabPort, next_stream_chunk,
 };
 pub use router::ProtocolRouterByteSource;
+#[cfg(any(test, feature = "test-utils"))]
+pub use use_cases::MAX_STAGED_PROBES;
 pub use use_cases::{
-    AddDownloadCommand, ApplicationService, BROWSER_PROBE_BUDGET, BURST_WINDOW_MS,
-    BrowserHandoffCommand, DownloadFilterDto, HANDOFF_TOTAL_BUDGET, MAX_STAGED_PROBES,
-    PrepareAddInput, UNDO_DELETE_WINDOW_MS,
+    AddDownloadCommand, ApplicationDeps, ApplicationService, BrowserHandoffCommand,
+    DownloadFilterDto, EVENT_LOG_RETENTION_MS, PrepareAddInput,
 };
 pub use vortex_domain::DownloadId;
 

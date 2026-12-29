@@ -40,6 +40,16 @@ impl SecretRotationPlan {
     }
 }
 
+struct RefreshCommitBatch<'a> {
+    original_download: Download,
+    updated_download: Download,
+    prev_creds: Option<&'a OriginPinnedCredentials>,
+    rotation: SecretRotationPlan,
+    events: Vec<vortex_domain::DomainEventEnvelope>,
+    info: Box<crate::ports::ResourceInfo>,
+    warm_stream: Box<dyn crate::ports::ByteStream>,
+}
+
 impl ApplicationService {
     pub(super) async fn apply_verified_candidate(
         &self,
@@ -66,31 +76,35 @@ impl ApplicationService {
         let summary = DownloadSummaryDto::from_domain(&updated_download);
 
         self.commit_refresh_atomically(
-            verified.original_download,
-            updated_download,
-            prev_creds.as_ref(),
-            rotation,
-            events,
-            verified.info,
-            verified.warm_stream,
+            RefreshCommitBatch {
+                original_download: verified.original_download,
+                updated_download,
+                prev_creds: prev_creds.as_ref(),
+                rotation,
+                events,
+                info: verified.info,
+                warm_stream: verified.warm_stream,
+            },
             trace_id,
         )
         .await?;
         Ok(summary)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn commit_refresh_atomically(
         &self,
-        original_download: Download,
-        updated_download: Download,
-        prev_creds: Option<&OriginPinnedCredentials>,
-        rotation: SecretRotationPlan,
-        events: Vec<vortex_domain::DomainEventEnvelope>,
-        info: Box<crate::ports::ResourceInfo>,
-        warm_stream: Box<dyn crate::ports::ByteStream>,
+        batch: RefreshCommitBatch<'_>,
         trace_id: TraceId,
     ) -> AppResult<()> {
+        let RefreshCommitBatch {
+            original_download,
+            updated_download,
+            prev_creds,
+            rotation,
+            events,
+            info,
+            warm_stream,
+        } = batch;
         let download_id = original_download.id();
         let secrets_mutated = !matches!(rotation, SecretRotationPlan::Keep { .. });
         // Step 1 (Authoritative SQLite FIRST): if save fails, SecretStore was NEVER mutated!
@@ -125,7 +139,7 @@ impl ApplicationService {
         }
 
         for ev in events {
-            self.event_bus.publish(AppEvent::Domain(ev));
+            self.event_bus.publish(AppEvent::Domain(Box::new(ev)));
         }
         let _ = self.link_refresh.cancel(download_id).await;
         Ok(())
@@ -164,20 +178,43 @@ impl ApplicationService {
         if secrets_modified {
             match prev_creds {
                 Some(prev) => {
-                    let _ = self
+                    if let Err(rb_err) = self
                         .secret_store
                         .store(original_download.id(), prev, trace_id)
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            %trace_id,
+                            download_id = %original_download.id(),
+                            error_code = %rb_err.code(),
+                            "Rollback failed restoring previous SecretStore credentials"
+                        );
+                    }
                 }
                 None => {
-                    let _ = self
+                    if let Err(rb_err) = self
                         .secret_store
                         .delete(original_download.id(), trace_id)
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            %trace_id,
+                            download_id = %original_download.id(),
+                            error_code = %rb_err.code(),
+                            "Rollback failed deleting rotated SecretStore credentials"
+                        );
+                    }
                 }
             }
         }
-        let _ = self.download_repo.save(original_download, trace_id).await;
+        if let Err(rb_err) = self.download_repo.save(original_download, trace_id).await {
+            tracing::warn!(
+                %trace_id,
+                download_id = %original_download.id(),
+                error_code = %rb_err.code(),
+                "Rollback failed restoring original Download row after refresh failure"
+            );
+        }
     }
 }
 

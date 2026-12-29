@@ -18,10 +18,11 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService, ByteSource, ByteStream,
-    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
-    EventBus, EventLogRepository, HealthStatusDto, LogEntryDto, ProbeOutcome, QueueRepository,
-    ResourceInfo, ResourceRequest, TransportMetrics, UpsertQueueCommand,
+    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService,
+    BandwidthControlPort, ByteSource, ByteStream, ConfigPort, DiagnosticBundleReportDto,
+    DiagnosticsPort, DownloadLifecyclePort, DownloadRepository, EventBus, EventLogRepository,
+    HealthStatusDto, LogEntryDto, ProbeOutcome, QueueRepository, QueueSchedulingPort, ResourceInfo,
+    ResourceRequest, TransportMetrics, UpsertQueueCommand,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Clock, DomainEvent, Download, DownloadId, DownloadState, FakeClock,
@@ -309,19 +310,19 @@ impl TestHarness {
         );
 
         let app = Arc::new(
-            ApplicationService::new(
-                byte_source.clone(),
-                supervisor.clone(),
-                dl_repo.clone(),
-                cat_repo,
-                ev_repo.clone(),
-                secrets,
-                cfg_mgr.clone(),
-                platform.clone(),
-                Arc::new(StubDiagnostics),
-                bus_dyn,
-                clock.clone(),
-            )
+            ApplicationService::new(ApplicationDeps {
+                byte_source: byte_source.clone(),
+                engine: supervisor.clone(),
+                download_repo: dl_repo.clone(),
+                category_repo: cat_repo,
+                event_repo: ev_repo.clone(),
+                secret_store: secrets,
+                config_port: cfg_mgr.clone(),
+                platform: platform.clone(),
+                diagnostics: Arc::new(StubDiagnostics),
+                event_bus: bus_dyn,
+                clock: clock.clone(),
+            })
             .with_queue_repo(queue_repo.clone()),
         );
 

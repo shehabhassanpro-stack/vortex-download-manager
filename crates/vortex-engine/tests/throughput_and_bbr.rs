@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, ByteSource, ConfigPort, DownloadRepository, EngineControlPort, EventBus,
+    AppConfig, ByteSource, ConfigPort, DownloadLifecyclePort, DownloadRepository, EventBus,
     FileSinkFactory, ProbeOutcome, ResourceRequest,
 };
 use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};

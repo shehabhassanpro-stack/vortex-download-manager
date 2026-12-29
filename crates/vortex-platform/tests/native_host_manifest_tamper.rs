@@ -15,7 +15,7 @@ mod windows_tests {
     use std::path::Path;
 
     use tempfile::tempdir;
-    use vortex_application::PlatformIntegration;
+    use vortex_application::NativeHostRegistryPort;
     use vortex_error::{ErrorCode, TraceId};
     use vortex_platform::{
         FIREFOX_NATIVE_HOST_MANIFEST_FILE, HkcuTestKeyGuard, NATIVE_HOST_NAME,

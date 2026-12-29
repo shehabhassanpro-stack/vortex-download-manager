@@ -21,9 +21,9 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ByteStream, DatabaseHealthPort, DownloadRepository, EngineControlPort,
-    PlatformIntegration, PostActionCountdownDto, ProgressSnapshotDto, ResourceInfo,
-    SidecarMetadata,
+    AppResult, BandwidthControlPort, ByteStream, DatabaseHealthPort, DiskInspectionPort,
+    DownloadLifecyclePort, DownloadRepository, OsNetworkProbePort, OsPowerPort,
+    ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo, SidecarMetadata,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Clock, Download, DownloadId, DownloadState, FakeClock, HashAlgorithm,
@@ -46,7 +46,7 @@ struct DelayedShutdownEngine {
 }
 
 #[async_trait]
-impl EngineControlPort for DelayedShutdownEngine {
+impl DownloadLifecyclePort for DelayedShutdownEngine {
     async fn start_download(
         &self,
         _download: Download,
@@ -75,8 +75,20 @@ impl EngineControlPort for DelayedShutdownEngine {
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
         Vec::new()
     }
+    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(())
+    }
+}
+
+impl BandwidthControlPort for DelayedShutdownEngine {
     fn set_download_speed_limit(&self, _id: DownloadId, _limit_bps: Option<u64>) {}
     fn set_queue_speed_limit(&self, _queue_id: QueueId, _limit_bps: Option<u64>) {}
+}
+
+#[async_trait]
+impl QueueSchedulingPort for DelayedShutdownEngine {
     async fn sync_queue(&self, _queue: Queue, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -114,9 +126,10 @@ impl EngineControlPort for DelayedShutdownEngine {
     async fn queue_runtime_stats(&self, _queue_id: &QueueId) -> (u32, u32, Option<u32>) {
         (0, 0, None)
     }
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        Vec::new()
-    }
+}
+
+#[async_trait]
+impl DiskInspectionPort for DelayedShutdownEngine {
     async fn compute_file_hash(
         &self,
         _path: &Path,
@@ -134,11 +147,6 @@ impl EngineControlPort for DelayedShutdownEngine {
         _trace_id: TraceId,
     ) -> AppResult<Bytes> {
         Ok(Bytes::new())
-    }
-    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
-        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(self.delay).await;
-        Ok(())
     }
 }
 

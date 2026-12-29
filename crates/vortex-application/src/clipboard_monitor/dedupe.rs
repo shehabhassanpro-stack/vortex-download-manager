@@ -1,12 +1,13 @@
 //! RFC 3986 case-preserving URL normalization & `Zeroize`-backed monotonic BLAKE3 LRU cache
-//! for [`crate::ClipboardMonitor`] (`P2-T15`, `ADR-019`, `C1-091`, `C1-092`).
+//! for clipboard monitoring (`P2-T15`, `ADR-019`, `C1-078`, `C1-091`, `C1-092`).
 
 use std::collections::VecDeque;
 
-use ring::rand::{SecureRandom, SystemRandom};
 use vortex_domain::CanonicalUrl;
 use vortex_error::TraceId;
 use vortex_observability::Zeroize;
+
+use crate::ports::OsClipboardPort;
 
 /// Normalizes a URL for clipboard/active deduplication per RFC 3986 §6.2.2.1 (`C1-091`):
 /// lowercases ONLY scheme and host (stripping trailing DNS dot), strips default port and
@@ -79,14 +80,17 @@ fn split_host_and_port(host_port: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Ephemeral BLAKE3 session key wiped via volatile [`Zeroize`] on drop (`C1-091`).
+/// Ephemeral BLAKE3 session key wiped via volatile [`Zeroize`] on drop (`C1-078`, `C1-091`).
 pub(super) struct ZeroizedKey([u8; 32]);
 
 impl ZeroizedKey {
-    pub(super) fn generate() -> Self {
+    pub(super) fn from_entropy_source(platform: &dyn OsClipboardPort) -> Self {
         let mut key = [0_u8; 32];
-        let rng = SystemRandom::new();
-        if rng.fill(&mut key).is_err() {
+        if let Err(err) = platform.fill_clipboard_salt(&mut key) {
+            tracing::warn!(
+                error_code = %err.code(),
+                "OS clipboard salt entropy call failed; falling back to UUIDv7-seeded BLAKE3 key"
+            );
             let t1 = TraceId::new().to_string();
             let t2 = TraceId::new().to_string();
             let mut hasher = blake3::Hasher::new();
@@ -117,9 +121,9 @@ pub(super) struct ClipboardDigestLru {
 }
 
 impl ClipboardDigestLru {
-    pub(super) fn new(capacity: usize, ttl_ns: u64) -> Self {
+    pub(super) fn new(platform: &dyn OsClipboardPort, capacity: usize, ttl_ns: u64) -> Self {
         Self {
-            key: ZeroizedKey::generate(),
+            key: ZeroizedKey::from_entropy_source(platform),
             capacity: capacity.max(1),
             ttl_ns: ttl_ns.max(1),
             entries: VecDeque::with_capacity(capacity.min(128)),
@@ -189,11 +193,28 @@ mod tests {
 
     #[test]
     fn zeroized_key_generates_nonzero_material_and_wipes_on_drop() {
+        struct FixedEntropy;
+        impl OsClipboardPort for FixedEntropy {
+            fn clipboard_sequence_number(&self) -> u32 {
+                0
+            }
+            fn read_clipboard_unprotected_text(
+                &self,
+                _max_utf16_units: usize,
+            ) -> Option<vortex_observability::SecretString> {
+                None
+            }
+            fn fill_clipboard_salt(&self, dest: &mut [u8]) -> crate::AppResult<()> {
+                dest.fill(0x5C);
+                Ok(())
+            }
+        }
+
         let mut raw = [0xAB_u8; 32];
         raw.zeroize();
         assert_eq!(raw, [0_u8; 32]);
-        let key = ZeroizedKey::generate();
-        assert_ne!(key.as_bytes(), &[0_u8; 32]);
+        let key = ZeroizedKey::from_entropy_source(&FixedEntropy);
+        assert_eq!(key.as_bytes(), &[0x5C_u8; 32]);
         drop(key);
     }
 }

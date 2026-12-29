@@ -25,9 +25,9 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio::sync::Notify;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
-    ResourceInfo, ResourceRequest, SecretStore, TransportMetrics,
+    AppConfig, AppEvent, AppResult, BandwidthControlPort, ByteSource, ByteStream, ConfigPort,
+    DownloadLifecyclePort, DownloadRepository, EventBus, OriginPinnedCredentials,
+    OsNetworkProbePort, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, DownloadId, DownloadState, FakeClock, Priority, QueueId, ResumeValidators,

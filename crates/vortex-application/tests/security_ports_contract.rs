@@ -107,14 +107,6 @@ impl FileSink for StrictSink {
     async fn finalize(&self, _final_path: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
     }
-
-    fn write_syscall_count(&self) -> u64 {
-        0
-    }
-
-    fn total_bytes_written(&self) -> u64 {
-        0
-    }
 }
 
 struct StrictSinkFactory {

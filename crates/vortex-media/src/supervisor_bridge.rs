@@ -425,7 +425,7 @@ impl MediaJobSupervisor {
         }
         if let Some(bus) = &self.event_bus {
             for ev in events {
-                bus.publish(AppEvent::Domain(ev.clone()));
+                bus.publish(AppEvent::Domain(Box::new(ev.clone())));
             }
         }
         Ok(())

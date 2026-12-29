@@ -7,8 +7,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use vortex_application::{
-    AppResult, ByteStream, EngineControlPort, PostActionCountdownDto, ProgressSnapshotDto,
-    ResourceInfo,
+    AppResult, BandwidthControlPort, ByteStream, DiskInspectionPort, DownloadLifecyclePort,
+    EngineControlPort, ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo,
 };
 use vortex_domain::{Download, DownloadId, HashAlgorithm, Priority, Queue, QueueId};
 use vortex_error::TraceId;
@@ -46,7 +46,7 @@ impl MediaAwareEngineControl {
 }
 
 #[async_trait]
-impl EngineControlPort for MediaAwareEngineControl {
+impl DownloadLifecyclePort for MediaAwareEngineControl {
     async fn start_download(
         &self,
         download: Download,
@@ -100,6 +100,15 @@ impl EngineControlPort for MediaAwareEngineControl {
         snaps
     }
 
+    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()> {
+        let media_res = self.media.shutdown_gracefully(trace_id).await;
+        let inner_res = self.inner.shutdown_gracefully(trace_id).await;
+        media_res?;
+        inner_res
+    }
+}
+
+impl BandwidthControlPort for MediaAwareEngineControl {
     fn set_download_speed_limit(&self, id: DownloadId, limit_bps: Option<u64>) {
         self.inner.set_download_speed_limit(id, limit_bps);
     }
@@ -107,7 +116,10 @@ impl EngineControlPort for MediaAwareEngineControl {
     fn set_queue_speed_limit(&self, queue_id: QueueId, limit_bps: Option<u64>) {
         self.inner.set_queue_speed_limit(queue_id, limit_bps);
     }
+}
 
+#[async_trait]
+impl QueueSchedulingPort for MediaAwareEngineControl {
     async fn sync_queue(&self, queue: Queue, trace_id: TraceId) -> AppResult<()> {
         self.inner.sync_queue(queue, trace_id).await
     }
@@ -157,11 +169,10 @@ impl EngineControlPort for MediaAwareEngineControl {
     async fn queue_runtime_stats(&self, queue_id: &QueueId) -> (u32, u32, Option<u32>) {
         self.inner.queue_runtime_stats(queue_id).await
     }
+}
 
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        self.inner.active_post_action_countdowns().await
-    }
-
+#[async_trait]
+impl DiskInspectionPort for MediaAwareEngineControl {
     async fn compute_file_hash(
         &self,
         path: &Path,
@@ -184,12 +195,5 @@ impl EngineControlPort for MediaAwareEngineControl {
         self.inner
             .read_partial_file_slice(temp_path, meta_path, offset, len, trace_id)
             .await
-    }
-
-    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()> {
-        let media_res = self.media.shutdown_gracefully(trace_id).await;
-        let inner_res = self.inner.shutdown_gracefully(trace_id).await;
-        media_res?;
-        inner_res
     }
 }

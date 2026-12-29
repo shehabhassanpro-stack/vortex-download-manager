@@ -41,10 +41,11 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-    DownloadListFilter, DownloadRepository, EngineControlPort, EventBus, EventLogRepository,
-    FallbackReason, FileSink, FileSinkFactory, OriginPinnedCredentials, PlatformIntegration,
-    ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata, SleepInhibitorGuard,
-    SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+    DesktopShellPort, DownloadLifecyclePort, DownloadListFilter, DownloadRepository, EventBus,
+    EventLogRepository, FallbackReason, FileSink, FileSinkFactory, NativeHostRegistryPort,
+    OriginPinnedCredentials, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore,
+    SidecarMetadata, SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Clock, DomainEventEnvelope, Download, DownloadId,
@@ -83,39 +84,14 @@ impl SwitchablePlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for SwitchablePlatform {
+impl OsIdentityPort for SwitchablePlatform {
     fn current_user_sid(&self, _: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-9000".to_owned())
     }
+}
+impl OsPowerPort for SwitchablePlatform {
     fn acquire_sleep_inhibitor(&self, _: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(NoopSleep))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _: &Path,
-        _: &str,
-        _: Option<&str>,
-        _: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _: &Path,
-        _: &[String],
-        _: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-    fn is_internet_available(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
     }
     fn request_system_sleep(&self, _: TraceId) -> AppResult<()> {
         Ok(())
@@ -126,19 +102,16 @@ impl PlatformIntegration for SwitchablePlatform {
     fn request_app_exit(&self, _: TraceId) -> AppResult<()> {
         Ok(())
     }
-    fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-    fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
+}
+#[async_trait]
+impl OsSecurityPort for SwitchablePlatform {
+    async fn apply_motw_and_av_scan(
+        &self,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+        _: TraceId,
+    ) -> AppResult<()> {
         Ok(())
     }
     fn enforce_owner_only_dir_acl(&self, _: &Path, _: TraceId) -> AppResult<()> {
@@ -161,11 +134,55 @@ impl PlatformIntegration for SwitchablePlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
+impl NativeHostRegistryPort for SwitchablePlatform {
+    fn register_native_hosts(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(vec![])
+    }
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        vec![]
+    }
+}
+impl OsNetworkProbePort for SwitchablePlatform {
+    fn is_internet_available(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+impl DesktopShellPort for SwitchablePlatform {
+    fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+    fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+impl OsClipboardPort for SwitchablePlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
     fn read_clipboard_unprotected_text(&self, _: usize) -> Option<SecretString> {
         None
+    }
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 
@@ -674,12 +691,6 @@ impl FileSink for LockOnceFinalizeSink {
         }
         self.inner.finalize(final_path, trace_id).await
     }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
-    }
 }
 
 struct LockOnceSinkFactory {
@@ -907,12 +918,6 @@ impl FileSink for FailFirstSlabSink {
     }
     async fn finalize(&self, _: &Path, _: TraceId) -> AppResult<u64> {
         Ok(0)
-    }
-    fn write_syscall_count(&self) -> u64 {
-        0
-    }
-    fn total_bytes_written(&self) -> u64 {
-        0
     }
 }
 
@@ -1545,12 +1550,6 @@ impl FileSink for DelayedBgCheckpointSink {
     }
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
-    }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
     }
 }
 

@@ -5687,7 +5687,6 @@ dependencies = [
  "blake3",
  "bytes",
  "nucleo-matcher",
- "ring",
  "serde",
  "serde_json",
  "specta",

@@ -31,6 +31,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
 vortex-domain = { workspace = true, features = ["test-utils"] }
+vortex-application = { workspace = true, features = ["test-utils"] }
 vortex-io.workspace = true
 vortex-net.workspace = true
 vortex-storage.workspace = true

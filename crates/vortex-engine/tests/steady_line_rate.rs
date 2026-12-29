@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tempfile::tempdir;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
-    EngineControlPort, EventBus, FileSink, FileSinkFactory, ProbeOutcome, ResourceRequest,
+    AppConfig, AppEvent, AppResult, ByteSource, ByteStream, ConfigPort, DownloadLifecyclePort,
+    DownloadRepository, EventBus, FileSink, FileSinkFactory, ProbeOutcome, ResourceRequest,
     SidecarMetadata, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
@@ -332,12 +332,6 @@ impl FileSink for SlowFlushSpySink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
     }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
-    }
 }
 
 #[async_trait]
@@ -562,12 +556,6 @@ impl FileSink for DelayedWriteSpySink {
     }
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
-    }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
     }
 }
 
@@ -980,12 +968,6 @@ impl FileSink for FailingConcurrentFlushSink {
     }
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.inner.finalize(final_path, trace_id).await
-    }
-    fn write_syscall_count(&self) -> u64 {
-        self.inner.write_syscall_count()
-    }
-    fn total_bytes_written(&self) -> u64 {
-        self.inner.total_bytes_written()
     }
 }
 

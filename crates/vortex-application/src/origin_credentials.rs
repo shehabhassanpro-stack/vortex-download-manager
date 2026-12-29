@@ -138,3 +138,28 @@ impl OriginPinnedCredentials {
         self.cookies.is_some() || self.authorization.is_some()
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_pinned_credentials_fail_closed_across_origins_schemes_and_debug() {
+        assert!(OriginPinnedCredentials::new("https://a.example.com/dl", None, None).is_none());
+        let creds = OriginPinnedCredentials::try_new(
+            "https://a.example.com/dl",
+            Some(SecretString::from("sid=TOP_SECRET")),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(creds.has_secrets());
+        assert!(creds.origin_matches("https://a.example.com:443/other"));
+        assert!(creds.origin_matches("https://A.EXAMPLE.COM./path"));
+        assert!(!creds.origin_matches("http://a.example.com/other"));
+        assert!(!creds.origin_matches("https://cdn.other.net/other"));
+        assert!(!creds.origin_matches("not-a-valid-url"));
+        assert!(!format!("{creds:?}").contains("TOP_SECRET"));
+    }
+}

@@ -26,8 +26,9 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-    DownloadRepository, EngineControlPort, OriginPinnedCredentials, PlatformIntegration,
-    ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SleepInhibitorGuard,
+    DesktopShellPort, DownloadLifecyclePort, DownloadRepository, NativeHostRegistryPort,
+    OriginPinnedCredentials, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SleepInhibitorGuard,
     TransportMetrics,
 };
 use vortex_domain::{
@@ -53,14 +54,27 @@ struct QuarantineSpyPlatform {
     scanned_paths: Mutex<Vec<PathBuf>>,
 }
 
-#[async_trait]
-impl PlatformIntegration for QuarantineSpyPlatform {
+impl OsIdentityPort for QuarantineSpyPlatform {
     fn current_user_sid(&self, _: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-2000".to_owned())
     }
+}
+impl OsPowerPort for QuarantineSpyPlatform {
     fn acquire_sleep_inhibitor(&self, _: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(NoopSleep))
     }
+    fn request_system_sleep(&self, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_system_shutdown(&self, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn request_app_exit(&self, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl OsSecurityPort for QuarantineSpyPlatform {
     async fn apply_motw_and_av_scan(
         &self,
         file_path: &Path,
@@ -84,47 +98,6 @@ impl PlatformIntegration for QuarantineSpyPlatform {
         }
         Ok(())
     }
-    fn register_native_hosts(
-        &self,
-        _: &Path,
-        _: &[String],
-        _: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(vec![])
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        vec![]
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-    fn request_system_sleep(&self, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_system_shutdown(&self, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn request_app_exit(&self, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-    fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
-        Ok(())
-    }
     fn enforce_owner_only_dir_acl(&self, _: &Path, _: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -145,11 +118,55 @@ impl PlatformIntegration for QuarantineSpyPlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
+impl NativeHostRegistryPort for QuarantineSpyPlatform {
+    fn register_native_hosts(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(vec![])
+    }
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        vec![]
+    }
+}
+impl OsNetworkProbePort for QuarantineSpyPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+impl DesktopShellPort for QuarantineSpyPlatform {
+    fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+    fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+impl OsClipboardPort for QuarantineSpyPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
     fn read_clipboard_unprotected_text(&self, _: usize) -> Option<SecretString> {
         None
+    }
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 

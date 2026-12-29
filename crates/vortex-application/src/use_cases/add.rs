@@ -78,12 +78,14 @@ impl ApplicationService {
         let plan = build_commit_plan(
             cmd,
             staged_opt,
-            initial_origin,
-            effective_url,
-            effective_referrer,
-            save_dir,
-            final_file_name,
-            category_id,
+            ResolvedAddTarget {
+                initial_origin,
+                effective_url,
+                effective_referrer,
+                save_dir,
+                file_name: final_file_name,
+                category_id,
+            },
             self.clock.as_ref(),
         );
         let id = plan.id;
@@ -184,12 +186,13 @@ impl ApplicationService {
         if let Some(pinned) = plan.creds.as_ref()
             && let Err(err) = self.secret_store.store(plan.id, pinned, trace_id).await
         {
-            let _ = self.download_repo.delete(plan.id, trace_id).await;
+            self.compensate_failed_commit(plan.id, false, trace_id)
+                .await;
             return Err(err);
         }
         if let Err(err) = self.event_repo.append(&events, trace_id).await {
-            let _ = self.secret_store.delete(plan.id, trace_id).await;
-            let _ = self.download_repo.delete(plan.id, trace_id).await;
+            self.compensate_failed_commit(plan.id, plan.creds.is_some(), trace_id)
+                .await;
             return Err(err);
         }
         if plan.auto_start
@@ -198,14 +201,38 @@ impl ApplicationService {
                 .start_download(download.clone(), plan.preopened, trace_id)
                 .await
         {
-            let _ = self.secret_store.delete(plan.id, trace_id).await;
-            let _ = self.download_repo.delete(plan.id, trace_id).await;
+            self.compensate_failed_commit(plan.id, plan.creds.is_some(), trace_id)
+                .await;
             return Err(err);
         }
         for ev in events {
-            self.event_bus.publish(AppEvent::Domain(ev));
+            self.event_bus.publish(AppEvent::Domain(Box::new(ev)));
         }
         Ok(download)
+    }
+
+    async fn compensate_failed_commit(
+        &self,
+        id: DownloadId,
+        delete_secrets: bool,
+        trace_id: TraceId,
+    ) {
+        if delete_secrets && let Err(rb_err) = self.secret_store.delete(id, trace_id).await {
+            tracing::warn!(
+                %trace_id,
+                download_id = %id,
+                error_code = %rb_err.code(),
+                "Compensating secret_store.delete failed after commit rollback"
+            );
+        }
+        if let Err(rb_err) = self.download_repo.delete(id, trace_id).await {
+            tracing::warn!(
+                %trace_id,
+                download_id = %id,
+                error_code = %rb_err.code(),
+                "Compensating download_repo.delete failed after commit rollback"
+            );
+        }
     }
 
     pub(crate) fn record_active_filename_guard(
@@ -231,27 +258,30 @@ impl ApplicationService {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_commit_plan(
-    cmd: AddDownloadCommand,
-    staged_opt: Option<StagedProbeEntry>,
+struct ResolvedAddTarget {
     initial_origin: OriginKey,
     effective_url: String,
     effective_referrer: Option<String>,
     save_dir: PathBuf,
     file_name: String,
     category_id: CategoryId,
+}
+
+fn build_commit_plan(
+    cmd: AddDownloadCommand,
+    staged_opt: Option<StagedProbeEntry>,
+    target: ResolvedAddTarget,
     clock: &dyn vortex_domain::Clock,
 ) -> CommitDownloadPlan {
-    let creds = build_add_credentials(&cmd, staged_opt.as_ref(), initial_origin);
+    let creds = build_add_credentials(&cmd, staged_opt.as_ref(), target.initial_origin);
     let id = cmd
         .staged_id
         .unwrap_or_else(|| DownloadId::from_clock(clock));
     let resource = build_add_resource(
         &cmd,
         staged_opt.as_ref(),
-        effective_url,
-        effective_referrer,
+        target.effective_url,
+        target.effective_referrer,
         creds.is_some(),
     );
     let expected_hash = cmd.expected_hash.or_else(|| {
@@ -261,15 +291,15 @@ fn build_commit_plan(
     });
     // Release staged space guard right before handing off to engine so ledger never double-counts.
     let preopened = staged_opt.map(|mut s| {
-        let _ = s.space_guard.take();
+        drop(s.space_guard.take());
         (s.info, s.stream)
     });
     CommitDownloadPlan {
         id,
         resource,
-        save_dir,
-        file_name,
-        category_id,
+        save_dir: target.save_dir,
+        file_name: target.file_name,
+        category_id: target.category_id,
         queue_id: cmd.queue_id.unwrap_or_else(QueueId::main_queue),
         priority: cmd.priority,
         expected_hash,
@@ -358,4 +388,49 @@ fn build_add_resource(
         resource.validators.clone_from(&st.info.validators);
     }
     resource
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn minimal_add_cmd(url: &str) -> AddDownloadCommand {
+        AddDownloadCommand {
+            staged_id: None,
+            url: url.to_owned(),
+            referrer: None,
+            user_agent: None,
+            headers: BTreeMap::new(),
+            cookies: None,
+            authorization: None,
+            file_name: None,
+            save_dir: None,
+            category_id: None,
+            queue_id: None,
+            priority: Priority::Normal,
+            expected_hash: None,
+            auto_start: false,
+            overwrite_existing: false,
+        }
+    }
+
+    #[test]
+    fn resolve_add_url_pins_initial_origin_and_canonicalizes_direct_adds() {
+        let cmd = minimal_add_cmd("https://github.com/org/repo/blob/main/release.zip");
+        let (origin, effective, referrer) = resolve_add_url_and_origin(&cmd, None).unwrap();
+        assert_eq!(origin.as_str(), "https://github.com:443");
+        assert!(effective.contains("raw.githubusercontent.com"));
+        assert_eq!(
+            referrer.as_deref(),
+            Some("https://github.com/org/repo/blob/main/release.zip")
+        );
+
+        let fallback = resolve_add_raw_filename(
+            &minimal_add_cmd("https://example.com/"),
+            None,
+            "https://example.com/",
+        );
+        assert_eq!(fallback, DEFAULT_FALLBACK_FILENAME);
+    }
 }

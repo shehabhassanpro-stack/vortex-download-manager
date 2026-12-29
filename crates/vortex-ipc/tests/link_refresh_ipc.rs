@@ -185,13 +185,15 @@ mod server_roundtrip {
     use tokio_util::bytes::Bytes;
     use tokio_util::sync::CancellationToken;
     use vortex_application::{
-        AppConfig, AppEvent, AppResult, ApplicationService, BrowserIntegrationStatusDto,
-        ByteSource, ByteStream, CategoryRecord, CategoryRepository, ConfigPort,
-        DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
-        EventBus, EventLogRepository, FileSink, FileSinkFactory, HealthStatusDto, LogEntryDto,
-        OriginPinnedCredentials, PlatformIntegration, ProbeOutcome, ProgressSnapshotDto,
-        ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata, SleepInhibitorGuard,
-        SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+        AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService, BandwidthControlPort,
+        BrowserIntegrationStatusDto, ByteSource, ByteStream, CategoryRecord, CategoryRepository,
+        ConfigPort, DesktopShellPort, DiagnosticBundleReportDto, DiagnosticsPort,
+        DiskInspectionPort, DownloadLifecyclePort, DownloadRepository, EventBus,
+        EventLogRepository, FileSink, FileSinkFactory, HealthStatusDto, LogEntryDto,
+        NativeHostRegistryPort, OriginPinnedCredentials, OsClipboardPort, OsIdentityPort,
+        OsNetworkProbePort, OsPowerPort, OsSecurityPort, ProbeOutcome, ProgressSnapshotDto,
+        QueueSchedulingPort, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
+        SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
     };
     use vortex_domain::{
         ByteRange, CategoryId, DomainEventEnvelope, Download, DownloadCommand, DownloadId,
@@ -359,39 +361,14 @@ mod server_roundtrip {
     struct DummyGuard;
     impl SleepInhibitorGuard for DummyGuard {}
     struct NoopPlatform;
-    #[async_trait]
-    impl PlatformIntegration for NoopPlatform {
+    impl OsIdentityPort for NoopPlatform {
         fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
             Ok("S-1-5-21-IPC".to_owned())
         }
+    }
+    impl OsPowerPort for NoopPlatform {
         fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
             Ok(Box::new(DummyGuard))
-        }
-        async fn apply_motw_and_av_scan(
-            &self,
-            _p: &Path,
-            _u: &str,
-            _r: Option<&str>,
-            _t: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-        fn register_native_hosts(
-            &self,
-            _b: &Path,
-            _a: &[String],
-            _t: TraceId,
-        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-            Ok(vec![])
-        }
-        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-            vec![]
-        }
-        fn is_internet_available(&self) -> bool {
-            true
-        }
-        fn is_metered_connection(&self) -> bool {
-            false
         }
         fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
@@ -402,19 +379,16 @@ mod server_roundtrip {
         fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
-        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
-            None
-        }
-        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-            Ok(None)
-        }
-        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+    }
+    #[async_trait]
+    impl OsSecurityPort for NoopPlatform {
+        async fn apply_motw_and_av_scan(
+            &self,
+            _p: &Path,
+            _u: &str,
+            _r: Option<&str>,
+            _t: TraceId,
+        ) -> AppResult<()> {
             Ok(())
         }
         fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
@@ -437,6 +411,46 @@ mod server_roundtrip {
             impl vortex_application::ChildJobGuard for NoopJob {}
             Ok(Box::new(NoopJob))
         }
+    }
+    impl NativeHostRegistryPort for NoopPlatform {
+        fn register_native_hosts(
+            &self,
+            _b: &Path,
+            _a: &[String],
+            _t: TraceId,
+        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+            Ok(vec![])
+        }
+        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+            vec![]
+        }
+    }
+    impl OsNetworkProbePort for NoopPlatform {
+        fn is_internet_available(&self) -> bool {
+            true
+        }
+        fn is_metered_connection(&self) -> bool {
+            false
+        }
+    }
+    impl DesktopShellPort for NoopPlatform {
+        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
+            None
+        }
+        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl OsClipboardPort for NoopPlatform {
         fn clipboard_sequence_number(&self) -> u32 {
             0
         }
@@ -445,6 +459,10 @@ mod server_roundtrip {
             _m: usize,
         ) -> Option<vortex_observability::SecretString> {
             None
+        }
+        fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+            dest.fill(0xA5);
+            Ok(())
         }
     }
 
@@ -495,7 +513,7 @@ mod server_roundtrip {
         started: Mutex<Vec<DownloadId>>,
     }
     #[async_trait]
-    impl EngineControlPort for RecordingEngine {
+    impl DownloadLifecyclePort for RecordingEngine {
         async fn start_download(
             &self,
             dl: Download,
@@ -520,8 +538,16 @@ mod server_roundtrip {
         async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
             vec![]
         }
+        async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl BandwidthControlPort for RecordingEngine {
         fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
         fn set_queue_speed_limit(&self, _q: QueueId, _l: Option<u64>) {}
+    }
+    #[async_trait]
+    impl QueueSchedulingPort for RecordingEngine {
         async fn sync_queue(&self, _q: vortex_domain::Queue, _t: TraceId) -> AppResult<()> {
             Ok(())
         }
@@ -559,11 +585,9 @@ mod server_roundtrip {
         async fn queue_runtime_stats(&self, _q: &QueueId) -> (u32, u32, Option<u32>) {
             (0, 0, None)
         }
-        async fn active_post_action_countdowns(
-            &self,
-        ) -> Vec<vortex_application::PostActionCountdownDto> {
-            vec![]
-        }
+    }
+    #[async_trait]
+    impl DiskInspectionPort for RecordingEngine {
         async fn compute_file_hash(
             &self,
             _p: &Path,
@@ -589,9 +613,6 @@ mod server_roundtrip {
                 t,
                 "unused",
             ))
-        }
-        async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
         }
     }
 
@@ -648,12 +669,6 @@ mod server_roundtrip {
         }
         async fn finalize(&self, _p: &Path, _t: TraceId) -> AppResult<u64> {
             Ok(self.0.len() as u64)
-        }
-        fn write_syscall_count(&self) -> u64 {
-            0
-        }
-        fn total_bytes_written(&self) -> u64 {
-            0
         }
     }
 
@@ -809,19 +824,19 @@ mod server_roundtrip {
             recorded_auth: Mutex::new(Vec::new()),
         });
         let app = Arc::new(
-            ApplicationService::new(
-                byte_source.clone(),
-                engine.clone(),
-                repo.clone(),
-                Arc::new(MemCatRepo),
-                Arc::new(MemEvRepo),
-                Arc::new(MemSecrets(Mutex::new(BTreeMap::new()))),
-                Arc::new(StaticCfg(cfg_tx)),
-                Arc::new(NoopPlatform),
-                Arc::new(NoopDiag),
-                Arc::clone(&bus),
+            ApplicationService::new(ApplicationDeps {
+                byte_source: byte_source.clone(),
+                engine: engine.clone(),
+                download_repo: repo.clone(),
+                category_repo: Arc::new(MemCatRepo),
+                event_repo: Arc::new(MemEvRepo),
+                secret_store: Arc::new(MemSecrets(Mutex::new(BTreeMap::new()))),
+                config_port: Arc::new(StaticCfg(cfg_tx)),
+                platform: Arc::new(NoopPlatform),
+                diagnostics: Arc::new(NoopDiag),
+                event_bus: Arc::clone(&bus),
                 clock,
-            )
+            })
             .with_sink_factory(Arc::new(MemSinkFactory(good_bytes))),
         );
 

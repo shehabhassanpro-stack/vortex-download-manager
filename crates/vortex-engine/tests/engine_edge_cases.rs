@@ -24,8 +24,8 @@ use bytes::Bytes;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadRepository,
-    EngineControlPort, FallbackReason, FileSink, FileSinkFactory, OriginPinnedCredentials,
+    AppConfig, AppResult, ByteSource, ByteStream, ConfigPort, DownloadLifecyclePort,
+    DownloadRepository, FallbackReason, FileSink, FileSinkFactory, OriginPinnedCredentials,
     ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SpaceReservationId, TransportMetrics,
     VolumeSpaceLedger,
 };
@@ -1081,14 +1081,6 @@ impl FileSink for WriteErrorSink {
 
     async fn finalize(&self, _final_path: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
-    }
-
-    fn write_syscall_count(&self) -> u64 {
-        0
-    }
-
-    fn total_bytes_written(&self) -> u64 {
-        0
     }
 }
 

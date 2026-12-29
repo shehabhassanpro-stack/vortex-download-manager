@@ -36,11 +36,12 @@ use tempfile::tempdir;
 use tokio::sync::{Barrier, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, DownloadListFilter,
-    DownloadRepository, EventBus, EventLogRepository, FileSink, FileSinkFactory,
-    OriginPinnedCredentials, PlatformIntegration, ProbeOutcome, ProgressSnapshotDto, ResourceInfo,
-    ResourceRequest, SecretStore, SidecarMetadata, SleepInhibitorGuard, SpaceReservationId,
-    TransportMetrics, VolumeSpaceLedger,
+    AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, DesktopShellPort,
+    DownloadListFilter, DownloadRepository, EventBus, EventLogRepository, FileSink,
+    FileSinkFactory, NativeHostRegistryPort, OriginPinnedCredentials, OsClipboardPort,
+    OsIdentityPort, OsNetworkProbePort, OsPowerPort, OsSecurityPort, ProbeOutcome,
+    ProgressSnapshotDto, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
+    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Clock, DomainEventEnvelope, Download, DownloadId,
@@ -67,42 +68,18 @@ impl SleepInhibitorGuard for NoopSleepGuard {}
 
 struct MockPlatform;
 
-#[async_trait]
-impl PlatformIntegration for MockPlatform {
+impl OsIdentityPort for MockPlatform {
     fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-R2T05".to_owned())
     }
+}
+
+impl OsPowerPort for MockPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         _trace_id: TraceId,
     ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(NoopSleepGuard))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
     }
     fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
@@ -113,23 +90,17 @@ impl PlatformIntegration for MockPlatform {
     fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        Some(100 * 1024 * MIB)
-    }
-    fn pick_folder(
+}
+
+#[async_trait]
+impl OsSecurityPort for MockPlatform {
+    async fn apply_motw_and_av_scan(
         &self,
-        _initial_dir: Option<&Path>,
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
         _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+    ) -> AppResult<()> {
         Ok(())
     }
     fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
@@ -152,11 +123,63 @@ impl PlatformIntegration for MockPlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
+
+impl NativeHostRegistryPort for MockPlatform {
+    fn register_native_hosts(
+        &self,
+        _bridge_exe: &Path,
+        _allowed_extension_ids: &[String],
+        _trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for MockPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+
+impl DesktopShellPort for MockPlatform {
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        Some(100 * 1024 * MIB)
+    }
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl OsClipboardPort for MockPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
     fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
         None
+    }
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 
@@ -473,9 +496,9 @@ impl FileSink for RecordingSink {
     async fn finalize(&self, _final_path: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(self.final_size.load(Ordering::SeqCst))
     }
-    fn write_syscall_count(&self) -> u64 {
-        self.write_calls.load(Ordering::SeqCst)
-    }
+}
+
+impl RecordingSink {
     fn total_bytes_written(&self) -> u64 {
         self.total_written.load(Ordering::SeqCst)
     }

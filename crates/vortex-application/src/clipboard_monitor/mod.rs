@@ -26,51 +26,55 @@ use vortex_domain::{
 use vortex_error::{SafeJsInt, TraceId};
 use vortex_observability::{ExposeSecret, SecretString};
 
+use crate::AppResult;
 use crate::config::AppConfig;
 use crate::dto::{ClipboardDetectedKind, ClipboardUrlDetectedDto};
-use crate::ports::{AppEvent, ClipboardPollOutcome, ConfigPort, EventBus, PlatformIntegration};
+use crate::ports::{AppEvent, ClipboardPollOutcome, ConfigPort, EventBus, OsClipboardPort};
 use crate::use_cases::ApplicationService;
 
 use self::dedupe::ClipboardDigestLru;
 pub use self::dedupe::normalize_url_for_dedupe;
 
 /// Default clipboard polling cadence (`750ms` — fast-path `GetClipboardSequenceNumber()` only).
-pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(750);
+pub(crate) const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(750);
 
 /// Maximum keyed-hash dedupe entries retained in RAM (`64` entries — zero raw strings stored).
 pub const CLIPBOARD_DEDUPE_CAPACITY: usize = 64;
 
 /// Deduplication TTL in milliseconds (`120s`).
+#[cfg(any(test, feature = "test-utils"))]
 pub const CLIPBOARD_DEDUPE_TTL_MS: i64 = 120_000;
 
 /// Monotonic deduplication TTL in nanoseconds (`120s`, immune to backward wall-clock jumps — `C1-091`).
-pub const CLIPBOARD_DEDUPE_TTL_NS: u64 = 120_000_000_000;
+pub(crate) const CLIPBOARD_DEDUPE_TTL_NS: u64 = 120_000_000_000;
 
 /// Maximum consecutive transient `OpenClipboard` lock retries before skipping a stuck sequence (`C1-091`).
-pub const MAX_CLIPBOARD_LOCK_RETRIES: u8 = 3;
+pub(crate) const MAX_CLIPBOARD_LOCK_RETRIES: u8 = 3;
 
 /// Bounded UTF-16 code unit read limit (`8 KiB + 1` so `> 8 KiB` inputs reject cleanly without huge copies).
-pub const MAX_CLIPBOARD_UTF16_UNITS: usize = MAX_CLIPBOARD_INPUT_BYTES + 1;
+pub(crate) const MAX_CLIPBOARD_UTF16_UNITS: usize = MAX_CLIPBOARD_INPUT_BYTES + 1;
 
 /// Abstraction allowing the clipboard monitor to skip URLs already active, queued, or staged.
 #[async_trait]
 pub trait ClipboardDuplicateChecker: Send + Sync {
-    /// Returns `true` if `url` already corresponds to an active, queued, pending, or staged download.
-    async fn is_active_queued_or_staged(&self, url: &str, trace_id: TraceId) -> bool;
+    /// Returns `Ok(true)` if `url` already corresponds to an active, queued, pending, or staged download.
+    ///
+    /// # Errors
+    /// Propagates repository lookup failures (`C1-093`) instead of swallowing them silently.
+    async fn is_active_queued_or_staged(&self, url: &str, trace_id: TraceId) -> AppResult<bool>;
 }
 
 #[async_trait]
 impl ClipboardDuplicateChecker for ApplicationService {
-    async fn is_active_queued_or_staged(&self, url: &str, trace_id: TraceId) -> bool {
+    async fn is_active_queued_or_staged(&self, url: &str, trace_id: TraceId) -> AppResult<bool> {
         let target_key = normalize_url_for_dedupe(url);
         if self.contains_staged_url(&target_key).await {
-            return true;
+            return Ok(true);
         }
-        // C1-091 / C1-092: Indexed repository query (zero full-table `list_all()` scan!).
+        // C1-091 / C1-092 / C1-093: Indexed repository query with explicit error propagation!
         self.download_repo
             .exists_non_terminal_with_url(&target_key, trace_id)
             .await
-            .unwrap_or(false)
     }
 }
 
@@ -81,9 +85,9 @@ struct ClassifiedCandidate {
     url_digest: [u8; 32],
 }
 
-/// Stateful privacy-first clipboard URL monitor engine (`P2-T15`, `C1-091`).
+/// Stateful privacy-first clipboard URL monitor engine (`P2-T15`, `C1-075`, `C1-091`).
 pub struct ClipboardMonitor {
-    platform: Arc<dyn PlatformIntegration>,
+    platform: Arc<dyn OsClipboardPort>,
     event_bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
     duplicate_checker: Arc<dyn ClipboardDuplicateChecker>,
@@ -105,9 +109,10 @@ impl std::fmt::Debug for ClipboardMonitor {
 
 impl ClipboardMonitor {
     /// Creates a new [`ClipboardMonitor`], seeding baseline sequence & digest if initially enabled.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new(
-        platform: Arc<dyn PlatformIntegration>,
+        platform: Arc<dyn OsClipboardPort>,
         initial_config: Arc<AppConfig>,
         event_bus: Arc<dyn EventBus>,
         clock: Arc<dyn Clock>,
@@ -127,13 +132,18 @@ impl ClipboardMonitor {
     }
 
     fn new_unseeded(
-        platform: Arc<dyn PlatformIntegration>,
+        platform: Arc<dyn OsClipboardPort>,
         initial_config: Arc<AppConfig>,
         event_bus: Arc<dyn EventBus>,
         clock: Arc<dyn Clock>,
         duplicate_checker: Arc<dyn ClipboardDuplicateChecker>,
     ) -> Self {
         let enabled = initial_config.clipboard_monitor_enabled;
+        let dedupe = ClipboardDigestLru::new(
+            platform.as_ref(),
+            CLIPBOARD_DEDUPE_CAPACITY,
+            CLIPBOARD_DEDUPE_TTL_NS,
+        );
         Self {
             platform,
             event_bus,
@@ -143,7 +153,7 @@ impl ClipboardMonitor {
             enabled,
             last_seq: None,
             transient_busy: None,
-            dedupe: ClipboardDigestLru::new(CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_NS),
+            dedupe,
         }
     }
 
@@ -155,6 +165,7 @@ impl ClipboardMonitor {
 
     /// Synchronously captures the current clipboard sequence number and keyed digest without
     /// emitting any event so pre-existing contents never cause stale popups.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn seed_baseline(&mut self) {
         let outcome = self
             .platform
@@ -207,6 +218,7 @@ impl ClipboardMonitor {
 
     /// Applies a live [`AppConfig`] update from [`ConfigPort::subscribe`], re-seeding baseline on
     /// `false -> true` transitions.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn handle_config_update(&mut self, next: Arc<AppConfig>) {
         let was_enabled = self.enabled;
         let now_enabled = next.clipboard_monitor_enabled;
@@ -257,14 +269,23 @@ impl ClipboardMonitor {
         let trace_id = self.clock.next_trace_id();
         let dto = build_detected_dto(candidate.matched, now_unix_ms, trace_id)?;
 
-        // C1-091: Check active/queued/staged duplicates BEFORE inserting into LRU so cancelling
-        // a staged download and re-copying the URL cleanly re-triggers detection!
-        if self
+        // C1-091 / C1-093: Check active/queued/staged duplicates BEFORE inserting into LRU and
+        // handle repository errors explicitly (fail-closed without leaking raw URLs).
+        match self
             .duplicate_checker
             .is_active_queued_or_staged(&candidate.normalized_url, trace_id)
             .await
         {
-            return None;
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    %trace_id,
+                    error_code = %err.code(),
+                    "Clipboard duplicate lookup failed; suppressing candidate conservatively"
+                );
+                return None;
+            }
         }
 
         self.dedupe.insert(candidate.raw_digest, now_mono_ns);
@@ -279,7 +300,7 @@ impl ClipboardMonitor {
             "Clipboard monitor emitted eligible URL candidate"
         );
         self.event_bus
-            .publish(AppEvent::ClipboardUrlDetected(dto.clone()));
+            .publish(AppEvent::ClipboardUrlDetected(Box::new(dto.clone())));
         Some(dto)
     }
 
@@ -349,7 +370,7 @@ impl ClipboardMonitor {
 }
 
 async fn poll_platform_blocking(
-    platform: Arc<dyn PlatformIntegration>,
+    platform: Arc<dyn OsClipboardPort>,
     last_seq: Option<u32>,
 ) -> ClipboardPollOutcome {
     tokio::task::spawn_blocking(move || {
@@ -397,7 +418,7 @@ fn build_detected_dto(
 /// Spawns the `750ms` background clipboard monitor task wired to `CancellationToken` & `ConfigPort`.
 #[must_use]
 pub fn spawn_clipboard_monitor(
-    platform: Arc<dyn PlatformIntegration>,
+    platform: Arc<dyn OsClipboardPort>,
     config_port: Arc<dyn ConfigPort>,
     event_bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
@@ -418,7 +439,7 @@ pub fn spawn_clipboard_monitor(
 /// Spawns the background clipboard monitor task with a custom polling interval (used in tests).
 #[must_use]
 pub fn spawn_clipboard_monitor_with_interval(
-    platform: Arc<dyn PlatformIntegration>,
+    platform: Arc<dyn OsClipboardPort>,
     config_port: Arc<dyn ConfigPort>,
     event_bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
@@ -482,19 +503,12 @@ pub fn spawn_clipboard_monitor_with_interval(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::collections::VecDeque;
-    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     use tokio::sync::broadcast;
     use vortex_domain::FakeClock;
 
     use super::*;
-    use crate::AppResult;
-    use crate::dto::BrowserIntegrationStatusDto;
-    use crate::ports::SleepInhibitorGuard;
-
-    struct DummyGuard;
-    impl SleepInhibitorGuard for DummyGuard {}
 
     struct ScriptedClipboardPlatform {
         outcomes: Mutex<VecDeque<ClipboardPollOutcome>>,
@@ -510,84 +524,8 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl PlatformIntegration for ScriptedClipboardPlatform {
-        fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
-            Ok("S-1-5-21-UNIT".to_owned())
-        }
-        fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-            Ok(Box::new(DummyGuard))
-        }
-        async fn apply_motw_and_av_scan(
-            &self,
-            _f: &Path,
-            _u: &str,
-            _r: Option<&str>,
-            _t: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-        fn register_native_hosts(
-            &self,
-            _b: &Path,
-            _e: &[String],
-            _t: TraceId,
-        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-            Ok(Vec::new())
-        }
-        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-            Vec::new()
-        }
-        fn is_internet_available(&self) -> bool {
-            true
-        }
-        fn is_metered_connection(&self) -> bool {
-            false
-        }
-        fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn request_system_shutdown(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn free_disk_bytes(&self, _d: &Path, _t: TraceId) -> Option<u64> {
-            None
-        }
-        fn pick_folder(&self, _d: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-            Ok(None)
-        }
-        fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn verify_open_file_handle(
-            &self,
-            _f: &std::fs::File,
-            anchor: &Path,
-            _t: TraceId,
-        ) -> AppResult<PathBuf> {
-            Ok(anchor.to_path_buf())
-        }
-        fn bind_pid_to_kill_on_close_job(
-            &self,
-            _pid: u32,
-            _t: TraceId,
-        ) -> AppResult<Box<dyn crate::ChildJobGuard>> {
-            struct NoopJob;
-            impl crate::ChildJobGuard for NoopJob {}
-            Ok(Box::new(NoopJob))
-        }
+    // ISP payoff (`C1-075`): test double implements ONLY the 4-method `OsClipboardPort`!
+    impl OsClipboardPort for ScriptedClipboardPlatform {
         fn clipboard_sequence_number(&self) -> u32 {
             0
         }
@@ -606,6 +544,10 @@ mod tests {
                 .pop_front()
                 .unwrap_or(ClipboardPollOutcome::Unchanged)
         }
+        fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+            dest.fill(0x42);
+            Ok(())
+        }
     }
 
     struct NoopBus(broadcast::Sender<AppEvent>);
@@ -621,8 +563,12 @@ mod tests {
     struct ToggleDup(Mutex<bool>);
     #[async_trait]
     impl ClipboardDuplicateChecker for ToggleDup {
-        async fn is_active_queued_or_staged(&self, _url: &str, _trace_id: TraceId) -> bool {
-            *self.0.lock().unwrap()
+        async fn is_active_queued_or_staged(
+            &self,
+            _url: &str,
+            _trace_id: TraceId,
+        ) -> AppResult<bool> {
+            Ok(*self.0.lock().unwrap())
         }
     }
 
@@ -650,7 +596,7 @@ mod tests {
         let dup = Arc::new(ToggleDup(Mutex::new(false)));
 
         let mut monitor = ClipboardMonitor::new(
-            Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+            Arc::clone(&platform) as Arc<dyn OsClipboardPort>,
             Arc::new(AppConfig::default()),
             Arc::new(NoopBus(tx)),
             clock,

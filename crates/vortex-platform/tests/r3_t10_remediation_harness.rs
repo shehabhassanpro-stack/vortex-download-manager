@@ -15,7 +15,7 @@ mod windows_tests {
     use std::process::Command;
 
     use tempfile::tempdir;
-    use vortex_application::PlatformIntegration;
+    use vortex_application::{DesktopShellPort, NativeHostRegistryPort};
     use vortex_domain::HIGH_RISK_EXECUTABLE_EXTENSIONS;
     use vortex_error::{ErrorCode, TraceId};
     use vortex_platform::{

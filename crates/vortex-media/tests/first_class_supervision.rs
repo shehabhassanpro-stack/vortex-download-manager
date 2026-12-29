@@ -43,9 +43,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppEvent, AppResult, ByteSource, ByteStream, DownloadRepository, EngineControlPort, EventBus,
-    MediaDownloadDispatchCommand, MediaEnginePort, MediaSourceKind, PostActionCountdownDto,
-    ProbeOutcome, ProgressSnapshotDto, ResourceInfo, ResourceRequest, TransportMetrics,
+    AppEvent, AppResult, BandwidthControlPort, ByteSource, ByteStream, DiskInspectionPort,
+    DownloadLifecyclePort, DownloadRepository, EngineControlPort, EventBus,
+    MediaDownloadDispatchCommand, MediaEnginePort, MediaSourceKind, ProbeOutcome,
+    ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo, ResourceRequest, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, DomainEvent, Download, DownloadId, DownloadState, HashAlgorithm, OriginKey,
@@ -235,7 +236,7 @@ async fn setup_signed_toolchains(root: &Path) -> (Arc<MediaToolchainManager>, In
 struct NoopEngineControl;
 
 #[async_trait]
-impl EngineControlPort for NoopEngineControl {
+impl DownloadLifecyclePort for NoopEngineControl {
     async fn start_download(
         &self,
         _download: Download,
@@ -264,8 +265,18 @@ impl EngineControlPort for NoopEngineControl {
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
         Vec::new()
     }
+    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl BandwidthControlPort for NoopEngineControl {
     fn set_download_speed_limit(&self, _id: DownloadId, _limit_bps: Option<u64>) {}
     fn set_queue_speed_limit(&self, _queue_id: QueueId, _limit_bps: Option<u64>) {}
+}
+
+#[async_trait]
+impl QueueSchedulingPort for NoopEngineControl {
     async fn sync_queue(&self, _queue: Queue, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -303,9 +314,10 @@ impl EngineControlPort for NoopEngineControl {
     async fn queue_runtime_stats(&self, _queue_id: &QueueId) -> (u32, u32, Option<u32>) {
         (0, 0, None)
     }
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        Vec::new()
-    }
+}
+
+#[async_trait]
+impl DiskInspectionPort for NoopEngineControl {
     async fn compute_file_hash(
         &self,
         _path: &Path,
@@ -331,9 +343,6 @@ impl EngineControlPort for NoopEngineControl {
             trace_id,
             "unused",
         ))
-    }
-    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
     }
 }
 

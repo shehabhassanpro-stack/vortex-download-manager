@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,17 +12,13 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, BrowserIntegrationStatusDto, CLIPBOARD_DEDUPE_CAPACITY,
-    CLIPBOARD_DEDUPE_TTL_MS, ClipboardDetectedKind, ClipboardDuplicateChecker, ClipboardMonitor,
-    ConfigPort, EventBus, PlatformIntegration, SleepInhibitorGuard,
-    spawn_clipboard_monitor_with_interval,
+    AppConfig, AppEvent, AppResult, CLIPBOARD_DEDUPE_CAPACITY, CLIPBOARD_DEDUPE_TTL_MS,
+    ClipboardDetectedKind, ClipboardDuplicateChecker, ClipboardMonitor, ConfigPort, EventBus,
+    OsClipboardPort, spawn_clipboard_monitor_with_interval,
 };
 use vortex_domain::{ClipboardMediaKind, FakeClock};
 use vortex_error::TraceId;
 use vortex_observability::SecretString;
-
-struct DummySleepGuard;
-impl SleepInhibitorGuard for DummySleepGuard {}
 
 struct MockPlatform {
     seq: AtomicU32,
@@ -44,109 +39,8 @@ impl MockPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for MockPlatform {
-    fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
-        Ok("S-1-5-21-TEST".to_owned())
-    }
-
-    fn acquire_sleep_inhibitor(
-        &self,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
-        Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        false
-    }
-
-    fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_system_shutdown(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-
-    fn pick_folder(
-        &self,
-        _initial_dir: Option<&Path>,
-        _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn verify_open_file_handle(
-        &self,
-        _file: &std::fs::File,
-        anchor_dir: &Path,
-        _trace_id: TraceId,
-    ) -> AppResult<std::path::PathBuf> {
-        Ok(anchor_dir.to_path_buf())
-    }
-
-    fn bind_pid_to_kill_on_close_job(
-        &self,
-        _pid: u32,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
-        struct NoopJob;
-        impl vortex_application::ChildJobGuard for NoopJob {}
-        Ok(Box::new(NoopJob))
-    }
-
+// ISP (`C1-075`): clipboard test double implements ONLY the 4-method `OsClipboardPort`.
+impl OsClipboardPort for MockPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         self.seq.load(Ordering::SeqCst)
     }
@@ -156,6 +50,11 @@ impl PlatformIntegration for MockPlatform {
         let raw = guard.as_deref()?;
         let truncated: String = raw.chars().take(max_utf16_units).collect();
         Some(SecretString::from(truncated))
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0x55);
+        Ok(())
     }
 }
 
@@ -226,12 +125,13 @@ impl MockDupChecker {
 
 #[async_trait]
 impl ClipboardDuplicateChecker for MockDupChecker {
-    async fn is_active_queued_or_staged(&self, url: &str, _trace_id: TraceId) -> bool {
-        self.blocked
+    async fn is_active_queued_or_staged(&self, url: &str, _trace_id: TraceId) -> AppResult<bool> {
+        Ok(self
+            .blocked
             .lock()
             .unwrap()
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(url))
+            .any(|existing| existing.eq_ignore_ascii_case(url)))
     }
 }
 

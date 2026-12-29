@@ -20,10 +20,16 @@ use crate::AppResult;
 use crate::dto::{
     BrowserHandoffResultDto, DownloadSummaryDto, LinkRefreshLaunchMode, LinkRefreshSessionDto,
 };
+use crate::link_refresh_session::LINK_REFRESH_CANDIDATE_BUDGET;
+pub use crate::link_refresh_session::LinkRefreshCandidateCommand;
+#[cfg(any(test, feature = "test-utils"))]
 pub use crate::link_refresh_session::{
-    LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_CANDIDATE_BUDGET, LINK_REFRESH_MANUAL_TIMEOUT,
-    LINK_REFRESH_SESSION_TTL_MS, LINK_REFRESH_SESSION_TTL_NS, LinkRefreshCandidateCommand,
-    LinkRefreshCoordinator, LinkRefreshSession, MAX_ACTIVE_LINK_REFRESH_SESSIONS,
+    LINK_REFRESH_AUTO_TIMEOUT, LINK_REFRESH_MANUAL_TIMEOUT, LINK_REFRESH_SESSION_TTL_MS,
+    LinkRefreshSession,
+};
+#[cfg(not(any(test, feature = "test-utils")))]
+use crate::link_refresh_session::{
+    LINK_REFRESH_MANUAL_TIMEOUT, LINK_REFRESH_SESSION_TTL_MS, LinkRefreshSession,
 };
 use crate::ports::{AppEvent, LinkRefreshBeginPayload};
 use crate::use_cases::{ApplicationService, run_blocking_io};
@@ -74,14 +80,16 @@ impl ApplicationService {
             .await;
 
         self.event_bus
-            .publish(AppEvent::LinkRefreshRequested(LinkRefreshBeginPayload {
-                download_id,
-                referrer_url: safe_referrer.clone().unwrap_or_default(),
-                expected_name: download.file_name().to_owned(),
-                expected_mime,
-                expected_size_bytes: download.total_size(),
-                trace_id,
-            }));
+            .publish(AppEvent::LinkRefreshRequested(Box::new(
+                LinkRefreshBeginPayload {
+                    download_id,
+                    referrer_url: safe_referrer.clone().unwrap_or_default(),
+                    expected_name: download.file_name().to_owned(),
+                    expected_mime,
+                    expected_size_bytes: download.total_size(),
+                    trace_id,
+                },
+            )));
 
         let mode = self
             .launch_refresh_referrer(download_id, safe_referrer.as_deref(), trace_id)
@@ -134,6 +142,7 @@ impl ApplicationService {
 
     /// Queries the currently active non-expired Link Refresh session for `download_id`
     /// using monotonic clock evaluation (`C1-088`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn active_link_refresh_session(
         &self,
         download_id: DownloadId,
@@ -252,6 +261,7 @@ impl ApplicationService {
     ///
     /// # Errors
     /// Returns typed [`VortexError`] without mutating `.vortex`, `SecretStore`, or SQLite on error.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn verify_and_apply_candidate(
         &self,
         cmd: LinkRefreshCandidateCommand,

@@ -336,7 +336,7 @@ async fn publish_if_ok(
             );
         }
         for env in events {
-            event_bus.publish(AppEvent::Domain(env));
+            event_bus.publish(AppEvent::Domain(Box::new(env)));
         }
     }
 }

@@ -46,15 +46,8 @@ use self::deletion::PendingDeletionEntry;
 use self::filename_reservation::{FilenameReservationGuard, FilenameReservationRegistry};
 use self::staging::StagedProbeEntry;
 
-/// Strict Core probe budget during live browser handoff (`1,400ms` inside Extension's `2,000ms`
-/// `SafeSuggestGuard` — `Protocol-Spec.md` §4).
-pub const BROWSER_PROBE_BUDGET: Duration = Duration::from_millis(1_400);
-
 /// Single cumulative handoff deadline (`probe_and_stream + peek_stream_header <= 1,350ms` — `C1-081`).
-pub const HANDOFF_TOTAL_BUDGET: Duration = Duration::from_millis(1_350);
-
-/// Undo trash retention window (`6 seconds` — `Design-System.md` & `P1-T32`).
-pub const UNDO_DELETE_WINDOW_MS: i64 = 6_000;
+pub(crate) const HANDOFF_TOTAL_BUDGET: Duration = Duration::from_millis(1_350);
 
 /// Monotonic undo trash retention window in nanoseconds (`6s` immune to NTP/wall-clock skew — `C1-080`).
 pub(crate) const UNDO_DELETE_WINDOW_NS: u64 = 6_000_000_000;
@@ -62,11 +55,14 @@ pub(crate) const UNDO_DELETE_WINDOW_NS: u64 = 6_000_000_000;
 /// Maximum concurrent unconfirmed staged warm streams held in RAM (`Anti-Ad-Burst` cap — `P1.5-T03`).
 pub const MAX_STAGED_PROBES: usize = 8;
 
-/// Rapid burst detection window (`4 seconds`) flagging ad-storm multi-download traps (`P1.5-T03` / `TH-20`).
-pub const BURST_WINDOW_MS: i64 = 4_000;
-
 /// Monotonic burst detection window in nanoseconds (`4s` — immune to wall-clock jumps).
 pub(crate) const BURST_WINDOW_NS: u64 = 4_000_000_000;
+
+/// Anti-DoS upper bound on retained recent handoff burst timestamps (`C1-084`).
+pub(crate) const MAX_RECENT_HANDOFF_TIMESTAMPS: usize = 64;
+
+/// Default 90-day audit event log retention horizon (`C1-078`).
+pub const EVENT_LOG_RETENTION_MS: i64 = 90_i64 * 24 * 60 * 60 * 1_000;
 
 /// TTL for warm pre-probed streams staged while the user inspects the confirmation dialog (`120 seconds`).
 pub(crate) const STAGED_PROBE_TTL_MS: i64 = 120_000;
@@ -284,6 +280,38 @@ pub struct DownloadFilterDto {
     pub queue_id: Option<String>,
 }
 
+/// Required Hexagonal port dependencies used to construct [`ApplicationService`] (`C1-084`).
+pub struct ApplicationDeps {
+    /// Network protocol adapter (`HTTP/1.1-2`, `FTP`/`FTPS` router).
+    pub byte_source: Arc<dyn ByteSource>,
+    /// Engine lifecycle, bandwidth, queue scheduling, and disk inspection facade.
+    pub engine: Arc<dyn EngineControlPort>,
+    /// Persistent download repository.
+    pub download_repo: Arc<dyn DownloadRepository>,
+    /// Persistent category repository.
+    pub category_repo: Arc<dyn CategoryRepository>,
+    /// Persistent domain event log repository (`90-day` retention).
+    pub event_repo: Arc<dyn EventLogRepository>,
+    /// Encrypted origin-pinned credential store.
+    pub secret_store: Arc<dyn SecretStore>,
+    /// Atomic configuration port.
+    pub config_port: Arc<dyn ConfigPort>,
+    /// OS platform integration facade.
+    pub platform: Arc<dyn PlatformIntegration>,
+    /// System diagnostics and bundle export port.
+    pub diagnostics: Arc<dyn DiagnosticsPort>,
+    /// Application event bus.
+    pub event_bus: Arc<dyn EventBus>,
+    /// Deterministic monotonic & wall clock.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for ApplicationDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplicationDeps").finish_non_exhaustive()
+    }
+}
+
 /// Primary CQRS-lite Application Service orchestrating Domain, Engine, Storage, and Diagnostics (`P1-T21`).
 pub struct ApplicationService {
     pub(crate) byte_source: Arc<dyn ByteSource>,
@@ -300,7 +328,7 @@ pub struct ApplicationService {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) media_engine: Option<Arc<dyn MediaEnginePort>>,
     pub(crate) sink_factory: Option<Arc<dyn FileSinkFactory>>,
-    pub(crate) link_refresh: crate::link_refresh::LinkRefreshCoordinator,
+    pub(crate) link_refresh: crate::link_refresh_session::LinkRefreshCoordinator,
     pub(crate) staged_seq: AtomicU64,
     pub(crate) staged_probes: AsyncMutex<HashMap<DownloadId, StagedProbeEntry>>,
     pub(crate) recent_handoff_mono_ns: AsyncMutex<VecDeque<u64>>,
@@ -318,41 +346,30 @@ impl std::fmt::Debug for ApplicationService {
 }
 
 impl ApplicationService {
-    /// Constructs a new [`ApplicationService`] wiring all Hexagonal ports.
+    /// Constructs a new [`ApplicationService`] from [`ApplicationDeps`] (`C1-084`).
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        byte_source: Arc<dyn ByteSource>,
-        engine: Arc<dyn EngineControlPort>,
-        download_repo: Arc<dyn DownloadRepository>,
-        category_repo: Arc<dyn CategoryRepository>,
-        event_repo: Arc<dyn EventLogRepository>,
-        secret_store: Arc<dyn SecretStore>,
-        config_port: Arc<dyn ConfigPort>,
-        platform: Arc<dyn PlatformIntegration>,
-        diagnostics: Arc<dyn DiagnosticsPort>,
-        event_bus: Arc<dyn EventBus>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub fn new(deps: ApplicationDeps) -> Self {
         Self {
-            byte_source,
-            engine,
-            download_repo,
-            category_repo,
+            byte_source: deps.byte_source,
+            engine: deps.engine,
+            download_repo: deps.download_repo,
+            category_repo: deps.category_repo,
             queue_repo: Arc::new(InMemoryQueueRepository::new_with_main()),
-            event_repo,
-            secret_store,
-            config_port,
-            platform,
-            diagnostics,
-            event_bus,
-            clock,
+            event_repo: deps.event_repo,
+            secret_store: deps.secret_store,
+            config_port: deps.config_port,
+            platform: deps.platform,
+            diagnostics: deps.diagnostics,
+            event_bus: deps.event_bus,
+            clock: deps.clock,
             media_engine: None,
             sink_factory: None,
-            link_refresh: crate::link_refresh::LinkRefreshCoordinator::new(),
+            link_refresh: crate::link_refresh_session::LinkRefreshCoordinator::new(),
             staged_seq: AtomicU64::new(1),
             staged_probes: AsyncMutex::new(HashMap::new()),
-            recent_handoff_mono_ns: AsyncMutex::new(VecDeque::new()),
+            recent_handoff_mono_ns: AsyncMutex::new(VecDeque::with_capacity(
+                MAX_RECENT_HANDOFF_TIMESTAMPS,
+            )),
             undo_trash: AsyncMutex::new(HashMap::new()),
             in_flight_deletions: SyncMutex::new(HashSet::new()),
             filename_registry: Arc::new(FilenameReservationRegistry::new()),
@@ -373,5 +390,73 @@ impl ApplicationService {
     pub fn with_sink_factory(mut self, sink_factory: Arc<dyn FileSinkFactory>) -> Self {
         self.sink_factory = Some(sink_factory);
         self
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    struct ScriptedStream(VecDeque<AppResult<Option<Bytes>>>);
+
+    impl ByteStream for ScriptedStream {
+        fn poll_next_chunk(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<AppResult<Option<Bytes>>> {
+            Poll::Ready(self.0.pop_front().unwrap_or(Ok(None)))
+        }
+
+        fn transport_metrics(&self) -> TransportMetrics {
+            TransportMetrics::default()
+        }
+
+        fn set_stop_offset(&self, _stop_offset: u64) {}
+    }
+
+    #[tokio::test]
+    async fn peek_stream_header_replays_chunks_and_propagates_errors() {
+        let stream = Box::new(ScriptedStream(VecDeque::from([
+            Ok(Some(Bytes::new())),
+            Ok(Some(Bytes::from_static(b"PK\x03\x04"))),
+            Ok(Some(Bytes::from_static(b"rest-body"))),
+        ])));
+        let (hdr, mut rewound) = peek_stream_header(stream, 4, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(hdr, b"PK\x03\x04");
+        assert_eq!(
+            rewound.next_chunk().await.unwrap(),
+            Some(Bytes::from_static(b"PK\x03\x04"))
+        );
+        assert_eq!(
+            rewound.next_chunk().await.unwrap(),
+            Some(Bytes::from_static(b"rest-body"))
+        );
+
+        let err_stream = Box::new(ScriptedStream(VecDeque::from([Err(VortexError::coded(
+            ErrorCode::NetConnectionLost,
+            TraceId::new(),
+            "reset",
+        ))])));
+        let err = peek_stream_header(err_stream, 16, Duration::from_secs(1))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), ErrorCode::NetConnectionLost);
+    }
+
+    #[test]
+    fn url_helpers_strip_fragments_and_extract_basenames() {
+        assert_eq!(
+            normalize_url_key("  https://cdn.example.com/a.zip#section  "),
+            "https://cdn.example.com/a.zip"
+        );
+        assert_eq!(
+            basename_from_url("https://cdn.example.com/files/app.exe?v=2#top").as_deref(),
+            Some("app.exe")
+        );
+        assert_eq!(basename_from_url("https://cdn.example.com/"), None);
     }
 }

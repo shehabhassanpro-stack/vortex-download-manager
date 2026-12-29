@@ -31,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppEvent, ByteSource, ConfigPort, DownloadRepository, EngineControlPort, EventBus,
+    AppEvent, ByteSource, ConfigPort, DownloadLifecyclePort, DownloadRepository, EventBus,
     ProbeOutcome, ProtocolRouterByteSource, ResourceRequest,
 };
 use vortex_domain::{

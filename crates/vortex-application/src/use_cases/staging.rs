@@ -13,7 +13,7 @@ use crate::config::AppConfig;
 use crate::dto::{DuplicateMatchDto, StagedDownloadDto};
 use crate::ports::{AppEvent, ByteStream, OriginPinnedCredentials, ResourceInfo};
 use crate::use_cases::filename_reservation::{FilenameReservationGuard, SpaceReservationGuard};
-use crate::use_cases::{ApplicationService, run_blocking_io};
+use crate::use_cases::{ApplicationService, BURST_WINDOW_NS, run_blocking_io};
 
 /// Internal source tag distinguishing manual Add-Dialog warm previews from queued browser captures.
 pub(crate) const MANUAL_PREVIEW_SOURCE: &str = "manual_preview";
@@ -86,14 +86,16 @@ impl ApplicationService {
     }
 
     /// Immediately discards a staged download, releasing its socket, filename guard, space guard,
-    /// RAM buffer, and any persisted secrets (`P1.5-T03`).
+    /// RAM buffer, and zeroizing its in-memory credentials (`P1.5-T03`, `C1-086`).
+    ///
+    /// Staged probes never persist secrets to `SecretStore`, avoiding redundant SQLite deletes.
     ///
     /// # Errors
     /// Returns [`VortexError`] only on unexpected cleanup failure.
     pub async fn discard_staged_download(
         &self,
         staged_id: DownloadId,
-        trace_id: TraceId,
+        _trace_id: TraceId,
     ) -> AppResult<bool> {
         let (removed, snapshot) = {
             let mut guard = self.staged_probes.lock().await;
@@ -104,7 +106,6 @@ impl ApplicationService {
                 .then(|| summarize_browser_staged(&guard));
             (entry.is_some(), snap)
         };
-        let _ = self.secret_store.delete(staged_id, trace_id).await;
         if let Some((pending_count, latest_staged_id, burst_detected)) = snapshot {
             self.event_bus.publish(AppEvent::StagedDownloadsChanged {
                 pending_count,
@@ -115,12 +116,12 @@ impl ApplicationService {
         Ok(removed)
     }
 
-    /// Discards ALL pending browser-captured downloads at once (`TH-20`).
+    /// Discards ALL pending browser-captured downloads at once (`TH-20`, `C1-086`).
     ///
     /// # Errors
     /// Returns [`VortexError`] only on unexpected cleanup failure.
-    pub async fn discard_all_staged_downloads(&self, trace_id: TraceId) -> AppResult<usize> {
-        let removed_ids: Vec<DownloadId> = {
+    pub async fn discard_all_staged_downloads(&self, _trace_id: TraceId) -> AppResult<usize> {
+        let (count, snapshot) = {
             let mut guard = self.staged_probes.lock().await;
             let keys: Vec<DownloadId> = guard
                 .iter()
@@ -129,17 +130,14 @@ impl ApplicationService {
             for k in &keys {
                 let _ = guard.remove(k);
             }
-            keys
+            let snap = (!keys.is_empty()).then(|| summarize_browser_staged(&guard));
+            (keys.len(), snap)
         };
-        let count = removed_ids.len();
-        for id in removed_ids {
-            let _ = self.secret_store.delete(id, trace_id).await;
-        }
-        if count > 0 {
+        if let Some((pending_count, latest_staged_id, burst_detected)) = snapshot {
             self.event_bus.publish(AppEvent::StagedDownloadsChanged {
-                pending_count: 0,
-                latest_staged_id: None,
-                burst_detected: false,
+                pending_count,
+                latest_staged_id,
+                burst_detected,
             });
         }
         Ok(count)
@@ -177,18 +175,13 @@ impl ApplicationService {
                 .push(normalized.clone());
         }
         let updated = self.update_settings(next_cfg, trace_id).await?;
-        self.discard_staged_matching_host(staged_id, &normalized, trace_id)
+        self.discard_staged_matching_host(staged_id, &normalized)
             .await;
         Ok(updated)
     }
 
-    async fn discard_staged_matching_host(
-        &self,
-        staged_id: DownloadId,
-        normalized_host: &str,
-        trace_id: TraceId,
-    ) {
-        let (removed_ids, snapshot) = {
+    async fn discard_staged_matching_host(&self, staged_id: DownloadId, normalized_host: &str) {
+        let snapshot = {
             let mut guard = self.staged_probes.lock().await;
             let keys: Vec<DownloadId> = guard
                 .iter()
@@ -204,17 +197,15 @@ impl ApplicationService {
             for k in &keys {
                 let _ = guard.remove(k);
             }
-            (keys, summarize_browser_staged(&guard))
+            (!keys.is_empty()).then(|| summarize_browser_staged(&guard))
         };
-        for id in removed_ids {
-            let _ = self.secret_store.delete(id, trace_id).await;
+        if let Some((pending_count, latest_staged_id, burst_detected)) = snapshot {
+            self.event_bus.publish(AppEvent::StagedDownloadsChanged {
+                pending_count,
+                latest_staged_id,
+                burst_detected,
+            });
         }
-        let (pending_count, latest_staged_id, burst_detected) = snapshot;
-        self.event_bus.publish(AppEvent::StagedDownloadsChanged {
-            pending_count,
-            latest_staged_id,
-            burst_detected,
-        });
     }
 
     pub(crate) async fn contains_staged_url(&self, normalized_target_url: &str) -> bool {
@@ -227,10 +218,20 @@ impl ApplicationService {
         })
     }
 
-    /// Actively evicts expired staged probes (`> 120s` monotonic TTL), closing sockets, releasing
-    /// filename & space reservations, and zeroizing in-memory credentials (`TH-31`).
+    /// Actively evicts expired staged probes (`> 120s` monotonic TTL) and stale burst timestamps,
+    /// closing sockets, releasing filename & space reservations, and zeroizing in-memory credentials (`TH-31`, `C1-084`).
     pub async fn evict_expired_staged_probes(&self) -> usize {
         let now_mono = self.clock.monotonic_ns();
+        {
+            let mut recent = self.recent_handoff_mono_ns.lock().await;
+            while let Some(&front) = recent.front() {
+                if now_mono.saturating_sub(front) > BURST_WINDOW_NS {
+                    let _ = recent.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
         let (evicted_count, notify) = {
             let mut guard = self.staged_probes.lock().await;
             let before_total = guard.len();

@@ -14,8 +14,9 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use tokio::sync::watch;
 use vortex_application::{
-    AppResult, BrowserIntegrationStatusDto, ChildJobGuard, ClipboardPollOutcome,
-    PlatformIntegration, SleepInhibitorGuard,
+    AppResult, BrowserIntegrationStatusDto, ChildJobGuard, ClipboardPollOutcome, DesktopShellPort,
+    NativeHostRegistryPort, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+    OsSecurityPort, SleepInhibitorGuard,
 };
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::SecretString;
@@ -213,12 +214,13 @@ impl WindowsPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for WindowsPlatform {
+impl OsIdentityPort for WindowsPlatform {
     fn current_user_sid(&self, trace_id: TraceId) -> AppResult<String> {
         query_current_user_sid(trace_id)
     }
+}
 
+impl OsPowerPort for WindowsPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         trace_id: TraceId,
@@ -227,53 +229,6 @@ impl PlatformIntegration for WindowsPlatform {
             .get_or_spawn_power_worker(trace_id)?
             .acquire_guard(trace_id)?;
         Ok(Box::new(guard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        file_path: &Path,
-        source_url: &str,
-        referrer_url: Option<&str>,
-        trace_id: TraceId,
-    ) -> AppResult<()> {
-        apply_motw_and_av(file_path, source_url, referrer_url, trace_id).await
-    }
-
-    fn register_native_hosts(
-        &self,
-        bridge_exe: &Path,
-        allowed_extension_ids: &[String],
-        trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        register_native_hosts_impl(
-            &self.manifest_dir,
-            self.registry_prefix_override.as_deref(),
-            bridge_exe,
-            allowed_extension_ids,
-            trace_id,
-        )
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        check_native_hosts_impl(
-            &self.manifest_dir,
-            &self.installer_manifest_dirs,
-            self.registry_prefix_override.as_deref(),
-        )
-    }
-
-    fn is_internet_available(&self) -> bool {
-        self.online_flag.load(Ordering::Relaxed)
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        match self.metered_override.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => self
-                .get_or_spawn_mta_worker()
-                .is_some_and(MtaNetworkCostWorker::is_metered),
-        }
     }
 
     fn request_system_sleep(&self, trace_id: TraceId) -> AppResult<()> {
@@ -300,7 +255,84 @@ impl PlatformIntegration for WindowsPlatform {
             "WindowsPlatform::request_app_exit invoked before app_exit_hook was wired",
         ))
     }
+}
 
+#[async_trait]
+impl OsSecurityPort for WindowsPlatform {
+    async fn apply_motw_and_av_scan(
+        &self,
+        file_path: &Path,
+        source_url: &str,
+        referrer_url: Option<&str>,
+        trace_id: TraceId,
+    ) -> AppResult<()> {
+        apply_motw_and_av(file_path, source_url, referrer_url, trace_id).await
+    }
+
+    fn enforce_owner_only_dir_acl(&self, dir: &Path, trace_id: TraceId) -> AppResult<()> {
+        enforce_owner_only_directory_acl(dir, trace_id)
+    }
+
+    fn verify_open_file_handle(
+        &self,
+        file: &std::fs::File,
+        anchor_dir: &Path,
+        trace_id: TraceId,
+    ) -> AppResult<PathBuf> {
+        crate::handle_guard::verify_open_file_handle(file, anchor_dir, trace_id)
+    }
+
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        pid: u32,
+        trace_id: TraceId,
+    ) -> AppResult<Box<dyn ChildJobGuard>> {
+        crate::job_object::bind_pid_to_kill_on_close_job(pid, trace_id)
+    }
+}
+
+impl NativeHostRegistryPort for WindowsPlatform {
+    fn register_native_hosts(
+        &self,
+        bridge_exe: &Path,
+        allowed_extension_ids: &[String],
+        trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        register_native_hosts_impl(
+            &self.manifest_dir,
+            self.registry_prefix_override.as_deref(),
+            bridge_exe,
+            allowed_extension_ids,
+            trace_id,
+        )
+    }
+
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        check_native_hosts_impl(
+            &self.manifest_dir,
+            &self.installer_manifest_dirs,
+            self.registry_prefix_override.as_deref(),
+        )
+    }
+}
+
+impl OsNetworkProbePort for WindowsPlatform {
+    fn is_internet_available(&self) -> bool {
+        self.online_flag.load(Ordering::Relaxed)
+    }
+
+    fn is_metered_connection(&self) -> bool {
+        match self.metered_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self
+                .get_or_spawn_mta_worker()
+                .is_some_and(MtaNetworkCostWorker::is_metered),
+        }
+    }
+}
+
+impl DesktopShellPort for WindowsPlatform {
     fn free_disk_bytes(&self, target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
         query_free_disk_bytes(target_dir)
     }
@@ -324,28 +356,9 @@ impl PlatformIntegration for WindowsPlatform {
     fn open_url_in_browser(&self, url: &str, trace_id: TraceId) -> AppResult<()> {
         open_safe_url_with_shell_execute(url, trace_id)
     }
+}
 
-    fn enforce_owner_only_dir_acl(&self, dir: &Path, trace_id: TraceId) -> AppResult<()> {
-        enforce_owner_only_directory_acl(dir, trace_id)
-    }
-
-    fn verify_open_file_handle(
-        &self,
-        file: &std::fs::File,
-        anchor_dir: &Path,
-        trace_id: TraceId,
-    ) -> AppResult<PathBuf> {
-        crate::handle_guard::verify_open_file_handle(file, anchor_dir, trace_id)
-    }
-
-    fn bind_pid_to_kill_on_close_job(
-        &self,
-        pid: u32,
-        trace_id: TraceId,
-    ) -> AppResult<Box<dyn ChildJobGuard>> {
-        crate::job_object::bind_pid_to_kill_on_close_job(pid, trace_id)
-    }
-
+impl OsClipboardPort for WindowsPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         crate::clipboard::get_windows_clipboard_sequence_number()
     }
@@ -360,6 +373,10 @@ impl PlatformIntegration for WindowsPlatform {
         max_utf16_units: usize,
     ) -> ClipboardPollOutcome {
         crate::clipboard::poll_windows_clipboard_if_changed(last_seq, max_utf16_units)
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        crate::clipboard::fill_windows_clipboard_salt(dest)
     }
 }
 

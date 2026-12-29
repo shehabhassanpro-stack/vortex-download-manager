@@ -258,7 +258,7 @@ mod tests {
                     final_size_bytes: 1_000 + idx,
                 },
             );
-            bus.publish(AppEvent::Domain(env));
+            bus.publish(AppEvent::Domain(Box::new(env)));
         }
         for seq in 0..5_000_u64 {
             bus.publish(sample_progress(seq));

@@ -1,17 +1,18 @@
-//! OS platform integration, Link-Refresh broadcast payload, and application [`EventBus`] ports (`C1-071`, `C1-074`).
+//! Segregated OS platform integration capability ports (`ISP` — `C1-075`, `INV-MOD03`).
+//!
+//! Decomposes the former monolithic `21`-method `PlatformIntegration` trait into `7` narrow,
+//! single-responsibility traits (`6` purely synchronous without `#[async_trait]`, and `1` async
+//! security trait for `apply_motw_and_av_scan`), composed via a zero-cost blanket supertrait
+//! [`PlatformIntegration`] for ergonomic composition-root wiring.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::broadcast;
-use vortex_domain::{DomainEventEnvelope, DownloadId, PostCompleteAction, QueueId};
 use vortex_error::TraceId;
 use vortex_observability::SecretString;
 
 use crate::AppResult;
-use crate::config::AppConfig;
-use crate::dto::{BrowserIntegrationStatusDto, ClipboardUrlDetectedDto, ProgressSnapshotDto};
+use crate::dto::BrowserIntegrationStatusDto;
 
 /// RAII token keeping `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` active until dropped (`§24.3`).
 pub trait SleepInhibitorGuard: Send + Sync {}
@@ -56,52 +57,23 @@ impl std::fmt::Debug for ClipboardPollOutcome {
     }
 }
 
-/// OS-specific integration port (`vortex-platform` — `P1-T13`, `P1-T22`, `C1-071`).
-///
-/// Zero silent no-op defaults: every OS security/power/clipboard method MUST be implemented explicitly.
-#[async_trait]
-pub trait PlatformIntegration: Send + Sync {
+/// OS user identity capability port (synchronous — `C1-075`).
+pub trait OsIdentityPort: Send + Sync {
     /// Resolves the current OS user security identifier (`Owner SID` on Windows) for Named Pipe & Mutex naming.
     ///
     /// # Errors
     /// Returns an error if the OS process token cannot be queried.
     fn current_user_sid(&self, trace_id: TraceId) -> AppResult<String>;
+}
 
+/// OS sleep inhibition and post-completion power/exit orchestration port (synchronous — `C1-075`).
+pub trait OsPowerPort: Send + Sync {
     /// Prevents system idle sleep while active downloads are transferring.
     ///
     /// # Errors
     /// Returns an error if the OS power state call fails.
     fn acquire_sleep_inhibitor(&self, trace_id: TraceId)
     -> AppResult<Box<dyn SleepInhibitorGuard>>;
-
-    /// Writes Windows Mark-of-the-Web (`:Zone.Identifier`) and triggers `IAttachmentExecute` AV scan (`TH-07`).
-    async fn apply_motw_and_av_scan(
-        &self,
-        file_path: &Path,
-        source_url: &str,
-        referrer_url: Option<&str>,
-        trace_id: TraceId,
-    ) -> AppResult<()>;
-
-    /// Registers `com.vortex.bridge` Native Messaging manifests in `HKCU` for Brave, Chrome, and Edge (`no Admin`).
-    ///
-    /// # Errors
-    /// Returns an error if writing manifest files or `HKCU` registry keys fails.
-    fn register_native_hosts(
-        &self,
-        bridge_exe: &Path,
-        allowed_extension_ids: &[String],
-        trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>>;
-
-    /// Audits Native Messaging manifest status across Brave, Chrome, and Edge.
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto>;
-
-    /// Checks whether general internet connectivity is currently available.
-    fn is_internet_available(&self) -> bool;
-
-    /// Returns `true` when the active OS network connection is metered/cellular (`SADD §8.10` / `P2-T13`).
-    fn is_metered_connection(&self) -> bool;
 
     /// Requests OS system sleep (`SetSuspendState(false, false, false)` on Windows — `P2-T13`).
     ///
@@ -120,37 +92,20 @@ pub trait PlatformIntegration: Send + Sync {
     /// # Errors
     /// Returns a typed [`vortex_error::VortexError`] if exit orchestration fails.
     fn request_app_exit(&self, trace_id: TraceId) -> AppResult<()>;
+}
 
-    /// Queries free bytes available on the volume hosting `target_dir` (`GetDiskFreeSpaceExW` on Windows).
-    fn free_disk_bytes(&self, target_dir: &Path, trace_id: TraceId) -> Option<u64>;
-
-    /// Opens the native OS folder picker dialog (`IFileOpenDialog` / `FOS_PICKFOLDERS` on Windows — `P1.5-T05`).
-    ///
-    /// # Errors
-    /// Returns [`AppResult`] error if the OS shell dialog fails unexpectedly.
-    fn pick_folder(
+/// OS security enforcement port: MotW/AV scanning, Owner-Only NTFS DACLs, `TH-29` handle guards,
+/// and kill-on-close Job Objects (`TH-07`, `TH-29`, `TH-31`, `C1-075`).
+#[async_trait]
+pub trait OsSecurityPort: Send + Sync {
+    /// Writes Windows Mark-of-the-Web (`:Zone.Identifier`) and triggers `IAttachmentExecute` AV scan (`TH-07`).
+    async fn apply_motw_and_av_scan(
         &self,
-        initial_dir: Option<&Path>,
+        file_path: &Path,
+        source_url: &str,
+        referrer_url: Option<&str>,
         trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>>;
-
-    /// Reveals `path` inside the native OS file manager (`SHOpenFolderAndSelectItems` on Windows — `P1.5-T05`).
-    ///
-    /// # Errors
-    /// Returns [`AppResult`] error if the file does not exist or Explorer cannot be launched.
-    fn reveal_in_file_manager(&self, path: &Path, trace_id: TraceId) -> AppResult<()>;
-
-    /// Opens a completed file using the OS shell (`ShellExecuteW` respecting `MotW` `SmartScreen` — `TH-07` / `TH-23`).
-    ///
-    /// # Errors
-    /// Returns [`AppResult`] error if the file does not exist or launching fails.
-    fn open_file_safely(&self, path: &Path, trace_id: TraceId) -> AppResult<()>;
-
-    /// Opens a validated `http://` or `https://` URL in the user's default browser (`VTX-RES-006` / `UX-M01`).
-    ///
-    /// # Errors
-    /// Returns `VTX-SEC-001` if `url` is not a valid `http`/`https` URL or launching fails.
-    fn open_url_in_browser(&self, url: &str, trace_id: TraceId) -> AppResult<()>;
+    ) -> AppResult<()>;
 
     /// Hardens `dir` with a restrictive current-user-only NTFS DACL (`Owner SID` + `SYSTEM` — `TH-31`).
     ///
@@ -183,7 +138,70 @@ pub trait PlatformIntegration: Send + Sync {
         pid: u32,
         trace_id: TraceId,
     ) -> AppResult<Box<dyn ChildJobGuard>>;
+}
 
+/// Native Messaging host registration and audit port (synchronous — `C1-075`).
+pub trait NativeHostRegistryPort: Send + Sync {
+    /// Registers `com.vortex.bridge` Native Messaging manifests in `HKCU` for Brave, Chrome, Edge, and Firefox (`no Admin`).
+    ///
+    /// # Errors
+    /// Returns an error if writing manifest files or `HKCU` registry keys fails.
+    fn register_native_hosts(
+        &self,
+        bridge_exe: &Path,
+        allowed_extension_ids: &[String],
+        trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>>;
+
+    /// Audits Native Messaging manifest status across Brave, Chrome, Edge, and Firefox.
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto>;
+}
+
+/// OS network connectivity and metered-cost probe port (synchronous — `C1-075`).
+pub trait OsNetworkProbePort: Send + Sync {
+    /// Checks whether general internet connectivity is currently available.
+    fn is_internet_available(&self) -> bool;
+
+    /// Returns `true` when the active OS network connection is metered/cellular (`SADD §8.10` / `P2-T13`).
+    fn is_metered_connection(&self) -> bool;
+}
+
+/// Desktop OS shell, native folder picker, volume free-space, and safe browser launch port (synchronous — `C1-075`).
+pub trait DesktopShellPort: Send + Sync {
+    /// Queries free bytes available on the volume hosting `target_dir` (`GetDiskFreeSpaceExW` on Windows).
+    fn free_disk_bytes(&self, target_dir: &Path, trace_id: TraceId) -> Option<u64>;
+
+    /// Opens the native OS folder picker dialog (`IFileOpenDialog` / `FOS_PICKFOLDERS` on Windows — `P1.5-T05`).
+    ///
+    /// # Errors
+    /// Returns [`AppResult`] error if the OS shell dialog fails unexpectedly.
+    fn pick_folder(
+        &self,
+        initial_dir: Option<&Path>,
+        trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>>;
+
+    /// Reveals `path` inside the native OS file manager (`SHOpenFolderAndSelectItems` on Windows — `P1.5-T05`).
+    ///
+    /// # Errors
+    /// Returns [`AppResult`] error if the file does not exist or Explorer cannot be launched.
+    fn reveal_in_file_manager(&self, path: &Path, trace_id: TraceId) -> AppResult<()>;
+
+    /// Opens a completed file using the OS shell (`ShellExecuteW` respecting `MotW` `SmartScreen` — `TH-07` / `TH-23`).
+    ///
+    /// # Errors
+    /// Returns [`AppResult`] error if the file does not exist or launching fails.
+    fn open_file_safely(&self, path: &Path, trace_id: TraceId) -> AppResult<()>;
+
+    /// Opens a validated `http://` or `https://` URL in the user's default browser (`VTX-RES-006` / `UX-M01`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `url` is not a valid `http`/`https` URL or launching fails.
+    fn open_url_in_browser(&self, url: &str, trace_id: TraceId) -> AppResult<()>;
+}
+
+/// Privacy-first OS clipboard access and OS CSPRNG salt port (synchronous — `ADR-019`, `C1-075`, `C1-078`).
+pub trait OsClipboardPort: Send + Sync {
     /// Returns the monotonic OS clipboard change sequence counter (`GetClipboardSequenceNumber` on Windows — `P2-T15`).
     fn clipboard_sequence_number(&self) -> u32;
 
@@ -206,92 +224,91 @@ pub trait PlatformIntegration: Send + Sync {
         let text = self.read_clipboard_unprotected_text(max_utf16_units);
         ClipboardPollOutcome::Read { seq, text }
     }
+
+    /// Fills `dest` with cryptographically strong OS entropy (`BCryptGenRandom` on Windows /
+    /// `/dev/urandom` on Unix) to key the ephemeral in-memory BLAKE3 clipboard deduplication LRU
+    /// without pulling native C/ASM crypto crates into Level 2 (`C1-078`).
+    ///
+    /// # Errors
+    /// Returns a typed [`vortex_error::VortexError`] if the OS CSPRNG fails.
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()>;
 }
 
-/// Server-to-extension broadcast payload arming Link-Refresh capture mode (`SADD §8.7` / `P2-T14`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkRefreshBeginPayload {
-    /// Target expired/paused download ID.
-    pub download_id: DownloadId,
-    /// `TH-03`-validated `http(s)://` referrer URL (empty if absent or rejected).
-    pub referrer_url: String,
-    /// Expected sanitized filename for browser candidate matching.
-    pub expected_name: String,
-    /// Expected MIME type (empty if unknown).
-    pub expected_mime: String,
-    /// Expected total byte size, if known.
-    pub expected_size_bytes: Option<u64>,
-    /// End-to-end distributed correlation `TraceId`.
-    pub trace_id: TraceId,
+/// Zero-cost composite OS integration facade aggregating all `7` ISP capability ports (`INV-MOD03`).
+///
+/// Consumers requiring a single OS subsystem should accept the narrow capability trait directly
+/// (e.g., `Arc<dyn OsClipboardPort>` or `Arc<dyn OsSecurityPort>`); composition roots wire the
+/// full blanket [`PlatformIntegration`] without boilerplate.
+pub trait PlatformIntegration:
+    OsIdentityPort
+    + OsPowerPort
+    + OsSecurityPort
+    + NativeHostRegistryPort
+    + OsNetworkProbePort
+    + DesktopShellPort
+    + OsClipboardPort
+{
 }
 
-/// Broadcast application events consumed by UI Projection, Persistence, Tray, and IPC push (`§10.1`).
-#[derive(Debug, Clone)]
-pub enum AppEvent {
-    /// Domain aggregate transition event.
-    Domain(DomainEventEnvelope),
-    /// Throttled (`<= 10Hz`) batch of active download progress snapshots.
-    ProgressBatch(Vec<ProgressSnapshotDto>),
-    /// Live configuration hot-reload notification.
-    ConfigChanged(Arc<AppConfig>),
-    /// Live disk monitor warning (`< 256 MiB` free).
-    LowDiskSpace {
-        /// Target folder path.
-        target_dir: PathBuf,
-        /// Remaining free bytes.
-        free_bytes: u64,
-    },
-    /// Internet connectivity state transition.
-    ConnectivityChanged {
-        /// `true` when back online.
-        online: bool,
-    },
-    /// Single-instance secondary launch requested focusing UI (and optionally adding `open_url`).
-    BringToFront {
-        /// Optional URL passed on command line.
-        open_url: Option<String>,
-    },
-    /// Pending staged confirmation queue changed (UI pulls `cmd_list_staged_downloads` — zero cold-boot race!).
-    StagedDownloadsChanged {
-        /// Current count of pending staged items awaiting user confirmation.
-        pending_count: usize,
-        /// Most recently staged `DownloadId`, if any.
-        latest_staged_id: Option<String>,
-        /// `true` when multiple rapid handoffs arrived within `4s` (`Ad-Burst Storm` — `TH-20`).
-        burst_detected: bool,
-    },
-    /// Passive browser-detected media stream or video page notification (`P2-T09`).
-    MediaDetected(crate::media_port::MediaDetectedNoticeDto),
-    /// Cancellable 30-second countdown tick before executing a queue's post-completion action (`SADD §8.10` / `P2-T13`).
-    PostActionCountdown {
-        /// Queue whose completed run triggered the post-action.
-        queue_id: QueueId,
-        /// Safe post-completion action pending execution.
-        action: PostCompleteAction,
-        /// Seconds remaining before execution (`0..=30`; `0` indicates countdown elapsed and executing).
-        seconds_remaining: u32,
-    },
-    /// Emitted immediately when a pending 30-second post-action countdown is cancelled (`P2-T13`).
-    PostActionCancelled {
-        /// Queue whose post-action countdown was cancelled.
-        queue_id: QueueId,
-    },
-    /// Metered-network state transition (`P2-T13`).
-    MeteredNetworkChanged {
-        /// `true` when the active network connection is metered.
-        metered: bool,
-    },
-    /// Server-to-extension push arming Link-Refresh capture mode (`SADD §8.7` / `P2-T14`).
-    LinkRefreshRequested(LinkRefreshBeginPayload),
-    /// Calm clipboard URL detection notice (`ADR-019` / `P2-T15`, `auto_start` always `false`).
-    ClipboardUrlDetected(ClipboardUrlDetectedDto),
+impl<T> PlatformIntegration for T where
+    T: OsIdentityPort
+        + OsPowerPort
+        + OsSecurityPort
+        + NativeHostRegistryPort
+        + OsNetworkProbePort
+        + DesktopShellPort
+        + OsClipboardPort
+        + ?Sized
+{
 }
 
-/// Non-blocking publish/subscribe event bus port.
-pub trait EventBus: Send + Sync {
-    /// Publishes an [`AppEvent`] to all active subscribers.
-    fn publish(&self, event: AppEvent);
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
 
-    /// Subscribes a new broadcast receiver.
-    fn subscribe(&self) -> broadcast::Receiver<AppEvent>;
+    #[test]
+    fn clipboard_poll_outcome_debug_redacts_secret_payload() {
+        let outcome = ClipboardPollOutcome::Read {
+            seq: 7,
+            text: Some(SecretString::from(
+                "https://secret.example/token=SUPERSECRET",
+            )),
+        };
+        let rendered = format!("{outcome:?}");
+        assert!(rendered.contains("has_text: true"));
+        assert!(!rendered.contains("SUPERSECRET"));
+    }
+
+    #[test]
+    fn os_clipboard_port_default_poll_detects_unchanged_and_changed_sequences() {
+        struct MiniClipboard {
+            seq: u32,
+        }
+        impl OsClipboardPort for MiniClipboard {
+            fn clipboard_sequence_number(&self) -> u32 {
+                self.seq
+            }
+            fn read_clipboard_unprotected_text(&self, _max: usize) -> Option<SecretString> {
+                Some(SecretString::from("https://example.com/a.zip"))
+            }
+            fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+                dest.fill(0x5A);
+                Ok(())
+            }
+        }
+
+        let clip = MiniClipboard { seq: 11 };
+        assert!(matches!(
+            clip.poll_clipboard_if_changed(Some(11), 64),
+            ClipboardPollOutcome::Unchanged
+        ));
+        assert!(matches!(
+            clip.poll_clipboard_if_changed(Some(10), 64),
+            ClipboardPollOutcome::Read {
+                seq: 11,
+                text: Some(_)
+            }
+        ));
+    }
 }

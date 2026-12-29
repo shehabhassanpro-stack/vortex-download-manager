@@ -29,10 +29,12 @@ use tempfile::tempdir;
 use tokio::sync::{Barrier, Notify, watch};
 use vortex_application::{
     AppConfig, AppEvent, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream,
-    ConfigPort, DatabaseHealthPort, DownloadListFilter, DownloadRepository, EngineControlPort,
-    EventBus, EventLogRepository, FileSink, FileSinkFactory, OriginPinnedCredentials,
-    PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata,
-    SleepInhibitorGuard, TransportMetrics, VolumeSpaceLedger,
+    ConfigPort, DatabaseHealthPort, DesktopShellPort, DownloadLifecyclePort, DownloadListFilter,
+    DownloadRepository, EventBus, EventLogRepository, FileSink, FileSinkFactory,
+    NativeHostRegistryPort, OriginPinnedCredentials, OsClipboardPort, OsIdentityPort,
+    OsNetworkProbePort, OsPowerPort, OsSecurityPort, ProbeOutcome, QueueSchedulingPort,
+    ResourceInfo, ResourceRequest, SecretStore, SidecarMetadata, SleepInhibitorGuard,
+    TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Clock, DomainEventEnvelope, Download, DownloadCommand,
@@ -108,12 +110,13 @@ impl AdversarialPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for AdversarialPlatform {
+impl OsIdentityPort for AdversarialPlatform {
     fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-R2T04".to_owned())
     }
+}
 
+impl OsPowerPort for AdversarialPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         _trace_id: TraceId,
@@ -122,42 +125,6 @@ impl PlatformIntegration for AdversarialPlatform {
         Ok(Box::new(CountingSleepGuard(Arc::clone(
             &self.live_sleep_guards,
         ))))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        self.total_metered_calls.fetch_add(1, Ordering::SeqCst);
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.tokio_thread_metered_calls
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        self.metered.load(Ordering::SeqCst)
     }
 
     fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
@@ -177,28 +144,17 @@ impl PlatformIntegration for AdversarialPlatform {
         self.exit_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
 
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
-    }
-
-    fn pick_folder(
+#[async_trait]
+impl OsSecurityPort for AdversarialPlatform {
+    async fn apply_motw_and_av_scan(
         &self,
-        _initial_dir: Option<&Path>,
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
         _trace_id: TraceId,
-    ) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+    ) -> AppResult<()> {
         Ok(())
     }
 
@@ -224,13 +180,76 @@ impl PlatformIntegration for AdversarialPlatform {
         impl vortex_application::ChildJobGuard for NoopJob {}
         Ok(Box::new(NoopJob))
     }
+}
 
+impl NativeHostRegistryPort for AdversarialPlatform {
+    fn register_native_hosts(
+        &self,
+        _bridge_exe: &Path,
+        _allowed_extension_ids: &[String],
+        _trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for AdversarialPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+
+    fn is_metered_connection(&self) -> bool {
+        self.total_metered_calls.fetch_add(1, Ordering::SeqCst);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.tokio_thread_metered_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        self.metered.load(Ordering::SeqCst)
+    }
+}
+
+impl DesktopShellPort for AdversarialPlatform {
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        Some(100 * 1024 * 1024 * 1024)
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl OsClipboardPort for AdversarialPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
 
     fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
         None
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 
@@ -765,14 +784,6 @@ impl FileSink for FaultSink {
 
     async fn finalize(&self, _final_path: &Path, _trace_id: TraceId) -> AppResult<u64> {
         Ok(0)
-    }
-
-    fn write_syscall_count(&self) -> u64 {
-        0
-    }
-
-    fn total_bytes_written(&self) -> u64 {
-        0
     }
 }
 

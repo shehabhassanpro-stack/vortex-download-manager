@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use vortex_application::{AppResult, PostActionCountdownDto};
+use vortex_application::AppResult;
 use vortex_domain::{DownloadCommand, DownloadId, DownloadState, Priority, Queue, QueueId};
 use vortex_error::TraceId;
 
@@ -287,13 +287,6 @@ impl SupervisorCore {
         self.lock_inner()
             .scheduler
             .queue_runtime_stats(queue_id, now_mono_ms)
-    }
-
-    pub(crate) fn run_active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        let now_mono_ms = self.ctx.clock.monotonic_ms();
-        self.lock_inner()
-            .scheduler
-            .active_post_action_countdowns(now_mono_ms)
     }
 }
 

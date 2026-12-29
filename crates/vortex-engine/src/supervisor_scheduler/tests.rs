@@ -20,10 +20,11 @@ mod supervisor_scheduler_unit_tests {
     use tokio_util::sync::CancellationToken;
     use vortex_application::{
         AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort,
-        DatabaseHealthPort, DownloadListFilter, DownloadRepository, EngineControlPort, EventBus,
-        FileSink, FileSinkFactory, OriginPinnedCredentials, PlatformIntegration, ProbeOutcome,
-        QueueRecord, QueueRepository, ResourceRequest, SecretStore, SleepInhibitorGuard,
-        TransportMetrics, VolumeSpaceLedger,
+        DatabaseHealthPort, DesktopShellPort, DownloadLifecyclePort, DownloadListFilter,
+        DownloadRepository, EventBus, FileSink, FileSinkFactory, NativeHostRegistryPort,
+        OriginPinnedCredentials, OsClipboardPort, OsIdentityPort, OsNetworkProbePort, OsPowerPort,
+        OsSecurityPort, ProbeOutcome, QueueRecord, QueueRepository, ResourceRequest, SecretStore,
+        SleepInhibitorGuard, TransportMetrics, VolumeSpaceLedger,
     };
     use vortex_domain::{
         ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,
@@ -132,39 +133,14 @@ mod supervisor_scheduler_unit_tests {
             })
         }
     }
-    #[async_trait]
-    impl PlatformIntegration for OrderedSpyPlatform {
+    impl OsIdentityPort for OrderedSpyPlatform {
         fn current_user_sid(&self, _: TraceId) -> AppResult<String> {
             Ok("S-1-5-21-UNIT".to_owned())
         }
+    }
+    impl OsPowerPort for OrderedSpyPlatform {
         fn acquire_sleep_inhibitor(&self, _: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
             Ok(Box::new(NoopSleep))
-        }
-        async fn apply_motw_and_av_scan(
-            &self,
-            _: &Path,
-            _: &str,
-            _: Option<&str>,
-            _: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-        fn register_native_hosts(
-            &self,
-            _: &Path,
-            _: &[String],
-            _: TraceId,
-        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-            Ok(vec![])
-        }
-        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-            vec![]
-        }
-        fn is_internet_available(&self) -> bool {
-            true
-        }
-        fn is_metered_connection(&self) -> bool {
-            false
         }
         fn request_system_sleep(&self, trace_id: TraceId) -> AppResult<()> {
             self.sleep_calls.fetch_add(1, Ordering::SeqCst);
@@ -188,19 +164,16 @@ mod supervisor_scheduler_unit_tests {
             self.order.lock().unwrap().push("exit_os");
             Ok(())
         }
-        fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
-            None
-        }
-        fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
-            Ok(None)
-        }
-        fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
-            Ok(())
-        }
-        fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
+    }
+    #[async_trait]
+    impl OsSecurityPort for OrderedSpyPlatform {
+        async fn apply_motw_and_av_scan(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+            _: TraceId,
+        ) -> AppResult<()> {
             Ok(())
         }
         fn enforce_owner_only_dir_acl(&self, _: &Path, _: TraceId) -> AppResult<()> {
@@ -223,11 +196,55 @@ mod supervisor_scheduler_unit_tests {
             impl vortex_application::ChildJobGuard for NoopJob {}
             Ok(Box::new(NoopJob))
         }
+    }
+    impl NativeHostRegistryPort for OrderedSpyPlatform {
+        fn register_native_hosts(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: TraceId,
+        ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+            Ok(vec![])
+        }
+        fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+            vec![]
+        }
+    }
+    impl OsNetworkProbePort for OrderedSpyPlatform {
+        fn is_internet_available(&self) -> bool {
+            true
+        }
+        fn is_metered_connection(&self) -> bool {
+            false
+        }
+    }
+    impl DesktopShellPort for OrderedSpyPlatform {
+        fn free_disk_bytes(&self, _: &Path, _: TraceId) -> Option<u64> {
+            None
+        }
+        fn pick_folder(&self, _: Option<&Path>, _: TraceId) -> AppResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn reveal_in_file_manager(&self, _: &Path, _: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_file_safely(&self, _: &Path, _: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+        fn open_url_in_browser(&self, _: &str, _: TraceId) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl OsClipboardPort for OrderedSpyPlatform {
         fn clipboard_sequence_number(&self) -> u32 {
             0
         }
         fn read_clipboard_unprotected_text(&self, _: usize) -> Option<SecretString> {
             None
+        }
+        fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+            dest.fill(0xA5);
+            Ok(())
         }
     }
 

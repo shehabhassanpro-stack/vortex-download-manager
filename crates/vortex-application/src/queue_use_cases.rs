@@ -142,7 +142,7 @@ impl ApplicationService {
         self.engine
             .set_queue_speed_limit(queue.id.clone(), queue.speed_limit_bps);
         self.engine.sync_queue(queue.clone(), trace_id).await?;
-        let _ = self.engine.tick_scheduler(trace_id).await;
+        self.engine.tick_scheduler(trace_id).await?;
 
         let now_ms = self.clock.now_unix_ms();
         Ok(self.project_queue_dto(&queue, now_ms).await)
@@ -282,14 +282,6 @@ impl ApplicationService {
         trace_id: TraceId,
     ) -> AppResult<bool> {
         self.engine.cancel_post_action(queue_id, trace_id).await
-    }
-
-    /// Drives one deterministic scheduler evaluation cycle (time windows, metered-network guard, and 30s countdowns).
-    ///
-    /// # Errors
-    /// Returns [`VortexError`] if scheduler evaluation fails.
-    pub async fn tick_scheduler(&self, trace_id: TraceId) -> AppResult<()> {
-        self.engine.tick_scheduler(trace_id).await
     }
 
     async fn project_queue_dto(&self, q: &Queue, now_ms: i64) -> QueueDto {

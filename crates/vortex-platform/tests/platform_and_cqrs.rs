@@ -22,10 +22,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppResult, ApplicationService, BrowserHandoffCommand,
-    ByteSource, ByteStream, ConfigPort, DownloadFilterDto, DownloadRepository, EventBus,
-    FallbackReason, FileSinkFactory, PlatformIntegration, PrepareAddInput, ProbeOutcome,
-    ResourceInfo, ResourceRequest, SidecarMetadata, TransportMetrics,
+    AddDownloadCommand, AppConfig, AppResult, ApplicationDeps, ApplicationService,
+    BrowserHandoffCommand, ByteSource, ByteStream, ConfigPort, DesktopShellPort, DownloadFilterDto,
+    DownloadRepository, EventBus, FallbackReason, FileSinkFactory, NativeHostRegistryPort,
+    OsNetworkProbePort, OsPowerPort, OsSecurityPort, PrepareAddInput, ProbeOutcome, ResourceInfo,
+    ResourceRequest, SidecarMetadata, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, FakeClock, Priority, QueueId, RangeSet, Resource,
@@ -388,19 +389,19 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
         clock.clone(),
     ));
 
-    let app = ApplicationService::new(
-        mock_source.clone(),
-        supervisor.clone(),
-        dl_repo.clone(),
-        cat_repo,
-        ev_repo,
-        secrets,
-        cfg.clone(),
-        platform.clone(),
-        diag,
-        bus.clone(),
-        clock.clone(),
-    );
+    let app = ApplicationService::new(ApplicationDeps {
+        byte_source: mock_source.clone(),
+        engine: supervisor.clone(),
+        download_repo: dl_repo.clone(),
+        category_repo: cat_repo,
+        event_repo: ev_repo,
+        secret_store: secrets,
+        config_port: cfg.clone(),
+        platform: platform.clone(),
+        diagnostics: diag,
+        event_bus: bus.clone(),
+        clock: clock.clone(),
+    });
 
     // 3. `prepare_add_download` + `add_download(staged_id)` reuses warm stream (`probe_count` stays `1` == `0ms` start!)
     let preview = app
@@ -767,19 +768,19 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         clock.clone(),
     ));
 
-    let app = ApplicationService::new(
-        mock_source,
-        supervisor.clone(),
-        dl_repo.clone(),
-        cat_repo,
-        ev_repo,
-        secrets,
-        cfg.clone(),
-        platform.clone(),
-        diag,
-        bus,
-        clock.clone(),
-    );
+    let app = ApplicationService::new(ApplicationDeps {
+        byte_source: mock_source,
+        engine: supervisor.clone(),
+        download_repo: dl_repo.clone(),
+        category_repo: cat_repo,
+        event_repo: ev_repo,
+        secret_store: secrets,
+        config_port: cfg.clone(),
+        platform: platform.clone(),
+        diagnostics: diag,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     // 1. Safe ZIP capture with `auto_start: false` -> staged cleanly (0 bytes written to disk!), VerifiedMatch!
     let zip_ack = app

@@ -19,19 +19,20 @@ use vortex_observability::SecretString;
 pub const LINK_REFRESH_SESSION_TTL_MS: i64 = 10 * 60 * 1_000;
 
 /// Active Link Refresh capture session lifetime in monotonic nanoseconds (`10 minutes` — `C1-088`).
-pub const LINK_REFRESH_SESSION_TTL_NS: u64 = 10 * 60 * 1_000_000_000;
+pub(crate) const LINK_REFRESH_SESSION_TTL_NS: u64 = 10 * 60 * 1_000_000_000;
 
 /// Maximum simultaneous armed Link Refresh sessions tracked in memory (`Anti-DoS` cap).
-pub const MAX_ACTIVE_LINK_REFRESH_SESSIONS: usize = 32;
+pub(crate) const MAX_ACTIVE_LINK_REFRESH_SESSIONS: usize = 32;
 
 /// Strict budget for verifying an IPC `linkRefresh.candidate` inside Extension's `2.0s`
 /// `SafeSuggestGuard` window (`Protocol-Spec.md` §4 & `P2-T11` / `C1-087`).
-pub const LINK_REFRESH_CANDIDATE_BUDGET: Duration = Duration::from_millis(1_500);
+pub(crate) const LINK_REFRESH_CANDIDATE_BUDGET: Duration = Duration::from_millis(1_500);
 
 /// Probe/prefix verification timeout for user-initiated manual Link Refresh (`20s` — `C1-088`).
 pub const LINK_REFRESH_MANUAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Probe/prefix verification timeout for automated non-IPC Link Refresh (`8s` — `C1-088`).
+#[cfg(any(test, feature = "test-utils"))]
 pub const LINK_REFRESH_AUTO_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Active in-memory Link Refresh session tracked by [`LinkRefreshCoordinator`].
@@ -61,9 +62,9 @@ struct MonotonicSessionEntry {
 }
 
 /// Thread-safe registry of active Link Refresh capture sessions and per-download refresh locks
-/// (`P2-T14` / `C1-088`).
+/// (`P2-T14` / `C1-088` / `C1-093`).
 #[derive(Debug, Default)]
-pub struct LinkRefreshCoordinator {
+pub(crate) struct LinkRefreshCoordinator {
     sessions: AsyncMutex<AHashMap<DownloadId, MonotonicSessionEntry>>,
     refresh_locks: SyncMutex<HashMap<DownloadId, Weak<AsyncMutex<()>>>>,
 }
@@ -71,7 +72,7 @@ pub struct LinkRefreshCoordinator {
 impl LinkRefreshCoordinator {
     /// Creates an empty [`LinkRefreshCoordinator`].
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sessions: AsyncMutex::new(AHashMap::new()),
             refresh_locks: SyncMutex::new(HashMap::new()),
@@ -82,7 +83,7 @@ impl LinkRefreshCoordinator {
     /// attempts on the same download while allowing distinct downloads to refresh concurrently
     /// (`C1-088`). Prunes dead [`Weak`] entries automatically.
     #[must_use]
-    pub fn lock_for_download(&self, download_id: DownloadId) -> Arc<AsyncMutex<()>> {
+    pub(crate) fn lock_for_download(&self, download_id: DownloadId) -> Arc<AsyncMutex<()>> {
         let mut guard = self
             .refresh_locks
             .lock()
@@ -98,7 +99,7 @@ impl LinkRefreshCoordinator {
 
     /// Registers or refreshes a session for `session.download_id` anchored to `now_mono_ns`,
     /// evicting expired entries first and oldest monotonic entry when at capacity (`C1-088`).
-    pub async fn register(&self, session: LinkRefreshSession, now_mono_ns: u64) {
+    pub(crate) async fn register(&self, session: LinkRefreshSession, now_mono_ns: u64) {
         let mut guard = self.sessions.lock().await;
         guard.retain(|_, entry| now_mono_ns < entry.expires_mono_ns);
         if guard.len() >= MAX_ACTIVE_LINK_REFRESH_SESSIONS
@@ -119,7 +120,7 @@ impl LinkRefreshCoordinator {
     }
 
     /// Returns the active non-expired session for `download_id` at monotonic timestamp `now_mono_ns`.
-    pub async fn get_active(
+    pub(crate) async fn get_active(
         &self,
         download_id: DownloadId,
         now_mono_ns: u64,
@@ -130,12 +131,12 @@ impl LinkRefreshCoordinator {
     }
 
     /// Removes any active session for `download_id`. Returns `true` if one existed.
-    pub async fn cancel(&self, download_id: DownloadId) -> bool {
+    pub(crate) async fn cancel(&self, download_id: DownloadId) -> bool {
         self.sessions.lock().await.remove(&download_id).is_some()
     }
 
     /// Evicts expired sessions (`now_mono_ns >= expires_mono_ns`) and returns the number removed.
-    pub async fn evict_expired(&self, now_mono_ns: u64) -> usize {
+    pub(crate) async fn evict_expired(&self, now_mono_ns: u64) -> usize {
         let mut guard = self.sessions.lock().await;
         let before = guard.len();
         guard.retain(|_, entry| now_mono_ns < entry.expires_mono_ns);
@@ -143,7 +144,8 @@ impl LinkRefreshCoordinator {
     }
 
     /// Returns count of currently active non-expired sessions at `now_mono_ns`.
-    pub async fn active_count(&self, now_mono_ns: u64) -> usize {
+    #[cfg(test)]
+    async fn active_count(&self, now_mono_ns: u64) -> usize {
         let mut guard = self.sessions.lock().await;
         guard.retain(|_, entry| now_mono_ns < entry.expires_mono_ns);
         guard.len()

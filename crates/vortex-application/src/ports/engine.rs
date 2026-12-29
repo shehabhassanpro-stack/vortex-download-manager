@@ -1,4 +1,8 @@
-//! Engine orchestration and diagnostic health ports (`vortex-engine`, `vortex-platform`, `C1-071`).
+//! Segregated engine orchestration capability ports (`ISP` — `C1-075`, `INV-MOD03`).
+//!
+//! Splits the former monolithic `21`-method `EngineControlPort` into `4` orthogonal capability
+//! traits ([`DownloadLifecyclePort`], [`BandwidthControlPort`], [`QueueSchedulingPort`],
+//! [`DiskInspectionPort`]) composed via a zero-cost blanket supertrait [`EngineControlPort`].
 
 use std::path::Path;
 
@@ -8,18 +12,12 @@ use vortex_domain::{Download, DownloadId, HashAlgorithm, Priority, Queue, QueueI
 use vortex_error::TraceId;
 
 use crate::AppResult;
-use crate::dto::{
-    DiagnosticBundleReportDto, HealthStatusDto, LogEntryDto, PostActionCountdownDto,
-    ProgressSnapshotDto,
-};
+use crate::dto::ProgressSnapshotDto;
 use crate::ports::network::{ByteStream, ResourceInfo};
 
-/// Port implemented by `vortex-engine`'s `Supervisor` so `vortex-application` commands orchestrate
-/// active downloads without Level 2 depending on Level 3 (`Hexagonal DIP`, `C1-071`).
-///
-/// Zero silent no-op defaults: every engine lifecycle and scheduler method MUST be implemented explicitly.
+/// Download transfer lifecycle orchestration port (`C1-075`).
 #[async_trait]
-pub trait EngineControlPort: Send + Sync {
+pub trait DownloadLifecyclePort: Send + Sync {
     /// Starts or enqueues a `Download` (optionally reusing an already-opened `ProbeOutcome::Transferable` stream for `0ms` start!).
     async fn start_download(
         &self,
@@ -48,12 +46,22 @@ pub trait EngineControlPort: Send + Sync {
     /// Returns latest live progress snapshots for active downloads.
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto>;
 
+    /// Executes Graceful Shutdown (`<= 5s` budget: flush all actors + checkpoints).
+    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()>;
+}
+
+/// Live hierarchical bandwidth-cap control port (synchronous — zero `#[async_trait]`, `C1-075`).
+pub trait BandwidthControlPort: Send + Sync {
     /// Updates or clears the live per-download bandwidth limit (`P2-T03`).
     fn set_download_speed_limit(&self, id: DownloadId, limit_bps: Option<u64>);
 
     /// Updates or clears the live per-queue bandwidth limit (`P2-T03`).
     fn set_queue_speed_limit(&self, queue_id: QueueId, limit_bps: Option<u64>);
+}
 
+/// Multi-queue scheduling, priority assignment, and post-action countdown port (`P2-T13`, `C1-075`).
+#[async_trait]
+pub trait QueueSchedulingPort: Send + Sync {
     /// Synchronizes a [`Queue`] definition into the live `MultiQueueScheduler` and `HierarchicalRateLimiter` (`P2-T13`).
     async fn sync_queue(&self, queue: Queue, trace_id: TraceId) -> AppResult<()>;
 
@@ -90,10 +98,11 @@ pub trait EngineControlPort: Send + Sync {
 
     /// Returns live per-queue `(active_count, queued_count, pending_post_action_secs)` counters (`P2-T13`).
     async fn queue_runtime_stats(&self, queue_id: &QueueId) -> (u32, u32, Option<u32>);
+}
 
-    /// Returns all currently ticking post-completion action countdowns (`P2-T13`).
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto>;
-
+/// On-disk integrity hashing and partial `.vortex` prefix inspection port (`P2-T04`, `P2-T14`, `C1-075`).
+#[async_trait]
+pub trait DiskInspectionPort: Send + Sync {
     /// Computes the cryptographic lowercase hex digest of an existing downloaded file on disk (`P2-T04`).
     async fn compute_file_hash(
         &self,
@@ -112,36 +121,49 @@ pub trait EngineControlPort: Send + Sync {
         len: usize,
         trace_id: TraceId,
     ) -> AppResult<Bytes>;
-
-    /// Executes Graceful Shutdown (`<= 5s` budget: flush all actors + checkpoints).
-    async fn shutdown_gracefully(&self, trace_id: TraceId) -> AppResult<()>;
 }
 
-/// Self-Health Check, Live Redacted Logs, 30m Debug Mode, and Sanitized `.zip` Diagnostic Bundle port (`P1-T23` & `P1-T34`).
-#[async_trait]
-pub trait DiagnosticsPort: Send + Sync {
-    /// Runs the system-wide Self-Health Check (`Core` + `SQLite` + `Named Pipe` + `Browser Registry` + `Disk`).
-    async fn check_health(&self, trace_id: TraceId) -> AppResult<HealthStatusDto>;
+/// Zero-cost composite engine orchestration facade aggregating all `4` ISP capability ports
+/// (`Hexagonal DIP`, `C1-071`, `C1-075`, `INV-MOD03`).
+pub trait EngineControlPort:
+    DownloadLifecyclePort + BandwidthControlPort + QueueSchedulingPort + DiskInspectionPort
+{
+}
 
-    /// Builds an in-memory preview manifest of the sanitized diagnostic bundle without writing to disk yet.
-    async fn preview_bundle(&self, trace_id: TraceId) -> AppResult<DiagnosticBundleReportDto>;
+impl<T> EngineControlPort for T where
+    T: DownloadLifecyclePort
+        + BandwidthControlPort
+        + QueueSchedulingPort
+        + DiskInspectionPort
+        + ?Sized
+{
+}
 
-    /// Generates and writes the sanitized `.zip` diagnostic bundle to `dest_zip_path`.
-    async fn export_bundle(
-        &self,
-        dest_zip_path: &Path,
-        trace_id: TraceId,
-    ) -> AppResult<DiagnosticBundleReportDto>;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Mutex;
 
-    /// Returns the most recent `limit` redacted events from the in-memory `FlightRecorder`.
-    fn recent_logs(&self, limit: usize) -> Vec<LogEntryDto>;
+    use super::*;
 
-    /// Enables or disables live `DEBUG` mode (auto-reverting after 30 minutes when enabled).
-    ///
-    /// # Errors
-    /// Returns [`AppResult`] error if the tracing filter cannot be reloaded.
-    fn set_debug_mode(&self, enabled: bool, trace_id: TraceId) -> AppResult<bool>;
+    #[test]
+    fn bandwidth_control_port_is_purely_synchronous_and_object_safe() {
+        struct RecordingLimiter(Mutex<Vec<(Option<DownloadId>, Option<u64>)>>);
 
-    /// Returns whether live `DEBUG` mode is currently active.
-    fn is_debug_mode_active(&self) -> bool;
+        impl BandwidthControlPort for RecordingLimiter {
+            fn set_download_speed_limit(&self, id: DownloadId, limit_bps: Option<u64>) {
+                self.0.lock().unwrap().push((Some(id), limit_bps));
+            }
+            fn set_queue_speed_limit(&self, _queue_id: QueueId, limit_bps: Option<u64>) {
+                self.0.lock().unwrap().push((None, limit_bps));
+            }
+        }
+
+        let limiter = RecordingLimiter(Mutex::new(Vec::new()));
+        let dyn_port: &dyn BandwidthControlPort = &limiter;
+        let dl = DownloadId::new();
+        dyn_port.set_download_speed_limit(dl, Some(1_024));
+        dyn_port.set_queue_speed_limit(QueueId::main_queue(), None);
+        assert_eq!(limiter.0.lock().unwrap().len(), 2);
+    }
 }

@@ -12,22 +12,22 @@ use crate::AppResult;
 pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Default safety reserve on target volumes (`256 MiB` — `§23.4` & `§30.2`).
-pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default minimum browser-captured file size (`1 MiB` — `§30.2`).
-pub const DEFAULT_MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
+pub(crate) const DEFAULT_MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 
 /// Maximum permitted `capture_rules.min_file_size_bytes` (`10 GiB` — `C1-072`).
-pub const MAX_CAPTURE_MIN_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_MIN_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Maximum entries permitted in `capture_rules.extensions` (`C1-072`).
-pub const MAX_CAPTURE_EXTENSIONS: usize = 256;
+pub(crate) const MAX_CAPTURE_EXTENSIONS: usize = 256;
 
 /// Maximum entries permitted in `capture_rules.mime_types` (`C1-072`).
-pub const MAX_CAPTURE_MIME_TYPES: usize = 256;
+pub(crate) const MAX_CAPTURE_MIME_TYPES: usize = 256;
 
 /// Maximum entries permitted in `capture_rules.excluded_hosts` (`C1-072`).
-pub const MAX_CAPTURE_EXCLUDED_HOSTS: usize = 512;
+pub(crate) const MAX_CAPTURE_EXCLUDED_HOSTS: usize = 512;
 
 /// Minimum required free disk reserve (`64 MiB`).
 const MIN_FREE_DISK_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -49,7 +49,10 @@ pub enum ThemePreference {
 /// Local feature flags for Trunk-Based Development & kill-switches (`§24.4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Frozen flat boolean tauri-specta wire contract in apps/desktop/ui/src/bindings/generated.ts"
+)]
 pub struct FeatureFlags {
     /// Reserved kill-switch; read by `feature_enabled()` (experimental HTTP/3 QUIC — Phase 3).
     pub enable_http3: bool,
@@ -209,7 +212,10 @@ impl CaptureRulesConfig {
 /// Root strongly-typed configuration persisted atomically in `config.toml` (`§24.4` & `§30.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Frozen flat boolean tauri-specta wire contract in apps/desktop/ui/src/bindings/generated.ts"
+)]
 pub struct AppConfig {
     /// Schema version (`1`).
     pub schema_version: u32,
@@ -257,27 +263,30 @@ pub struct AppConfig {
 }
 
 #[derive(Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[serde(transparent)]
+struct WireBool(bool);
+
+#[derive(Deserialize)]
 struct AppConfigWire {
     schema_version: u32,
     max_connections_per_download: u8,
-    auto_scale_connections: bool,
-    enable_http2: bool,
+    auto_scale_connections: WireBool,
+    enable_http2: WireBool,
     max_concurrent_downloads: u8,
     checkpoint_interval_secs: SafeJsUint,
     idle_timeout_secs: SafeJsUint,
     max_retries: u32,
     min_free_disk_bytes: SafeJsUint,
     default_download_dir: PathBuf,
-    auto_start_handoff: bool,
-    warm_instant_webview: bool,
-    prevent_sleep_while_active: bool,
-    clipboard_monitor_enabled: bool,
+    auto_start_handoff: WireBool,
+    warm_instant_webview: WireBool,
+    prevent_sleep_while_active: WireBool,
+    clipboard_monitor_enabled: WireBool,
     theme: ThemePreference,
     language: String,
     global_speed_limit_bps: Option<SafeJsUint>,
-    allow_private_network: bool,
-    pause_on_metered_network: bool,
+    allow_private_network: WireBool,
+    pause_on_metered_network: WireBool,
     capture_rules: CaptureRulesConfig,
     feature_flags: FeatureFlags,
 }
@@ -289,23 +298,23 @@ impl TryFrom<AppConfigWire> for AppConfig {
         let cfg = Self {
             schema_version: wire.schema_version,
             max_connections_per_download: wire.max_connections_per_download,
-            auto_scale_connections: wire.auto_scale_connections,
-            enable_http2: wire.enable_http2,
+            auto_scale_connections: wire.auto_scale_connections.0,
+            enable_http2: wire.enable_http2.0,
             max_concurrent_downloads: wire.max_concurrent_downloads,
             checkpoint_interval_secs: wire.checkpoint_interval_secs,
             idle_timeout_secs: wire.idle_timeout_secs,
             max_retries: wire.max_retries,
             min_free_disk_bytes: wire.min_free_disk_bytes,
             default_download_dir: wire.default_download_dir,
-            auto_start_handoff: wire.auto_start_handoff,
-            warm_instant_webview: wire.warm_instant_webview,
-            prevent_sleep_while_active: wire.prevent_sleep_while_active,
-            clipboard_monitor_enabled: wire.clipboard_monitor_enabled,
+            auto_start_handoff: wire.auto_start_handoff.0,
+            warm_instant_webview: wire.warm_instant_webview.0,
+            prevent_sleep_while_active: wire.prevent_sleep_while_active.0,
+            clipboard_monitor_enabled: wire.clipboard_monitor_enabled.0,
             theme: wire.theme,
             language: wire.language,
             global_speed_limit_bps: wire.global_speed_limit_bps,
-            allow_private_network: wire.allow_private_network,
-            pause_on_metered_network: wire.pause_on_metered_network,
+            allow_private_network: wire.allow_private_network.0,
+            pause_on_metered_network: wire.pause_on_metered_network.0,
             capture_rules: wire.capture_rules,
             feature_flags: wire.feature_flags,
         };
@@ -544,4 +553,66 @@ fn validate_rule_list(
 
 fn sec_err(trace_id: TraceId, detail: impl Into<String>) -> VortexError {
     VortexError::coded(ErrorCode::SecPolicyViolation, trace_id, detail)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_flags_and_download_dir_validation_enforce_bounds() {
+        let flags = FeatureFlags::default();
+        assert!(flags.feature_enabled("enable_youtube_hybrid"));
+        assert!(!flags.feature_enabled("enable_http3"));
+        assert!(!flags.feature_enabled("unknown_flag"));
+
+        let tid = TraceId::new();
+        for bad in [
+            "",
+            "relative/path",
+            r"\\attacker\share\dl",
+            "//attacker/share/dl",
+            "C:/Downloads/../Windows",
+            "C:/Downloads\nEvil",
+        ] {
+            assert_eq!(
+                validate_download_dir(Path::new(bad), tid)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::SecPolicyViolation,
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_rules_and_app_config_validate_reject_wildcards_and_zero_caps() {
+        let tid = TraceId::new();
+        let mut rules = CaptureRulesConfig::default();
+        rules.validate(tid).unwrap();
+
+        rules.extensions.push("*".to_owned());
+        assert_eq!(
+            rules.validate(tid).unwrap_err().code(),
+            ErrorCode::SecPolicyViolation
+        );
+
+        let cfg_zero_cap = AppConfig {
+            global_speed_limit_bps: Some(SafeJsUint::from(0_u32)),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            cfg_zero_cap.validate(tid).unwrap_err().code(),
+            ErrorCode::SecPolicyViolation
+        );
+        let cfg_bad_ver = AppConfig {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION + 1,
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            cfg_bad_ver.validate(tid).unwrap_err().code(),
+            ErrorCode::DbCorruptOrIncompatible
+        );
+    }
 }

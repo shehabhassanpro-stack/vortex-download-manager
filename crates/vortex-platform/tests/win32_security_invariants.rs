@@ -16,7 +16,7 @@ mod windows_tests {
     use std::process::Command;
 
     use tempfile::tempdir;
-    use vortex_application::PlatformIntegration;
+    use vortex_application::DesktopShellPort;
     use vortex_error::{ErrorCode, TraceId};
     use vortex_platform::{
         FOLDER_DIALOG_OPTIONS, HkcuTestKeyGuard, ValidatedSid, WindowsPlatform,

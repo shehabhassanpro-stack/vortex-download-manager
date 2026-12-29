@@ -44,8 +44,6 @@ pub enum FallbackReason {
     SingleUseToken,
     /// Interactive session/authentication challenge (`401`/`407`).
     AuthChallenge,
-    /// Browser already downloaded `>= 80%` of a small fast file.
-    BrowserNearlyDone,
 }
 
 impl FallbackReason {
@@ -56,7 +54,6 @@ impl FallbackReason {
             Self::WafTlsBound => "waf_tls_bound",
             Self::SingleUseToken => "single_use_token",
             Self::AuthChallenge => "auth_challenge",
-            Self::BrowserNearlyDone => "browser_nearly_done",
         }
     }
 }
@@ -259,4 +256,58 @@ pub trait ByteSource: Send + Sync {
     /// Quarantines a degraded remote peer IP strictly within the matching protocol `scheme`
     /// (`"http"`/`"https"` vs `"ftp"`/`"ftps"`) for `ttl` (`C1-077`).
     fn quarantine_slow_peer(&self, scheme: &str, ip: IpAddr, ttl: Duration);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    struct VecStream(VecDeque<Bytes>);
+
+    impl ByteStream for VecStream {
+        fn poll_next_chunk(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<AppResult<Option<Bytes>>> {
+            Poll::Ready(Ok(self.0.pop_front()))
+        }
+
+        fn transport_metrics(&self) -> TransportMetrics {
+            TransportMetrics::default()
+        }
+
+        fn set_stop_offset(&self, _stop_offset: u64) {}
+    }
+
+    #[tokio::test]
+    async fn fallback_reason_request_defaults_and_zero_box_stream_work() {
+        assert_eq!(FallbackReason::WafTlsBound.as_str(), "waf_tls_bound");
+        assert_eq!(FallbackReason::SingleUseToken.as_str(), "single_use_token");
+        assert_eq!(FallbackReason::AuthChallenge.as_str(), "auth_challenge");
+
+        let req = ResourceRequest::new(
+            DownloadId::new(),
+            "https://example.com/a.bin",
+            TraceId::new(),
+        );
+        assert!(!req.is_browser_handoff);
+        assert!(!req.allow_private_redirect);
+
+        let mut stream = VecStream(VecDeque::from([
+            Bytes::from_static(b"hello"),
+            Bytes::from_static(b"world"),
+        ]));
+        assert_eq!(
+            next_stream_chunk(&mut stream).await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        assert_eq!(
+            stream.next_chunk().await.unwrap(),
+            Some(Bytes::from_static(b"world"))
+        );
+        assert_eq!(stream.next_chunk().await.unwrap(), None);
+    }
 }

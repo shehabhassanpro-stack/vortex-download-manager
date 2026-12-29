@@ -429,7 +429,6 @@ impl fmt::Debug for StagedDownloadDto {
 /// Result of `HandoffFromBrowser` (`Protocol-Spec.md` §2.2 & §4 — `Probe-Before-Commit`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_excessive_bools)]
 pub struct BrowserHandoffResultDto {
     /// Created or staged `DownloadId` (when `accepted == true`).
     pub download_id: Option<String>,
@@ -441,4 +440,36 @@ pub struct BrowserHandoffResultDto {
     pub fallback_to_browser: bool,
     /// Canonical fallback reason (`"waf_tls_bound"`, `"single_use_token"`, `"probe_timeout"`, ...).
     pub fallback_reason: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_speed_clamps_non_finite_and_negative_values_to_zero() {
+        assert!((sanitize_speed_bps(1234.5) - 1234.5).abs() < f64::EPSILON);
+        assert!(sanitize_speed_bps(-10.0).abs() < f64::EPSILON);
+        assert!(sanitize_speed_bps(f64::NAN).abs() < f64::EPSILON);
+        assert!(sanitize_speed_bps(f64::INFINITY).abs() < f64::EPSILON);
+        assert!(sanitize_speed_bps(f64::NEG_INFINITY).abs() < f64::EPSILON);
+
+        let snap = ProgressSnapshotDto {
+            download_id: "id".to_owned(),
+            state_slug: "downloading".to_owned(),
+            downloaded_bytes: SafeJsUint::from(10_u32),
+            total_size: Some(SafeJsUint::from(100_u32)),
+            speed_fast_bps: f64::NAN,
+            speed_slow_bps: f64::INFINITY,
+            eta_secs: None,
+            active_workers: 1,
+            protocol: None,
+            concurrency_mode: None,
+            bins: Vec::new(),
+        };
+        let sanitized = snap.sanitized();
+        assert!(sanitized.speed_fast_bps.abs() < f64::EPSILON);
+        assert!(sanitized.speed_slow_bps.abs() < f64::EPSILON);
+    }
 }

@@ -40,9 +40,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber as _;
 use vortex_application::{
     AppConfig, AppResult, BrowserIntegrationStatusDto, ByteSource, ByteStream, ConfigPort as _,
-    DownloadRepository as _, EngineControlPort as _, EventBus, FileSink, FileSinkFactory,
-    PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest, SleepInhibitorGuard,
-    SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
+    DesktopShellPort, DownloadLifecyclePort as _, DownloadRepository as _, EventBus, FileSink,
+    FileSinkFactory, NativeHostRegistryPort, OsClipboardPort, OsIdentityPort, OsNetworkProbePort,
+    OsPowerPort, OsSecurityPort, PlatformIntegration, ProbeOutcome, ResourceInfo, ResourceRequest,
+    SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, DownloadState, Priority, QueueId, Resource,
@@ -422,48 +423,18 @@ struct TestPlatform {
     acl_calls: AtomicUsize,
 }
 
-#[async_trait]
-impl PlatformIntegration for TestPlatform {
+impl OsIdentityPort for TestPlatform {
     fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-TEST".to_owned())
     }
+}
 
+impl OsPowerPort for TestPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         _trace_id: TraceId,
     ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        false
     }
 
     fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
@@ -477,28 +448,17 @@ impl PlatformIntegration for TestPlatform {
     fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
+}
 
-    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
-        None
-    }
-
-    fn pick_folder(
+#[async_trait]
+impl OsSecurityPort for TestPlatform {
+    async fn apply_motw_and_av_scan(
         &self,
-        _initial_dir: Option<&Path>,
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
         _trace_id: TraceId,
-    ) -> AppResult<Option<std::path::PathBuf>> {
-        Ok(None)
-    }
-
-    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+    ) -> AppResult<()> {
         Ok(())
     }
 
@@ -523,7 +483,60 @@ impl PlatformIntegration for TestPlatform {
     ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
         vortex_platform::bind_pid_to_kill_on_close_job(pid, trace_id)
     }
+}
 
+impl NativeHostRegistryPort for TestPlatform {
+    fn register_native_hosts(
+        &self,
+        _bridge_exe: &Path,
+        _allowed_extension_ids: &[String],
+        _trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for TestPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+
+impl DesktopShellPort for TestPlatform {
+    fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
+        None
+    }
+
+    fn pick_folder(
+        &self,
+        _initial_dir: Option<&Path>,
+        _trace_id: TraceId,
+    ) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn reveal_in_file_manager(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_file_safely(&self, _path: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl OsClipboardPort for TestPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
@@ -533,6 +546,11 @@ impl PlatformIntegration for TestPlatform {
         _max_utf16_units: usize,
     ) -> Option<vortex_observability::SecretString> {
         None
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 

@@ -62,7 +62,8 @@ impl ApplicationService {
             let _ = FilenameSanitizer::validate_http_url(&notice.page_url)?;
         }
         notice.title = FilenameSanitizer::sanitize_untrusted(&notice.title);
-        self.event_bus.publish(AppEvent::MediaDetected(notice));
+        self.event_bus
+            .publish(AppEvent::MediaDetected(Box::new(notice)));
         Ok(())
     }
 
@@ -127,17 +128,31 @@ impl ApplicationService {
             .append(std::slice::from_ref(&added_ev), trace_id)
             .await
         {
-            let _ = self.download_repo.delete(download_id, trace_id).await;
+            if let Err(rb_err) = self.download_repo.delete(download_id, trace_id).await {
+                tracing::warn!(
+                    %trace_id,
+                    %download_id,
+                    error_code = %rb_err.code(),
+                    "Compensating media download_repo.delete failed after event append error"
+                );
+            }
             return Err(err);
         }
 
         match engine.dispatch_media_download(cmd, trace_id).await {
             Ok(ack) => {
-                self.event_bus.publish(AppEvent::Domain(added_ev));
+                self.event_bus.publish(AppEvent::Domain(Box::new(added_ev)));
                 Ok(ack)
             }
             Err(err) => {
-                let _ = self.download_repo.delete(download_id, trace_id).await;
+                if let Err(rb_err) = self.download_repo.delete(download_id, trace_id).await {
+                    tracing::warn!(
+                        %trace_id,
+                        %download_id,
+                        error_code = %rb_err.code(),
+                        "Compensating media download_repo.delete failed after dispatch error"
+                    );
+                }
                 Err(err)
             }
         }

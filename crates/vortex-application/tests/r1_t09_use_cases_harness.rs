@@ -23,14 +23,16 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::{Barrier, Notify, broadcast, watch};
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService, BrowserHandoffCommand,
-    BrowserIntegrationStatusDto, ByteSource, ByteStream, CategoryRecord, CategoryRepository,
-    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadFilterDto, DownloadListFilter,
-    DownloadRepository, EngineControlPort, EventBus, EventLogRepository, FallbackReason, FileSink,
-    FileSinkFactory, HealthStatusDto, LogEntryDto, OriginPinnedCredentials, PlatformIntegration,
-    PostActionCountdownDto, PrepareAddInput, ProbeOutcome, ProgressSnapshotDto, ResourceInfo,
-    ResourceRequest, SecretStore, SleepInhibitorGuard, SpaceReservationId, TransportMetrics,
-    VolumeSpaceLedger,
+    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService,
+    BandwidthControlPort, BrowserHandoffCommand, BrowserIntegrationStatusDto, ByteSource,
+    ByteStream, CategoryRecord, CategoryRepository, ConfigPort, DesktopShellPort,
+    DiagnosticBundleReportDto, DiagnosticsPort, DiskInspectionPort, DownloadFilterDto,
+    DownloadLifecyclePort, DownloadListFilter, DownloadRepository, EngineControlPort, EventBus,
+    EventLogRepository, FallbackReason, FileSink, FileSinkFactory, HealthStatusDto, LogEntryDto,
+    NativeHostRegistryPort, OriginPinnedCredentials, OsClipboardPort, OsIdentityPort,
+    OsNetworkProbePort, OsPowerPort, OsSecurityPort, PlatformIntegration, PrepareAddInput,
+    ProbeOutcome, ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo, ResourceRequest,
+    SecretStore, SleepInhibitorGuard, SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, Clock, DomainEventEnvelope, Download, DownloadCommand,
@@ -582,7 +584,7 @@ impl SpyEngine {
 }
 
 #[async_trait]
-impl EngineControlPort for SpyEngine {
+impl DownloadLifecyclePort for SpyEngine {
     async fn start_download(
         &self,
         download: Download,
@@ -644,8 +646,18 @@ impl EngineControlPort for SpyEngine {
         self.snapshots.lock().unwrap().clone()
     }
 
+    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl BandwidthControlPort for SpyEngine {
     fn set_download_speed_limit(&self, _id: DownloadId, _limit_bps: Option<u64>) {}
     fn set_queue_speed_limit(&self, _queue_id: QueueId, _limit_bps: Option<u64>) {}
+}
+
+#[async_trait]
+impl QueueSchedulingPort for SpyEngine {
     async fn sync_queue(&self, _queue: Queue, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -683,10 +695,10 @@ impl EngineControlPort for SpyEngine {
     async fn queue_runtime_stats(&self, _queue_id: &QueueId) -> (u32, u32, Option<u32>) {
         (0, 0, None)
     }
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        Vec::new()
-    }
+}
 
+#[async_trait]
+impl DiskInspectionPort for SpyEngine {
     async fn compute_file_hash(
         &self,
         _path: &Path,
@@ -710,10 +722,6 @@ impl EngineControlPort for SpyEngine {
         _trace_id: TraceId,
     ) -> AppResult<Bytes> {
         Ok(Bytes::new())
-    }
-
-    async fn shutdown_gracefully(&self, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
     }
 }
 
@@ -857,49 +865,18 @@ impl SpyPlatform {
     }
 }
 
-#[async_trait]
-impl PlatformIntegration for SpyPlatform {
+impl OsIdentityPort for SpyPlatform {
     fn current_user_sid(&self, _trace_id: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-1000-1000-1000-1001".to_owned())
     }
+}
 
+impl OsPowerPort for SpyPlatform {
     fn acquire_sleep_inhibitor(
         &self,
         _trace_id: TraceId,
     ) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(DummySleepGuard))
-    }
-
-    async fn apply_motw_and_av_scan(
-        &self,
-        _file_path: &Path,
-        _source_url: &str,
-        _referrer_url: Option<&str>,
-        _trace_id: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn register_native_hosts(
-        &self,
-        _bridge_exe: &Path,
-        _allowed_extension_ids: &[String],
-        _trace_id: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        self.sleep_blocking_if_configured();
-        Ok(Vec::new())
-    }
-
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-
-    fn is_metered_connection(&self) -> bool {
-        false
     }
 
     fn request_system_sleep(&self, _trace_id: TraceId) -> AppResult<()> {
@@ -913,7 +890,71 @@ impl PlatformIntegration for SpyPlatform {
     fn request_app_exit(&self, _trace_id: TraceId) -> AppResult<()> {
         Ok(())
     }
+}
 
+#[async_trait]
+impl OsSecurityPort for SpyPlatform {
+    async fn apply_motw_and_av_scan(
+        &self,
+        _file_path: &Path,
+        _source_url: &str,
+        _referrer_url: Option<&str>,
+        _trace_id: TraceId,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn verify_open_file_handle(
+        &self,
+        _file: &std::fs::File,
+        anchor_dir: &Path,
+        _trace_id: TraceId,
+    ) -> AppResult<PathBuf> {
+        Ok(anchor_dir.to_path_buf())
+    }
+
+    fn bind_pid_to_kill_on_close_job(
+        &self,
+        _pid: u32,
+        _trace_id: TraceId,
+    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
+        struct NoopJob;
+        impl vortex_application::ChildJobGuard for NoopJob {}
+        Ok(Box::new(NoopJob))
+    }
+}
+
+impl NativeHostRegistryPort for SpyPlatform {
+    fn register_native_hosts(
+        &self,
+        _bridge_exe: &Path,
+        _allowed_extension_ids: &[String],
+        _trace_id: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        self.sleep_blocking_if_configured();
+        Ok(Vec::new())
+    }
+
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for SpyPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+
+impl DesktopShellPort for SpyPlatform {
     fn free_disk_bytes(&self, _target_dir: &Path, _trace_id: TraceId) -> Option<u64> {
         Some(self.free_bytes.load(Ordering::SeqCst))
     }
@@ -944,36 +985,20 @@ impl PlatformIntegration for SpyPlatform {
         self.opened_urls.lock().unwrap().push(url.to_owned());
         Ok(())
     }
+}
 
-    fn enforce_owner_only_dir_acl(&self, _dir: &Path, _trace_id: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-
-    fn verify_open_file_handle(
-        &self,
-        _file: &std::fs::File,
-        anchor_dir: &Path,
-        _trace_id: TraceId,
-    ) -> AppResult<PathBuf> {
-        Ok(anchor_dir.to_path_buf())
-    }
-
-    fn bind_pid_to_kill_on_close_job(
-        &self,
-        _pid: u32,
-        _trace_id: TraceId,
-    ) -> AppResult<Box<dyn vortex_application::ChildJobGuard>> {
-        struct NoopJob;
-        impl vortex_application::ChildJobGuard for NoopJob {}
-        Ok(Box::new(NoopJob))
-    }
-
+impl OsClipboardPort for SpyPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
 
     fn read_clipboard_unprotected_text(&self, _max_utf16_units: usize) -> Option<SecretString> {
         None
+    }
+
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0x55);
+        Ok(())
     }
 }
 
@@ -1185,19 +1210,19 @@ impl Harness {
         };
 
         let app = Arc::new(
-            ApplicationService::new(
-                Arc::clone(&byte_source) as Arc<dyn ByteSource>,
-                Arc::clone(&engine) as Arc<dyn EngineControlPort>,
-                Arc::clone(&repo) as Arc<dyn DownloadRepository>,
-                Arc::new(NoopCategoryRepo),
-                Arc::new(SpyEventRepo::new()),
-                Arc::clone(&secrets) as Arc<dyn SecretStore>,
-                Arc::new(MemConfigPort::new(cfg)),
-                Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
-                Arc::new(NoopDiagnostics),
-                Arc::clone(&bus) as Arc<dyn EventBus>,
-                Arc::clone(&clock) as Arc<dyn Clock>,
-            )
+            ApplicationService::new(ApplicationDeps {
+                byte_source: Arc::clone(&byte_source) as Arc<dyn ByteSource>,
+                engine: Arc::clone(&engine) as Arc<dyn EngineControlPort>,
+                download_repo: Arc::clone(&repo) as Arc<dyn DownloadRepository>,
+                category_repo: Arc::new(NoopCategoryRepo),
+                event_repo: Arc::new(SpyEventRepo::new()),
+                secret_store: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+                config_port: Arc::new(MemConfigPort::new(cfg)),
+                platform: Arc::clone(&platform) as Arc<dyn PlatformIntegration>,
+                diagnostics: Arc::new(NoopDiagnostics),
+                event_bus: Arc::clone(&bus) as Arc<dyn EventBus>,
+                clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            })
             .with_sink_factory(sink_factory),
         );
 

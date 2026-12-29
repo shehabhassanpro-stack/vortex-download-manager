@@ -1,20 +1,21 @@
 //! Hexagonal Ports (Traits) isolating Core Domain & Application from Level 3 Adapters
-//! (`P1-T06`, `C1-071`, `C1-073`, `C1-074`, `C1-076`).
+//! (`P1-T06`, `C1-071`, `C1-073`, `C1-074`, `C1-075`, `C1-076`, `C1-078`).
 
+mod diagnostics;
 mod engine;
+mod events;
 mod io;
 mod network;
 mod platform;
 mod storage;
 
-pub use crate::media_port::{
-    MediaBatchDispatchRequestDto, MediaDetectedNoticeDto, MediaDownloadDispatchAckDto,
-    MediaDownloadDispatchCommand, MediaEnginePort, MediaFormatChoice, MediaInspectCommand,
-    MediaInspectResultDto, MediaPlaylistEntryDto, MediaSourceKind, MediaStreamOptionDto,
-    MediaSubtitleOptionDto,
-};
 pub use crate::origin_credentials::OriginPinnedCredentials;
-pub use engine::{DiagnosticsPort, EngineControlPort};
+pub use diagnostics::DiagnosticsPort;
+pub use engine::{
+    BandwidthControlPort, DiskInspectionPort, DownloadLifecyclePort, EngineControlPort,
+    QueueSchedulingPort,
+};
+pub use events::{AppEvent, EventBus, LinkRefreshBeginPayload};
 pub use io::{
     FileSink, FileSinkFactory, SidecarMetadata, SpaceReservationId, VolumeSpaceLedger,
     WriteSlabMut, WriteSlabPort,
@@ -24,8 +25,9 @@ pub use network::{
     ResourceInfo, ResourceRequest, TransportMetrics, next_stream_chunk,
 };
 pub use platform::{
-    AppEvent, ChildJobGuard, ClipboardPollOutcome, EventBus, LinkRefreshBeginPayload,
-    PlatformIntegration, SleepInhibitorGuard,
+    ChildJobGuard, ClipboardPollOutcome, DesktopShellPort, NativeHostRegistryPort, OsClipboardPort,
+    OsIdentityPort, OsNetworkProbePort, OsPowerPort, OsSecurityPort, PlatformIntegration,
+    SleepInhibitorGuard,
 };
 pub use storage::{
     CategoryRecord, CategoryRepository, ConfigPort, DatabaseHealthPort, DownloadListFilter,

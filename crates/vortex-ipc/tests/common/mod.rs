@@ -15,14 +15,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::sync::{broadcast, watch};
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ApplicationService, BrowserIntegrationStatusDto, ByteSource,
-    ByteStream, CategoryRecord, CategoryRepository, ChildJobGuard, ConfigPort,
-    DiagnosticBundleReportDto, DiagnosticsPort, DownloadListFilter, DownloadRepository,
-    EngineControlPort, EventBus, EventLogRepository, HealthStatusDto, LogEntryDto,
-    MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand, MediaEnginePort,
-    MediaInspectCommand, MediaInspectResultDto, MediaSourceKind, OriginPinnedCredentials,
-    PlatformIntegration, PostActionCountdownDto, ProbeOutcome, ProgressSnapshotDto, ResourceInfo,
-    ResourceRequest, SecretStore, SleepInhibitorGuard, TransportMetrics,
+    AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService, BandwidthControlPort,
+    BrowserIntegrationStatusDto, ByteSource, ByteStream, CategoryRecord, CategoryRepository,
+    ChildJobGuard, ConfigPort, DesktopShellPort, DiagnosticBundleReportDto, DiagnosticsPort,
+    DiskInspectionPort, DownloadLifecyclePort, DownloadListFilter, DownloadRepository, EventBus,
+    EventLogRepository, HealthStatusDto, LogEntryDto, MediaDownloadDispatchAckDto,
+    MediaDownloadDispatchCommand, MediaEnginePort, MediaInspectCommand, MediaInspectResultDto,
+    MediaSourceKind, NativeHostRegistryPort, OriginPinnedCredentials, OsClipboardPort,
+    OsIdentityPort, OsNetworkProbePort, OsPowerPort, OsSecurityPort, ProbeOutcome,
+    ProgressSnapshotDto, QueueSchedulingPort, ResourceInfo, ResourceRequest, SecretStore,
+    SleepInhibitorGuard, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Checksum, DomainEventEnvelope, Download, DownloadId, DownloadState,
@@ -348,7 +350,7 @@ impl ConfigPort for StubConfigPort {
 struct StubEngine;
 
 #[async_trait]
-impl EngineControlPort for StubEngine {
+impl DownloadLifecyclePort for StubEngine {
     async fn start_download(
         &self,
         _d: Download,
@@ -372,8 +374,18 @@ impl EngineControlPort for StubEngine {
     async fn active_snapshots(&self) -> Vec<ProgressSnapshotDto> {
         Vec::new()
     }
+    async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl BandwidthControlPort for StubEngine {
     fn set_download_speed_limit(&self, _id: DownloadId, _l: Option<u64>) {}
     fn set_queue_speed_limit(&self, _q: QueueId, _l: Option<u64>) {}
+}
+
+#[async_trait]
+impl QueueSchedulingPort for StubEngine {
     async fn sync_queue(&self, _q: Queue, _t: TraceId) -> AppResult<()> {
         Ok(())
     }
@@ -411,9 +423,10 @@ impl EngineControlPort for StubEngine {
     async fn queue_runtime_stats(&self, _q: &QueueId) -> (u32, u32, Option<u32>) {
         (0, 0, None)
     }
-    async fn active_post_action_countdowns(&self) -> Vec<PostActionCountdownDto> {
-        Vec::new()
-    }
+}
+
+#[async_trait]
+impl DiskInspectionPort for StubEngine {
     async fn compute_file_hash(
         &self,
         _p: &Path,
@@ -440,9 +453,6 @@ impl EngineControlPort for StubEngine {
             "stub",
         ))
     }
-    async fn shutdown_gracefully(&self, _t: TraceId) -> AppResult<()> {
-        Ok(())
-    }
 }
 
 struct StubSleepGuard;
@@ -453,39 +463,15 @@ impl ChildJobGuard for StubJobGuard {}
 
 struct StubPlatform;
 
-#[async_trait]
-impl PlatformIntegration for StubPlatform {
+impl OsIdentityPort for StubPlatform {
     fn current_user_sid(&self, _t: TraceId) -> AppResult<String> {
         Ok("S-1-5-21-TEST".to_owned())
     }
+}
+
+impl OsPowerPort for StubPlatform {
     fn acquire_sleep_inhibitor(&self, _t: TraceId) -> AppResult<Box<dyn SleepInhibitorGuard>> {
         Ok(Box::new(StubSleepGuard))
-    }
-    async fn apply_motw_and_av_scan(
-        &self,
-        _p: &Path,
-        _u: &str,
-        _r: Option<&str>,
-        _t: TraceId,
-    ) -> AppResult<()> {
-        Ok(())
-    }
-    fn register_native_hosts(
-        &self,
-        _b: &Path,
-        _ids: &[String],
-        _t: TraceId,
-    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
-        Ok(Vec::new())
-    }
-    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
-        Vec::new()
-    }
-    fn is_internet_available(&self) -> bool {
-        true
-    }
-    fn is_metered_connection(&self) -> bool {
-        false
     }
     fn request_system_sleep(&self, _t: TraceId) -> AppResult<()> {
         Ok(())
@@ -496,19 +482,17 @@ impl PlatformIntegration for StubPlatform {
     fn request_app_exit(&self, _t: TraceId) -> AppResult<()> {
         Ok(())
     }
-    fn free_disk_bytes(&self, _dir: &Path, _t: TraceId) -> Option<u64> {
-        Some(100_000_000_000)
-    }
-    fn pick_folder(&self, _i: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
-        Ok(())
-    }
-    fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+}
+
+#[async_trait]
+impl OsSecurityPort for StubPlatform {
+    async fn apply_motw_and_av_scan(
+        &self,
+        _p: &Path,
+        _u: &str,
+        _r: Option<&str>,
+        _t: TraceId,
+    ) -> AppResult<()> {
         Ok(())
     }
     fn enforce_owner_only_dir_acl(&self, _d: &Path, _t: TraceId) -> AppResult<()> {
@@ -529,6 +513,50 @@ impl PlatformIntegration for StubPlatform {
     ) -> AppResult<Box<dyn ChildJobGuard>> {
         Ok(Box::new(StubJobGuard))
     }
+}
+
+impl NativeHostRegistryPort for StubPlatform {
+    fn register_native_hosts(
+        &self,
+        _b: &Path,
+        _ids: &[String],
+        _t: TraceId,
+    ) -> AppResult<Vec<BrowserIntegrationStatusDto>> {
+        Ok(Vec::new())
+    }
+    fn check_native_hosts(&self) -> Vec<BrowserIntegrationStatusDto> {
+        Vec::new()
+    }
+}
+
+impl OsNetworkProbePort for StubPlatform {
+    fn is_internet_available(&self) -> bool {
+        true
+    }
+    fn is_metered_connection(&self) -> bool {
+        false
+    }
+}
+
+impl DesktopShellPort for StubPlatform {
+    fn free_disk_bytes(&self, _dir: &Path, _t: TraceId) -> Option<u64> {
+        Some(100_000_000_000)
+    }
+    fn pick_folder(&self, _i: Option<&Path>, _t: TraceId) -> AppResult<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn reveal_in_file_manager(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_file_safely(&self, _p: &Path, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _u: &str, _t: TraceId) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+impl OsClipboardPort for StubPlatform {
     fn clipboard_sequence_number(&self) -> u32 {
         0
     }
@@ -537,6 +565,10 @@ impl PlatformIntegration for StubPlatform {
         _m: usize,
     ) -> Option<vortex_observability::SecretString> {
         None
+    }
+    fn fill_clipboard_salt(&self, dest: &mut [u8]) -> AppResult<()> {
+        dest.fill(0xA5);
+        Ok(())
     }
 }
 
@@ -596,19 +628,19 @@ pub fn build_test_app_and_bus(
     let (cfg_tx, _) = watch::channel(Arc::new(cfg));
     let bus = Arc::new(TestEventBus::new(bus_capacity));
     let app = Arc::new(
-        ApplicationService::new(
+        ApplicationService::new(ApplicationDeps {
             byte_source,
-            Arc::new(StubEngine),
-            Arc::new(StubDownloadRepo(Mutex::new(Vec::new()))),
-            Arc::new(StubCategoryRepo),
-            Arc::new(StubEventRepo),
-            Arc::new(StubSecretStore),
-            Arc::new(StubConfigPort(cfg_tx)),
-            Arc::new(StubPlatform),
-            Arc::new(StubDiagnostics { logs }),
-            bus.clone(),
-            Arc::new(SystemClock::new()),
-        )
+            engine: Arc::new(StubEngine),
+            download_repo: Arc::new(StubDownloadRepo(Mutex::new(Vec::new()))),
+            category_repo: Arc::new(StubCategoryRepo),
+            event_repo: Arc::new(StubEventRepo),
+            secret_store: Arc::new(StubSecretStore),
+            config_port: Arc::new(StubConfigPort(cfg_tx)),
+            platform: Arc::new(StubPlatform),
+            diagnostics: Arc::new(StubDiagnostics { logs }),
+            event_bus: bus.clone(),
+            clock: Arc::new(SystemClock::new()),
+        })
         .with_media_engine(media_engine),
     );
     (app, bus)

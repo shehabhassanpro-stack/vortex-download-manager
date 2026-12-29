@@ -14,17 +14,9 @@ use crate::AppResult;
 use crate::config::AppConfig;
 use crate::dto::{BrowserIntegrationStatusDto, ChecksumVerificationDto};
 use crate::ports::AppEvent;
-use crate::use_cases::{ApplicationService, run_blocking_io};
+use crate::use_cases::{ApplicationService, EVENT_LOG_RETENTION_MS, run_blocking_io};
 
 impl ApplicationService {
-    /// Starts or resumes a persisted download by `id`.
-    ///
-    /// # Errors
-    /// Returns `VTX-RES-001` if `id` does not exist.
-    pub async fn start_download(&self, id: DownloadId, trace_id: TraceId) -> AppResult<()> {
-        self.engine.resume_download(id, trace_id).await
-    }
-
     /// Durably pauses an active or queued download.
     ///
     /// # Errors
@@ -78,8 +70,26 @@ impl ApplicationService {
         let updated = self.config_port.update(new_config, trace_id).await?;
         self.event_bus
             .publish(AppEvent::ConfigChanged(Arc::clone(&updated)));
-        let _ = self.engine.tick_scheduler(trace_id).await;
+        if let Err(err) = self.engine.tick_scheduler(trace_id).await {
+            tracing::warn!(
+                %trace_id,
+                error_code = %err.code(),
+                "Scheduler refresh tick after settings update returned error"
+            );
+        }
         Ok(updated)
+    }
+
+    /// Prunes persisted audit event log entries older than `90` days (`EVENT_LOG_RETENTION_MS`, `C1-078`).
+    ///
+    /// # Errors
+    /// Returns [`VortexError`] if the underlying event repository pruning query fails.
+    pub async fn prune_expired_event_logs(&self, trace_id: TraceId) -> AppResult<u64> {
+        let cutoff = self
+            .clock
+            .now_unix_ms()
+            .saturating_sub(EVENT_LOG_RETENTION_MS);
+        self.event_repo.prune_before(cutoff, trace_id).await
     }
 
     /// Current immutable [`AppConfig`] snapshot.
@@ -386,7 +396,7 @@ impl ApplicationService {
             self.event_repo
                 .append(std::slice::from_ref(&envelope), trace_id)
                 .await?;
-            self.event_bus.publish(AppEvent::Domain(envelope));
+            self.event_bus.publish(AppEvent::Domain(Box::new(envelope)));
         }
         Ok(())
     }

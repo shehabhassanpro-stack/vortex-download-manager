@@ -29,10 +29,10 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use vortex_application::{
-    AddDownloadCommand, AppEvent, AppResult, ApplicationService, ByteSource, ByteStream,
-    ConfigPort, DiagnosticsPort, DownloadRepository, EngineControlPort, EventBus, FileSinkFactory,
-    PlatformIntegration, PrepareAddInput, ProbeOutcome, ResourceRequest, SidecarMetadata,
-    TransportMetrics,
+    AddDownloadCommand, AppEvent, AppResult, ApplicationDeps, ApplicationService, ByteSource,
+    ByteStream, ConfigPort, DiagnosticsPort, DownloadLifecyclePort, DownloadRepository, EventBus,
+    FileSinkFactory, PlatformIntegration, PrepareAddInput, ProbeOutcome, ResourceRequest,
+    SidecarMetadata, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, Checksum, DomainEvent, DownloadId, DownloadState, HashAlgorithm, Priority, RangeSet,
@@ -455,19 +455,19 @@ async fn build_bench_harness(max_conns: u8, tid: TraceId) -> BenchHarness {
         clock.clone(),
     );
 
-    let app = ApplicationService::new(
-        spy,
-        supervisor.clone(),
-        dl_repo.clone(),
-        cat_repo,
-        ev_repo,
-        secrets,
-        cfg_mgr,
+    let app = ApplicationService::new(ApplicationDeps {
+        byte_source: spy,
+        engine: supervisor.clone(),
+        download_repo: dl_repo.clone(),
+        category_repo: cat_repo,
+        event_repo: ev_repo,
+        secret_store: secrets,
+        config_port: cfg_mgr,
         platform,
         diagnostics,
-        bus_dyn,
+        event_bus: bus_dyn,
         clock,
-    );
+    });
 
     BenchHarness {
         _data_dir: data_dir,

@@ -24,11 +24,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use vortex_application::{
-    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationService, ByteSource, ByteStream,
-    ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort, DownloadRepository, EngineControlPort,
-    EventBus, HealthStatusDto, LinkRefreshCandidateCommand, LinkRefreshLaunchMode, LogEntryDto,
-    OriginPinnedCredentials, ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore,
-    TransportMetrics,
+    AddDownloadCommand, AppConfig, AppEvent, AppResult, ApplicationDeps, ApplicationService,
+    ByteSource, ByteStream, ConfigPort, DiagnosticBundleReportDto, DiagnosticsPort,
+    DownloadLifecyclePort, DownloadRepository, EventBus, HealthStatusDto,
+    LinkRefreshCandidateCommand, LinkRefreshLaunchMode, LogEntryDto, OriginPinnedCredentials,
+    ProbeOutcome, ResourceInfo, ResourceRequest, SecretStore, TransportMetrics,
 };
 use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
@@ -231,19 +231,19 @@ async fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestH
     );
 
     let app = Arc::new(
-        ApplicationService::new(
+        ApplicationService::new(ApplicationDeps {
             byte_source,
-            supervisor.clone(),
-            dl_repo.clone(),
-            cat_repo,
-            ev_repo,
-            secrets.clone(),
-            cfg_port,
-            platform.clone(),
-            Arc::new(StubDiagnostics),
-            bus_dyn,
+            engine: supervisor.clone(),
+            download_repo: dl_repo.clone(),
+            category_repo: cat_repo,
+            event_repo: ev_repo,
+            secret_store: secrets.clone(),
+            config_port: cfg_port,
+            platform: platform.clone(),
+            diagnostics: Arc::new(StubDiagnostics),
+            event_bus: bus_dyn,
             clock,
-        )
+        })
         .with_queue_repo(queue_repo)
         .with_sink_factory(sink_factory),
     );

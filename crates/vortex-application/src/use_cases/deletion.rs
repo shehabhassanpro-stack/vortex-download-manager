@@ -149,10 +149,18 @@ impl ApplicationService {
         }
 
         if entry.download.state().is_active() {
-            let _ =
+            if let Err(err) =
                 entry
                     .download
-                    .apply(DownloadCommand::Pause, self.clock.now_unix_ms(), trace_id);
+                    .apply(DownloadCommand::Pause, self.clock.now_unix_ms(), trace_id)
+            {
+                tracing::warn!(
+                    %trace_id,
+                    download_id = %id,
+                    error_code = %err.code(),
+                    "Undo restore could not transition active state to Paused"
+                );
+            }
             if let Err(err) = self.download_repo.save(&entry.download, trace_id).await {
                 self.undo_trash.lock().await.insert(id, entry);
                 return Err(err);
@@ -216,13 +224,29 @@ impl ApplicationService {
         }
 
         // Step 2 (SecretStore Cleanup): Strictly AFTER DB row deletion committed.
-        let _ = self.secret_store.delete(id, trace_id).await;
+        if let Err(err) = self.secret_store.delete(id, trace_id).await {
+            tracing::warn!(
+                %trace_id,
+                download_id = %id,
+                error_code = %err.code(),
+                "SecretStore cleanup failed after permanent download DB deletion"
+            );
+        }
 
         // Step 3 (Offloaded Disk Cleanup): Strictly on spawn_blocking, anchored via safe_join.
         let save_dir = entry.download.save_dir().to_path_buf();
         let file_name = entry.download.file_name().to_owned();
         let delete_final = entry.delete_completed_file;
-        let _ = remove_download_files_blocking(save_dir, file_name, delete_final, trace_id).await;
+        if let Err(err) =
+            remove_download_files_blocking(save_dir, file_name, delete_final, trace_id).await
+        {
+            tracing::warn!(
+                %trace_id,
+                download_id = %id,
+                error_code = %err.code(),
+                "Background file cleanup task failed during permanent deletion"
+            );
+        }
 
         // Release filename reservation ONLY after disk files are removed.
         drop(entry.filename_guard);
@@ -253,8 +277,15 @@ async fn remove_download_files_blocking(
             candidates.push(file_name);
         }
         for name in candidates {
-            if let Ok(path) = FilenameSanitizer::safe_join(&save_dir, &name) {
-                let _ = std::fs::remove_file(path);
+            if let Ok(path) = FilenameSanitizer::safe_join(&save_dir, &name)
+                && let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    %trace_id,
+                    error = %err,
+                    "Could not remove download artifact file during permanent purge"
+                );
             }
         }
         Ok(())

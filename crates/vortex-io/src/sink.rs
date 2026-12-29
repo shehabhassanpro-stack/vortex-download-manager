@@ -232,6 +232,18 @@ impl SparseFileSink {
         })?
     }
 
+    /// Total OS positional write syscalls executed by this sink (verifies `Per-Worker Coalescing`).
+    #[must_use]
+    pub fn write_syscall_count(&self) -> u64 {
+        self.write_syscalls.load(Ordering::Relaxed)
+    }
+
+    /// Total payload bytes written by this sink across `write_at` calls.
+    #[must_use]
+    pub fn total_bytes_written(&self) -> u64 {
+        self.written_bytes.load(Ordering::Relaxed)
+    }
+
     fn clone_open_file(&self, trace_id: TraceId) -> AppResult<Arc<File>> {
         let guard = self.inner.read().map_err(|_| {
             VortexError::coded(
@@ -544,14 +556,6 @@ impl FileSink for SparseFileSink {
     async fn finalize(&self, final_path: &Path, trace_id: TraceId) -> AppResult<u64> {
         self.finalize_verified(&self.anchor_dir, final_path, false, trace_id)
             .await
-    }
-
-    fn write_syscall_count(&self) -> u64 {
-        self.write_syscalls.load(Ordering::Relaxed)
-    }
-
-    fn total_bytes_written(&self) -> u64 {
-        self.written_bytes.load(Ordering::Relaxed)
     }
 }
 
