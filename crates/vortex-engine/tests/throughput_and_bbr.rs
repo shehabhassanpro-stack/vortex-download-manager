@@ -152,19 +152,19 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     let url = format!("{}/files/{size}?seed={seed}", lab.base_url());
     let trace = TraceId::new();
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "coalesce-64mb.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "coalesce-64mb.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -207,19 +207,19 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     // Follow-up download on the SAME proven fast host exercises `proven_workers` 0ms parallel burst!
     let burst_size: u64 = 4 * 1024 * 1024;
     let burst_url = format!("{}/files/{burst_size}?seed=1799", lab.base_url());
-    let (dl2, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(burst_url.clone()),
-        burst_url,
-        dl_dir.clone(),
-        "proven-burst-4mb.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (dl2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(burst_url.clone()),
+        url_redacted: burst_url,
+        save_dir: dl_dir.clone(),
+        file_name: "proven-burst-4mb.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id2 = dl2.id();
     repo.save(&dl2, trace).await.unwrap();
@@ -234,19 +234,19 @@ async fn per_worker_coalescing_64mb_8_workers_executes_under_64_write_syscalls_a
     // Non-range `3 MiB` file exercises `>= 2 MiB` coalesced slab flush in the sequential path!
     let seq_size: u64 = 3 * 1024 * 1024;
     let seq_url = format!("{}/no-range/{seq_size}?seed=1798", lab.base_url());
-    let (dl3, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(seq_url.clone()),
-        seq_url,
-        dl_dir.clone(),
-        "non-range-3mb.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        3_000,
-        trace,
-    )
+    let (dl3, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(seq_url.clone()),
+        url_redacted: seq_url,
+        save_dir: dl_dir.clone(),
+        file_name: "non-range-3mb.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 3_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id3 = dl3.id();
     repo.save(&dl3, trace).await.unwrap();
@@ -287,19 +287,19 @@ async fn transient_net_connection_lost_does_not_poison_host_profile_or_collapse_
     );
     let trace = TraceId::new();
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "transient-reset.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "transient-reset.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -349,19 +349,19 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
     let url = format!("{}/per-conn-cap/1572864/{size}?seed={seed}", lab.base_url());
     let trace = TraceId::new();
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "bbr-autoscale.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "bbr-autoscale.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -384,19 +384,19 @@ async fn bbr_gradient2_auto_scales_up_on_per_conn_capped_host() {
     // Follow-up download on the SAME proven fast host exercises `proven_workers` 0ms parallel burst!
     let burst_size: u64 = 4 * 1024 * 1024;
     let burst_url = format!("{}/files/{burst_size}?seed=1797", lab.base_url());
-    let (dl2, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(burst_url.clone()),
-        burst_url,
-        dl_dir.clone(),
-        "bbr-proven-burst.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (dl2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(burst_url.clone()),
+        url_redacted: burst_url,
+        save_dir: dl_dir.clone(),
+        file_name: "bbr-proven-burst.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id2 = dl2.id();
     repo.save(&dl2, trace).await.unwrap();
@@ -442,19 +442,19 @@ async fn endgame_hedged_request_rescues_slow_tail_straggler_with_exact_sha256() 
     let trace = TraceId::new();
 
     let t0 = Instant::now();
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "tail-straggler.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "tail-straggler.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.resource_mut().max_chunk_lease_bytes = Some(1024 * 1024);
     let id = dl.id();
@@ -535,19 +535,19 @@ async fn high_bdp_http2_transfer_and_header_bomb_rejection_th27() {
     );
 
     // 3. Full 16 MiB multi-stream HTTP/2 download through `EngineSupervisor` with exact SHA-256!
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "http2-16mb.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "http2-16mb.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -603,33 +603,33 @@ async fn hierarchical_rate_limiter_hot_reload_accurate_and_zero_bbr_rollbacks() 
     let url1 = format!("{}/files/{file_size}?seed={seed1}", lab.base_url());
     let url2 = format!("{}/files/{file_size}?seed={seed2}", lab.base_url());
 
-    let (dl1, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url1.clone()),
-        url1,
-        dl_dir.clone(),
-        "rate-limit-a.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl1, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url1.clone()),
+        url_redacted: url1,
+        save_dir: dl_dir.clone(),
+        file_name: "rate-limit-a.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
-    let (dl2, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url2.clone()),
-        url2,
-        dl_dir.clone(),
-        "rate-limit-b.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_001,
-        trace,
-    )
+    let (dl2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url2.clone()),
+        url_redacted: url2,
+        save_dir: dl_dir.clone(),
+        file_name: "rate-limit-b.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_001,
+        trace_id: trace,
+    })
     .unwrap();
     let (id1, id2) = (dl1.id(), dl2.id());
     repo.save(&dl1, trace).await.unwrap();

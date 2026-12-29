@@ -100,21 +100,21 @@ async fn diagnostic_export_scrubs_escaped_paths_verifies_prefilter_blocks_unc_an
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let platform = Arc::new(WindowsPlatform::new(data_dir.join("manifests")));
 
-    let (secret_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(
+    let (secret_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(
             "https://alice:TopPass76@cdn.example.test/secret.iso?X-Amz-Signature=AWS_SIG_1",
         ),
-        "https://cdn.example.test/secret.iso".to_owned(),
-        dl_dir.clone(),
-        "secret.iso".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        clock.now_unix_ms(),
-        trace,
-    )
+        url_redacted: "https://cdn.example.test/secret.iso".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "secret.iso".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: clock.now_unix_ms(),
+        trace_id: trace,
+    })
     .unwrap();
     dl_repo.save(&secret_dl, trace).await.unwrap();
 

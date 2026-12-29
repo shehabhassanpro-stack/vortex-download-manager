@@ -304,19 +304,19 @@ mod checkpoint_unit_tests {
     }
 
     fn make_downloading(dir: &Path, total: u64, trace: TraceId) -> Download {
-        let (mut dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cp.example/file.bin"),
-            "https://cp.example/file.bin".to_owned(),
-            dir.to_path_buf(),
-            "file.bin".to_owned(),
-            CategoryId::other(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            1_000,
-            trace,
-        )
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cp.example/file.bin"),
+            url_redacted: "https://cp.example/file.bin".to_owned(),
+            save_dir: dir.to_path_buf(),
+            file_name: "file.bin".to_owned(),
+            category_id: CategoryId::other(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         let _ = dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
         let _ = dl

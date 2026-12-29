@@ -1,11 +1,12 @@
 //! Hybrid protocol-aware segmentation and Keep-Alive-preserving work stealing (`ADR-009`, `C1-049`).
 
-#![allow(clippy::cast_precision_loss)]
-
+use crate::numeric::u64_to_f64;
 use crate::range_set::{ActiveSegment, SegmentMap};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::segmentation::lease::compute_chunk_lease_bytes;
 use crate::segmentation::lease::{
-    LEASE_ALIGN_BYTES, MAX_CHUNK_LEASE_BYTES, align_down_64kib, compute_chunk_lease_bytes,
-    compute_proportional_split_offset, worth_splitting,
+    LEASE_ALIGN_BYTES, MAX_CHUNK_LEASE_BYTES, align_down_64kib, compute_proportional_split_offset,
+    worth_splitting,
 };
 use crate::value_objects::{ByteRange, WorkerId};
 
@@ -46,6 +47,7 @@ pub struct SegmentationPolicy;
 impl SegmentationPolicy {
     /// Allocates the next bounded HTTP/1.1 chunk lease for `worker_id`, preserving Keep-Alive
     /// and guaranteeing 100% disjoint coverage of `[0, total_size)`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn acquire_next_lease(
         map: &mut SegmentMap,
         worker_id: WorkerId,
@@ -81,8 +83,9 @@ impl SegmentationPolicy {
             return decision;
         }
 
-        map.active_segments_mut()
-            .retain(|s| s.worker_id() != worker_id || s.cursor() < s.assigned_range().end());
+        map.retain_active_segments(|s| {
+            s.worker_id() != worker_id || s.cursor() < s.assigned_range().end()
+        });
 
         if let Some(decision) = try_claim_largest_gap(map, worker_id, lease_span, worker_speed_bps)
         {
@@ -111,7 +114,7 @@ impl SegmentationPolicy {
     ) -> Option<ByteRange> {
         let lease_span = lease_span.clamp(LEASE_ALIGN_BYTES, MAX_CHUNK_LEASE_BYTES);
         let existing = map
-            .active_segments_mut()
+            .active_slice_mut()
             .iter_mut()
             .find(|s| s.worker_id() == worker_id)?;
         existing.set_speed_bps(worker_speed_bps);
@@ -135,7 +138,7 @@ impl SegmentationPolicy {
         prefetched: ByteRange,
     ) {
         if let Some(existing) = map
-            .active_segments_mut()
+            .active_slice_mut()
             .iter_mut()
             .find(|s| s.worker_id() == worker_id)
         {
@@ -151,7 +154,7 @@ fn try_continue_existing(
     worker_speed_bps: f64,
 ) -> Option<LeaseDecision> {
     let existing = map
-        .active_segments_mut()
+        .active_slice_mut()
         .iter_mut()
         .find(|s| s.worker_id() == worker_id)?;
     existing.set_speed_bps(worker_speed_bps);
@@ -185,9 +188,9 @@ fn try_claim_largest_gap(
         .saturating_add(lease_span)
         .min(largest_gap.end());
     let http_lease = ByteRange::try_new(largest_gap.start(), first_end)?;
-    let mut seg = ActiveSegment::new(worker_id, largest_gap, first_end);
+    let mut seg = ActiveSegment::new_internal(worker_id, largest_gap, first_end);
     seg.set_speed_bps(worker_speed_bps);
-    map.active_segments_mut().push(seg);
+    map.push_active_segment(seg);
     Some(LeaseDecision::ClaimedUnassigned {
         assigned_range: largest_gap,
         http_lease,
@@ -228,12 +231,12 @@ fn try_steal_unleased_tail(
         .min(stolen_range.end());
     let http_lease = ByteRange::try_new(stolen_range.start(), first_end)?;
 
-    let victim_mut = map.active_segments_mut().get_mut(v_idx)?;
+    let victim_mut = map.active_slice_mut().get_mut(v_idx)?;
     victim_mut.shrink_assigned_end(split_point)?;
 
-    let mut thief = ActiveSegment::new(worker_id, stolen_range, first_end);
+    let mut thief = ActiveSegment::new_internal(worker_id, stolen_range, first_end);
     thief.set_speed_bps(worker_speed_bps);
-    map.active_segments_mut().push(thief);
+    map.push_active_segment(thief);
 
     Some(LeaseDecision::StoleUnleasedTail {
         victim_worker: victim_id,
@@ -272,7 +275,7 @@ fn select_worst_eta_victim(
         let eta = if candidate.speed_bps() <= 0.0 {
             f64::INFINITY
         } else {
-            (rem_work as f64) / candidate.speed_bps()
+            u64_to_f64(rem_work) / candidate.speed_bps()
         };
         if best_idx.is_none() || eta > worst_eta {
             worst_eta = eta;

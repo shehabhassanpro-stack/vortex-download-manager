@@ -38,4 +38,5 @@ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+vortex-domain = { workspace = true, features = ["test-utils"] }
 vortex-test-lab.workspace = true

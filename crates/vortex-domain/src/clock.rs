@@ -3,7 +3,9 @@
 //! Pure `std::time` + atomics with zero async or OS I/O dependencies so domain policies,
 //! EWMA estimators, and engine backoff schedules are 100% deterministic in tests.
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -135,6 +137,7 @@ impl Clock for SystemClock {
 /// Readers observe tear-free `(unix_ms, mono_ns)` snapshots via a generation seqlock (`seq`),
 /// while writers serialize updates and saturate cleanly on overflow (`C1-038`). Supports
 /// configurable pure [`LocalTimezone`] / DST rules for deterministic schedule tests (`C1-057`).
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct FakeClock {
     writer_lock: Mutex<LocalTimezone>,
@@ -143,6 +146,7 @@ pub struct FakeClock {
     mono_ns: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl FakeClock {
     /// Creates a [`FakeClock`] starting at the specified Unix epoch millisecond timestamp (UTC).
     #[must_use]
@@ -253,12 +257,14 @@ impl FakeClock {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for FakeClock {
     fn default() -> Self {
         Self::new(1_764_094_000_000)
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Clock for FakeClock {
     fn now_unix_ms(&self) -> i64 {
         self.snapshot().0

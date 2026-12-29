@@ -1219,19 +1219,19 @@ impl Harness {
     fn make_completed_download(&self, url: &str, file_name: &str, trace: TraceId) -> Download {
         let now = self.clock.now_unix_ms();
         let id = DownloadId::from_clock(self.clock.as_ref());
-        let (mut dl, _) = Download::new_pending(
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
             id,
-            Resource::new(url.to_owned()),
-            url.to_owned(),
-            self.dir.path().to_path_buf(),
-            file_name.to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            now,
-            trace,
-        )
+            resource: Resource::new(url.to_owned()),
+            url_redacted: url.to_owned(),
+            save_dir: self.dir.path().to_path_buf(),
+            file_name: file_name.to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: now,
+            trace_id: trace,
+        })
         .unwrap();
         let _ = dl.apply(DownloadCommand::StartProbe, now, trace).unwrap();
         let _ = dl
@@ -1276,19 +1276,19 @@ impl Harness {
     fn make_paused_download(&self, url: &str, file_name: &str, trace: TraceId) -> Download {
         let now = self.clock.now_unix_ms();
         let id = DownloadId::from_clock(self.clock.as_ref());
-        let (mut dl, _) = Download::new_pending(
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
             id,
-            Resource::new(url.to_owned()),
-            url.to_owned(),
-            self.dir.path().to_path_buf(),
-            file_name.to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            now,
-            trace,
-        )
+            resource: Resource::new(url.to_owned()),
+            url_redacted: url.to_owned(),
+            save_dir: self.dir.path().to_path_buf(),
+            file_name: file_name.to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: now,
+            trace_id: trace,
+        })
         .unwrap();
         let _ = dl.apply(DownloadCommand::Pause, now, trace).unwrap();
         std::fs::write(dl.final_path(), b"partial-content").unwrap();

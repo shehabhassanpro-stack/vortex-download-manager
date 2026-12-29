@@ -21,6 +21,7 @@ pub struct CanonicalUrlResult {
     pub provider_hint: Option<&'static str>,
     /// `true` if this URL belongs to an interactive viewer host (e.g. Google Drive / `MediaFire` / Mega)
     /// that typically serves HTML and should be opened in the browser if probing yields `text/html`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub interactive_viewer_page: bool,
 }
 
@@ -35,7 +36,7 @@ impl UrlCanonicalizer {
     pub fn canonicalize(raw_url: &str) -> CanonicalUrlResult {
         let trimmed = raw_url.trim();
         let Ok(canonical) = CanonicalUrl::parse_http(trimmed) else {
-            return Self::unchanged(trimmed, None, false);
+            return Self::unchanged(trimmed, false);
         };
         Self::canonicalize_parsed(trimmed, &canonical)
     }
@@ -44,7 +45,7 @@ impl UrlCanonicalizer {
     #[must_use]
     pub fn canonicalize_url(canonical: &CanonicalUrl) -> CanonicalUrlResult {
         if !matches!(canonical.url().scheme(), "http" | "https") {
-            return Self::unchanged(canonical.as_str(), None, false);
+            return Self::unchanged(canonical.as_str(), false);
         }
         Self::canonicalize_parsed(canonical.as_str(), canonical)
     }
@@ -52,7 +53,7 @@ impl UrlCanonicalizer {
     fn canonicalize_parsed(original: &str, canonical: &CanonicalUrl) -> CanonicalUrlResult {
         let parsed = canonical.url();
         let Some(host) = canonical.normalized_host() else {
-            return Self::unchanged(original, None, false);
+            return Self::unchanged(original, false);
         };
         let segments: Vec<&str> = parsed
             .path_segments()
@@ -69,27 +70,16 @@ impl UrlCanonicalizer {
         }
 
         let is_interactive_viewer = is_interactive_viewer_page(&host, parsed, &segments);
-        Self::unchanged(
-            original,
-            if is_interactive_viewer {
-                Some("interactive_viewer")
-            } else {
-                None
-            },
-            is_interactive_viewer,
-        )
+        Self::unchanged(original, is_interactive_viewer)
     }
 
-    fn unchanged(
-        url: &str,
-        provider_hint: Option<&'static str>,
-        interactive_viewer_page: bool,
-    ) -> CanonicalUrlResult {
+    fn unchanged(url: &str, interactive_viewer_page: bool) -> CanonicalUrlResult {
         CanonicalUrlResult {
             original_url: url.to_owned(),
             resolved_url: url.to_owned(),
             transformed: false,
-            provider_hint,
+            provider_hint: interactive_viewer_page.then_some("interactive_viewer"),
+            #[cfg(any(test, feature = "test-utils"))]
             interactive_viewer_page,
         }
     }
@@ -117,6 +107,7 @@ fn try_rewrite_pixeldrain(
         resolved_url: format!("https://pixeldrain.com{port_part}/api/file/{file_id}?download"),
         transformed: true,
         provider_hint: Some("pixeldrain"),
+        #[cfg(any(test, feature = "test-utils"))]
         interactive_viewer_page: false,
     })
 }
@@ -153,6 +144,7 @@ fn try_rewrite_github_blob(
         ),
         transformed: true,
         provider_hint: Some("github_blob"),
+        #[cfg(any(test, feature = "test-utils"))]
         interactive_viewer_page: false,
     })
 }
@@ -217,6 +209,7 @@ fn try_rewrite_dropbox(
         resolved_url: rewritten.into(),
         transformed: true,
         provider_hint: Some("dropbox"),
+        #[cfg(any(test, feature = "test-utils"))]
         interactive_viewer_page: false,
     })
 }

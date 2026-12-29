@@ -4,16 +4,16 @@
 use serde::{Deserialize, Serialize};
 
 /// Total minutes in a 24-hour calendar day (`0..=1440`, with `1440` = `24:00` end-of-day).
-pub const MINUTES_PER_DAY: u16 = 1_440;
+pub(crate) const MINUTES_PER_DAY: u16 = 1_440;
 
 /// Bitmask enabling all seven days of the week (`Mon..=Sun`).
 pub const WEEKDAY_ALL_MASK: u8 = 0b0111_1111;
 
 /// Minimum supported UTC offset in minutes (`UTC-12:00`).
-pub const MIN_UTC_OFFSET_MINUTES: i16 = -720;
+pub(crate) const MIN_UTC_OFFSET_MINUTES: i16 = -720;
 
 /// Maximum supported UTC offset in minutes (`UTC+14:00`).
-pub const MAX_UTC_OFFSET_MINUTES: i16 = 840;
+pub(crate) const MAX_UTC_OFFSET_MINUTES: i16 = 840;
 
 /// Days of the week ordered Monday (`bit 0`) through Sunday (`bit 6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -132,10 +132,8 @@ impl CivilScheduleTime {
         let total_secs = shifted_ms.div_euclid(1_000);
         let days_since_epoch = total_secs.div_euclid(86_400);
         let secs_in_day = total_secs.rem_euclid(86_400);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let minute_of_day = (secs_in_day / 60) as u16;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let weekday_mon0 = (days_since_epoch + 3).rem_euclid(7) as u8;
+        let minute_of_day = i64_to_u16_clamped(secs_in_day / 60);
+        let weekday_mon0 = i64_to_u8_clamped((days_since_epoch + 3).rem_euclid(7));
         let (year, month, day) = civil_from_days(days_since_epoch);
         Self {
             year,
@@ -258,7 +256,7 @@ impl LocalTimezone {
 ///
 /// `1970-01-01T00:00:00Z` was a Thursday (`Weekday::Thu`).
 #[must_use]
-pub const fn unix_ms_to_weekday_and_minute(
+pub(crate) const fn unix_ms_to_weekday_and_minute(
     unix_ms: i64,
     utc_offset_minutes: i16,
 ) -> (Weekday, u16) {
@@ -299,8 +297,47 @@ pub(crate) const fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    (year as i32, m as u8, d as u8)
+    (
+        i64_to_i32_clamped(year),
+        i64_to_u8_clamped(m),
+        i64_to_u8_clamped(d),
+    )
+}
+
+const fn i64_to_u8_clamped(v: i64) -> u8 {
+    let clamped = if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    };
+    let [b0, ..] = clamped.to_le_bytes();
+    b0
+}
+
+const fn i64_to_u16_clamped(v: i64) -> u16 {
+    let clamped = if v < 0 {
+        0
+    } else if v > 65_535 {
+        65_535
+    } else {
+        v
+    };
+    let [b0, b1, ..] = clamped.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+const fn i64_to_i32_clamped(v: i64) -> i32 {
+    let clamped = if v < -2_147_483_648 {
+        -2_147_483_648
+    } else if v > 2_147_483_647 {
+        2_147_483_647
+    } else {
+        v
+    };
+    let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
+    i32::from_le_bytes([b0, b1, b2, b3])
 }
 
 const fn is_leap_year(year: i32) -> bool {
@@ -324,8 +361,7 @@ const fn days_in_month(year: i32, month: u8) -> u8 {
 const fn nth_weekday_of_month(year: i32, month: u8, weekday: Weekday, week: u8) -> u8 {
     let dim = days_in_month(year, month);
     let first_days = days_from_civil(year, month, 1);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let first_mon0 = (first_days + 3).rem_euclid(7) as u8;
+    let first_mon0 = i64_to_u8_clamped((first_days + 3).rem_euclid(7));
     let target = weekday as u8;
     let first_occ = 1 + ((target + 7 - first_mon0) % 7);
     if week >= 5 {

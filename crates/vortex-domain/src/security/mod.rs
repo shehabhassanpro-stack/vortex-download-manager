@@ -58,7 +58,6 @@ pub enum SecurityWarningKind {
 /// Complete pre-download security assessment computed before writing a single byte to disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_excessive_bools)]
 pub struct ContentSecurityAssessment {
     /// Overall visual risk level (`verified_match` / `safe` / `caution` / `danger`).
     pub risk_level: RiskLevel,
@@ -99,6 +98,7 @@ pub struct ContentSecurityInspector;
 
 impl ContentSecurityInspector {
     /// Produces a [`ContentSecurityAssessment`] in `O(1)` microseconds with zero I/O.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn inspect(
         file_name: &str,
@@ -150,15 +150,19 @@ impl ContentSecurityInspector {
         );
         let warnings = collect_warnings(flags, cross_origin_redirected);
 
-        let is_danger = flags.has_bidi_spoof
-            || flags.double_ext_lure
-            || flags.binary_masquerade
+        let is_danger = flags.has(InspectionMask::BIDI_SPOOF)
+            || flags.has(InspectionMask::DOUBLE_EXT_LURE)
+            || flags.has(InspectionMask::BINARY_MASQUERADE)
             || magic == DetectedMagic::SvgWithScript
             || sniff.polyglot_detected;
 
+        let is_html_trap = flags.has(InspectionMask::HTML_TRAP);
+        let is_exec_ext = flags.has(InspectionMask::EXEC_EXT);
+        let is_weaponized = flags.has(InspectionMask::WEAPONIZED_CONTAINER);
+
         let risk_level = if is_danger {
             RiskLevel::Danger
-        } else if flags.is_html_trap || flags.is_exec_ext || flags.is_weaponized_container {
+        } else if is_html_trap || is_exec_ext || is_weaponized {
             RiskLevel::Caution
         } else if magic != DetectedMagic::Unknown
             && !sniff.polyglot_detected
@@ -169,9 +173,8 @@ impl ContentSecurityInspector {
             RiskLevel::Safe
         };
 
-        let block_auto_start =
-            is_danger || flags.is_html_trap || flags.is_exec_ext || flags.is_weaponized_container;
-        let block_enter_shortcut = is_danger || flags.is_weaponized_container || flags.is_html_trap;
+        let block_auto_start = is_danger || is_html_trap || is_exec_ext || is_weaponized;
+        let block_enter_shortcut = is_danger || is_weaponized || is_html_trap;
 
         ContentSecurityAssessment {
             risk_level,
@@ -186,16 +189,25 @@ impl ContentSecurityInspector {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
-struct InspectionFlags {
-    has_bidi_spoof: bool,
-    is_html_trap: bool,
-    is_exec_ext: bool,
-    double_ext_lure: bool,
-    binary_masquerade: bool,
-    is_weaponized_container: bool,
-    is_mountable_disk: bool,
+#[derive(Debug, Clone, Copy, Default)]
+struct InspectionMask(u8);
+
+impl InspectionMask {
+    const BIDI_SPOOF: u8 = 1 << 0;
+    const HTML_TRAP: u8 = 1 << 1;
+    const EXEC_EXT: u8 = 1 << 2;
+    const DOUBLE_EXT_LURE: u8 = 1 << 3;
+    const BINARY_MASQUERADE: u8 = 1 << 4;
+    const WEAPONIZED_CONTAINER: u8 = 1 << 5;
+    const MOUNTABLE_DISK: u8 = 1 << 6;
+
+    const fn with(self, bit: u8, enabled: bool) -> Self {
+        if enabled { Self(self.0 | bit) } else { self }
+    }
+
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
 }
 
 fn evaluate_flags(
@@ -205,7 +217,7 @@ fn evaluate_flags(
     mime_lower: &str,
     magic: DetectedMagic,
     polyglot_detected: bool,
-) -> InspectionFlags {
+) -> InspectionMask {
     let has_bidi_spoof = crate::FilenameSanitizer::contains_bidi_or_spoofing_chars(raw_file_name);
     let expects_html = matches!(ext, "html" | "htm" | "xhtml");
     let is_html_payload = magic == DetectedMagic::Html
@@ -231,46 +243,48 @@ fn evaluate_flags(
     let is_mountable_disk = is_mountable_disk_image_extension(ext)
         || matches!(magic, DetectedMagic::VhdxImage | DetectedMagic::IsoImage);
 
-    InspectionFlags {
-        has_bidi_spoof,
-        is_html_trap,
-        is_exec_ext,
-        double_ext_lure,
-        binary_masquerade,
-        is_weaponized_container,
-        is_mountable_disk,
-    }
+    InspectionMask::default()
+        .with(InspectionMask::BIDI_SPOOF, has_bidi_spoof)
+        .with(InspectionMask::HTML_TRAP, is_html_trap)
+        .with(InspectionMask::EXEC_EXT, is_exec_ext)
+        .with(InspectionMask::DOUBLE_EXT_LURE, double_ext_lure)
+        .with(InspectionMask::BINARY_MASQUERADE, binary_masquerade)
+        .with(
+            InspectionMask::WEAPONIZED_CONTAINER,
+            is_weaponized_container,
+        )
+        .with(InspectionMask::MOUNTABLE_DISK, is_mountable_disk)
 }
 
 fn collect_warnings(
-    flags: InspectionFlags,
+    flags: InspectionMask,
     cross_origin_redirected: bool,
 ) -> Vec<SecurityWarningKind> {
     let mut warnings = Vec::new();
-    if flags.has_bidi_spoof {
+    if flags.has(InspectionMask::BIDI_SPOOF) {
         warnings.push(SecurityWarningKind::BidiFilenameSpoofing);
     }
-    if flags.is_html_trap {
+    if flags.has(InspectionMask::HTML_TRAP) {
         warnings.push(SecurityWarningKind::HtmlTrap);
     }
-    if flags.double_ext_lure || flags.binary_masquerade {
+    if flags.has(InspectionMask::DOUBLE_EXT_LURE) || flags.has(InspectionMask::BINARY_MASQUERADE) {
         warnings.push(SecurityWarningKind::ExecutableMasquerade);
     }
-    if flags.is_weaponized_container {
+    if flags.has(InspectionMask::WEAPONIZED_CONTAINER) {
         warnings.push(SecurityWarningKind::WeaponizedScriptOrShortcut);
     }
-    if flags.is_mountable_disk {
+    if flags.has(InspectionMask::MOUNTABLE_DISK) {
         warnings.push(SecurityWarningKind::MountableDiskImage);
     }
-    if flags.is_exec_ext {
+    if flags.has(InspectionMask::EXEC_EXT) {
         warnings.push(SecurityWarningKind::HighRiskExecutable);
     }
     if cross_origin_redirected
-        && (flags.is_exec_ext
-            || flags.double_ext_lure
-            || flags.binary_masquerade
-            || flags.is_weaponized_container
-            || flags.is_html_trap)
+        && (flags.has(InspectionMask::EXEC_EXT)
+            || flags.has(InspectionMask::DOUBLE_EXT_LURE)
+            || flags.has(InspectionMask::BINARY_MASQUERADE)
+            || flags.has(InspectionMask::WEAPONIZED_CONTAINER)
+            || flags.has(InspectionMask::HTML_TRAP))
     {
         warnings.push(SecurityWarningKind::CrossOriginAdRedirect);
     }

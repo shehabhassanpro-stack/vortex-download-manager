@@ -1,32 +1,29 @@
 //! Types, phase enums, validated configuration, and telemetry observation payloads for
 //! [`crate::concurrency::AdaptiveConcurrencyController`] (`C1-055`).
 
-/// Legacy `SteadyCruise` hold horizon (`20` ticks) exported for compatibility (`P1.8-T02`).
-pub const STEADY_CRUISE_TICKS: u8 = 20;
-
 /// Periodic `ProbeBw` cadence (`12` ticks) inside `SteadyCruise` when delay pressure is low (`C1-055`).
-pub const PROBE_BW_INTERVAL_TICKS: u8 = 12;
+pub(crate) const PROBE_BW_INTERVAL_TICKS: u8 = 12;
 
 /// Cooldown ticks spent in `AimdBackoff` after HTTP `429`/`503` multiplicative decrease (`C1-055`).
-pub const AIMD_COOLDOWN_TICKS: u8 = 6;
+pub(crate) const AIMD_COOLDOWN_TICKS: u8 = 6;
 
 /// Minimum fractional throughput gain (`0.12` = `1.12x`) to stay in `SlowStart` (`C1-055`).
-pub const SLOW_START_GAIN_MIN: f64 = 0.12;
+const SLOW_START_GAIN_MIN: f64 = 0.12;
 
 /// Minimum fractional throughput gain (`0.06` = `1.06x`) to commit a `ProbeBw` step (`C1-055`).
-pub const PROBE_BW_GAIN_MIN: f64 = 0.06;
+const PROBE_BW_GAIN_MIN: f64 = 0.06;
 
 /// Delay pressure threshold (`0.35`) above which `SlowStart` transitions into `SteadyCruise`.
-pub const SLOW_START_MAX_DELAY_PSI: f64 = 0.35;
+pub(crate) const SLOW_START_MAX_DELAY_PSI: f64 = 0.35;
 
 /// Maximum delay pressure (`0.25`) required to enter periodic `ProbeBw` from `SteadyCruise`.
-pub const PROBE_BW_ENTER_MAX_DELAY_PSI: f64 = 0.25;
+pub(crate) const PROBE_BW_ENTER_MAX_DELAY_PSI: f64 = 0.25;
 
 /// Maximum delay pressure (`0.40`) tolerated when committing a `ProbeBw` worker increase.
-pub const PROBE_BW_COMMIT_MAX_DELAY_PSI: f64 = 0.40;
+pub(crate) const PROBE_BW_COMMIT_MAX_DELAY_PSI: f64 = 0.40;
 
 /// Sustained delay pressure threshold (`0.85` for 2 ticks) that brakes `SteadyCruise`.
-pub const STEADY_CRUISE_BACKOFF_DELAY_PSI: f64 = 0.85;
+pub(crate) const STEADY_CRUISE_BACKOFF_DELAY_PSI: f64 = 0.85;
 
 /// Explicit `BBRv3` state-machine phase (`BP03 §2.1.7` / `C1-055`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +50,19 @@ pub enum StepDownReason {
     /// `BBRv3` rollback: `ScaleUp` yielded insufficient aggregate gain on a saturated pipe,
     /// so concurrency rolls back cleanly to `N_prev` and settles into `SteadyCruise`.
     ProbeSaturationRollback,
+}
+
+impl StepDownReason {
+    /// Canonical lowercase `snake_case` diagnostic slug (`C1-059`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bufferbloat => "bufferbloat",
+            Self::AimdRateLimit => "aimd_rate_limit",
+            Self::HostHardCap => "host_hard_cap",
+            Self::ProbeSaturationRollback => "probe_saturation_rollback",
+        }
+    }
 }
 
 /// Action returned by [`crate::concurrency::AdaptiveConcurrencyController::evaluate`].
@@ -87,6 +97,7 @@ pub enum ConcurrencyDecision {
 
 impl ConcurrencyDecision {
     /// Returns the resulting target worker count for any decision variant.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn target_workers(self) -> u16 {
         match self {

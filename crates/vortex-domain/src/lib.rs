@@ -1,27 +1,35 @@
 //! Pure domain model for Vortex Download Manager (`crates/vortex-domain` — Level 1, zero I/O).
 //!
-//! Implements `P1-T01` → `P1-T05`:
-//! - Value objects (`DownloadId`, `EventId`, `QueueId`, `CategoryId`, `WorkerId`, `ByteRange`,
-//!   `Checksum`, RFC 9110 `ResumeValidators`, `Priority`, `Timestamps`) and deterministic [`Clock`]
-//! - Coalescing [`RangeSet`] (`BTreeMap<u64, u64>`) + `512`-bin `<canvas>` state projection
-//! - Explicit Type-State [`Download`] aggregate root & immutable [`DomainEvent`]s
-//! - Hybrid Lease-Based [`SegmentationPolicy`] + Work Stealing + [`DualHorizonEwma`]
-//! - Security-hardened [`FilenameSanitizer`] & [`CategorizationPolicy`].
+//! Organizes 12 private domain submodules behind a curated crate-root public surface (`C1-044`):
+//! - `value_objects`: `DownloadId`, `EventId`, `QueueId`, `CategoryId`, `WorkerId`, invariant-checked
+//!   `ByteRange`, `Checksum` / manifest parser, RFC 9110 `ResumeValidators`, `Priority`, `Timestamps`
+//! - `clock`: deterministic [`Clock`] trait, [`SystemClock`], and feature-gated `FakeClock`
+//! - `range_set`: coalescing [`RangeSet`] (`BTreeMap<u64, u64>`) and boxed [`SegmentMap`]
+//! - `download`: compact (`< 320 B`) Type-State [`Download`] aggregate root & [`NewDownloadParams`]
+//! - `events`: immutable [`DomainEvent`]s, [`DomainEventEnvelope`], and [`NonNanF64`]
+//! - `segmentation`: hybrid lease-based [`SegmentationPolicy`], [`SlidingWindowSpeed`], [`DualHorizonEwma`]
+//! - `concurrency`: `BBRv3` [`AdaptiveConcurrencyController`], [`WindowedMinFilter`], [`RttEwma`], `End-Game` hedging
+//! - `queue`: DST-aware [`Queue`], [`QueueSchedule`], [`LocalTimezone`], and [`QueuePriorityHeap`]
+//! - `security`: zero-I/O `4 KiB` magic-byte, HTML-trap, double-extension, and PSL [`ContentSecurityInspector`]
+//! - `sanitization`: [`FilenameSanitizer`], [`CanonicalUrl`], [`OriginKey`], RFC 6890 SSRF IP policy, [`CategorizationPolicy`]
+//! - `url_canonicalizer`: deterministic viewer-to-direct [`UrlCanonicalizer`]
+//! - `clipboard`: pure [`ClipboardUrlClassifier`] for automatic clipboard monitoring.
 
 #![forbid(unsafe_code)]
 
-pub mod clipboard;
-pub mod clock;
-pub mod concurrency;
-pub mod download;
-pub mod events;
-pub mod queue;
-pub mod range_set;
-pub mod sanitization;
-pub mod security;
-pub mod segmentation;
-pub mod url_canonicalizer;
-pub mod value_objects;
+mod clipboard;
+mod clock;
+mod concurrency;
+mod download;
+mod events;
+mod numeric;
+mod queue;
+mod range_set;
+mod sanitization;
+mod security;
+mod segmentation;
+mod url_canonicalizer;
+mod value_objects;
 
 /// Canonical result alias for pure domain transitions.
 pub type DomainResult<T> = Result<T, vortex_error::VortexError>;
@@ -36,53 +44,55 @@ pub use clipboard::{
     ClipboardClassifierPolicy, ClipboardMediaKind, ClipboardUrlClassifier, ClipboardUrlMatch,
     MAX_CLIPBOARD_INPUT_BYTES,
 };
-pub use clock::{Clock, FakeClock, SystemClock};
+#[cfg(any(test, feature = "test-utils"))]
+pub use clock::FakeClock;
+pub use clock::{Clock, SystemClock};
 pub use concurrency::{
-    AIMD_COOLDOWN_TICKS, AdaptiveConcurrencyConfig, AdaptiveConcurrencyController, BbrPhase,
-    ConcurrencyDecision, ConcurrencyObservation, DEFAULT_MIN_RTT_WINDOW_NS, DELAY_INFLATION_HIGH,
-    DELAY_INFLATION_LOW, ENDGAME_MAX_REMAINING_BYTES, ENDGAME_MIN_STRAGGLER_ETA_SECS,
-    ENDGAME_MIN_WORKER_REMAINING_BYTES, ENDGAME_REMAINING_FRACTION, ENDGAME_STRAGGLER_SPEED_RATIO,
-    MIN_QUEUEING_DELAY_JITTER_US, PROBE_BW_COMMIT_MAX_DELAY_PSI, PROBE_BW_ENTER_MAX_DELAY_PSI,
-    PROBE_BW_GAIN_MIN, PROBE_BW_INTERVAL_TICKS, RTT_EWMA_ALPHA, RTT_OUTLIER_SPIKE_MULTIPLIER,
-    RttEwma, SLOW_START_GAIN_MIN, SLOW_START_MAX_DELAY_PSI, STEADY_CRUISE_BACKOFF_DELAY_PSI,
-    STEADY_CRUISE_TICKS, StepDownReason, WindowedMinFilter, compute_delay_gradient,
-    compute_delay_inflation, compute_delay_pressure, compute_utility, worth_hedging,
+    AdaptiveConcurrencyConfig, AdaptiveConcurrencyController, BbrPhase, ConcurrencyDecision,
+    ConcurrencyObservation, DEFAULT_MIN_RTT_WINDOW_NS, RttEwma, StepDownReason, WindowedMinFilter,
+    worth_hedging,
+};
+#[cfg(any(test, feature = "test-utils"))]
+pub use concurrency::{
+    ENDGAME_MAX_REMAINING_BYTES, ENDGAME_MIN_WORKER_REMAINING_BYTES, ENDGAME_REMAINING_FRACTION,
+    compute_delay_gradient, compute_delay_inflation, compute_delay_pressure, compute_utility,
 };
 pub use download::{
     Download, DownloadCommand, DownloadState, LINK_REFRESH_PREFIX_BYTES, LinkRefreshUpdate,
-    PersistedDownload, Resource, SafeBasename, link_refresh_prefix_window,
+    NewDownloadParams, PersistedDownload, Resource, SafeBasename, link_refresh_prefix_window,
 };
 pub use events::{DomainEvent, DomainEventEnvelope, NonNanF64, PostProcessStage};
+#[cfg(any(test, feature = "test-utils"))]
+pub use queue::WEEKDAY_ALL_MASK;
 pub use queue::{
     CivilScheduleTime, DstRule, DstTransitionPoint, LocalCivilTime, LocalTimezone,
-    MAX_QUEUE_PARALLEL, MAX_UTC_OFFSET_MINUTES, MIN_UTC_OFFSET_MINUTES, MINUTES_PER_DAY,
-    POST_ACTION_COUNTDOWN_SECS, PostCompleteAction, Queue, QueuePriorityHeap, QueueSchedule,
-    WEEKDAY_ALL_MASK, Weekday, unix_ms_to_weekday_and_minute,
+    MAX_QUEUE_PARALLEL, POST_ACTION_COUNTDOWN_SECS, PostCompleteAction, Queue, QueuePriorityHeap,
+    QueueSchedule, Weekday,
 };
-pub use range_set::{
-    ActiveSegment, BIN_COMPLETED, BIN_REMAINING, RangeSet, SegmentMap, UnassignedGapsIter,
-    VISUAL_BIN_COUNT,
-};
+pub use range_set::{ActiveSegment, RangeSet, SegmentMap, UnassignedGapsIter};
+#[cfg(any(test, feature = "test-utils"))]
+pub use range_set::{BIN_COMPLETED, BIN_REMAINING, VISUAL_BIN_COUNT};
+#[cfg(any(test, feature = "test-utils"))]
+pub use sanitization::MAX_FILENAME_BYTES;
 pub use sanitization::{
     CanonicalUrl, CategorizationPolicy, CategoryRule, DEFAULT_FALLBACK_FILENAME, FilenameSanitizer,
-    MAX_COLLISION_PROBES, MAX_FILENAME_BYTES, MAX_FILENAME_UTF16_UNITS, MAX_URL_BYTES, OriginKey,
-    is_forbidden_ssrf_ip, is_forbidden_v4, is_forbidden_v6,
+    MAX_COLLISION_PROBES, MAX_FILENAME_UTF16_UNITS, MAX_URL_BYTES, OriginKey, is_forbidden_ssrf_ip,
+    is_forbidden_v4, is_forbidden_v6,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use security::is_cross_origin_host;
 pub use security::{
     ContentSecurityAssessment, ContentSecurityInspector, HIGH_RISK_EXECUTABLE_EXTENSIONS,
     MAGIC_SNIFF_WINDOW_BYTES, RiskLevel, SecurityWarningKind, extract_url_host,
-    is_cross_origin_host, is_high_risk_executable_extension, registrable_domain,
+    is_high_risk_executable_extension, registrable_domain,
 };
 pub use segmentation::{
-    DualHorizonEwma, EWMA_TAU_FAST_SECS, EWMA_TAU_SLOW_SECS, HTTP2_MIN_CHUNK_LEASE_BYTES,
-    HTTP2_TARGET_CHUNK_DURATION_SECS, LEASE_ALIGN_BYTES, LeaseDecision, MAX_CHUNK_LEASE_BYTES,
-    MIN_CHUNK_LEASE_BYTES, MIN_SPLIT_REMAINING_BYTES, MIN_SPLIT_TIME_SAVING_SECS,
-    SLIDING_SPEED_BUCKETS, SLIDING_SPEED_WINDOW_NS, SegmentationPolicy, SlidingWindowSpeed,
-    TARGET_CHUNK_DURATION_SECS, align_down_64kib, align_up_64kib, clamp_lease_span_to_ceiling,
-    compute_chunk_lease_bytes, compute_chunk_lease_bytes_for_protocol,
+    DualHorizonEwma, LEASE_ALIGN_BYTES, LeaseDecision, SLIDING_SPEED_WINDOW_NS, SegmentationPolicy,
+    SlidingWindowSpeed, clamp_lease_span_to_ceiling, compute_chunk_lease_bytes_for_protocol,
     compute_proportional_split_offset, effective_lease_ceiling, initial_worker_stagger_ms,
-    worker_phase_stagger, worth_splitting,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use segmentation::{align_up_64kib, worker_phase_stagger, worth_splitting};
 pub use url_canonicalizer::{CanonicalUrlResult, UrlCanonicalizer};
 pub use value_objects::{
     ByteRange, CategoryId, Checksum, DownloadId, EtagValidator, EventId, HashAlgorithm,

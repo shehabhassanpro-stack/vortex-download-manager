@@ -4,7 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use url::Url;
-use vortex_error::{ErrorCode, VortexError};
+use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::DomainResult;
 use crate::sanitization::naming::{
@@ -79,12 +79,22 @@ impl FilenameSanitizer {
     /// # Errors
     /// Returns `VTX-SEC-001` if `raw_url` violates any download URL security invariant.
     pub fn validate_download_url(raw_url: &str) -> DomainResult<Url> {
-        let canonical = CanonicalUrl::parse_download(raw_url, true)?;
+        Self::validate_download_url_with_trace(raw_url, crate::clock::domain_validation_trace_id())
+    }
+
+    /// Validates `raw_url` propagating caller `trace_id` and distinct security i18n keys (`C1-070`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `raw_url` violates any download URL security invariant.
+    pub fn validate_download_url_with_trace(raw_url: &str, trace_id: TraceId) -> DomainResult<Url> {
+        let canonical = CanonicalUrl::parse_download_with_trace(raw_url, true, trace_id)?;
         let url = canonical.into_url();
         if matches!(url.scheme(), "http" | "https")
             && (!url.username().is_empty() || url.password().is_some())
         {
             return Err(Self::sec_err(
+                "errors.security.forbidden_url",
+                trace_id,
                 "Embedded HTTP(S) URL userinfo credentials are prohibited (TH-03)",
             ));
         }
@@ -96,7 +106,15 @@ impl FilenameSanitizer {
     /// # Errors
     /// Returns `VTX-SEC-001` if `raw_url` is malformed, non-HTTP(S), or carries userinfo.
     pub fn validate_http_url(raw_url: &str) -> DomainResult<Url> {
-        CanonicalUrl::parse_http(raw_url).map(CanonicalUrl::into_url)
+        Self::validate_http_url_with_trace(raw_url, crate::clock::domain_validation_trace_id())
+    }
+
+    /// Strictly validates an external web browser URL propagating caller `trace_id` (`C1-070`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `raw_url` is malformed, non-HTTP(S), or carries userinfo.
+    pub fn validate_http_url_with_trace(raw_url: &str, trace_id: TraceId) -> DomainResult<Url> {
+        CanonicalUrl::parse_http_with_trace(raw_url, trace_id).map(CanonicalUrl::into_url)
     }
 
     /// Strictly validates a user- or IPC-supplied filename, failing closed (`VTX-SEC-001`) without
@@ -106,6 +124,18 @@ impl FilenameSanitizer {
     /// # Errors
     /// Returns `VTX-SEC-001` on any disallowed filename property.
     pub fn validate_strict_filename(name: &str) -> DomainResult<String> {
+        Self::validate_strict_filename_with_trace(name, crate::clock::domain_validation_trace_id())
+    }
+
+    /// Strictly validates a filename propagating caller `trace_id` and `errors.security.path_traversal`
+    /// (`C1-070`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` on any disallowed filename property.
+    pub fn validate_strict_filename_with_trace(
+        name: &str,
+        trace_id: TraceId,
+    ) -> DomainResult<String> {
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -117,6 +147,8 @@ impl FilenameSanitizer {
             || name.chars().any(is_forbidden_char)
         {
             return Err(Self::sec_err(
+                "errors.security.path_traversal",
+                trace_id,
                 "Filename violates strict basename containment or character policy (TH-01)",
             ));
         }
@@ -124,6 +156,8 @@ impl FilenameSanitizer {
         let stem_before_dot = name.split('.').next().unwrap_or(name).trim();
         if is_windows_reserved_device(stem_before_dot) {
             return Err(Self::sec_err(
+                "errors.security.path_traversal",
+                trace_id,
                 "Filename uses a reserved Windows device name (TH-01)",
             ));
         }
@@ -162,13 +196,31 @@ impl FilenameSanitizer {
     /// # Errors
     /// Returns `VTX-SEC-001` if `file_name` fails strict validation or is not a single `Normal` child.
     pub fn safe_join(save_dir: &Path, file_name: &str) -> DomainResult<PathBuf> {
-        let clean = Self::validate_strict_filename(file_name)?;
+        Self::safe_join_with_trace(
+            save_dir,
+            file_name,
+            crate::clock::domain_validation_trace_id(),
+        )
+    }
+
+    /// Joins `save_dir` and `file_name` propagating caller `trace_id` (`C1-070`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` if `file_name` fails strict validation or is not a single `Normal` child.
+    pub fn safe_join_with_trace(
+        save_dir: &Path,
+        file_name: &str,
+        trace_id: TraceId,
+    ) -> DomainResult<PathBuf> {
+        let clean = Self::validate_strict_filename_with_trace(file_name, trace_id)?;
         let candidate_rel = Path::new(&clean);
         let mut comps = candidate_rel.components();
         let first = comps.next();
         let second = comps.next();
         if !matches!(first, Some(Component::Normal(_))) || second.is_some() {
             return Err(Self::sec_err(
+                "errors.security.path_traversal",
+                trace_id,
                 "Resolved filename must be a single child path component",
             ));
         }
@@ -252,11 +304,11 @@ impl FilenameSanitizer {
         truncate_preserving_extension(&neutralized, MAX_FILENAME_BYTES, MAX_FILENAME_UTF16_UNITS)
     }
 
-    fn sec_err(detail: impl Into<String>) -> VortexError {
-        VortexError::coded(
-            ErrorCode::SecPolicyViolation,
-            crate::clock::domain_validation_trace_id(),
-            detail,
+    fn sec_err(key: &'static str, trace_id: TraceId, detail: impl AsRef<str>) -> VortexError {
+        VortexError::from(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_user_message_key(key)
+                .with_technical_detail(detail),
         )
     }
 }

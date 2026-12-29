@@ -1,33 +1,32 @@
 //! Adaptive lease sizing, overflow-safe `64 KiB` alignment, 32-worker Weyl golden-ratio stagger,
 //! stalled-worker split worthiness, and speed-proportional split offsets (`C1-049`).
 
-#![allow(clippy::cast_precision_loss)]
-
+use crate::numeric::{f64_to_u64_trunc, u64_to_f64};
 use crate::value_objects::WorkerId;
 
 /// Alignment quantum (`64 KiB`) for bounded chunk leases and work-stealing split points.
 pub const LEASE_ALIGN_BYTES: u64 = 64 * 1024;
 
 /// Minimum HTTP/1.1 bounded chunk lease (`2 MiB` — `P1.7-T01` / `ADR-021`).
-pub const MIN_CHUNK_LEASE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MIN_CHUNK_LEASE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Minimum HTTP/2 bounded chunk lease on large files (`4 MiB` — `P1.8-T01` / `ADR-022`).
-pub const HTTP2_MIN_CHUNK_LEASE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const HTTP2_MIN_CHUNK_LEASE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum bounded chunk lease (`64 MiB` for high-speed 200 Mbps–10 Gbps links — `P1.7-T01`).
-pub const MAX_CHUNK_LEASE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_CHUNK_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Target HTTP/1.1 chunk transfer duration (`12.0s` — `P1.8-T01` / `ADR-022`).
-pub const TARGET_CHUNK_DURATION_SECS: f64 = 12.0;
+pub(crate) const TARGET_CHUNK_DURATION_SECS: f64 = 12.0;
 
 /// Target HTTP/2 chunk transfer duration (`25.0s` — `P1.8-T01` / `ADR-022`).
-pub const HTTP2_TARGET_CHUNK_DURATION_SECS: f64 = 25.0;
+pub(crate) const HTTP2_TARGET_CHUNK_DURATION_SECS: f64 = 25.0;
 
 /// Minimum remaining unleased bytes required to split an active worker (`2 MiB` — `§8.3.4`).
-pub const MIN_SPLIT_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MIN_SPLIT_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Minimum net time saved (`0.5s`) required to justify splitting an active segment (`§8.3.4`).
-pub const MIN_SPLIT_TIME_SAVING_SECS: f64 = 0.5;
+pub(crate) const MIN_SPLIT_TIME_SAVING_SECS: f64 = 0.5;
 
 /// Aligns `offset` up to the nearest `64 KiB` boundary, saturating cleanly to `u64::MAX & !0xFFFF`
 /// without wrap-around or panic (`C1-049`).
@@ -44,7 +43,7 @@ pub const fn align_up_64kib(offset: u64) -> u64 {
 /// Aligns `bytes` down to the nearest `64 KiB` boundary.
 #[inline]
 #[must_use]
-pub const fn align_down_64kib(bytes: u64) -> u64 {
+pub(crate) const fn align_down_64kib(bytes: u64) -> u64 {
     bytes & !(LEASE_ALIGN_BYTES - 1)
 }
 
@@ -91,7 +90,9 @@ pub const fn initial_worker_stagger_ms(worker_ordinal: u16) -> u64 {
     if worker_ordinal == 0 {
         return 0;
     }
-    let hash = (worker_ordinal as u64).wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF;
+    let [b0, b1] = worker_ordinal.to_le_bytes();
+    let ord = u64::from_le_bytes([b0, b1, 0, 0, 0, 0, 0, 0]);
+    let hash = ord.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF;
     (hash * 120) >> 32
 }
 
@@ -104,7 +105,7 @@ pub fn worker_phase_stagger(worker_id: WorkerId) -> f64 {
         0.0
     } else {
         let hash = ordinal.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF;
-        (hash as f64) / 4_294_967_296.0
+        u64_to_f64(hash) / 4_294_967_296.0
     };
     0.72 + 0.56 * frac
 }
@@ -112,20 +113,20 @@ pub fn worker_phase_stagger(worker_id: WorkerId) -> f64 {
 /// Computes the adaptive HTTP/1.1 bounded chunk lease size (`§8.3.3` / `ADR-022`):
 ///
 /// $$C = \operatorname{clamp}\!\big(\operatorname{align}_{64\text{KiB}}(\hat{v}_{\text{worker}} \cdot 12\text{s}),\; 2\text{ MiB},\; 64\text{ MiB}\big)$$
+#[cfg(any(test, feature = "test-utils"))]
 #[must_use]
-pub fn compute_chunk_lease_bytes(worker_speed_bps: f64) -> u64 {
+pub(crate) fn compute_chunk_lease_bytes(worker_speed_bps: f64) -> u64 {
     if !worker_speed_bps.is_finite() || worker_speed_bps <= 0.0 {
         return MIN_CHUNK_LEASE_BYTES;
     }
     let target = worker_speed_bps * TARGET_CHUNK_DURATION_SECS;
-    if target <= MIN_CHUNK_LEASE_BYTES as f64 {
+    if target <= u64_to_f64(MIN_CHUNK_LEASE_BYTES) {
         return MIN_CHUNK_LEASE_BYTES;
     }
-    if target >= MAX_CHUNK_LEASE_BYTES as f64 {
+    if target >= u64_to_f64(MAX_CHUNK_LEASE_BYTES) {
         return MAX_CHUNK_LEASE_BYTES;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let raw_bytes = target as u64;
+    let raw_bytes = f64_to_u64_trunc(target);
     align_up_64kib(raw_bytes).clamp(MIN_CHUNK_LEASE_BYTES, MAX_CHUNK_LEASE_BYTES)
 }
 
@@ -166,14 +167,13 @@ pub fn compute_chunk_lease_bytes_for_protocol(
         1.0
     };
     let target = worker_speed_bps * duration_secs * stagger;
-    if target <= effective_min as f64 {
+    if target <= u64_to_f64(effective_min) {
         return effective_min;
     }
-    if target >= max_lease as f64 {
+    if target >= u64_to_f64(max_lease) {
         return max_lease;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let raw_bytes = target as u64;
+    let raw_bytes = f64_to_u64_trunc(target);
     align_up_64kib(raw_bytes).clamp(effective_min, max_lease)
 }
 
@@ -218,8 +218,9 @@ pub fn worth_splitting(
         return true;
     }
 
-    let t_alone = (rem_bytes as f64) / slow_speed_bps;
-    let t_together = t_overhead + (rem_bytes as f64) / (slow_speed_bps + v_new);
+    let rem_f = u64_to_f64(rem_bytes);
+    let t_alone = rem_f / slow_speed_bps;
+    let t_together = t_overhead + rem_f / (slow_speed_bps + v_new);
     (t_alone - t_together) > MIN_SPLIT_TIME_SAVING_SECS
 }
 
@@ -253,8 +254,7 @@ pub fn compute_proportional_split_offset(
     };
 
     let ratio = v_slow / (v_slow + v_new);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let slow_share = ((rem as f64) * ratio).floor() as u64;
+    let slow_share = f64_to_u64_trunc((u64_to_f64(rem) * ratio).floor());
     let x_raw = cursor.saturating_add(slow_share);
     let aligned = align_up_64kib(x_raw);
 

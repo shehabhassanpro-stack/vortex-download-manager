@@ -61,8 +61,18 @@ impl TryFrom<RawActiveSegment> for ActiveSegment {
 
 impl ActiveSegment {
     /// Creates a new [`ActiveSegment`] with an initial bounded lease ending at `lease_end`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new(worker_id: WorkerId, assigned_range: ByteRange, lease_end: u64) -> Self {
+        Self::new_internal(worker_id, assigned_range, lease_end)
+    }
+
+    #[must_use]
+    pub(crate) fn new_internal(
+        worker_id: WorkerId,
+        assigned_range: ByteRange,
+        lease_end: u64,
+    ) -> Self {
         let clamped_lease = lease_end
             .max(assigned_range.start().saturating_add(1))
             .min(assigned_range.end());
@@ -140,14 +150,14 @@ impl ActiveSegment {
 
     /// Uncompleted bytes remaining in `assigned_range`.
     #[must_use]
-    pub const fn remaining_bytes(&self) -> u64 {
+    pub(crate) const fn remaining_bytes(&self) -> u64 {
         self.assigned_range.end().saturating_sub(self.cursor)
     }
 
     /// Portion `[active_lease_end, assigned_range.end)` not yet requested on the wire —
     /// 100% free to steal without closing the worker's HTTP/1.1 Keep-Alive socket!
     #[must_use]
-    pub fn unleased_tail(&self) -> Option<ByteRange> {
+    pub(crate) fn unleased_tail(&self) -> Option<ByteRange> {
         ByteRange::try_new(self.active_lease_end, self.assigned_range.end())
     }
 
@@ -178,7 +188,7 @@ impl ActiveSegment {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawSegmentMap {
     pub(crate) completed: RangeSet,
-    pub(crate) active: SmallVec<[ActiveSegment; 32]>,
+    pub(crate) active: SmallVec<[ActiveSegment; 8]>,
     pub(crate) total_size: Option<u64>,
     #[serde(default)]
     pub(crate) supports_range: Option<bool>,

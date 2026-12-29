@@ -221,12 +221,6 @@ pub const fn is_sensitive_key_in_scope(key: &str, scope: SensitiveKeyScope) -> b
         && matches_any_exact(bytes, URL_ONLY_EXACT_KEYS)
 }
 
-/// Returns `true` if `key` is sensitive in URL query/fragment scope (legacy helper).
-#[must_use]
-pub const fn is_sensitive_key(key: &str) -> bool {
-    is_sensitive_key_in_scope(key, SensitiveKeyScope::UrlQueryOrFragment)
-}
-
 const fn is_key_boundary(prev: Option<u8>) -> bool {
     match prev {
         None => true,

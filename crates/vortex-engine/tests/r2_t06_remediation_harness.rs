@@ -399,19 +399,19 @@ fn make_ctx(
 }
 
 fn make_download(url: &str, dir: &Path, name: &str, trace: TraceId) -> Download {
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url),
-        url.to_owned(),
-        dir.to_path_buf(),
-        name.to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url),
+        url_redacted: url.to_owned(),
+        save_dir: dir.to_path_buf(),
+        file_name: name.to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }
@@ -1310,19 +1310,19 @@ async fn w2_r3_12_c2_033_http1_keepalive_drains_eof_for_100_percent_reuse_across
     let url = format!("http://{addr}/file-32m.bin");
     let mut resource = Resource::new(url.clone());
     resource.max_chunk_lease_bytes = Some(2 * 1024 * 1024);
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
         resource,
-        url,
-        dl_dir.clone(),
-        "file-32m.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "file-32m.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     dl_repo.save(&dl, trace).await.unwrap();
@@ -1433,19 +1433,19 @@ async fn w2_r3_12_c2_033_http1_206_over_delivery_fails_closed_with_net_malformed
 
     let mut res = Resource::new("https://cdn.example.com/over.bin");
     res.max_chunk_lease_bytes = Some(2 * 1024 * 1024);
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        res,
-        "https://cdn.example.com/over.bin".to_owned(),
-        dir.path().to_path_buf(),
-        "over.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: res,
+        url_redacted: "https://cdn.example.com/over.bin".to_owned(),
+        save_dir: dir.path().to_path_buf(),
+        file_name: "over.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -2468,19 +2468,19 @@ async fn w2_r3_13_c2_037_h2_prefetch_respects_hard_cap_and_never_exceeds_4_concu
 
     let mut res = Resource::new("https://h2cap.example.com/32m.bin");
     res.max_chunk_lease_bytes = Some(2 * 1024 * 1024);
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        res,
-        "https://h2cap.example.com/32m.bin".to_owned(),
-        dir.path().to_path_buf(),
-        "32m.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: res,
+        url_redacted: "https://h2cap.example.com/32m.bin".to_owned(),
+        save_dir: dir.path().to_path_buf(),
+        file_name: "32m.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -2903,19 +2903,19 @@ async fn w2_r3_13_c2_037_cancel_mid_prefetch_aborts_immediately_and_refunds_rate
 
     let mut res = Resource::new("https://h2abort.example.com/16m.bin");
     res.max_chunk_lease_bytes = Some(2 * 1024 * 1024);
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        res,
-        "https://h2abort.example.com/16m.bin".to_owned(),
-        dir.path().to_path_buf(),
-        "16m.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: res,
+        url_redacted: "https://h2abort.example.com/16m.bin".to_owned(),
+        save_dir: dir.path().to_path_buf(),
+        file_name: "16m.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();

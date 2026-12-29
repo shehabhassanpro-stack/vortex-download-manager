@@ -31,19 +31,19 @@ const MIB: u64 = 1024 * 1024;
 const KIB: u64 = 1024;
 
 fn make_sample_download(url: &str, trace: TraceId) -> Download {
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url),
-        url.to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "archive.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url),
+        url_redacted: url.to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "archive.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }

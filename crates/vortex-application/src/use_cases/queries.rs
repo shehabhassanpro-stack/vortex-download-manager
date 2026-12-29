@@ -7,7 +7,7 @@ use std::sync::{Mutex as SyncMutex, PoisonError};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
-use vortex_domain::{CategoryId, DownloadId};
+use vortex_domain::{CategorizationPolicy, CategoryId, DownloadId};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::AppResult;
@@ -276,19 +276,9 @@ impl ApplicationService {
             return rec.folder;
         }
         let base = &self.config_port.current().default_download_dir;
-        let sub = match category_id.as_str() {
-            CategoryId::VIDEO => "Video",
-            CategoryId::AUDIO => "Music",
-            CategoryId::COMPRESSED => "Compressed",
-            CategoryId::PROGRAMS => "Programs",
-            CategoryId::DOCUMENTS => "Documents",
-            CategoryId::IMAGES => "Images",
-            _ => "",
-        };
-        if sub.is_empty() {
-            base.clone()
-        } else {
-            base.join(sub)
+        match CategorizationPolicy::default_subfolder_for(category_id) {
+            Some(sub) => base.join(sub),
+            None => base.clone(),
         }
     }
 

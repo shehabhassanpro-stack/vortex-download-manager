@@ -132,37 +132,6 @@ impl DebugTimer {
         Ok(())
     }
 
-    pub(crate) fn revert_debug_if_expired(&self, now: Instant) -> bool {
-        let Ok(_op_guard) = self.filter_op_lock.lock() else {
-            return false;
-        };
-        let (lock, cvar) = &*self.state;
-        let Ok(st) = lock.lock() else {
-            return false;
-        };
-        if st.deadline.is_none_or(|dl| now < dl) {
-            return false;
-        }
-        let directive = st.base_filter.clone();
-        drop(st);
-
-        let Ok(parsed) = EnvFilter::try_new(&directive) else {
-            return false;
-        };
-        if (self.reload_filter)(parsed).is_err() {
-            return false;
-        }
-
-        if let Ok(mut done) = lock.lock() {
-            done.generation = done.generation.wrapping_add(1);
-            done.deadline = None;
-            self.is_debug_active
-                .store(directive_implies_debug(&directive), Ordering::Release);
-            cvar.notify_all();
-        }
-        true
-    }
-
     #[must_use]
     pub(crate) fn is_debug_mode_active(&self) -> bool {
         self.is_debug_active.load(Ordering::Acquire)

@@ -1,8 +1,6 @@
 //! Pure `Google BBRv3 PROBE_CRUISE / Gradient2 + AIMD` Adaptive Concurrency Controller
 //! (`P1.7-T01`, `P1.8-T02`, `C1-055`, `W1-R3-07`).
 
-#![allow(clippy::cast_precision_loss)]
-
 use crate::concurrency::min_filter::{
     compute_delay_gradient, compute_delay_inflation, compute_delay_pressure, compute_utility,
 };
@@ -89,6 +87,7 @@ impl AdaptiveConcurrencyController {
     }
 
     /// Returns `true` while the controller is in [`BbrPhase::SteadyCruise`].
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_cruising(&self) -> bool {
         matches!(self.phase, BbrPhase::SteadyCruise)

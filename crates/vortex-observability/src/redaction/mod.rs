@@ -13,8 +13,8 @@ use zeroize::Zeroize;
 
 pub use path_scrub::sanitize_path_for_export;
 pub use scanner::{
-    SensitiveKeyScope, contains_residual_unredacted_secret, is_sensitive_key,
-    is_sensitive_key_in_scope, might_contain_unredacted_secret,
+    SensitiveKeyScope, contains_residual_unredacted_secret, is_sensitive_key_in_scope,
+    might_contain_unredacted_secret,
 };
 pub use url_scrub::RedactedUrl;
 

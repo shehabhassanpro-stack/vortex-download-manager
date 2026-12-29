@@ -120,19 +120,21 @@ mod tests {
 
     #[test]
     fn dto_projection_redacts_sensitive_urls_and_preserves_512_bins() {
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://user:pass@cdn.example.com/file.iso?token=secret99&v=1"),
-            "https://cdn.example.com/file.iso?token=[REDACTED]&v=1".to_owned(),
-            PathBuf::from("D:/Downloads"),
-            "file.iso".to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            1_000,
-            TraceId::new(),
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new(
+                "https://user:pass@cdn.example.com/file.iso?token=secret99&v=1",
+            ),
+            url_redacted: "https://cdn.example.com/file.iso?token=[REDACTED]&v=1".to_owned(),
+            save_dir: PathBuf::from("D:/Downloads"),
+            file_name: "file.iso".to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: TraceId::new(),
+        })
         .unwrap();
 
         let details = DownloadDetailsDto::from_domain(&dl);

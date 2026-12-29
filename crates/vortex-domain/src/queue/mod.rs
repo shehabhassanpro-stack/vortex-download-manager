@@ -4,21 +4,22 @@
 //!
 //! 100% pure Rust with zero OS I/O and `#![forbid(unsafe_code)]`.
 
-pub mod civil_time;
-pub mod priority_heap;
-pub mod schedule;
+mod civil_time;
+mod priority_heap;
+mod schedule;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use vortex_error::{ErrorCode, VortexError};
 
 use crate::DomainResult;
+#[cfg(any(test, feature = "test-utils"))]
 use crate::clock::Clock;
 use crate::value_objects::QueueId;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use civil_time::WEEKDAY_ALL_MASK;
 pub use civil_time::{
-    CivilScheduleTime, DstRule, DstTransitionPoint, LocalCivilTime, LocalTimezone,
-    MAX_UTC_OFFSET_MINUTES, MIN_UTC_OFFSET_MINUTES, MINUTES_PER_DAY, WEEKDAY_ALL_MASK, Weekday,
-    unix_ms_to_weekday_and_minute,
+    CivilScheduleTime, DstRule, DstTransitionPoint, LocalCivilTime, LocalTimezone, Weekday,
 };
 pub use priority_heap::QueuePriorityHeap;
 pub use schedule::QueueSchedule;
@@ -205,7 +206,7 @@ impl Queue {
             return false;
         }
         match &self.schedule {
-            Some(sched) => sched.is_open_at(unix_ms),
+            Some(sched) => sched.is_open_at_inner(unix_ms),
             None => true,
         }
     }
@@ -223,6 +224,7 @@ impl Queue {
     }
 
     /// Evaluates whether this queue is permitted to run transfers at `clock`'s local civil time (`C1-057`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_window_open_now(&self, clock: &dyn Clock) -> bool {
         if !self.enabled {

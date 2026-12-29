@@ -55,6 +55,16 @@ fn is_multi_param_auth_scheme(tok: &str) -> bool {
         .any(|s| eq_ascii_ci(bytes, s))
 }
 
+fn push_redacted_preserving_trailing_punct(slice: &str, out: &mut String) {
+    if slice.starts_with("[REDACTED]") {
+        out.push_str(slice);
+        return;
+    }
+    let suffix_start = trailing_punct_start(slice);
+    out.push_str("[REDACTED]");
+    out.push_str(slice.get(suffix_start..).unwrap_or_default());
+}
+
 fn trailing_punct_start(tok: &str) -> usize {
     tok.rfind(|c: char| !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';' | '}'))
         .map_or(0, |idx| {
@@ -200,13 +210,7 @@ fn try_scrub_midline_header(line: &str, pos: usize, out: &mut String) -> Option<
     let raw_val = line.get(val_start..val_end).unwrap_or_default();
     out.push_str(hdr_name);
     out.push_str(line.get(pos + hdr_len..val_start).unwrap_or_default());
-    if raw_val.starts_with("[REDACTED]") {
-        out.push_str(raw_val);
-    } else {
-        let suffix_start = trailing_punct_start(raw_val);
-        out.push_str("[REDACTED]");
-        out.push_str(raw_val.get(suffix_start..).unwrap_or_default());
-    }
+    push_redacted_preserving_trailing_punct(raw_val, out);
     Some(val_end)
 }
 
@@ -225,13 +229,7 @@ fn try_scrub_standalone_auth(line: &str, pos: usize, out: &mut String) -> Option
     let secret_slice = line.get(ws_end..val_end)?;
     out.push_str(tok);
     out.push_str(line.get(tok_end..ws_end).unwrap_or_default());
-    if secret_slice.starts_with("[REDACTED]") {
-        out.push_str(secret_slice);
-    } else {
-        out.push_str("[REDACTED]");
-        let suffix_start = trailing_punct_start(secret_slice);
-        out.push_str(secret_slice.get(suffix_start..).unwrap_or_default());
-    }
+    push_redacted_preserving_trailing_punct(secret_slice, out);
     Some(val_end)
 }
 
@@ -285,13 +283,10 @@ fn scrub_single_kv(part: &str, out: &mut String) {
         return;
     };
     let clean_key = k.trim_start_matches(['(', '[', '"', '\'']);
-    if is_sensitive_key_in_scope(clean_key, SensitiveKeyScope::StructuredJsonKey)
-        && !v.starts_with("[REDACTED]")
-    {
+    if is_sensitive_key_in_scope(clean_key, SensitiveKeyScope::StructuredJsonKey) {
         out.push_str(k);
-        out.push_str("=[REDACTED]");
-        let suffix_start = trailing_punct_start(v);
-        out.push_str(v.get(suffix_start..).unwrap_or_default());
+        out.push('=');
+        push_redacted_preserving_trailing_punct(v, out);
     } else {
         out.push_str(part);
     }

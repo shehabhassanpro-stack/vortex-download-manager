@@ -197,19 +197,19 @@ impl ApplicationService {
         let sanitized_name = FilenameSanitizer::sanitize_untrusted(&raw_title);
         let redacted = RedactedUrl::parse(&cmd.media_url).to_string();
 
-        Download::new_pending(
+        Download::new_pending(vortex_domain::NewDownloadParams {
             id,
             resource,
-            redacted,
-            cmd.save_dir.clone(),
-            sanitized_name,
+            url_redacted: redacted,
+            save_dir: cmd.save_dir.clone(),
+            file_name: sanitized_name,
             category_id,
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
             now_ms,
             trace_id,
-        )
+        })
     }
 }
 

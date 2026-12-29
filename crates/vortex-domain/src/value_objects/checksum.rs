@@ -41,7 +41,7 @@ impl HashAlgorithm {
 
     /// Expected lowercase hexadecimal digest character length.
     #[must_use]
-    pub const fn hex_len(self) -> usize {
+    pub(crate) const fn hex_len(self) -> usize {
         self.byte_len() * 2
     }
 
@@ -59,7 +59,7 @@ impl HashAlgorithm {
     /// Parses a case-insensitive algorithm identifier without heap allocation
     /// (`"blake3"`, `"sha256"`, `"sha-256"`, `"sha2-256"`, `"sha1"`, `"sha-1"`, `"md5"`).
     #[must_use]
-    pub fn parse_name(raw: &str) -> Option<Self> {
+    pub(crate) fn parse_name(raw: &str) -> Option<Self> {
         let t = raw.trim();
         if t.eq_ignore_ascii_case("blake3") {
             Some(Self::Blake3)
@@ -79,7 +79,7 @@ impl HashAlgorithm {
 
     /// Infers the default [`HashAlgorithm`] from a bare hex digest length (`64`/`40`/`32`).
     #[must_use]
-    pub const fn infer_from_hex_len(hex_len: usize) -> Option<Self> {
+    pub(crate) const fn infer_from_hex_len(hex_len: usize) -> Option<Self> {
         match hex_len {
             64 => Some(Self::Sha256),
             40 => Some(Self::Sha1),
@@ -132,7 +132,9 @@ impl Checksum {
     /// # Errors
     /// Returns `VTX-SEC-001` if `bytes.len()` does not match `algorithm.byte_len()`.
     pub fn from_raw_bytes(algorithm: HashAlgorithm, bytes: &[u8]) -> DomainResult<Self> {
-        use std::fmt::Write as _;
+        const HEX_CHARS: [char; 16] = [
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+        ];
         if bytes.len() != algorithm.byte_len() {
             return Err(sec_err(
                 domain_validation_trace_id(),
@@ -146,7 +148,12 @@ impl Checksum {
         }
         let mut hex_digest = String::with_capacity(bytes.len() * 2);
         for &byte in bytes {
-            let _ = write!(hex_digest, "{byte:02x}");
+            if let Some(&hi) = HEX_CHARS.get(usize::from(byte >> 4)) {
+                hex_digest.push(hi);
+            }
+            if let Some(&lo) = HEX_CHARS.get(usize::from(byte & 0x0F)) {
+                hex_digest.push(lo);
+            }
         }
         Ok(Self {
             algorithm,

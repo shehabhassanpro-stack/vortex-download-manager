@@ -229,19 +229,19 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     let mut sub = h.event_bus.subscribe();
 
     // Launch Download A (panics inside actor!) AND Download B (6 MiB multi-connection file with SHA-256!)
-    let (bad_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!("{}/panic-me", lab.base_url())),
-        format!("{}/panic-me", lab.base_url()),
-        dl_dir.clone(),
-        "crash.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (bad_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!("{}/panic-me", lab.base_url())),
+        url_redacted: format!("{}/panic-me", lab.base_url()),
+        save_dir: dl_dir.clone(),
+        file_name: "crash.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let bad_id = bad_dl.id();
     h.dl_repo.save(&bad_dl, trace).await.unwrap();
@@ -249,19 +249,19 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     let six_mib: u64 = 6 * 1024 * 1024;
     let expected_hex = deterministic_sha256(99, six_mib);
     let expected_cs = Checksum::new(HashAlgorithm::Sha256, &expected_hex).unwrap();
-    let (good_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!("{}/files/{six_mib}?seed=99", lab.base_url())),
-        format!("{}/files/{six_mib}?seed=99", lab.base_url()),
-        dl_dir.clone(),
-        "ubuntu-6mb.iso".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::High,
-        Some(expected_cs),
-        1_001,
-        trace,
-    )
+    let (good_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!("{}/files/{six_mib}?seed=99", lab.base_url())),
+        url_redacted: format!("{}/files/{six_mib}?seed=99", lab.base_url()),
+        save_dir: dl_dir.clone(),
+        file_name: "ubuntu-6mb.iso".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: Some(expected_cs),
+        now_ms: 1_001,
+        trace_id: trace,
+    })
     .unwrap();
     let good_id = good_dl.id();
 
@@ -292,19 +292,19 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     assert!(sub.try_recv().is_ok());
 
     // Also test non-range (`200 OK`), `chunked` unknown-size, `429 Retry-After` recovery, and `Pause`/`Cancel`!
-    let (chunked_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!("{}/chunked/131072?seed=5", lab.base_url())),
-        format!("{}/chunked/131072?seed=5", lab.base_url()),
-        dl_dir.clone(),
-        "streamed.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (chunked_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!("{}/chunked/131072?seed=5", lab.base_url())),
+        url_redacted: format!("{}/chunked/131072?seed=5", lab.base_url()),
+        save_dir: dl_dir.clone(),
+        file_name: "streamed.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let cid = chunked_dl.id();
     h.supervisor
@@ -318,22 +318,22 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
         deterministic_sha256(5, 131_072)
     );
 
-    let (rl_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!(
+    let (rl_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!(
             "{}/rate-limit/65536?seed=11&fail_first=1&retry_after=1",
             lab.base_url()
         )),
-        "https://lab/rate-limit".to_owned(),
-        dl_dir.clone(),
-        "ratelimited.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_100,
-        trace,
-    )
+        url_redacted: "https://lab/rate-limit".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "ratelimited.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_100,
+        trace_id: trace,
+    })
     .unwrap();
     let rlid = rl_dl.id();
     h.supervisor
@@ -344,22 +344,22 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     assert_eq!(rl_done.state().as_slug(), "completed");
 
     // Throttled download: test `pause_download`, `resume_download`, `pause_all`, `cancel_download`, and `shutdown_gracefully`
-    let (throt_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!(
+    let (throt_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!(
             "{}/throttled/1048576?bps=262144&seed=3",
             lab.base_url()
         )),
-        "https://lab/throttled".to_owned(),
-        dl_dir.clone(),
-        "throttled.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        3_000,
-        trace,
-    )
+        url_redacted: "https://lab/throttled".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "throttled.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 3_000,
+        trace_id: trace,
+    })
     .unwrap();
     let tid = throt_dl.id();
     h.supervisor
@@ -431,19 +431,19 @@ async fn torture_100x_abrupt_kills_and_mid_checkpoint_faults_produce_exact_sha25
     );
 
     let dl_id = DownloadId::new();
-    let (initial_dl, _) = Download::new_pending(
-        dl_id,
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "torture-16mb.bin".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::High,
-        Some(Checksum::new(HashAlgorithm::Sha256, &expected_sha256).unwrap()),
-        1_000,
-        trace,
-    )
+    let (initial_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: dl_id,
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "torture-16mb.bin".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: Some(Checksum::new(HashAlgorithm::Sha256, &expected_sha256).unwrap()),
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
 
     let fault_counter = Arc::new(AtomicU32::new(0));
@@ -544,19 +544,19 @@ async fn real_os_process_kill9_mid_download_resumes_and_matches_sha256() {
             h.dl_repo.save(&existing, trace).await.unwrap();
             h.supervisor.resume_download(dl_id, trace).await.unwrap();
         } else {
-            let (dl, _) = Download::new_pending(
-                dl_id,
-                Resource::new(url.clone()),
-                url,
-                dl_dir,
-                "kill9-real.bin".to_owned(),
-                CategoryId::default(),
-                QueueId::main_queue(),
-                Priority::High,
-                None,
-                1_000,
-                trace,
-            )
+            let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+                id: dl_id,
+                resource: Resource::new(url.clone()),
+                url_redacted: url,
+                save_dir: dl_dir,
+                file_name: "kill9-real.bin".to_owned(),
+                category_id: CategoryId::default(),
+                queue_id: QueueId::main_queue(),
+                priority: Priority::High,
+                expected_hash: None,
+                now_ms: 1_000,
+                trace_id: trace,
+            })
             .unwrap();
             h.dl_repo.save(&dl, trace).await.unwrap();
             h.supervisor.start_download(dl, None, trace).await.unwrap();
@@ -944,19 +944,19 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
     });
     let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source)).await;
 
-    let (panic_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!("{}/worker-panic", lab.base_url())),
-        format!("{}/worker-panic", lab.base_url()),
-        dl_dir.clone(),
-        "worker-panic.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (panic_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!("{}/worker-panic", lab.base_url())),
+        url_redacted: format!("{}/worker-panic", lab.base_url()),
+        save_dir: dl_dir.clone(),
+        file_name: "worker-panic.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let panic_id = panic_dl.id();
     h.dl_repo.save(&panic_dl, trace).await.unwrap();
@@ -964,19 +964,19 @@ async fn worker_panic_isolated_as_vtx_bug_001_without_stalling_or_harming_siblin
     let four_mib: u64 = 4 * 1024 * 1024;
     let expected_hex = deterministic_sha256(42, four_mib);
     let expected_cs = Checksum::new(HashAlgorithm::Sha256, &expected_hex).unwrap();
-    let (healthy_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(format!("{}/files/{four_mib}?seed=42", lab.base_url())),
-        format!("{}/files/{four_mib}?seed=42", lab.base_url()),
-        dl_dir.clone(),
-        "healthy-sibling.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::High,
-        Some(expected_cs),
-        1_001,
-        trace,
-    )
+    let (healthy_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(format!("{}/files/{four_mib}?seed=42", lab.base_url())),
+        url_redacted: format!("{}/files/{four_mib}?seed=42", lab.base_url()),
+        save_dir: dl_dir.clone(),
+        file_name: "healthy-sibling.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: Some(expected_cs),
+        now_ms: 1_001,
+        trace_id: trace,
+    })
     .unwrap();
     let healthy_id = healthy_dl.id();
     h.dl_repo.save(&healthy_dl, trace).await.unwrap();
@@ -1048,19 +1048,19 @@ async fn hedged_worker_panic_isolated_as_vtx_bug_001_without_hanging() {
     });
     let h = build_harness(&state_dir, &dl_dir, 4, 2, 5, Some(source)).await;
 
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://edge.vortex.test/hedge-panic.bin".to_owned()),
-        "https://edge.vortex.test/hedge-panic.bin".to_owned(),
-        dl_dir.clone(),
-        "hedge-panic.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://edge.vortex.test/hedge-panic.bin".to_owned()),
+        url_redacted: "https://edge.vortex.test/hedge-panic.bin".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "hedge-panic.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.resource_mut().max_chunk_lease_bytes = Some(1024 * 1024);
     let dl_id = dl.id();

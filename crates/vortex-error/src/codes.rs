@@ -62,10 +62,11 @@ define_string_enum! {
     }
 }
 
+#[cfg(test)]
 impl ErrorCategory {
     /// Expected `VTX-<PREFIX>-` prefix for codes in this category.
     #[must_use]
-    pub const fn code_prefix(self) -> &'static str {
+    pub(crate) const fn code_prefix(self) -> &'static str {
         match self {
             Self::Network => "VTX-NET-",
             Self::Resource => "VTX-RES-",

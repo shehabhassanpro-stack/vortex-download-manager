@@ -8,10 +8,11 @@ mod ssrf;
 mod url_guard;
 
 pub use category::{CategorizationPolicy, CategoryRule};
+#[cfg(any(test, feature = "test-utils"))]
+pub use filename::MAX_FILENAME_BYTES;
 pub(crate) use filename::is_bidi_or_zero_width_spoof;
 pub use filename::{
-    DEFAULT_FALLBACK_FILENAME, FilenameSanitizer, MAX_COLLISION_PROBES, MAX_FILENAME_BYTES,
-    MAX_FILENAME_UTF16_UNITS,
+    DEFAULT_FALLBACK_FILENAME, FilenameSanitizer, MAX_COLLISION_PROBES, MAX_FILENAME_UTF16_UNITS,
 };
 pub(crate) use naming::percent_decode_tail_into_stack;
 pub use ssrf::{is_forbidden_ssrf_ip, is_forbidden_v4, is_forbidden_v6};
@@ -137,6 +138,55 @@ mod tests {
                 .id
                 .as_str(),
             CategoryId::VIDEO
+        );
+    }
+
+    #[test]
+    fn c1_070_categorization_supports_vhd_vhdx_rar_ooxml_and_sanitizer_emits_distinct_i18n_keys() {
+        assert_eq!(
+            CategorizationPolicy::classify("vm.vhd", None).id.as_str(),
+            CategoryId::COMPRESSED
+        );
+        assert_eq!(
+            CategorizationPolicy::classify("vm.vhdx", None).id.as_str(),
+            CategoryId::COMPRESSED
+        );
+        assert_eq!(
+            CategorizationPolicy::classify("archive", Some("application/x-rar-compressed"))
+                .id
+                .as_str(),
+            CategoryId::COMPRESSED
+        );
+        assert_eq!(
+            CategorizationPolicy::classify(
+                "report",
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            )
+            .id
+            .as_str(),
+            CategoryId::DOCUMENTS
+        );
+
+        let unc_err = FilenameSanitizer::validate_download_url(r"\\srv\share\a.exe").unwrap_err();
+        assert_eq!(
+            unc_err.as_api_error().user_message_key(),
+            "errors.security.forbidden_url"
+        );
+        let invalid_err = FilenameSanitizer::validate_download_url("not-a-url").unwrap_err();
+        assert_eq!(
+            invalid_err.as_api_error().user_message_key(),
+            "errors.security.invalid_url"
+        );
+        let scheme_err =
+            FilenameSanitizer::validate_download_url("javascript:alert(1)").unwrap_err();
+        assert_eq!(
+            scheme_err.as_api_error().user_message_key(),
+            "errors.security.forbidden_scheme"
+        );
+        let trav_err = FilenameSanitizer::validate_strict_filename("../evil.exe").unwrap_err();
+        assert_eq!(
+            trav_err.as_api_error().user_message_key(),
+            "errors.security.path_traversal"
         );
     }
 

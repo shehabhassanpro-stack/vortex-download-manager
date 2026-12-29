@@ -116,19 +116,19 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
         lab.base_url()
     );
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "pixeldrain-file.zip".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "pixeldrain-file.zip".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -145,19 +145,19 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
         "{}/concurrency-capped/1/{size}?id=test-pd-2&bps=4194304&seed=78&name=pixeldrain-file-2.zip",
         lab.base_url()
     );
-    let (dl2, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url2.clone()),
-        url2,
-        dl_dir.clone(),
-        "pixeldrain-file-2.zip".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (dl2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url2.clone()),
+        url_redacted: url2,
+        save_dir: dl_dir.clone(),
+        file_name: "pixeldrain-file-2.zip".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id2 = dl2.id();
     repo.save(&dl2, trace).await.unwrap();
@@ -313,19 +313,19 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
     let expected_sha = deterministic_sha256(seed, size);
     let url = format!("{}/throttled/{size}?bps=524288&seed={seed}", lab.base_url());
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "resume-clean.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "resume-clean.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -416,19 +416,19 @@ async fn fat32_4gib_limit_fails_pre_flight_with_vtx_disk_005_ux_m02() {
     // Virtual 5 GiB file on Test Lab -> blocked immediately before disk allocation!
     let five_gib: u64 = 5 * 1024 * 1024 * 1024;
     let url = format!("{}/files/{five_gib}", lab.base_url());
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "big-image.iso".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "big-image.iso".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     repo.save(&dl, trace).await.unwrap();
@@ -464,19 +464,19 @@ async fn origin_pinned_secrets_enforce_th28() {
     let repo = SqliteDownloadRepository::new(db.clone());
     let secrets = DpapiSecretStore::new(db, clock);
     let dl_id = DownloadId::new();
-    let (dl, _) = Download::new_pending(
-        dl_id,
-        Resource::new("https://downloads.trusted.example/f.zip"),
-        "https://downloads.trusted.example/f.zip".to_owned(),
-        dir.path().to_path_buf(),
-        "f.zip".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_764_094_000_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: dl_id,
+        resource: Resource::new("https://downloads.trusted.example/f.zip"),
+        url_redacted: "https://downloads.trusted.example/f.zip".to_owned(),
+        save_dir: dir.path().to_path_buf(),
+        file_name: "f.zip".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_764_094_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     repo.save(&dl, trace).await.unwrap();
     let creds = OriginPinnedCredentials::new(
@@ -550,19 +550,19 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     // another origin; inspect EVERY outgoing request via spy to prove zero Cookie/Authorization leak!
     let size: u64 = 65_536;
     let url = format!("{}/files/{size}?seed=13", lab.base_url());
-    let (dl_sec, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.clone(),
-        "origin-guard.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl_sec, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.clone(),
+        file_name: "origin-guard.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let mismatched_creds = OriginPinnedCredentials::new(
         "https://other.trusted.example/a.bin",
@@ -601,19 +601,19 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     platform.set_online(false);
 
     // 2a. Pause while offline-frozen (deterministic state wait, no blind sleep!)
-    let (dl_pause, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(dead_url.clone()),
-        dead_url.clone(),
-        dl_dir.clone(),
-        "offline-pause.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (dl_pause, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(dead_url.clone()),
+        url_redacted: dead_url.clone(),
+        save_dir: dl_dir.clone(),
+        file_name: "offline-pause.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let pause_id = dl_pause.id();
     repo.save(&dl_pause, trace).await.unwrap();
@@ -624,19 +624,19 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     assert_eq!(paused.state().as_slug(), "paused");
 
     // 2b. Cancel while offline-frozen
-    let (dl_cancel, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(dead_url.clone()),
-        dead_url.clone(),
-        dl_dir.clone(),
-        "offline-cancel.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        3_000,
-        trace,
-    )
+    let (dl_cancel, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(dead_url.clone()),
+        url_redacted: dead_url.clone(),
+        save_dir: dl_dir.clone(),
+        file_name: "offline-cancel.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 3_000,
+        trace_id: trace,
+    })
     .unwrap();
     let cancel_id = dl_cancel.id();
     repo.save(&dl_cancel, trace).await.unwrap();
@@ -645,19 +645,19 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     sup.cancel_download(cancel_id, true, trace).await.unwrap();
 
     // 2c. Online restoration wakes offline freeze and resumes retry lifecycle cleanly
-    let (dl_wake, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(dead_url.clone()),
-        dead_url,
-        dl_dir.clone(),
-        "offline-wake.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        4_000,
-        trace,
-    )
+    let (dl_wake, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(dead_url.clone()),
+        url_redacted: dead_url,
+        save_dir: dl_dir.clone(),
+        file_name: "offline-wake.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 4_000,
+        trace_id: trace,
+    })
     .unwrap();
     let wake_id = dl_wake.id();
     repo.save(&dl_wake, trace).await.unwrap();
@@ -737,19 +737,19 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         "{}/repr-digest/{size_sha}?seed=41&algo=sha256",
         lab.base_url()
     );
-    let (dl_sha, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url_sha.clone()),
-        url_sha,
-        dl_dir.clone(),
-        "auto-sha256.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl_sha, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url_sha.clone()),
+        url_redacted: url_sha,
+        save_dir: dl_dir.clone(),
+        file_name: "auto-sha256.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let sha_id = dl_sha.id();
     let sha_final_path = dl_sha.final_path();
@@ -784,19 +784,19 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         "{}/repr-digest/{size_b3}?seed=42&algo=blake3",
         lab.base_url()
     );
-    let (dl_b3, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url_b3.clone()),
-        url_b3,
-        dl_dir.clone(),
-        "auto-blake3.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        2_000,
-        trace,
-    )
+    let (dl_b3, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url_b3.clone()),
+        url_redacted: url_b3,
+        save_dir: dl_dir.clone(),
+        file_name: "auto-blake3.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     let b3_id = dl_b3.id();
     repo.save(&dl_b3, trace).await.unwrap();
@@ -821,19 +821,19 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
         "{}/repr-digest/{size_bad}?seed=43&algo=sha256&tamper=1",
         lab.base_url()
     );
-    let (dl_bad, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url_bad.clone()),
-        url_bad,
-        dl_dir.clone(),
-        "tampered-artifact.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        3_000,
-        trace,
-    )
+    let (dl_bad, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url_bad.clone()),
+        url_redacted: url_bad,
+        save_dir: dl_dir.clone(),
+        file_name: "tampered-artifact.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 3_000,
+        trace_id: trace,
+    })
     .unwrap();
     let bad_id = dl_bad.id();
     let bad_final_path = dl_bad.final_path();
@@ -865,19 +865,19 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
     );
     let user_cs =
         Checksum::new(HashAlgorithm::Sha256, &deterministic_sha256(44, size_user)).unwrap();
-    let (dl_user, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url_user.clone()),
-        url_user,
-        dl_dir.clone(),
-        "user-hash-wins.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        Some(user_cs.clone()),
-        4_000,
-        trace,
-    )
+    let (dl_user, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url_user.clone()),
+        url_redacted: url_user,
+        save_dir: dl_dir.clone(),
+        file_name: "user-hash-wins.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: Some(user_cs.clone()),
+        now_ms: 4_000,
+        trace_id: trace,
+    })
     .unwrap();
     let user_id = dl_user.id();
     let user_final_path = dl_user.final_path();

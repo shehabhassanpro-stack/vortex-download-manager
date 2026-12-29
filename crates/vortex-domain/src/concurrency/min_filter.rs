@@ -1,28 +1,27 @@
 //! Canonical Kathleen Nichols 3-point quarter-window `WindowedMinFilter`, outlier-capped
 //! [`RttEwma`], and continuous delay-inflation / pressure functions (`C1-054`, `W1-R3-06`).
 
-#![allow(clippy::cast_precision_loss)]
-
 use crate::clock::Clock;
+use crate::numeric::{f64_to_u64_round, u64_to_f64};
 
 /// Default sliding window horizon (`60s` in nanoseconds) for propagation `RTT_min` tracking.
 pub const DEFAULT_MIN_RTT_WINDOW_NS: u64 = 60_000_000_000;
 
 /// Default EWMA smoothing factor (`alpha = 0.25`) for live kernel RTT telemetry (`P1.8-T02`).
-pub const RTT_EWMA_ALPHA: f64 = 0.25;
+const RTT_EWMA_ALPHA: f64 = 0.25;
 
 /// Maximum single-sample outlier multiplier (`4x` baseline) applied by [`RttEwma`] (`C1-054`).
-pub const RTT_OUTLIER_SPIKE_MULTIPLIER: f64 = 4.0;
+const RTT_OUTLIER_SPIKE_MULTIPLIER: f64 = 4.0;
 
 /// Denominator floor (`5_000 µs` = `5 ms`) for normalized delay inflation so ultra-low-latency
 /// LAN/loopback links smoothly absorb OS scheduling jitter without a discontinuous cliff (`C1-054`).
-pub const MIN_QUEUEING_DELAY_JITTER_US: u64 = 5_000;
+const MIN_QUEUEING_DELAY_JITTER_US: u64 = 5_000;
 
 /// Lower normalized delay inflation threshold (`g_low = 0.15`) where congestion pressure begins.
-pub const DELAY_INFLATION_LOW: f64 = 0.15;
+const DELAY_INFLATION_LOW: f64 = 0.15;
 
 /// Upper normalized delay inflation threshold (`g_high = 0.45`) where congestion pressure saturates.
-pub const DELAY_INFLATION_HIGH: f64 = 0.45;
+const DELAY_INFLATION_HIGH: f64 = 0.45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MinSample {
@@ -172,9 +171,14 @@ pub struct RttEwma {
 
 impl RttEwma {
     /// Creates a new [`RttEwma`] with smoothing weight `alpha` (validated to `(0.05, 1.0]`,
-    /// falling back to [`RTT_EWMA_ALPHA`] for `NaN`, `±Inf`, or out-of-range inputs).
+    /// falling back to `0.25` for `NaN`, `±Inf`, or out-of-range inputs).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn new(alpha: f64) -> Self {
+        Self::new_internal(alpha)
+    }
+
+    const fn new_internal(alpha: f64) -> Self {
         let clean = if alpha > 0.05 && alpha <= 1.0 {
             alpha
         } else {
@@ -213,7 +217,7 @@ impl RttEwma {
         if sample_us == 0 {
             return self.current_us();
         }
-        self.observe_f64(sample_us as f64, min_rtt_us)
+        self.observe_f64(u64_to_f64(sample_us), min_rtt_us)
     }
 
     /// Incorporates a floating-point RTT sample in microseconds, safely ignoring `NaN`, `±Inf`,
@@ -222,7 +226,7 @@ impl RttEwma {
         if !sample_us.is_finite() || sample_us <= 0.0 {
             return self.current_us();
         }
-        let min_baseline = min_rtt_us.filter(|&m| m > 0).map(|m| m as f64);
+        let min_baseline = min_rtt_us.filter(|&m| m > 0).map(u64_to_f64);
         let next = match self.smoothed_us {
             None => match min_baseline {
                 Some(min_b) => sample_us.min(min_b * RTT_OUTLIER_SPIKE_MULTIPLIER),
@@ -247,14 +251,13 @@ impl RttEwma {
         if !v.is_finite() || v <= 0.0 {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some((v.round() as u64).max(1))
+        Some(f64_to_u64_round(v).max(1))
     }
 }
 
 impl Default for RttEwma {
     fn default() -> Self {
-        Self::new(RTT_EWMA_ALPHA)
+        Self::new_internal(RTT_EWMA_ALPHA)
     }
 }
 
@@ -267,8 +270,8 @@ impl Default for RttEwma {
 pub fn compute_delay_inflation(min_rtt_us: Option<u64>, rtt_us: Option<u64>) -> f64 {
     match (min_rtt_us, rtt_us) {
         (Some(min_r), Some(cur_r)) if min_r > 0 && cur_r > 0 => {
-            let excess = cur_r.saturating_sub(min_r) as f64;
-            let denom = min_r.max(MIN_QUEUEING_DELAY_JITTER_US) as f64;
+            let excess = u64_to_f64(cur_r.saturating_sub(min_r));
+            let denom = u64_to_f64(min_r.max(MIN_QUEUEING_DELAY_JITTER_US));
             excess / denom
         }
         _ => 0.0,

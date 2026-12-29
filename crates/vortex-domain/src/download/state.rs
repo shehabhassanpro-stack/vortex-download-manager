@@ -4,9 +4,12 @@
 use serde::{Deserialize, Serialize};
 use vortex_error::{ApiError, ErrorCode, TraceId};
 
+#[cfg(any(test, feature = "test-utils"))]
 use crate::download::link_refresh::LinkRefreshUpdate;
 use crate::events::{NonNanF64, PostProcessStage};
-use crate::value_objects::{ByteRange, Checksum, HashAlgorithm, ResumeValidators, WorkerId};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::value_objects::{ByteRange, WorkerId};
+use crate::value_objects::{Checksum, HashAlgorithm, ResumeValidators};
 
 /// Explicit Type-State Finite State Machine for `Download` (`Vortex-Architecture-Design.md` §7.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +89,8 @@ pub enum DownloadState {
     Failed {
         /// Failure Unix timestamp (ms).
         failed_at_ms: i64,
-        /// Structured error contract.
-        error: ApiError,
+        /// Boxed structured error contract keeping `DownloadState` stack footprint compact (`C1-052`).
+        error: Box<ApiError>,
     },
 }
 
@@ -152,6 +155,7 @@ pub enum DownloadCommand {
         supports_range: bool,
     },
     /// Register a new worker segment lease.
+    #[cfg(any(test, feature = "test-utils"))]
     StartWorkerSegment {
         /// Worker ID.
         worker_id: WorkerId,
@@ -161,6 +165,7 @@ pub enum DownloadCommand {
         lease_end: u64,
     },
     /// Record work-stealing split between two workers.
+    #[cfg(any(test, feature = "test-utils"))]
     RecordSplit {
         /// Slow worker whose unleased tail was split.
         from_worker: WorkerId,
@@ -172,6 +177,7 @@ pub enum DownloadCommand {
         lease_end: u64,
     },
     /// Record written chunk and EWMA speed snapshot (`Downloading`).
+    #[cfg(any(test, feature = "test-utils"))]
     RecordProgress {
         /// Worker that wrote `chunk`.
         worker_id: WorkerId,
@@ -198,6 +204,7 @@ pub enum DownloadCommand {
         code: ErrorCode,
     },
     /// Backoff elapsed (`Retrying -> Downloading`).
+    #[cfg(any(test, feature = "test-utils"))]
     BackoffElapsed {
         /// Whether range requests are supported.
         supports_range: bool,
@@ -210,6 +217,7 @@ pub enum DownloadCommand {
         detail: String,
     },
     /// Unified verified Link Refresh command delegating directly to [`crate::Download::apply_link_refresh`] (`C1-047`).
+    #[cfg(any(test, feature = "test-utils"))]
     RefreshLink(Box<LinkRefreshUpdate>),
     /// Transition `Downloading -> PostProcessing` once all bytes are written.
     BeginPostProcessing {
@@ -243,14 +251,19 @@ impl DownloadCommand {
             Self::StartProbe => "StartProbe",
             Self::CompleteProbe { .. } => "CompleteProbe",
             Self::PromoteFromQueue { .. } => "PromoteFromQueue",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::StartWorkerSegment { .. } => "StartWorkerSegment",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::RecordSplit { .. } => "RecordSplit",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::RecordProgress { .. } => "RecordProgress",
             Self::Pause => "Pause",
             Self::Resume => "Resume",
             Self::ScheduleRetry { .. } => "ScheduleRetry",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::BackoffElapsed { .. } => "BackoffElapsed",
             Self::MarkNeedsAttention { .. } => "MarkNeedsAttention",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::RefreshLink(_) => "RefreshLink",
             Self::BeginPostProcessing { .. } => "BeginPostProcessing",
             Self::AdvanceAfterPostProcessing { .. } => "AdvanceAfterPostProcessing",

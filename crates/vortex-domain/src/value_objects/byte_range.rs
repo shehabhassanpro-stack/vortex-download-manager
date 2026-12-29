@@ -16,7 +16,6 @@ struct RawByteRange {
 
 /// Half-open byte interval `[start, end)` guaranteed by type invariant to satisfy `start < end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ByteRange {
     start: u64,
     end: u64,
@@ -69,9 +68,14 @@ impl ByteRange {
 
     /// Strictly positive length in bytes (`>= 1`).
     #[must_use]
-    #[allow(clippy::len_without_is_empty)]
     pub const fn len(self) -> u64 {
         self.end - self.start
+    }
+
+    /// Always returns `false` because [`ByteRange`] enforces `start < end` by type invariant.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        false
     }
 
     /// Formats as an RFC 9110 HTTP `Range` header value (`bytes=start-last_inclusive`).
@@ -81,6 +85,7 @@ impl ByteRange {
     }
 
     /// Returns `true` if `offset` lies inside `[start, end)`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn contains_offset(self, offset: u64) -> bool {
         offset >= self.start && offset < self.end
@@ -93,12 +98,14 @@ impl ByteRange {
     }
 
     /// Returns `true` if `self` and `other` overlap or are immediately adjacent (`end == other.start`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn touches_or_overlaps(self, other: Self) -> bool {
         self.start <= other.end && other.start <= self.end
     }
 
     /// Splits `[start, end)` at `mid` into `([start, mid), [mid, end))` if `start < mid < end`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn split_at(self, mid: u64) -> Option<(Self, Self)> {
         if self.start < mid && mid < self.end {

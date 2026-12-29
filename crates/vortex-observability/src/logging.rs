@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::Layer;
@@ -97,7 +97,6 @@ pub struct ObservabilityHandle {
     debug_timer: DebugTimer,
     flight_recorder: FlightRecorder,
     metrics: Arc<LocalMetrics>,
-    log_dir: PathBuf,
     active_log_path: PathBuf,
     guard: LogWorkerGuard,
 }
@@ -119,14 +118,6 @@ impl ObservabilityHandle {
     /// Returns [`ObservabilityError`] if thread spawn or filter reload fails (leaving filter unchanged).
     pub fn enable_debug_mode(&self, duration: Duration) -> Result<(), ObservabilityError> {
         self.debug_timer.enable_debug_mode(duration)
-    }
-
-    /// Reverts the live filter back to the base filter immediately if `now >= deadline`.
-    ///
-    /// Returns `true` if a revert was performed.
-    #[must_use]
-    pub fn revert_debug_if_expired(&self, now: Instant) -> bool {
-        self.debug_timer.revert_debug_if_expired(now)
     }
 
     /// Lock-free check returning `true` while live debug diagnostic mode is active (`C1-013`).
@@ -151,12 +142,6 @@ impl ObservabilityHandle {
     #[must_use]
     pub const fn active_log_path(&self) -> &PathBuf {
         &self.active_log_path
-    }
-
-    /// Directory containing all logs and flight-recorder dumps.
-    #[must_use]
-    pub const fn log_dir(&self) -> &PathBuf {
-        &self.log_dir
     }
 
     /// Synchronously flushes buffered JSONL logs to disk (bounded non-blocking signal).
@@ -339,7 +324,6 @@ where
             debug_timer: DebugTimer::new(reload_fn, config.default_filter.clone()),
             flight_recorder,
             metrics,
-            log_dir: config.log_dir.clone(),
             active_log_path,
             guard,
         },
@@ -371,6 +355,7 @@ mod tests {
     use std::io;
     use std::sync::Mutex;
     use std::thread;
+    use std::time::Instant;
 
     use super::*;
 

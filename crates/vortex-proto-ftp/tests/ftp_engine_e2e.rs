@@ -460,19 +460,19 @@ async fn engine_supervisor_multi_worker_ranged_ftp_download_exact_sha256() {
     let url = server.url("/pub/release-8m.bin");
     let dl_id = DownloadId::new();
     let expected_checksum = Checksum::new(HashAlgorithm::Sha256, &expected_sha256).unwrap();
-    let (download, _) = Download::new_pending(
-        dl_id,
-        Resource::new(url.clone()),
-        url,
-        save_dir.clone(),
-        "release-8m.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        Some(expected_checksum),
-        1_700_000_000_000,
-        trace,
-    )
+    let (download, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: dl_id,
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: save_dir.clone(),
+        file_name: "release-8m.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: Some(expected_checksum),
+        now_ms: 1_700_000_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl_repo.save(&download, trace).await.unwrap();
 

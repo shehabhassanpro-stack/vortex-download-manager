@@ -8,12 +8,15 @@ use crate::clock::domain_validation_trace_id;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(clippy::struct_field_names)]
 struct TimestampsWire {
-    created_at_ms: i64,
-    started_at_ms: Option<i64>,
-    updated_at_ms: i64,
-    completed_at_ms: Option<i64>,
+    #[serde(rename = "created_at_ms")]
+    created: i64,
+    #[serde(rename = "started_at_ms")]
+    started: Option<i64>,
+    #[serde(rename = "updated_at_ms")]
+    updated: i64,
+    #[serde(rename = "completed_at_ms")]
+    completed: Option<i64>,
 }
 
 /// Lifecycle Unix millisecond timestamps attached to a `Download` (`C1-037`).
@@ -23,17 +26,19 @@ struct TimestampsWire {
 /// - `started_at_ms >= created_at_ms` (when `Some`)
 /// - `completed_at_ms >= started_at_ms.unwrap_or(created_at_ms)` (when `Some`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-#[allow(clippy::struct_field_names)]
 pub struct Timestamps {
     /// Creation Unix timestamp (ms).
-    created_at_ms: i64,
+    #[serde(rename = "created_at_ms")]
+    created: i64,
     /// First active byte transfer timestamp (ms).
-    started_at_ms: Option<i64>,
+    #[serde(rename = "started_at_ms")]
+    started: Option<i64>,
     /// Last state mutation timestamp (ms).
-    updated_at_ms: i64,
+    #[serde(rename = "updated_at_ms")]
+    updated: i64,
     /// Completion Unix timestamp (ms).
-    completed_at_ms: Option<i64>,
+    #[serde(rename = "completed_at_ms")]
+    completed: Option<i64>,
 }
 
 impl Timestamps {
@@ -41,10 +46,10 @@ impl Timestamps {
     #[must_use]
     pub const fn new(now_ms: i64) -> Self {
         Self {
-            created_at_ms: now_ms,
-            started_at_ms: None,
-            updated_at_ms: now_ms,
-            completed_at_ms: None,
+            created: now_ms,
+            started: None,
+            updated: now_ms,
+            completed: None,
         }
     }
 
@@ -68,54 +73,54 @@ impl Timestamps {
             },
         )?;
         Ok(Self {
-            created_at_ms,
-            started_at_ms,
-            updated_at_ms,
-            completed_at_ms,
+            created: created_at_ms,
+            started: started_at_ms,
+            updated: updated_at_ms,
+            completed: completed_at_ms,
         })
     }
 
     /// Creation Unix timestamp (ms).
     #[must_use]
     pub const fn created_at_ms(self) -> i64 {
-        self.created_at_ms
+        self.created
     }
 
     /// First active byte transfer timestamp (ms).
     #[must_use]
     pub const fn started_at_ms(self) -> Option<i64> {
-        self.started_at_ms
+        self.started
     }
 
     /// Last state mutation timestamp (ms).
     #[must_use]
     pub const fn updated_at_ms(self) -> i64 {
-        self.updated_at_ms
+        self.updated
     }
 
     /// Completion Unix timestamp (ms).
     #[must_use]
     pub const fn completed_at_ms(self) -> Option<i64> {
-        self.completed_at_ms
+        self.completed
     }
 
     /// Updates `updated_at_ms` while preserving `updated_at_ms >= created_at_ms` under NTP skew.
     pub fn touch_updated(&mut self, now_ms: i64) {
-        self.updated_at_ms = now_ms.max(self.created_at_ms);
+        self.updated = now_ms.max(self.created);
     }
 
     /// Records `started_at_ms` on first transfer start while preserving `started_at_ms >= created_at_ms`.
     pub fn mark_started(&mut self, now_ms: i64) {
-        if self.started_at_ms.is_none() {
-            self.started_at_ms = Some(now_ms.max(self.created_at_ms));
+        if self.started.is_none() {
+            self.started = Some(now_ms.max(self.created));
         }
         self.touch_updated(now_ms);
     }
 
     /// Records `completed_at_ms` while preserving `completed_at_ms >= started_at_ms.unwrap_or(created_at_ms)`.
     pub fn mark_completed(&mut self, now_ms: i64) {
-        let floor = self.started_at_ms.unwrap_or(self.created_at_ms);
-        self.completed_at_ms = Some(now_ms.max(floor));
+        let floor = self.started.unwrap_or(self.created);
+        self.completed = Some(now_ms.max(floor));
         self.touch_updated(now_ms);
     }
 }
@@ -153,17 +158,12 @@ impl TryFrom<TimestampsWire> for Timestamps {
     type Error = String;
 
     fn try_from(wire: TimestampsWire) -> Result<Self, Self::Error> {
-        validate_order(
-            wire.created_at_ms,
-            wire.started_at_ms,
-            wire.updated_at_ms,
-            wire.completed_at_ms,
-        )?;
+        validate_order(wire.created, wire.started, wire.updated, wire.completed)?;
         Ok(Self {
-            created_at_ms: wire.created_at_ms,
-            started_at_ms: wire.started_at_ms,
-            updated_at_ms: wire.updated_at_ms,
-            completed_at_ms: wire.completed_at_ms,
+            created: wire.created,
+            started: wire.started,
+            updated: wire.updated,
+            completed: wire.completed,
         })
     }
 }

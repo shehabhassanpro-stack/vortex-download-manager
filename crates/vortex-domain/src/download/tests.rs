@@ -1,6 +1,6 @@
 //! Unit tests for `Download` aggregate FSM, `SafeBasename`, Link Refresh, and serde invariants.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -16,21 +16,89 @@ use crate::value_objects::{
 };
 
 fn sample_download(expected_hash: Option<Checksum>) -> Download {
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.example.com/ubuntu.iso"),
-        "https://cdn.example.com/ubuntu.iso".to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "ubuntu.iso".to_owned(),
-        CategoryId::builtin(CategoryId::COMPRESSED),
-        QueueId::main_queue(),
-        Priority::Normal,
+    let (dl, _) = Download::new_pending(NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.example.com/ubuntu.iso"),
+        url_redacted: "https://cdn.example.com/ubuntu.iso".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "ubuntu.iso".to_owned(),
+        category_id: CategoryId::builtin(CategoryId::COMPRESSED),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
         expected_hash,
-        1_000,
-        TraceId::from_unix_ms(1_000),
-    )
+        now_ms: 1_000,
+        trace_id: TraceId::from_unix_ms(1_000),
+    })
     .unwrap();
     dl
+}
+
+fn complete_probe(
+    dl: &mut Download,
+    total_size: u64,
+    etag: &str,
+    final_url: Option<&str>,
+    now_ms: i64,
+    trace: TraceId,
+) {
+    dl.apply(
+        DownloadCommand::CompleteProbe {
+            total_size: Some(total_size),
+            supports_range: true,
+            validators: ResumeValidators {
+                etag: EtagValidator::parse(etag),
+                last_modified: None,
+                content_length: Some(total_size),
+            },
+            final_url: final_url.map(str::to_owned),
+            resolved_file_name: None,
+            queue_full: false,
+            final_url_redacted: None,
+        },
+        now_ms,
+        trace,
+    )
+    .unwrap();
+}
+
+fn record_chunk(dl: &mut Download, start: u64, end: u64, now_ms: i64, trace: TraceId) {
+    dl.apply(
+        DownloadCommand::RecordProgress {
+            worker_id: WorkerId::new(1),
+            chunk: ByteRange::new(start, end, trace).unwrap(),
+            speed_fast_bps: 10_000.0,
+            speed_slow_bps: 9_500.0,
+            eta_secs: Some(1),
+        },
+        now_ms,
+        trace,
+    )
+    .unwrap();
+}
+
+fn build_refresh_update(
+    new_url: &str,
+    new_url_redacted: &str,
+    etag: &str,
+    total_size: u64,
+) -> LinkRefreshUpdate {
+    LinkRefreshUpdate {
+        new_url: new_url.to_owned(),
+        new_url_redacted: new_url_redacted.to_owned(),
+        final_url: None,
+        referrer: None,
+        top_level_site: None,
+        user_agent: None,
+        headers: None,
+        has_secret_credentials: None,
+        validators: ResumeValidators {
+            etag: EtagValidator::parse(etag),
+            last_modified: None,
+            content_length: Some(total_size),
+        },
+        supports_range: true,
+        total_size: Some(total_size),
+    }
 }
 
 #[test]
@@ -42,26 +110,7 @@ fn happy_path_lifecycle_with_pause_resume_and_checksum_verification() {
 
     dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
     assert_eq!(dl.state().as_slug(), "probing");
-
-    let validators = ResumeValidators {
-        etag: EtagValidator::parse(r#""v1""#),
-        last_modified: None,
-        content_length: Some(1_000),
-    };
-    dl.apply(
-        DownloadCommand::CompleteProbe {
-            total_size: Some(1_000),
-            supports_range: true,
-            validators: validators.clone(),
-            final_url: None,
-            resolved_file_name: None,
-            queue_full: false,
-            final_url_redacted: None,
-        },
-        1_020,
-        trace,
-    )
-    .unwrap();
+    complete_probe(&mut dl, 1_000, r#""v1""#, None, 1_020, trace);
     assert_eq!(dl.state().as_slug(), "downloading");
 
     dl.apply(
@@ -74,57 +123,26 @@ fn happy_path_lifecycle_with_pause_resume_and_checksum_verification() {
         trace,
     )
     .unwrap();
+    record_chunk(&mut dl, 0, 500, 1_050, trace);
 
-    dl.apply(
-        DownloadCommand::RecordProgress {
-            worker_id: WorkerId::new(1),
-            chunk: ByteRange::new(0, 500, trace).unwrap(),
-            speed_fast_bps: 10_000.0,
-            speed_slow_bps: 9_500.0,
-            eta_secs: Some(1),
-        },
-        1_050,
-        trace,
-    )
-    .unwrap();
-
-    // Pause is idempotent
-    let ev1 = dl.apply(DownloadCommand::Pause, 1_060, trace).unwrap();
-    assert_eq!(ev1.len(), 1);
-    let ev2 = dl.apply(DownloadCommand::Pause, 1_061, trace).unwrap();
-    assert_eq!(ev2.len(), 0);
-
-    // Resume re-validates via Probing
+    // Pause is idempotent; Resume re-validates via Probing
+    assert_eq!(
+        dl.apply(DownloadCommand::Pause, 1_060, trace)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        dl.apply(DownloadCommand::Pause, 1_061, trace)
+            .unwrap()
+            .len(),
+        0
+    );
     dl.apply(DownloadCommand::Resume, 1_100, trace).unwrap();
     assert_eq!(dl.state().as_slug(), "probing");
 
-    dl.apply(
-        DownloadCommand::CompleteProbe {
-            total_size: Some(1_000),
-            supports_range: true,
-            validators,
-            final_url: None,
-            resolved_file_name: None,
-            queue_full: false,
-            final_url_redacted: None,
-        },
-        1_110,
-        trace,
-    )
-    .unwrap();
-
-    dl.apply(
-        DownloadCommand::RecordProgress {
-            worker_id: WorkerId::new(1),
-            chunk: ByteRange::new(500, 1_000, trace).unwrap(),
-            speed_fast_bps: 12_000.0,
-            speed_slow_bps: 10_000.0,
-            eta_secs: Some(0),
-        },
-        1_150,
-        trace,
-    )
-    .unwrap();
+    complete_probe(&mut dl, 1_000, r#""v1""#, None, 1_110, trace);
+    record_chunk(&mut dl, 500, 1_000, 1_150, trace);
 
     dl.apply(
         DownloadCommand::BeginPostProcessing {
@@ -134,7 +152,6 @@ fn happy_path_lifecycle_with_pause_resume_and_checksum_verification() {
         trace,
     )
     .unwrap();
-
     dl.apply(
         DownloadCommand::AdvanceAfterPostProcessing {
             final_size_bytes: 1_000,
@@ -169,82 +186,23 @@ fn resume_detects_mutated_etag_and_moves_to_needs_attention_then_link_refresh_re
     let trace = TraceId::from_unix_ms(1_000);
 
     dl.apply(DownloadCommand::StartProbe, 100, trace).unwrap();
-    dl.apply(
-        DownloadCommand::CompleteProbe {
-            total_size: Some(2_000),
-            supports_range: true,
-            validators: ResumeValidators {
-                etag: EtagValidator::parse(r#""orig""#),
-                last_modified: None,
-                content_length: Some(2_000),
-            },
-            final_url: None,
-            resolved_file_name: None,
-            queue_full: false,
-            final_url_redacted: None,
-        },
-        110,
-        trace,
-    )
-    .unwrap();
-    dl.apply(
-        DownloadCommand::RecordProgress {
-            worker_id: WorkerId::new(1),
-            chunk: ByteRange::new(0, 512, trace).unwrap(),
-            speed_fast_bps: 1_000.0,
-            speed_slow_bps: 1_000.0,
-            eta_secs: Some(2),
-        },
-        120,
-        trace,
-    )
-    .unwrap();
+    complete_probe(&mut dl, 2_000, r#""orig""#, None, 110, trace);
+    record_chunk(&mut dl, 0, 512, 120, trace);
     dl.apply(DownloadCommand::Pause, 130, trace).unwrap();
     dl.apply(DownloadCommand::Resume, 140, trace).unwrap();
 
     // Server returns mutated ETag on resume probe
-    dl.apply(
-        DownloadCommand::CompleteProbe {
-            total_size: Some(2_000),
-            supports_range: true,
-            validators: ResumeValidators {
-                etag: EtagValidator::parse(r#""mutated""#),
-                last_modified: None,
-                content_length: Some(2_000),
-            },
-            final_url: None,
-            resolved_file_name: None,
-            queue_full: false,
-            final_url_redacted: None,
-        },
-        150,
-        trace,
-    )
-    .unwrap();
+    complete_probe(&mut dl, 2_000, r#""mutated""#, None, 150, trace);
     assert_eq!(dl.state().as_slug(), "needs_attention");
 
-    dl.apply(
-        DownloadCommand::RefreshLink(Box::new(LinkRefreshUpdate {
-            new_url: "https://cdn2.example.com/ubuntu.iso?sig=fresh".to_owned(),
-            new_url_redacted: "https://cdn2.example.com/ubuntu.iso?sig=[REDACTED]".to_owned(),
-            final_url: None,
-            referrer: None,
-            top_level_site: None,
-            user_agent: None,
-            headers: None,
-            has_secret_credentials: None,
-            validators: ResumeValidators {
-                etag: EtagValidator::parse(r#""fresh""#),
-                last_modified: None,
-                content_length: Some(2_000),
-            },
-            supports_range: true,
-            total_size: Some(2_000),
-        })),
-        200,
-        trace,
-    )
-    .unwrap();
+    let update = build_refresh_update(
+        "https://cdn2.example.com/ubuntu.iso?sig=fresh",
+        "https://cdn2.example.com/ubuntu.iso?sig=[REDACTED]",
+        r#""fresh""#,
+        2_000,
+    );
+    dl.apply(DownloadCommand::RefreshLink(Box::new(update)), 200, trace)
+        .unwrap();
     assert_eq!(dl.state().as_slug(), "probing");
 }
 
@@ -288,62 +246,26 @@ fn apply_link_refresh_preserves_completed_segments_and_updates_metadata() {
     let mut dl = sample_download(None);
     let trace = TraceId::from_unix_ms(1_000);
     dl.apply(DownloadCommand::StartProbe, 100, trace).unwrap();
-    dl.apply(
-        DownloadCommand::CompleteProbe {
-            total_size: Some(262_144),
-            supports_range: true,
-            validators: ResumeValidators {
-                etag: EtagValidator::parse(r#""old-etag""#),
-                last_modified: None,
-                content_length: Some(262_144),
-            },
-            final_url: Some("https://cdn-a.test/file.bin?sig=old".to_owned()),
-            resolved_file_name: None,
-            queue_full: false,
-            final_url_redacted: None,
-        },
+    complete_probe(
+        &mut dl,
+        262_144,
+        r#""old-etag""#,
+        Some("https://cdn-a.test/file.bin?sig=old"),
         110,
         trace,
-    )
-    .unwrap();
-    dl.apply(
-        DownloadCommand::RecordProgress {
-            worker_id: WorkerId::new(1),
-            chunk: ByteRange::new(0, 131_072, trace).unwrap(),
-            speed_fast_bps: 100_000.0,
-            speed_slow_bps: 100_000.0,
-            eta_secs: Some(1),
-        },
-        120,
-        trace,
-    )
-    .unwrap();
+    );
+    record_chunk(&mut dl, 0, 131_072, 120, trace);
     dl.apply(DownloadCommand::Pause, 130, trace).unwrap();
     let completed_before = dl.segments().completed().clone();
 
-    let bad_size_err = dl
-        .apply_link_refresh(
-            LinkRefreshUpdate {
-                new_url: "https://cdn-b.test/wrong.bin".to_owned(),
-                new_url_redacted: "https://cdn-b.test/wrong.bin".to_owned(),
-                final_url: Some("https://cdn-b.test/wrong.bin".to_owned()),
-                referrer: None,
-                top_level_site: None,
-                user_agent: None,
-                headers: None,
-                has_secret_credentials: None,
-                validators: ResumeValidators {
-                    etag: EtagValidator::parse(r#""wrong""#),
-                    last_modified: None,
-                    content_length: Some(999_999),
-                },
-                supports_range: true,
-                total_size: Some(999_999),
-            },
-            140,
-            trace,
-        )
-        .unwrap_err();
+    let mut bad = build_refresh_update(
+        "https://cdn-b.test/wrong.bin",
+        "https://cdn-b.test/wrong.bin",
+        r#""wrong""#,
+        999_999,
+    );
+    bad.final_url = Some("https://cdn-b.test/wrong.bin".to_owned());
+    let bad_size_err = dl.apply_link_refresh(bad, 140, trace).unwrap_err();
     assert_eq!(bad_size_err.code(), ErrorCode::ResResourceChanged);
     assert_eq!(dl.state().as_slug(), "paused");
     assert_eq!(dl.resource().url, "https://cdn.example.com/ubuntu.iso");
@@ -351,31 +273,21 @@ fn apply_link_refresh_preserves_completed_segments_and_updates_metadata() {
 
     let mut new_headers = BTreeMap::new();
     new_headers.insert("X-Mirror".to_owned(), "cdn-b".to_owned());
-    let refreshed_validators = ResumeValidators {
-        etag: EtagValidator::parse(r#""fresh-etag""#),
-        last_modified: None,
-        content_length: Some(262_144),
-    };
-    let evs = dl
-        .apply_link_refresh(
-            LinkRefreshUpdate {
-                new_url: "https://cdn-b.test/file.bin?sig=fresh".to_owned(),
-                new_url_redacted: "https://cdn-b.test/file.bin?sig=[REDACTED]".to_owned(),
-                final_url: Some("https://cdn-b.test/edge/file.bin?sig=fresh".to_owned()),
-                referrer: Some("https://source.test/page".to_owned()),
-                top_level_site: Some("https://source.test".to_owned()),
-                user_agent: Some("VortexTestUA/1.0".to_owned()),
-                headers: Some(new_headers.clone()),
-                has_secret_credentials: Some(true),
-                validators: refreshed_validators.clone(),
-                supports_range: true,
-                total_size: Some(262_144),
-            },
-            150,
-            trace,
-        )
-        .unwrap();
+    let mut fresh = build_refresh_update(
+        "https://cdn-b.test/file.bin?sig=fresh",
+        "https://cdn-b.test/file.bin?sig=[REDACTED]",
+        r#""fresh-etag""#,
+        262_144,
+    );
+    fresh.final_url = Some("https://cdn-b.test/edge/file.bin?sig=fresh".to_owned());
+    fresh.referrer = Some("https://source.test/page".to_owned());
+    fresh.top_level_site = Some("https://source.test".to_owned());
+    fresh.user_agent = Some("VortexTestUA/1.0".to_owned());
+    fresh.headers = Some(new_headers.clone());
+    fresh.has_secret_credentials = Some(true);
+    let refreshed_validators = fresh.validators.clone();
 
+    let evs = dl.apply_link_refresh(fresh, 150, trace).unwrap();
     assert_eq!(dl.state().as_slug(), "probing");
     assert_eq!(dl.resource().url, "https://cdn-b.test/file.bin?sig=fresh");
     assert_eq!(
@@ -401,4 +313,17 @@ fn apply_link_refresh_preserves_completed_segments_and_updates_metadata() {
             ..
         }]
     ));
+}
+
+#[test]
+fn c1_052_inv_mod02_download_footprint_is_strictly_under_320_bytes() {
+    let dl_sz = std::mem::size_of::<Download>();
+    let seg_sz = std::mem::size_of::<crate::range_set::SegmentMap>();
+    let state_sz = std::mem::size_of::<DownloadState>();
+    let res_sz = std::mem::size_of::<Resource>();
+    let active_sz = std::mem::size_of::<crate::range_set::ActiveSegment>();
+    assert!(
+        dl_sz < 320,
+        "INV-MOD02 / C1-052: size_of::<Download>()={dl_sz} B (SegmentMap={seg_sz} B, DownloadState={state_sz} B, Resource={res_sz} B, ActiveSegment={active_sz} B) >= 320 B"
+    );
 }

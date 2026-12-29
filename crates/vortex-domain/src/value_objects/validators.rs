@@ -46,7 +46,6 @@ enum EtagValidatorWire {
 /// HTTP `ETag` validator explicitly distinguishing Strong (`"..."`) from Weak (`W/"..."`)
 /// per RFC 9110 §8.8.3 & §13.1.5 (`C1-035`, `C1-036`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub enum EtagValidator {
     /// Strong entity-tag safe for `If-Range` and range resume (`"xyz"`).
     Strong(String),
@@ -103,7 +102,6 @@ impl<'de> Deserialize<'de> for EtagValidator {
 /// HTTP `Last-Modified` validator paired with optional origin `Date` for RFC 9110 §8.8.2.2
 /// strong-validator verification (`Date - Last-Modified >= 60s`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LastModifiedValidator {
     /// Exact HTTP-date string from `Last-Modified` header.
     pub raw_http_date: String,
@@ -115,6 +113,7 @@ pub struct LastModifiedValidator {
 
 impl LastModifiedValidator {
     /// Returns `true` iff `raw_http_date` is a valid IMF-fixdate and `Date - LM >= 60s`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_strong_per_rfc9110(&self) -> bool {
         self.is_strong_at(None)
@@ -144,7 +143,6 @@ pub enum IfRangeDirective {
 
 /// Resource validators persisted across checkpoints to prevent mixed-version file corruption (`TH-10`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ResumeValidators {
     /// Parsed Strong or Weak `ETag`.
     pub etag: Option<EtagValidator>,

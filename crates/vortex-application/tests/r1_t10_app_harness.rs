@@ -1034,19 +1034,19 @@ impl R1T10Harness {
         let mut resource = Resource::new(url.to_owned());
         resource.referrer = Some("https://portal.test/item".to_owned());
         resource.has_secret_credentials = true;
-        let (mut dl, _) = Download::new_pending(
-            DownloadId::from_clock(self.clock.as_ref()),
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::from_clock(self.clock.as_ref()),
             resource,
-            url.to_owned(),
-            self.dir.0.clone(),
-            "archive.bin".to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            now,
-            trace,
-        )
+            url_redacted: url.to_owned(),
+            save_dir: self.dir.0.clone(),
+            file_name: "archive.bin".to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: now,
+            trace_id: trace,
+        })
         .unwrap();
         let _ = dl.apply(DownloadCommand::StartProbe, now, trace).unwrap();
         let _ = dl
@@ -2141,19 +2141,19 @@ async fn c1_087_c1_088_link_refresh_boundary_cases_shrunk_size_byte_mismatch_non
     let now = h.clock.now_unix_ms();
 
     // 1. Partial download with non-zero widest window [1 MiB, 1 MiB + 128 KiB)
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::from_clock(h.clock.as_ref()),
-        Resource::new("https://origin-a.test/blob.iso".to_owned()),
-        "https://origin-a.test/blob.iso".to_owned(),
-        h.dir.0.clone(),
-        "blob.iso".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        now,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::from_clock(h.clock.as_ref()),
+        resource: Resource::new("https://origin-a.test/blob.iso".to_owned()),
+        url_redacted: "https://origin-a.test/blob.iso".to_owned(),
+        save_dir: h.dir.0.clone(),
+        file_name: "blob.iso".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: now,
+        trace_id: trace,
+    })
     .unwrap();
     let _ = dl.apply(DownloadCommand::StartProbe, now, trace).unwrap();
     let _ = dl

@@ -17,12 +17,12 @@ mod metrics;
 mod panic_hook;
 mod redaction;
 mod rotation;
+#[cfg(feature = "full")]
 mod sink_worker;
 
 #[cfg(feature = "full")]
 pub use flight_recorder::{
-    DEFAULT_FLIGHT_RECORDER_CAPACITY, DEFAULT_FLIGHT_RECORDER_MAX_BYTES, FlightEvent,
-    FlightRecorder, FlightRecorderLayer, MAX_FLIGHT_FIELD_BYTES,
+    DEFAULT_FLIGHT_RECORDER_MAX_BYTES, FlightEvent, FlightRecorder, MAX_FLIGHT_FIELD_BYTES,
 };
 #[cfg(feature = "full")]
 pub use logging::{
@@ -31,14 +31,16 @@ pub use logging::{
 };
 pub use metrics::{LatencyHistogram, LatencySnapshot, LocalMetrics, MetricsSnapshot};
 pub use redaction::{
-    RedactedUrl, SensitiveKeyScope, contains_residual_unredacted_secret, is_sensitive_key,
-    is_sensitive_key_in_scope, might_contain_unredacted_secret, redact_sensitive_bytes,
-    redact_sensitive_text, sanitize_path_for_export, secret_string_from_exact_utf8,
+    RedactedUrl, SensitiveKeyScope, contains_residual_unredacted_secret, is_sensitive_key_in_scope,
+    might_contain_unredacted_secret, redact_sensitive_bytes, redact_sensitive_text,
+    sanitize_path_for_export, secret_string_from_exact_utf8,
 };
 pub use rotation::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_RETENTION_DAYS, RotatingFileConfig,
-    SizeRotatingFile, WriteOutcome, is_numbered_archive_filename, is_storage_full_error,
+    RotationStats, SizeRotatingFile, WriteOutcome, is_numbered_archive_filename,
+    is_storage_full_error,
 };
-pub use secrecy::{ExposeSecret, SecretBox, SecretString};
+pub use secrecy::{ExposeSecret, SecretString};
+#[cfg(feature = "full")]
 pub use sink_worker::{LogWorkerGuard, NonBlockingLogSink, SinkLineWriter};
 pub use zeroize::Zeroize;

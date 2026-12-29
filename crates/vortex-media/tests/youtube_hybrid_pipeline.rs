@@ -793,19 +793,19 @@ fn new_capped_download(
 ) -> Download {
     let mut res = Resource::new(url.clone());
     res.max_chunk_lease_bytes = Some(cap);
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        res,
-        url,
-        dl_dir.to_path_buf(),
-        filename.to_owned(),
-        CategoryId::new(category).unwrap(),
-        QueueId::main_queue(),
-        Priority::High,
-        None,
-        1_765_000_000_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: res,
+        url_redacted: url,
+        save_dir: dl_dir.to_path_buf(),
+        file_name: filename.to_owned(),
+        category_id: CategoryId::new(category).unwrap(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: None,
+        now_ms: 1_765_000_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }

@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 
 use vortex_domain::{
     CanonicalUrl, CategorizationPolicy, CategoryId, ContentSecurityAssessment,
-    ContentSecurityInspector, DownloadId, FilenameSanitizer, OriginKey, Priority, QueueId,
-    Resource,
+    ContentSecurityInspector, DEFAULT_FALLBACK_FILENAME, DownloadId, FilenameSanitizer, OriginKey,
+    Priority, QueueId, Resource,
 };
 use vortex_error::TraceId;
 use vortex_observability::RedactedUrl;
@@ -196,7 +196,7 @@ impl ApplicationService {
             .or_else(|| info.suggested_filename.clone())
             .or_else(|| cmd.suggested_name.clone().filter(|s| !s.is_empty()))
             .or_else(|| basename_from_url(&info.final_url))
-            .unwrap_or_else(|| "download.bin".to_owned());
+            .unwrap_or_else(|| DEFAULT_FALLBACK_FILENAME.to_owned());
         let clean_base = FilenameSanitizer::sanitize_untrusted(&raw_name);
         let duplicate = self
             .check_duplicate_with_fallback(&info.final_url, &cmd.url, Some(&clean_base), trace_id)

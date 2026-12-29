@@ -12,6 +12,10 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 
+use super::lease::{
+    MAX_CHUNK_LEASE_BYTES, MIN_CHUNK_LEASE_BYTES, align_down_64kib, compute_chunk_lease_bytes,
+};
+use super::speed::SLIDING_SPEED_BUCKETS;
 use super::*;
 use crate::range_set::SegmentMap;
 use crate::value_objects::{ByteRange, WorkerId};

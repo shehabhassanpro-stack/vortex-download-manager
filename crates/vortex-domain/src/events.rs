@@ -86,7 +86,6 @@ impl<'de> Deserialize<'de> for NonNanF64 {
 
 /// Sub-stage during `PostProcessing` (`FSCTL_SET_SPARSE` clear, MotW/AV scan, or Phase 2 media mux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum PostProcessStage {
     /// Clearing sparse attribute (non-fatal) and performing atomic `.vortex` -> final rename.

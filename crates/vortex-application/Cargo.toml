@@ -33,3 +33,4 @@ specta = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber.workspace = true
+vortex-domain = { workspace = true, features = ["test-utils"] }

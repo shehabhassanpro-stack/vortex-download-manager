@@ -614,19 +614,19 @@ impl ByteSource for MockByteSource {
 
 fn make_download(dir: &Path, name: &str, now_ms: i64) -> Download {
     let url = format!("https://cdn.example/{name}");
-    Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dir.to_path_buf(),
-        name.to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
+    Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dir.to_path_buf(),
+        file_name: name.to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
         now_ms,
-        TraceId::new(),
-    )
+        trace_id: TraceId::new(),
+    })
     .unwrap()
     .0
 }

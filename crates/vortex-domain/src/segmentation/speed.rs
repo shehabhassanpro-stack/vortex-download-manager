@@ -1,12 +1,13 @@
 //! Time-windowed `SlidingWindowSpeed` (`2.5s` monotonic ring) and exact `exp_m1`
 //! `DualHorizonEwma` speed & ETA estimators (`C1-050`, `Vortex-Architecture-Design.md` §8.6.1).
 
-#![allow(clippy::cast_precision_loss)]
-
 use std::collections::VecDeque;
 
-/// Legacy bucket count constant preserved for public crate-root re-export compatibility.
-pub const SLIDING_SPEED_BUCKETS: usize = 50;
+use crate::numeric::{f64_to_u64_trunc, u64_to_f64};
+
+/// Legacy bucket count constant kept for unit-test coverage of sliding-window bounds.
+#[cfg(test)]
+pub(crate) const SLIDING_SPEED_BUCKETS: usize = 50;
 
 /// Canonical sliding-window throughput horizon (`2.5s` = `2_500_000_000 ns` — `C1-050`).
 pub const SLIDING_SPEED_WINDOW_NS: u64 = 2_500_000_000;
@@ -16,10 +17,10 @@ pub const SLIDING_SPEED_WINDOW_NS: u64 = 2_500_000_000;
 const MIN_COALESCE_NS: u64 = 25_000_000;
 
 /// Fast EWMA horizon (`1.5s` — `§8.6.1`).
-pub const EWMA_TAU_FAST_SECS: f64 = 1.5;
+pub(crate) const EWMA_TAU_FAST_SECS: f64 = 1.5;
 
 /// Slow EWMA horizon (`8.0s` — `§8.6.1`) for jitter-free ETA estimation.
-pub const EWMA_TAU_SLOW_SECS: f64 = 8.0;
+pub(crate) const EWMA_TAU_SLOW_SECS: f64 = 8.0;
 
 /// Monotonic-nanosecond time-windowed rolling throughput estimator (`W = 2.5s`, `C1-050`).
 ///
@@ -111,12 +112,7 @@ impl SlidingWindowSpeed {
         if !dt_ns_f.is_finite() || dt_ns_f < 1.0 {
             return;
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let dt_ns = if dt_ns_f >= (u64::MAX as f64) {
-            u64::MAX
-        } else {
-            dt_ns_f as u64
-        };
+        let dt_ns = f64_to_u64_trunc(dt_ns_f);
         if self.samples.is_empty() {
             self.samples.push_back((self.virtual_mono_ns, 0));
         }
@@ -153,7 +149,7 @@ impl SlidingWindowSpeed {
             return 0.0;
         }
         let delta_bytes = last_cum.saturating_sub(anchor_cum);
-        (delta_bytes as f64) * 1_000_000_000.0 / (span_ns as f64)
+        u64_to_f64(delta_bytes) * 1_000_000_000.0 / u64_to_f64(span_ns)
     }
 
     /// Returns the truthful sliding-window throughput in bytes/sec at the latest recorded timestamp.
@@ -210,7 +206,7 @@ impl DualHorizonEwma {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
-        let sample_bps = (delta_bytes as f64) / dt_secs;
+        let sample_bps = u64_to_f64(delta_bytes) / dt_secs;
         if !sample_bps.is_finite() || sample_bps < 0.0 {
             return;
         }
@@ -249,10 +245,9 @@ impl DualHorizonEwma {
         if !self.initialized || !self.slow_bps.is_finite() || self.slow_bps < 1.0 {
             return None;
         }
-        let secs = ((rem as f64) / self.slow_bps).ceil();
-        if secs.is_finite() && secs >= 0.0 && secs < (u64::MAX as f64) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Some(secs as u64)
+        let secs = (u64_to_f64(rem) / self.slow_bps).ceil();
+        if secs.is_finite() && secs >= 0.0 && secs < u64_to_f64(u64::MAX) {
+            Some(f64_to_u64_trunc(secs))
         } else {
             None
         }

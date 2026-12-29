@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::PoisonError;
 
 use vortex_domain::{
-    CanonicalUrl, CategorizationPolicy, CategoryId, Checksum, Download, DownloadCommand,
-    DownloadId, FilenameSanitizer, OriginKey, Priority, QueueId, Resource, UrlCanonicalizer,
+    CanonicalUrl, CategorizationPolicy, CategoryId, Checksum, DEFAULT_FALLBACK_FILENAME, Download,
+    DownloadCommand, DownloadId, FilenameSanitizer, OriginKey, Priority, QueueId, Resource,
+    UrlCanonicalizer,
 };
 use vortex_error::TraceId;
 use vortex_observability::RedactedUrl;
@@ -160,19 +161,19 @@ impl ApplicationService {
     ) -> AppResult<Download> {
         let now_ms = self.clock.now_unix_ms();
         let redacted = RedactedUrl::parse(plan.resource.effective_url()).to_string();
-        let (mut download, added_ev) = Download::new_pending(
-            plan.id,
-            plan.resource,
-            redacted,
-            plan.save_dir,
-            plan.file_name,
-            plan.category_id,
-            plan.queue_id,
-            plan.priority,
-            plan.expected_hash,
+        let (mut download, added_ev) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: plan.id,
+            resource: plan.resource,
+            url_redacted: redacted,
+            save_dir: plan.save_dir,
+            file_name: plan.file_name,
+            category_id: plan.category_id,
+            queue_id: plan.queue_id,
+            priority: plan.priority,
+            expected_hash: plan.expected_hash,
             now_ms,
             trace_id,
-        )?;
+        })?;
         let mut events = vec![added_ev];
         if !plan.auto_start {
             events.extend(download.apply(DownloadCommand::Pause, now_ms, trace_id)?);
@@ -312,7 +313,7 @@ fn resolve_add_raw_filename(
         .or_else(|| staged_opt.map(|s| s.suggested_file_name.clone()))
         .or_else(|| staged_opt.and_then(|s| s.info.suggested_filename.clone()))
         .or_else(|| basename_from_url(effective_url))
-        .unwrap_or_else(|| "download.bin".to_owned())
+        .unwrap_or_else(|| DEFAULT_FALLBACK_FILENAME.to_owned())
 }
 
 fn build_add_credentials(

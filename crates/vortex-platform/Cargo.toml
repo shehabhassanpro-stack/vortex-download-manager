@@ -49,6 +49,7 @@ zeroize.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util"] }
 bytes.workspace = true
+vortex-domain = { workspace = true, features = ["test-utils"] }
 vortex-storage.workspace = true
 vortex-io.workspace = true
 vortex-engine.workspace = true

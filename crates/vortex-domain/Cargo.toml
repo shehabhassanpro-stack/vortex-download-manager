@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 specta = ["dep:specta", "vortex-error/specta"]
+test-utils = []
 
 [dependencies]
 vortex-error.workspace = true
@@ -24,3 +25,23 @@ specta = { workspace = true, optional = true }
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "adversarial_security"
+required-features = ["test-utils"]
+
+[[test]]
+name = "domain_exhaustive"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r1_t04_remediation"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r1_t06_remediation"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r1_t07_remediation"
+required-features = ["test-utils"]

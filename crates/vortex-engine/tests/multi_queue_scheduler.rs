@@ -352,19 +352,19 @@ impl TestHarness {
     }
 
     fn make_download(&self, name: &str, queue_id: QueueId, priority: Priority) -> Download {
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new(format!("https://cdn.example.com/{name}")),
-            format!("https://cdn.example.com/{name}"),
-            self.downloads_dir.clone(),
-            name.to_owned(),
-            CategoryId::other(),
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new(format!("https://cdn.example.com/{name}")),
+            url_redacted: format!("https://cdn.example.com/{name}"),
+            save_dir: self.downloads_dir.clone(),
+            file_name: name.to_owned(),
+            category_id: CategoryId::other(),
             queue_id,
             priority,
-            None,
-            self.clock.now_unix_ms(),
-            TraceId::new(),
-        )
+            expected_hash: None,
+            now_ms: self.clock.now_unix_ms(),
+            trace_id: TraceId::new(),
+        })
         .unwrap();
         dl
     }

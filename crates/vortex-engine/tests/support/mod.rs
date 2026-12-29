@@ -846,19 +846,19 @@ pub fn make_pending_download(
     trace: TraceId,
 ) -> Download {
     let url_str = url.into();
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url_str.clone()),
-        url_str,
-        save_dir.to_path_buf(),
-        filename.to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url_str.clone()),
+        url_redacted: url_str,
+        save_dir: save_dir.to_path_buf(),
+        file_name: filename.to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
         priority,
-        None,
+        expected_hash: None,
         now_ms,
-        trace,
-    )
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }

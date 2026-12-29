@@ -837,7 +837,7 @@ flowchart LR
   - **Defects (`4`):** `C5-007`, `C5-013`, `C5-014`, `C5-015`
   - **Blueprints & Gates:** `BP05 §2.4.5, §2.4.6` (`W5-G08`..`W5-G10`, `BP05 §5.3`)
   - **Verify (PS 5.1):** `cargo run -p vortex-arch-check --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; just --summary`
-- [ ] **`R5-T04`** **Wave 5B `L0`–`L1` Modularization & `P3` Pruning (`vortex-error`, `vortex-observability` `flate2` Gate & `vortex-domain` `< 320 B` `Download` Boxing)** *(Tier: `Neon high`)*
+- [x] **`R5-T04`** **Wave 5B `L0`–`L1` Modularization & `P3` Pruning (`vortex-error`, `vortex-observability` `flate2` Gate & `vortex-domain` `< 320 B` `Download` Boxing)** *(Tier: `Neon high`)*
   - **Scope:** `crates/vortex-error/**`, `crates/vortex-observability/**`, `crates/vortex-domain/**`.
   - **Defects (`12`):** `C1-010`, `C1-021`, `C1-031`, `C1-033`, `C1-040`, `C1-043`, `C1-044`, `C1-052`, `C1-053`, `C1-059`, `C1-061`, `C1-070`
   - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`..`INV-MOD04`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 46 | 0 | 12 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 47 | 0 | 11 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **182** | **3** | **44** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **183** | **3** | **43** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

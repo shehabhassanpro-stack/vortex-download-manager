@@ -498,19 +498,19 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     .await;
     assert!(format!("{sup:?}").contains("EngineSupervisor"));
 
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.example.com/recover.bin"),
-        "https://cdn.example.com/recover.bin".to_owned(),
-        dl_dir.clone(),
-        "recover.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::High,
-        None,
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.example.com/recover.bin"),
+        url_redacted: "https://cdn.example.com/recover.bin".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "recover.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.resource_mut().has_secret_credentials = true;
     repo.save(&dl, trace).await.unwrap();
@@ -540,19 +540,19 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     assert!(secrets.load(rec_id, trace).await.unwrap().is_none());
 
     // 2. Pre-opened probe (`0ms` start) + Zero-byte file (`total_size = Some(0)`)
-    let (zero_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.example.com/zero.txt"),
-        "https://cdn.example.com/zero.txt".to_owned(),
-        dl_dir.clone(),
-        "zero.txt".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_100,
-        trace,
-    )
+    let (zero_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.example.com/zero.txt"),
+        url_redacted: "https://cdn.example.com/zero.txt".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "zero.txt".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_100,
+        trace_id: trace,
+    })
     .unwrap();
     let zid = zero_dl.id();
     repo.save(&zero_dl, trace).await.unwrap();
@@ -589,19 +589,19 @@ async fn preopened_probe_zero_byte_secret_cleanup_and_premature_eof_recovery() {
     assert_eq!(missing_err.code(), ErrorCode::ResNotFound);
 
     // 4. `pause_download` on inactive `Pending` persisted record transitions to `Paused`
-    let (inactive_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.example.com/idle.bin"),
-        "https://cdn.example.com/idle.bin".to_owned(),
-        dl_dir,
-        "idle.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Low,
-        None,
-        1_200,
-        trace,
-    )
+    let (inactive_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.example.com/idle.bin"),
+        url_redacted: "https://cdn.example.com/idle.bin".to_owned(),
+        save_dir: dl_dir,
+        file_name: "idle.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Low,
+        expected_hash: None,
+        now_ms: 1_200,
+        trace_id: trace,
+    })
     .unwrap();
     let idle_id = inactive_dl.id();
     repo.save(&inactive_dl, trace).await.unwrap();
@@ -677,19 +677,19 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             1,
         )
         .await;
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://waf.example.com/f.iso"),
-            "https://waf.example.com/f.iso".to_owned(),
-            dir.path().join("dl"),
-            "f.iso".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://waf.example.com/f.iso"),
+            url_redacted: "https://waf.example.com/f.iso".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "f.iso".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
@@ -716,19 +716,19 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             1,
         )
         .await;
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://auth.example.com/f.iso"),
-            "https://auth.example.com/f.iso".to_owned(),
-            dir.path().join("dl"),
-            "f.iso".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://auth.example.com/f.iso"),
+            url_redacted: "https://auth.example.com/f.iso".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "f.iso".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
@@ -758,19 +758,19 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             1,
         )
         .await;
-        let (mut dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/mutated.bin"),
-            "https://cdn.example.com/mutated.bin".to_owned(),
-            dir.path().join("dl"),
-            "mutated.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/mutated.bin"),
+            url_redacted: "https://cdn.example.com/mutated.bin".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "mutated.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let _ = dl.apply(DownloadCommand::StartProbe, 110, trace).unwrap();
         let _ = dl
@@ -826,19 +826,19 @@ async fn fallback_waf_auth_needs_attention_validator_mismatch_and_full_disk() {
             1,
         )
         .await;
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/big.iso"),
-            "https://cdn.example.com/big.iso".to_owned(),
-            dir.path().join("dl"),
-            "big.iso".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/big.iso"),
+            url_redacted: "https://cdn.example.com/big.iso".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "big.iso".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
@@ -873,19 +873,19 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         .await;
 
         let mk = |name: &str, prio: Priority| {
-            let (d, _) = Download::new_pending(
-                DownloadId::new(),
-                Resource::new(format!("https://slow.example.com/{name}")),
-                format!("https://slow.example.com/{name}"),
-                dl_dir.clone(),
-                name.to_owned(),
-                CategoryId::default(),
-                QueueId::main_queue(),
-                prio,
-                None,
-                100,
-                trace,
-            )
+            let (d, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+                id: DownloadId::new(),
+                resource: Resource::new(format!("https://slow.example.com/{name}")),
+                url_redacted: format!("https://slow.example.com/{name}"),
+                save_dir: dl_dir.clone(),
+                file_name: name.to_owned(),
+                category_id: CategoryId::default(),
+                queue_id: QueueId::main_queue(),
+                priority: prio,
+                expected_hash: None,
+                now_ms: 100,
+                trace_id: trace,
+            })
             .unwrap();
             d
         };
@@ -939,19 +939,19 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
         .await;
 
         let mk = |name: &str| {
-            let (d, _) = Download::new_pending(
-                DownloadId::new(),
-                Resource::new(format!("https://retry.example.com/{name}")),
-                format!("https://retry.example.com/{name}"),
-                dl_dir.clone(),
-                name.to_owned(),
-                CategoryId::default(),
-                QueueId::main_queue(),
-                Priority::Normal,
-                None,
-                100,
-                trace,
-            )
+            let (d, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+                id: DownloadId::new(),
+                resource: Resource::new(format!("https://retry.example.com/{name}")),
+                url_redacted: format!("https://retry.example.com/{name}"),
+                save_dir: dl_dir.clone(),
+                file_name: name.to_owned(),
+                category_id: CategoryId::default(),
+                queue_id: QueueId::main_queue(),
+                priority: Priority::Normal,
+                expected_hash: None,
+                now_ms: 100,
+                trace_id: trace,
+            })
             .unwrap();
             d
         };
@@ -1007,19 +1007,19 @@ async fn queueing_waiting_controls_and_retry_backoff_pause_cancel_and_exhaustion
             1,
         )
         .await;
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://retry.example.com/exhaust.bin"),
-            "https://retry.example.com/exhaust.bin".to_owned(),
-            dir.path().join("dl"),
-            "exhaust.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://retry.example.com/exhaust.bin"),
+            url_redacted: "https://retry.example.com/exhaust.bin".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "exhaust.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         repo.save(&dl, trace).await.unwrap();
@@ -1232,33 +1232,33 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             1,
         )
         .await;
-        let (d1, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/p1.bin"),
-            "https://cdn.example.com/p1.bin".to_owned(),
-            dl_dir.clone(),
-            "p1.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (d1, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/p1.bin"),
+            url_redacted: "https://cdn.example.com/p1.bin".to_owned(),
+            save_dir: dl_dir.clone(),
+            file_name: "p1.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
-        let (d2, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/p2.bin"),
-            "https://cdn.example.com/p2.bin".to_owned(),
-            dl_dir,
-            "p2.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::High,
-            None,
-            101,
-            trace,
-        )
+        let (d2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/p2.bin"),
+            url_redacted: "https://cdn.example.com/p2.bin".to_owned(),
+            save_dir: dl_dir,
+            file_name: "p2.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::High,
+            expected_hash: None,
+            now_ms: 101,
+            trace_id: trace,
+        })
         .unwrap();
         let (id1, id2) = (d1.id(), d2.id());
         repo.save(&d1, trace).await.unwrap();
@@ -1287,33 +1287,33 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             1,
         )
         .await;
-        let (dc, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/hang_c.bin"),
-            "https://cdn.example.com/hang_c.bin".to_owned(),
-            dl_dir.clone(),
-            "hang_c.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dc, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/hang_c.bin"),
+            url_redacted: "https://cdn.example.com/hang_c.bin".to_owned(),
+            save_dir: dl_dir.clone(),
+            file_name: "hang_c.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
-        let (ds, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/hang_s.bin"),
-            "https://cdn.example.com/hang_s.bin".to_owned(),
-            dl_dir.clone(),
-            "hang_s.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            101,
-            trace,
-        )
+        let (ds, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/hang_s.bin"),
+            url_redacted: "https://cdn.example.com/hang_s.bin".to_owned(),
+            save_dir: dl_dir.clone(),
+            file_name: "hang_s.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 101,
+            trace_id: trace,
+        })
         .unwrap();
         let (idc, ids) = (dc.id(), ds.id());
         let cancel_temp = dc.temp_path();
@@ -1388,19 +1388,19 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             0,
         )
         .await;
-        let (dw, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/eacces.bin"),
-            "https://cdn.example.com/eacces.bin".to_owned(),
-            dl_dir,
-            "eacces.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (dw, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/eacces.bin"),
+            url_redacted: "https://cdn.example.com/eacces.bin".to_owned(),
+            save_dir: dl_dir,
+            file_name: "eacces.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let idw = dw.id();
         repo.save(&dw, trace).await.unwrap();
@@ -1424,19 +1424,19 @@ async fn active_cancel_queue_promotion_disk_write_error_and_stream_errors() {
             0,
         )
         .await;
-        let (de, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/err.bin"),
-            "https://cdn.example.com/err.bin".to_owned(),
-            dir.path().join("dl"),
-            "err.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            100,
-            trace,
-        )
+        let (de, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/err.bin"),
+            url_redacted: "https://cdn.example.com/err.bin".to_owned(),
+            save_dir: dir.path().join("dl"),
+            file_name: "err.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 100,
+            trace_id: trace,
+        })
         .unwrap();
         let ide = de.id();
         repo.save(&de, trace).await.unwrap();

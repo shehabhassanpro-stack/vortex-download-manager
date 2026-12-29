@@ -86,19 +86,19 @@ mod tests {
         assert_eq!(queue_repo.list_all(trace).await.unwrap().len(), 1);
 
         // Save healthy download + checkpoint + audit events
-        let (mut dl, ev_added) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/archive.iso"),
-            "https://cdn.example.com/archive.iso".to_owned(),
-            downloads_dir.clone(),
-            "archive.iso".to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::High,
-            None,
-            1_000,
-            trace,
-        )
+        let (mut dl, ev_added) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/archive.iso"),
+            url_redacted: "https://cdn.example.com/archive.iso".to_owned(),
+            save_dir: downloads_dir.clone(),
+            file_name: "archive.iso".to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::High,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
         dl.apply(
@@ -270,19 +270,19 @@ mod tests {
         let dl_repo = SqliteDownloadRepository::new(db.clone());
         let store = DpapiSecretStore::new(db, clock);
 
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/archive.zip"),
-            "https://cdn.example.com/archive.zip".to_owned(),
-            dir.path().to_path_buf(),
-            "archive.zip".to_owned(),
-            CategoryId::compressed(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            1_000,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/archive.zip"),
+            url_redacted: "https://cdn.example.com/archive.zip".to_owned(),
+            save_dir: dir.path().to_path_buf(),
+            file_name: "archive.zip".to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         dl_repo.save(&dl, trace).await.unwrap();
         let id = dl.id();
@@ -464,19 +464,19 @@ mod tests {
         assert_eq!(loaded, night_queue);
 
         // Attach a download to `night`, then delete `night`: download safely reassigns to `main`!
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new("https://cdn.example.com/night.iso"),
-            "https://cdn.example.com/night.iso".to_owned(),
-            downloads_dir,
-            "night.iso".to_owned(),
-            CategoryId::compressed(),
-            night_id.clone(),
-            Priority::High,
-            None,
-            1_000,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/night.iso"),
+            url_redacted: "https://cdn.example.com/night.iso".to_owned(),
+            save_dir: downloads_dir,
+            file_name: "night.iso".to_owned(),
+            category_id: CategoryId::compressed(),
+            queue_id: night_id.clone(),
+            priority: Priority::High,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         dl_repo.save(&dl, trace).await.unwrap();
         assert!(queue_repo.delete(&night_id, trace).await.unwrap());

@@ -476,19 +476,19 @@ fn dtos_omit_raw_secret_urls_redact_debug_output_and_reject_corrupt_queue_schedu
 
     // C1-074: NeedsAttention projection preserves stable TraceId across repeated UI polls
     let original_trace = TraceId::new();
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.test/archive.zip"),
-        "https://cdn.test/archive.zip".to_owned(),
-        PathBuf::from("C:/Downloads"),
-        "archive.zip".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        original_trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.test/archive.zip"),
+        url_redacted: "https://cdn.test/archive.zip".to_owned(),
+        save_dir: PathBuf::from("C:/Downloads"),
+        file_name: "archive.zip".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: original_trace,
+    })
     .unwrap();
     let _ = dl
         .apply(DownloadCommand::StartProbe, 1_100, original_trace)

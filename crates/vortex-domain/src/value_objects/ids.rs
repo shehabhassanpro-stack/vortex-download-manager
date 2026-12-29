@@ -263,10 +263,8 @@ impl_slug_traits!(CategoryId);
 
 /// 1-based identifier of a concurrent connection worker strictly bounded to `1..=32` (`C1-037`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-#[cfg_attr(feature = "specta", specta(transparent))]
 #[serde(transparent)]
-pub struct WorkerId(u16);
+pub struct WorkerId(u8);
 
 impl WorkerId {
     /// Minimum valid 1-based worker identifier.
@@ -278,7 +276,8 @@ impl WorkerId {
     #[must_use]
     pub const fn try_new(index: u16) -> Option<Self> {
         if index >= Self::MIN && index <= Self::MAX {
-            Some(Self(index))
+            let [lo, _] = index.to_le_bytes();
+            Some(Self(lo))
         } else {
             None
         }
@@ -287,27 +286,27 @@ impl WorkerId {
     /// Creates a [`WorkerId`] clamped into the valid `1..=32` range.
     #[must_use]
     pub const fn new(index: u16) -> Self {
-        if index < Self::MIN {
-            Self(Self::MIN)
+        let clamped = if index < Self::MIN {
+            Self::MIN
         } else if index > Self::MAX {
-            Self(Self::MAX)
+            Self::MAX
         } else {
-            Self(index)
-        }
+            index
+        };
+        let [lo, _] = clamped.to_le_bytes();
+        Self(lo)
     }
 
     /// Underlying 1-based worker number (`1..=32`).
     #[must_use]
     pub const fn get(self) -> u16 {
-        self.0
+        u16::from_le_bytes([self.0, 0])
     }
 
     /// Encodes this worker into the unique `2..=33` visual bin state byte (`Design-System.md` §4.2).
     #[must_use]
     pub const fn as_bin_marker(self) -> u8 {
-        #[allow(clippy::cast_possible_truncation)]
-        let marker = (self.0 as u8) + 1;
-        marker
+        self.0 + 1
     }
 }
 
@@ -336,7 +335,7 @@ impl TryFrom<u16> for WorkerId {
 
 impl From<WorkerId> for u16 {
     fn from(id: WorkerId) -> Self {
-        id.0
+        id.get()
     }
 }
 

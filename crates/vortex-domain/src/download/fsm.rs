@@ -9,7 +9,19 @@ use crate::DomainResult;
 use crate::download::state::{DownloadCommand, DownloadState};
 use crate::download::{Download, SafeBasename};
 use crate::events::{DomainEvent, DomainEventEnvelope, NonNanF64};
-use crate::value_objects::{ByteRange, ResumeValidators, WorkerId};
+use crate::value_objects::ResumeValidators;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::value_objects::{ByteRange, WorkerId};
+
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Copy)]
+struct ProgressUpdate {
+    worker_id: WorkerId,
+    chunk: ByteRange,
+    speed_fast_bps: f64,
+    speed_slow_bps: f64,
+    eta_secs: Option<u64>,
+}
 
 struct ProbeOutcome {
     total_size: Option<u64>,
@@ -65,11 +77,13 @@ impl Download {
             DownloadCommand::PromoteFromQueue { supports_range } => {
                 self.apply_promote_from_queue(supports_range, now_ms, trace_id)
             }
+            #[cfg(any(test, feature = "test-utils"))]
             DownloadCommand::StartWorkerSegment {
                 worker_id,
                 assigned_range,
                 lease_end,
             } => self.apply_start_worker(worker_id, assigned_range, lease_end, now_ms, trace_id),
+            #[cfg(any(test, feature = "test-utils"))]
             DownloadCommand::RecordSplit {
                 from_worker,
                 new_worker,
@@ -83,6 +97,7 @@ impl Download {
                 now_ms,
                 trace_id,
             ),
+            #[cfg(any(test, feature = "test-utils"))]
             DownloadCommand::RecordProgress {
                 worker_id,
                 chunk,
@@ -90,11 +105,13 @@ impl Download {
                 speed_slow_bps,
                 eta_secs,
             } => self.apply_record_progress(
-                worker_id,
-                chunk,
-                speed_fast_bps,
-                speed_slow_bps,
-                eta_secs,
+                ProgressUpdate {
+                    worker_id,
+                    chunk,
+                    speed_fast_bps,
+                    speed_slow_bps,
+                    eta_secs,
+                },
                 now_ms,
                 trace_id,
             ),
@@ -323,6 +340,7 @@ impl Download {
         Ok(Vec::new())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_start_worker(
         &mut self,
         worker_id: WorkerId,
@@ -356,6 +374,7 @@ impl Download {
         )])
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_record_split(
         &mut self,
         from_worker: WorkerId,
@@ -411,14 +430,10 @@ impl Download {
         )])
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_record_progress(
         &mut self,
-        worker_id: WorkerId,
-        chunk: ByteRange,
-        speed_fast_bps: f64,
-        speed_slow_bps: f64,
-        eta_secs: Option<u64>,
+        update: ProgressUpdate,
         now_ms: i64,
         trace_id: TraceId,
     ) -> DomainResult<Vec<DomainEventEnvelope>> {
@@ -429,15 +444,16 @@ impl Download {
                 trace_id,
             ));
         }
-        self.segments.commit_chunk(worker_id, chunk, trace_id)?;
+        self.segments
+            .commit_chunk(update.worker_id, update.chunk, trace_id)?;
         let active_count = u8::try_from(self.segments.active_segments().len()).unwrap_or(u8::MAX);
-        let fast = NonNanF64::from_clamped(speed_fast_bps);
-        let slow = NonNanF64::from_clamped(speed_slow_bps);
+        let fast = NonNanF64::from_clamped(update.speed_fast_bps);
+        let slow = NonNanF64::from_clamped(update.speed_slow_bps);
         self.state = DownloadState::Downloading {
             active_workers: active_count,
             speed_fast_bps: fast,
             speed_slow_bps: slow,
-            eta_secs,
+            eta_secs: update.eta_secs,
             supports_range: self.supports_range(),
         };
         self.times.touch_updated(now_ms);
@@ -450,7 +466,7 @@ impl Download {
                 total_size: self.total_size(),
                 speed_fast_bps: fast,
                 speed_slow_bps: slow,
-                eta_secs,
+                eta_secs: update.eta_secs,
                 active_workers: active_count,
             },
         )])

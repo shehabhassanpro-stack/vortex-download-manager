@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use vortex_error::TraceId;
 
 use crate::DomainResult;
 use crate::download::DownloadState;
@@ -143,6 +144,33 @@ impl Resource {
     pub fn effective_url(&self) -> &str {
         self.final_url.as_deref().unwrap_or(&self.url)
     }
+}
+
+/// Parameter bundle for constructing a new `Pending` [`Download`](super::Download) (`C1-053`).
+#[derive(Debug, Clone)]
+pub struct NewDownloadParams {
+    /// Unique `UUIDv7` identifier.
+    pub id: DownloadId,
+    /// Remote HTTP/FTP resource metadata.
+    pub resource: Resource,
+    /// Redacted source URL safe for audit logs and `DownloadAdded`.
+    pub url_redacted: String,
+    /// Target save directory.
+    pub save_dir: PathBuf,
+    /// Raw file basename (strictly validated by [`Download::new_pending`](super::Download::new_pending)).
+    pub file_name: String,
+    /// Assigned category ID.
+    pub category_id: CategoryId,
+    /// Owning queue ID.
+    pub queue_id: QueueId,
+    /// Queue scheduling priority.
+    pub priority: Priority,
+    /// Optional expected cryptographic digest.
+    pub expected_hash: Option<Checksum>,
+    /// Creation Unix epoch timestamp in milliseconds.
+    pub now_ms: i64,
+    /// Distributed correlation `TraceId`.
+    pub trace_id: TraceId,
 }
 
 /// Validated restoration bundle for hydrating a persisted [`Download`](super::Download) from SQLite

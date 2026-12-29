@@ -286,19 +286,19 @@ pub(crate) fn build_media_download(
     resource.has_secret_credentials = spec.has_secrets;
     let redacted = RedactedUrl::parse(&spec.media_url).to_string();
     let safe_name = FilenameSanitizer::sanitize_untrusted(&spec.file_name);
-    let (dl, added_ev) = Download::new_pending(
+    let (dl, added_ev) = Download::new_pending(vortex_domain::NewDownloadParams {
         id,
         resource,
-        redacted,
-        spec.save_dir.clone(),
-        safe_name,
-        spec.category_id.clone(),
-        spec.queue_id.clone(),
-        Priority::Normal,
-        None,
+        url_redacted: redacted,
+        save_dir: spec.save_dir.clone(),
+        file_name: safe_name,
+        category_id: spec.category_id.clone(),
+        queue_id: spec.queue_id.clone(),
+        priority: Priority::Normal,
+        expected_hash: None,
         now_ms,
         trace_id,
-    )?;
+    })?;
     Ok((dl, vec![added_ev]))
 }
 

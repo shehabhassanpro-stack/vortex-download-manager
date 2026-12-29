@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 pub use link_refresh::{LINK_REFRESH_PREFIX_BYTES, LinkRefreshUpdate, link_refresh_prefix_window};
-pub use model::{PersistedDownload, Resource, SafeBasename};
+pub use model::{NewDownloadParams, PersistedDownload, Resource, SafeBasename};
 pub use state::{DownloadCommand, DownloadState};
 
 use crate::DomainResult;
@@ -31,14 +31,16 @@ use crate::value_objects::{
     ByteRange, CategoryId, Checksum, DownloadId, Priority, QueueId, Timestamps, WorkerId,
 };
 
-/// `Download` Aggregate Root (`Vortex-Architecture-Design.md` §7.2, `C1-046`..`C1-048`).
+/// `Download` Aggregate Root (`Vortex-Architecture-Design.md` §7.2, `C1-046`..`C1-048`, `C1-052`).
 ///
 /// All fields are strictly private; `segments` is the single source of truth for `total_size()`,
-/// `supports_range()`, and `downloaded_bytes()`.
+/// `supports_range()`, and `downloaded_bytes()`. Cold fields (`resource`, `expected_hash`),
+/// `DownloadState::Failed.error`, and `SegmentMap.active` are heap-boxed so `size_of::<Download>()`
+/// stays strictly `< 320` bytes (`INV-MOD02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
     id: DownloadId,
-    resource: Resource,
+    resource: Box<Resource>,
     save_dir: PathBuf,
     file_name: SafeBasename,
     state: DownloadState,
@@ -46,88 +48,56 @@ pub struct Download {
     priority: Priority,
     category_id: CategoryId,
     queue_id: QueueId,
-    expected_hash: Option<Checksum>,
+    expected_hash: Option<Box<Checksum>>,
     times: Timestamps,
 }
+
+const _: () = assert!(std::mem::size_of::<Download>() < 320);
 
 impl Download {
     /// Creates a new `Download` in `Pending` state from a pre-validated [`SafeBasename`] and emits
     /// [`DomainEvent::DownloadAdded`].
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn try_new_pending(
-        id: DownloadId,
-        resource: Resource,
-        url_redacted: String,
-        save_dir: PathBuf,
+        params: NewDownloadParams,
         file_name: SafeBasename,
-        category_id: CategoryId,
-        queue_id: QueueId,
-        priority: Priority,
-        expected_hash: Option<Checksum>,
-        now_ms: i64,
-        trace_id: TraceId,
     ) -> (Self, DomainEventEnvelope) {
         let evt = DomainEventEnvelope::new(
-            id,
-            trace_id,
-            now_ms,
+            params.id,
+            params.trace_id,
+            params.now_ms,
             DomainEvent::DownloadAdded {
-                url_redacted,
+                url_redacted: params.url_redacted,
                 file_name: file_name.as_str().to_owned(),
-                category_id: category_id.clone(),
-                queue_id: queue_id.clone(),
+                category_id: params.category_id.clone(),
+                queue_id: params.queue_id.clone(),
             },
         );
         let download = Self {
-            id,
-            resource,
-            save_dir,
+            id: params.id,
+            resource: Box::new(params.resource),
+            save_dir: params.save_dir,
             file_name,
             state: DownloadState::Pending,
             segments: SegmentMap::new(None),
-            priority,
-            category_id,
-            queue_id,
-            expected_hash,
-            times: Timestamps::new(now_ms),
+            priority: params.priority,
+            category_id: params.category_id,
+            queue_id: params.queue_id,
+            expected_hash: params.expected_hash.map(Box::new),
+            times: Timestamps::new(params.now_ms),
         };
         (download, evt)
     }
 
-    /// Creates a new `Download` in `Pending` state after strictly validating `file_name` (`C1-048`).
+    /// Creates a new `Download` in `Pending` state after strictly validating `params.file_name`
+    /// (`C1-048`, `C1-053`).
     ///
     /// # Errors
-    /// Returns `VTX-SEC-001` if `file_name` fails [`SafeBasename::try_new`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_pending(
-        id: DownloadId,
-        resource: Resource,
-        url_redacted: String,
-        save_dir: PathBuf,
-        file_name: String,
-        category_id: CategoryId,
-        queue_id: QueueId,
-        priority: Priority,
-        expected_hash: Option<Checksum>,
-        now_ms: i64,
-        trace_id: TraceId,
-    ) -> DomainResult<(Self, DomainEventEnvelope)> {
-        let _ = FilenameSanitizer::validate_strict_filename(&file_name)?;
-        let safe_name = SafeBasename(file_name);
-        Ok(Self::try_new_pending(
-            id,
-            resource,
-            url_redacted,
-            save_dir,
-            safe_name,
-            category_id,
-            queue_id,
-            priority,
-            expected_hash,
-            now_ms,
-            trace_id,
-        ))
+    /// Returns `VTX-SEC-001` if `params.file_name` fails [`SafeBasename::try_new`].
+    pub fn new_pending(mut params: NewDownloadParams) -> DomainResult<(Self, DomainEventEnvelope)> {
+        let _ = FilenameSanitizer::validate_strict_filename(&params.file_name)?;
+        let safe_name = SafeBasename(std::mem::take(&mut params.file_name));
+        Ok(Self::try_new_pending(params, safe_name))
     }
 
     /// Rehydrates a persisted [`Download`] from SQLite or crash-recovery sidecar after validating
@@ -140,7 +110,7 @@ impl Download {
         Self::validate_state_vs_segments(&params.state, &params.segments, trace_id)?;
         Ok(Self {
             id: params.id,
-            resource: params.resource,
+            resource: Box::new(params.resource),
             save_dir: params.save_dir,
             file_name,
             state: params.state,
@@ -148,7 +118,7 @@ impl Download {
             priority: params.priority,
             category_id: params.category_id,
             queue_id: params.queue_id,
-            expected_hash: params.expected_hash,
+            expected_hash: params.expected_hash.map(Box::new),
             times: params.times,
         })
     }
@@ -190,12 +160,12 @@ impl Download {
 
     /// Borrows remote HTTP/FTP resource metadata.
     #[must_use]
-    pub const fn resource(&self) -> &Resource {
+    pub fn resource(&self) -> &Resource {
         &self.resource
     }
 
     /// Mutably borrows remote resource metadata (e.g. setting MIME type or lease ceiling).
-    pub const fn resource_mut(&mut self) -> &mut Resource {
+    pub fn resource_mut(&mut self) -> &mut Resource {
         &mut self.resource
     }
 
@@ -261,8 +231,8 @@ impl Download {
 
     /// Optional expected cryptographic digest.
     #[must_use]
-    pub const fn expected_hash(&self) -> Option<&Checksum> {
-        self.expected_hash.as_ref()
+    pub fn expected_hash(&self) -> Option<&Checksum> {
+        self.expected_hash.as_deref()
     }
 
     /// Lifecycle timestamps.
@@ -328,14 +298,14 @@ impl Download {
 
     /// Updates the expected cryptographic checksum.
     pub fn set_expected_hash(&mut self, expected_hash: Option<Checksum>, now_ms: i64) {
-        self.expected_hash = expected_hash;
+        self.expected_hash = expected_hash.map(Box::new);
         self.times.touch_updated(now_ms);
     }
 
     /// Records a post-completion verified cryptographic checksum without mutating terminal state
     /// (`P2-T04`, `C1-046`).
     pub fn record_verified_checksum(&mut self, checksum: Checksum, now_ms: i64) {
-        self.expected_hash = Some(checksum.clone());
+        self.expected_hash = Some(Box::new(checksum.clone()));
         if let DownloadState::Completed {
             verified_checksum, ..
         } = &mut self.state

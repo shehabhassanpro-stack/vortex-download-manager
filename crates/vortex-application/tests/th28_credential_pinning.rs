@@ -136,19 +136,19 @@ async fn link_refresh_strips_cross_origin_probe_creds_and_preserves_secret_store
     let trace = h.clock.next_trace_id();
     let now = h.clock.now_unix_ms();
 
-    let (mut dl, _) = vortex_domain::Download::new_pending(
-        DownloadId::from_clock(h.clock.as_ref()),
-        vortex_domain::Resource::new("https://origin-a.test/dl?sig=old".to_owned()),
-        "https://origin-a.test/dl?sig=[REDACTED]".to_owned(),
-        h.dir.0.clone(),
-        "f.bin".to_owned(),
-        vortex_domain::CategoryId::compressed(),
-        vortex_domain::QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        now,
-        trace,
-    )
+    let (mut dl, _) = vortex_domain::Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::from_clock(h.clock.as_ref()),
+        resource: vortex_domain::Resource::new("https://origin-a.test/dl?sig=old".to_owned()),
+        url_redacted: "https://origin-a.test/dl?sig=[REDACTED]".to_owned(),
+        save_dir: h.dir.0.clone(),
+        file_name: "f.bin".to_owned(),
+        category_id: vortex_domain::CategoryId::compressed(),
+        queue_id: vortex_domain::QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: now,
+        trace_id: trace,
+    })
     .unwrap();
     let _ = dl.apply(DownloadCommand::StartProbe, now, trace).unwrap();
     let _ = dl

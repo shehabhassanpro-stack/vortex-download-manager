@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 
 use vortex_domain::{
     CanonicalUrl, CategorizationPolicy, CategoryId, ContentSecurityAssessment,
-    ContentSecurityInspector, DownloadId, FilenameSanitizer, OriginKey, UrlCanonicalizer,
+    ContentSecurityInspector, DEFAULT_FALLBACK_FILENAME, DownloadId, FilenameSanitizer, OriginKey,
+    UrlCanonicalizer,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_observability::RedactedUrl;
@@ -148,7 +149,7 @@ impl ApplicationService {
             .clone()
             .or_else(|| p.info.suggested_filename.clone())
             .or_else(|| basename_from_url(&p.info.final_url))
-            .unwrap_or_else(|| "download.bin".to_owned());
+            .unwrap_or_else(|| DEFAULT_FALLBACK_FILENAME.to_owned());
         let base_sanitized = FilenameSanitizer::sanitize_untrusted(&raw_untrusted);
         let category_id =
             CategorizationPolicy::classify(&base_sanitized, p.info.mime_type.as_deref()).id;

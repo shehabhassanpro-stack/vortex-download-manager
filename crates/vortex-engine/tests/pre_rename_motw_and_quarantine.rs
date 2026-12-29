@@ -329,19 +329,19 @@ async fn motw_av_runs_before_rename_purges_quarantined_temp_and_resets_segments_
         );
 
         let url = "https://releases.example.com/installer.exe";
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new(url),
-            url.to_owned(),
-            dl_dir.clone(),
-            "installer.exe".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            1_000,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new(url),
+            url_redacted: url.to_owned(),
+            save_dir: dl_dir.clone(),
+            file_name: "installer.exe".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         dl_repo.save(&dl, trace).await.unwrap();
@@ -468,19 +468,19 @@ async fn motw_av_runs_before_rename_purges_quarantined_temp_and_resets_segments_
         );
 
         let url = "https://cdn.example.com/verified.bin";
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new(url),
-            url.to_owned(),
-            dl_dir.clone(),
-            "verified.bin".to_owned(),
-            CategoryId::default(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            Some(expected_cs),
-            1_000,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new(url),
+            url_redacted: url.to_owned(),
+            save_dir: dl_dir.clone(),
+            file_name: "verified.bin".to_owned(),
+            category_id: CategoryId::default(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: Some(expected_cs),
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         let id = dl.id();
         dl_repo.save(&dl, trace).await.unwrap();

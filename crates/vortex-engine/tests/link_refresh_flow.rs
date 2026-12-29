@@ -447,19 +447,19 @@ async fn prefix_mismatch_with_identical_size_rejects_vtx_res_003_and_preserves_d
     );
     lab.expire_token("expired-a");
 
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(orig_url.clone()),
-        orig_url.clone(),
-        h.save_dir.clone(),
-        "mismatch-guard.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(orig_url.clone()),
+        url_redacted: orig_url.clone(),
+        save_dir: h.save_dir.clone(),
+        file_name: "mismatch-guard.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let orig_validators = ResumeValidators {
         etag: EtagValidator::parse(r#""orig-etag-v1""#),
@@ -570,19 +570,19 @@ async fn nonzero_offset_completed_segment_verifies_via_bounded_range_and_complet
         lab.base_url()
     );
 
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(orig_url.clone()),
-        orig_url,
-        h.save_dir.clone(),
-        "nonzero-offset.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(orig_url.clone()),
+        url_redacted: orig_url,
+        save_dir: h.save_dir.clone(),
+        file_name: "nonzero-offset.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
     dl.apply(
@@ -793,19 +793,19 @@ async fn cross_cdn_cookie_rotation_th28_purges_old_origin_and_never_leaks_tok_a_
         content_length: Some(size),
     };
 
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
         resource,
-        old_url.to_owned(),
-        h.save_dir.clone(),
-        "cross-cdn.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+        url_redacted: old_url.to_owned(),
+        save_dir: h.save_dir.clone(),
+        file_name: "cross-cdn.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
     dl.apply(

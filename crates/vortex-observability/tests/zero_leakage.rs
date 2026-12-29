@@ -19,8 +19,8 @@ use std::fs;
 use vortex_error::{ErrorCode, TraceId};
 #[cfg(feature = "full")]
 use vortex_observability::{
-    ExposeSecret, FlightEvent, FlightRecorder, FlightRecorderLayer, ObservabilityConfig,
-    SecretString, install_panic_hook,
+    ExposeSecret, FlightEvent, FlightRecorder, ObservabilityConfig, SecretString,
+    install_panic_hook,
 };
 use vortex_observability::{
     RedactedUrl, SensitiveKeyScope, contains_residual_unredacted_secret, is_sensitive_key_in_scope,
@@ -443,11 +443,10 @@ fn json_and_flight_recorder_preserve_api_error_code_while_redacting_url_query_co
 
     #[cfg(feature = "full")]
     {
-        use tracing_subscriber::layer::SubscriberExt;
-
-        let recorder = FlightRecorder::new(16, None);
-        let subscriber =
-            tracing_subscriber::registry().with(FlightRecorderLayer::new(recorder.clone()));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ObservabilityConfig::production(tmp.path().to_path_buf(), "scope_flight");
+        cfg.install_panic_hook = false;
+        let (subscriber, handle) = vortex_observability::build_subscriber(&cfg).unwrap();
         tracing::subscriber::with_default(subscriber, || {
             tracing::error!(
                 code = "VTX-RES-002",
@@ -457,7 +456,7 @@ fn json_and_flight_recorder_preserve_api_error_code_while_redacting_url_query_co
                 "structured error"
             );
         });
-        let snap = recorder.snapshot();
+        let snap = handle.flight_recorder().snapshot();
         assert_eq!(snap.len(), 1);
         let evt = snap.first().unwrap();
         assert_eq!(

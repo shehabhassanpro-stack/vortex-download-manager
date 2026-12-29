@@ -31,3 +31,4 @@ windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+vortex-domain = { workspace = true, features = ["test-utils"] }

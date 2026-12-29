@@ -123,19 +123,19 @@ async fn run_16mib_segmented_ftps_e2e_with_pause_resume(
     let url = server.url(scheme, "/pub/archive-16m.bin");
     let dl_id = DownloadId::new();
     let expected_checksum = Checksum::new(HashAlgorithm::Sha256, &expected_sha256).unwrap();
-    let (download, _) = Download::new_pending(
-        dl_id,
-        Resource::new(url.clone()),
-        url,
-        save_dir.clone(),
-        "archive-16m.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        Some(expected_checksum),
-        1_700_000_000_000,
-        trace,
-    )
+    let (download, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: dl_id,
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: save_dir.clone(),
+        file_name: "archive-16m.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: Some(expected_checksum),
+        now_ms: 1_700_000_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl_repo.save(&download, trace).await.unwrap();
 

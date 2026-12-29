@@ -1,21 +1,20 @@
-//! Zero-idle-wakeup non-blocking log sink, pooled-buffer worker-side redaction, and
-//! `RedactingMakeWriter` for `dev_pretty_console` (`R1-T03`, `C1-015`, `C1-017`, `C1-018`, `C1-020`, `C1-023`).
+//! Zero-idle-wakeup non-blocking log sink and pooled-buffer `SinkLineWriter`
+//! (`R1-T03`, `C1-015`, `C1-017`, `C1-018`, `C1-021`, `C1-023`).
+
+mod worker;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "full")]
 use tracing::{Level, Metadata};
 use zeroize::Zeroize;
 
-use crate::redaction::{
-    might_contain_unredacted_secret, redact_sensitive_bytes, redact_sensitive_text,
-};
 use crate::rotation::{RotatingFileConfig, SizeRotatingFile};
+use worker::{LogTarget, LogWorkerCmd, run_log_worker};
 
 /// Bounded queue depth for non-blocking log delivery (`4,096` slots, `C1-015`).
 const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
@@ -41,31 +40,9 @@ const DROP_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 /// Maximum time [`LogWorkerGuard::drop`] waits for the worker thread to exit after shutdown signal.
 const DROP_EXIT_BUDGET: Duration = Duration::from_millis(40);
 
-/// Abstract log output target enabling deterministic barrier-stall testing (`W1-T04`).
-pub(crate) trait LogTarget: Send + 'static {
-    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()>;
-    fn flush(&mut self) -> io::Result<()>;
-}
-
-impl LogTarget for SizeRotatingFile {
-    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
-        Self::write_record(self, bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Self::flush(self)
-    }
-}
-
-enum LogWorkerCmd {
-    Line(Vec<u8>),
-    WakeFlush(u64),
-    Shutdown,
-}
-
 /// Non-blocking bounded `Vec<u8>` buffer pool achieving zero steady-state allocations on callers.
 #[derive(Clone)]
-struct BufferPool {
+pub(super) struct BufferPool {
     free: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -86,7 +63,7 @@ impl BufferPool {
         Vec::with_capacity(DEFAULT_LINE_BUF_CAPACITY)
     }
 
-    fn checkin(&self, mut buf: Vec<u8>, wipe_secrets: bool) {
+    pub(super) fn checkin(&self, mut buf: Vec<u8>, wipe_secrets: bool) {
         if wipe_secrets {
             buf.zeroize();
         }
@@ -102,16 +79,16 @@ impl BufferPool {
     }
 }
 
-struct FlushSyncState {
-    requested_seq: AtomicU64,
-    completed_seq: AtomicU64,
-    urgent_flush_seq: AtomicU64,
-    shutdown_flag: AtomicBool,
-    worker_exited: AtomicBool,
+pub(super) struct FlushSyncState {
+    pub(super) requested_seq: AtomicU64,
+    pub(super) completed_seq: AtomicU64,
+    pub(super) urgent_flush_seq: AtomicU64,
+    pub(super) shutdown_flag: AtomicBool,
+    pub(super) worker_exited: AtomicBool,
     cv_lock: Mutex<()>,
     cv: Condvar,
     #[cfg(test)]
-    worker_wakes: AtomicU64,
+    pub(super) worker_wakes: AtomicU64,
 }
 
 impl FlushSyncState {
@@ -129,13 +106,13 @@ impl FlushSyncState {
         }
     }
 
-    fn mark_flushed(&self, seq: u64) {
+    pub(super) fn mark_flushed(&self, seq: u64) {
         let _guard = self.cv_lock.lock();
         self.completed_seq.fetch_max(seq, Ordering::AcqRel);
         self.cv.notify_all();
     }
 
-    fn mark_exited(&self) {
+    pub(super) fn mark_exited(&self) {
         let req = self.requested_seq.load(Ordering::Acquire);
         let _guard = self.cv_lock.lock();
         self.completed_seq.fetch_max(req, Ordering::AcqRel);
@@ -144,179 +121,10 @@ impl FlushSyncState {
     }
 }
 
-struct WorkerExitGuard<'a> {
-    state: &'a FlushSyncState,
-}
-
-impl Drop for WorkerExitGuard<'_> {
-    fn drop(&mut self) {
-        self.state.mark_exited();
-    }
-}
-
 fn saturating_atomic_inc(atom: &AtomicU64) {
     let _ = atom.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_add(1))
     });
-}
-
-/// Scrubs suspected secrets or invalid UTF-8 exclusively on the `vortex-log-sink` worker thread,
-/// returning `true` when scrubbing ran (so the caller buffer is zeroized before pool reuse).
-fn write_line_with_worker_redaction<T: LogTarget>(
-    target: &mut T,
-    payload: &[u8],
-    scratch: &mut Vec<u8>,
-) -> bool {
-    if !might_contain_unredacted_secret(payload) {
-        let _ = target.write_record(payload);
-        return false;
-    }
-
-    scratch.clear();
-    let had_trailing_newline = payload.ends_with(b"\n");
-    let scrubbed = match std::str::from_utf8(payload) {
-        Ok(valid_utf8) => redact_sensitive_text(valid_utf8),
-        Err(_) => redact_sensitive_bytes(payload),
-    };
-    scratch.extend_from_slice(scrubbed.as_bytes());
-    if had_trailing_newline && !scratch.ends_with(b"\n") {
-        scratch.push(b'\n');
-    }
-    let _ = target.write_record(scratch);
-    scratch.zeroize();
-    scratch.clear();
-    true
-}
-
-fn handle_one_line<T: LogTarget>(
-    target: &mut T,
-    buf: Vec<u8>,
-    queued_count: &AtomicUsize,
-    pool: &BufferPool,
-    scratch: &mut Vec<u8>,
-) {
-    let _ = queued_count.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(1))
-    });
-    let had_secret = write_line_with_worker_redaction(target, &buf, scratch);
-    pool.checkin(buf, had_secret);
-}
-
-fn final_bounded_drain<T: LogTarget>(
-    cmd_rx: &Receiver<LogWorkerCmd>,
-    target: &mut T,
-    queued_count: &AtomicUsize,
-    pool: &BufferPool,
-    scratch: &mut Vec<u8>,
-) {
-    for _ in 0..DEFAULT_QUEUE_CAPACITY {
-        match cmd_rx.try_recv() {
-            Ok(LogWorkerCmd::Line(buf)) => {
-                handle_one_line(target, buf, queued_count, pool, scratch);
-            }
-            Ok(LogWorkerCmd::WakeFlush(_) | LogWorkerCmd::Shutdown) => {}
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-        }
-    }
-    let _ = target.flush();
-}
-
-#[derive(Default)]
-struct BatchSummary {
-    max_flush_seq: u64,
-    saw_shutdown: bool,
-    channel_empty: bool,
-}
-
-fn drain_worker_batch<T: LogTarget>(
-    first_cmd: LogWorkerCmd,
-    cmd_rx: &Receiver<LogWorkerCmd>,
-    target: &mut T,
-    queued_count: &AtomicUsize,
-    pool: &BufferPool,
-    scratch: &mut Vec<u8>,
-) -> BatchSummary {
-    let mut summary = BatchSummary::default();
-    let mut drained = 0_usize;
-
-    match first_cmd {
-        LogWorkerCmd::Line(buf) => {
-            handle_one_line(target, buf, queued_count, pool, scratch);
-            drained = 1;
-        }
-        LogWorkerCmd::WakeFlush(seq) => summary.max_flush_seq = seq,
-        LogWorkerCmd::Shutdown => summary.saw_shutdown = true,
-    }
-
-    while !summary.saw_shutdown && drained < MAX_BATCH_LINES {
-        match cmd_rx.try_recv() {
-            Ok(LogWorkerCmd::Line(buf)) => {
-                handle_one_line(target, buf, queued_count, pool, scratch);
-                drained += 1;
-            }
-            Ok(LogWorkerCmd::WakeFlush(seq)) => {
-                summary.max_flush_seq = summary.max_flush_seq.max(seq);
-            }
-            Ok(LogWorkerCmd::Shutdown) => summary.saw_shutdown = true,
-            Err(TryRecvError::Empty) => {
-                summary.channel_empty = true;
-                break;
-            }
-            Err(TryRecvError::Disconnected) => {
-                summary.saw_shutdown = true;
-                break;
-            }
-        }
-    }
-    summary
-}
-
-fn run_log_worker<T: LogTarget>(
-    cmd_rx: &Receiver<LogWorkerCmd>,
-    mut target: T,
-    queued_count: &AtomicUsize,
-    pool: &BufferPool,
-    flush_state: &FlushSyncState,
-) {
-    let _exit_guard = WorkerExitGuard { state: flush_state };
-    let mut scratch = Vec::with_capacity(4 * 1024);
-
-    loop {
-        if flush_state.shutdown_flag.load(Ordering::Acquire) {
-            final_bounded_drain(cmd_rx, &mut target, queued_count, pool, &mut scratch);
-            return;
-        }
-
-        // Block indefinitely until at least one command arrives (0 idle wakeups!).
-        let Ok(first_cmd) = cmd_rx.recv() else {
-            let _ = target.flush();
-            return;
-        };
-        #[cfg(test)]
-        flush_state.worker_wakes.fetch_add(1, Ordering::Relaxed);
-
-        let batch = drain_worker_batch(
-            first_cmd,
-            cmd_rx,
-            &mut target,
-            queued_count,
-            pool,
-            &mut scratch,
-        );
-        if batch.saw_shutdown || flush_state.shutdown_flag.load(Ordering::Acquire) {
-            final_bounded_drain(cmd_rx, &mut target, queued_count, pool, &mut scratch);
-            return;
-        }
-
-        let urgent_seq = flush_state.urgent_flush_seq.load(Ordering::Acquire);
-        let flush_to = batch.max_flush_seq.max(urgent_seq);
-        if flush_to > flush_state.completed_seq.load(Ordering::Acquire) {
-            let _ = target.flush();
-            flush_state.mark_flushed(flush_to);
-        } else if batch.channel_empty {
-            let _ = target.flush();
-        }
-    }
 }
 
 /// Non-blocking bounded log sink ensuring logging never stalls Tokio or hot-path download loops.
@@ -557,7 +365,6 @@ impl Drop for SinkLineWriter {
     }
 }
 
-#[cfg(feature = "full")]
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingLogSink {
     type Writer = SinkLineWriter;
 
@@ -606,7 +413,6 @@ mod tests {
 
     #[test]
     fn w1_t04_idle_zero_wakeups_and_bounded_drop_under_stalled_disk() {
-        // Part 1: Idle sink performs exact 0 worker wakeups over 200ms!
         let tmp = tempfile::tempdir().unwrap();
         let cfg = RotatingFileConfig::production_defaults(tmp.path().to_path_buf(), "idle");
         let (idle_sink, idle_guard) =
@@ -620,7 +426,6 @@ mod tests {
         drop(idle_sink);
         drop(idle_guard);
 
-        // Part 2: Stall underlying target on barrier, saturate 4,096 slots from 4 threads, drop guard <= 300ms.
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Mutex::new(false));
         let release_cv = Arc::new(Condvar::new());
@@ -633,11 +438,9 @@ mod tests {
         let dropped = Arc::new(AtomicU64::new(0));
         let (sink, guard) = NonBlockingLogSink::spawn_with_target(target, dropped).unwrap();
 
-        // Trigger first line so worker enters the stalled write_record barrier.
         sink.send_line(b"{\"msg\":\"stall-trigger\"}\n".to_vec(), true);
         entered.wait();
 
-        // Saturate all 4,096 slots from 4 producer threads and verify fast non-blocking returns.
         let mut producers = Vec::new();
         for tid in 0..4_u32 {
             let s = sink.clone();
@@ -664,8 +467,6 @@ mod tests {
             "saturating 6,400 lines into 4,096 stalled slots must increment dropped_count"
         );
 
-        // Drop guard while channel is 100% full and disk is stalled: must return cleanly within <= 300ms
-        // budget (250ms flush budget + capped exit wait) without hanging on full channel.
         let drop_start = Instant::now();
         drop(guard);
         let drop_elapsed = drop_start.elapsed();
@@ -674,7 +475,6 @@ mod tests {
             "LogWorkerGuard::drop hung on full channel / stalled sink: {drop_elapsed:?}"
         );
 
-        // Release stalled worker cleanly so background thread exits immediately.
         {
             let mut rel = release.lock().unwrap();
             *rel = true;

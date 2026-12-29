@@ -28,19 +28,19 @@ use vortex_storage::{
 };
 
 fn make_test_download(save_dir: PathBuf, name: &str, url: &str, trace: TraceId) -> Download {
-    Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url),
-        url.to_owned(),
+    Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url),
+        url_redacted: url.to_owned(),
         save_dir,
-        name.to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_764_094_000_000,
-        trace,
-    )
+        file_name: name.to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_764_094_000_000,
+        trace_id: trace,
+    })
     .unwrap()
     .0
 }

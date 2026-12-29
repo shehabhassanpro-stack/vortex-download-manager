@@ -123,7 +123,7 @@ impl DownloadSummaryDto {
                 *active_workers,
                 None,
             ),
-            DownloadState::Failed { error, .. } => (0.0, None, 0, Some(error.clone())),
+            DownloadState::Failed { error, .. } => (0.0, None, 0, Some((**error).clone())),
             DownloadState::NeedsAttention {
                 reason_code,
                 detail,

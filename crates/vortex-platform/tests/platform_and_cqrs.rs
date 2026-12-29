@@ -269,19 +269,19 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     );
 
     // 1. Test Startup Self-Healing: dirty `Downloading` row + orphan `.vortex.meta` + empty orphan `.vortex`!
-    let (mut dirty_dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://cdn.example.com/crashed.iso"),
-        "https://cdn.example.com/crashed.iso".to_owned(),
-        dl_dir.clone(),
-        "crashed.iso".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        100,
-        trace,
-    )
+    let (mut dirty_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://cdn.example.com/crashed.iso"),
+        url_redacted: "https://cdn.example.com/crashed.iso".to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "crashed.iso".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 100,
+        trace_id: trace,
+    })
     .unwrap();
     dirty_dl
         .apply(vortex_domain::DownloadCommand::StartProbe, 110, trace)

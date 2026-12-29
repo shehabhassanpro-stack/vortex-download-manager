@@ -15,14 +15,55 @@ use crate::range_set::active_segment::{
 use crate::range_set::{ActiveSegment, RangeSet, VISUAL_BIN_COUNT};
 use crate::value_objects::{ByteRange, WorkerId};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BoxedActiveSegments(Option<Box<SmallVec<[ActiveSegment; 8]>>>);
+
+impl BoxedActiveSegments {
+    fn from_smallvec(active: SmallVec<[ActiveSegment; 8]>) -> Self {
+        Self((!active.is_empty()).then(|| Box::new(active)))
+    }
+
+    fn as_slice(&self) -> &[ActiveSegment] {
+        self.0.as_deref().map_or(&[], SmallVec::as_slice)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [ActiveSegment] {
+        self.0
+            .as_deref_mut()
+            .map_or(&mut [], SmallVec::as_mut_slice)
+    }
+
+    fn ensure_mut(&mut self) -> &mut SmallVec<[ActiveSegment; 8]> {
+        self.0.get_or_insert_with(|| Box::new(SmallVec::new()))
+    }
+
+    fn drop_if_empty(&mut self) {
+        if self.0.as_ref().is_some_and(|v| v.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Serialize for BoxedActiveSegments {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
 /// Complete segmentation state of a `Download` (coalesced completed `RangeSet` + active workers).
 ///
 /// Single source of truth for `total_size`, `supports_range`, `completed`, and `active` (`C1-048`).
+/// Active worker state is lazily boxed (`Option<Box<SmallVec<[ActiveSegment; 8]>>>`) so idle,
+/// paused, queued, and completed downloads consume zero inline worker slots (`C1-052`, `INV-MOD02`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSegmentMap")]
 pub struct SegmentMap {
     completed: RangeSet,
-    active: SmallVec<[ActiveSegment; 32]>,
+    active: BoxedActiveSegments,
     total_size: Option<u64>,
     supports_range: bool,
 }
@@ -36,15 +77,15 @@ impl TryFrom<RawSegmentMap> for SegmentMap {
 }
 
 impl SegmentMap {
-    pub(crate) const fn from_validated_raw(
+    pub(crate) fn from_validated_raw(
         completed: RangeSet,
-        active: SmallVec<[ActiveSegment; 32]>,
+        active: SmallVec<[ActiveSegment; 8]>,
         total_size: Option<u64>,
         supports_range: bool,
     ) -> Self {
         Self {
             completed,
-            active,
+            active: BoxedActiveSegments::from_smallvec(active),
             total_size,
             supports_range,
         }
@@ -52,10 +93,10 @@ impl SegmentMap {
 
     /// Creates a new empty [`SegmentMap`] for `total_size`.
     #[must_use]
-    pub fn new(total_size: Option<u64>) -> Self {
+    pub const fn new(total_size: Option<u64>) -> Self {
         Self {
             completed: RangeSet::new(),
-            active: SmallVec::new(),
+            active: BoxedActiveSegments(None),
             total_size,
             supports_range: false,
         }
@@ -69,14 +110,15 @@ impl SegmentMap {
         total_size: Option<u64>,
         supports_range: bool,
         completed: RangeSet,
-        active: SmallVec<[ActiveSegment; 32]>,
+        active: impl IntoIterator<Item = ActiveSegment>,
         trace_id: TraceId,
     ) -> DomainResult<Self> {
-        validate_segment_invariants(total_size, &completed, &active)
+        let collected: SmallVec<[ActiveSegment; 8]> = active.into_iter().collect();
+        validate_segment_invariants(total_size, &completed, &collected)
             .map_err(|msg| VortexError::coded(ErrorCode::BugInternalIsolated, trace_id, msg))?;
         Ok(Self {
             completed,
-            active,
+            active: BoxedActiveSegments::from_smallvec(collected),
             total_size,
             supports_range,
         })
@@ -97,7 +139,7 @@ impl SegmentMap {
             total_size,
             supports_range,
             completed,
-            SmallVec::new(),
+            std::iter::empty(),
             trace_id,
         )
     }
@@ -111,7 +153,7 @@ impl SegmentMap {
     /// Borrows the currently active worker segments slice.
     #[must_use]
     pub fn active_segments(&self) -> &[ActiveSegment] {
-        &self.active
+        self.active.as_slice()
     }
 
     /// Total known file size in bytes, if reported by origin.
@@ -155,7 +197,7 @@ impl SegmentMap {
                 ));
             }
             if let Some(offending) = self
-                .active
+                .active_segments()
                 .iter()
                 .find(|s| s.assigned_range().end() > total)
             {
@@ -200,7 +242,7 @@ impl SegmentMap {
             ));
         }
         if let Some(other) = self
-            .active
+            .active_segments()
             .iter()
             .find(|s| s.worker_id() != worker_id && s.assigned_range().overlaps(assigned_range))
         {
@@ -214,9 +256,13 @@ impl SegmentMap {
                 ),
             ));
         }
-        self.active.retain(|s| s.worker_id() != worker_id);
-        self.active
-            .push(ActiveSegment::new(worker_id, assigned_range, lease_end));
+        let active = self.ensure_active_mut();
+        active.retain(|s| s.worker_id() != worker_id);
+        active.push(ActiveSegment::new_internal(
+            worker_id,
+            assigned_range,
+            lease_end,
+        ));
         Ok(())
     }
 
@@ -242,7 +288,7 @@ impl SegmentMap {
             ));
         }
         let Some(v_idx) = self
-            .active
+            .active_segments()
             .iter()
             .position(|s| s.worker_id() == from_worker)
         else {
@@ -252,7 +298,7 @@ impl SegmentMap {
                 format!("Split victim {from_worker} is not active"),
             ));
         };
-        let Some(victim) = self.active.get(v_idx) else {
+        let Some(victim) = self.active_segments().get(v_idx) else {
             return Err(VortexError::coded(
                 ErrorCode::BugInternalIsolated,
                 trace_id,
@@ -275,12 +321,16 @@ impl SegmentMap {
             ));
         }
         let stolen = ByteRange::new(split_offset, old_end, trace_id)?;
-        if let Some(victim_mut) = self.active.get_mut(v_idx) {
+        let active = self.ensure_active_mut();
+        if let Some(victim_mut) = active.get_mut(v_idx) {
             let _ = victim_mut.shrink_assigned_end(split_offset);
         }
-        self.active.retain(|s| s.worker_id() != new_worker);
-        self.active
-            .push(ActiveSegment::new(new_worker, stolen, new_lease_end));
+        active.retain(|s| s.worker_id() != new_worker);
+        active.push(ActiveSegment::new_internal(
+            new_worker,
+            stolen,
+            new_lease_end,
+        ));
         Ok(stolen)
     }
 
@@ -307,7 +357,9 @@ impl SegmentMap {
             ));
         }
 
-        if let Some(seg) = self.active.iter_mut().find(|s| s.worker_id() == worker_id) {
+        if let Some(active) = self.active.0.as_deref_mut()
+            && let Some(seg) = active.iter_mut().find(|s| s.worker_id() == worker_id)
+        {
             if chunk.start() < seg.assigned_range().start()
                 || chunk.start() > seg.cursor()
                 || chunk.end() > seg.active_lease_end()
@@ -325,8 +377,8 @@ impl SegmentMap {
             }
             self.completed.insert(chunk);
             seg.cursor = seg.cursor.max(chunk.end()).min(seg.active_lease_end);
-            self.active
-                .retain(|s| s.cursor() < s.assigned_range().end());
+            active.retain(|s| s.cursor() < s.assigned_range().end());
+            self.active.drop_if_empty();
         } else {
             self.completed.insert(chunk);
         }
@@ -368,22 +420,30 @@ impl SegmentMap {
 
     /// Updates a live worker's EWMA speed estimate.
     pub fn update_worker_speed(&mut self, worker_id: WorkerId, speed_bps: f64) {
-        if let Some(seg) = self.active.iter_mut().find(|s| s.worker_id() == worker_id) {
+        if let Some(seg) = self
+            .active_slice_mut()
+            .iter_mut()
+            .find(|s| s.worker_id() == worker_id)
+        {
             seg.set_speed_bps(speed_bps);
         }
     }
 
     /// Copies active worker snapshots from another validated [`SegmentMap`] when bounds match.
     pub fn sync_active_from(&mut self, other: &Self) {
+        let other_slice = other.active_segments();
         if let Some(total) = self.total_size
-            && other
-                .active
-                .iter()
-                .any(|s| s.assigned_range().end() > total)
+            && other_slice.iter().any(|s| s.assigned_range().end() > total)
         {
             return;
         }
-        self.active.clone_from(&other.active);
+        if other_slice.is_empty() {
+            self.active.clear();
+        } else {
+            let dst = self.active.ensure_mut();
+            dst.clear();
+            dst.extend(other_slice.iter().cloned());
+        }
     }
 
     /// Resets all completed and active byte progress (e.g. `UX-M03` missing `.vortex` restart).
@@ -399,12 +459,12 @@ impl SegmentMap {
         let Some(total) = self.total_size else {
             return Vec::new();
         };
-        if self.active.is_empty() {
+        let active_slice = self.active_segments();
+        if active_slice.is_empty() {
             return self.completed.unassigned_gaps(total).collect();
         }
 
-        let mut active_spans: SmallVec<[(u64, u64); 32]> = self
-            .active
+        let mut active_spans: SmallVec<[(u64, u64); 32]> = active_slice
             .iter()
             .filter_map(|seg| {
                 let s = seg.cursor().min(total);
@@ -438,10 +498,14 @@ impl SegmentMap {
     /// (`completed.uncovered_subranges(seg.assigned_range)`) so every written byte stays preserved
     /// while every unwritten hole returns to `unassigned_gaps()` (`C1-045`).
     pub fn abort_and_reclaim_worker(&mut self, worker_id: WorkerId) -> Vec<ByteRange> {
-        let Some(idx) = self.active.iter().position(|s| s.worker_id() == worker_id) else {
+        let Some(active) = self.active.0.as_deref_mut() else {
             return Vec::new();
         };
-        let removed = self.active.remove(idx);
+        let Some(idx) = active.iter().position(|s| s.worker_id() == worker_id) else {
+            return Vec::new();
+        };
+        let removed = active.remove(idx);
+        self.active.drop_if_empty();
         self.completed.uncovered_subranges(removed.assigned_range())
     }
 
@@ -454,10 +518,25 @@ impl SegmentMap {
     #[must_use]
     pub fn render_512_bins(&self) -> [u8; VISUAL_BIN_COUNT] {
         self.completed
-            .render_512_bins(self.total_size, &self.active)
+            .render_512_bins(self.total_size, self.active_segments())
     }
 
-    pub(crate) fn active_segments_mut(&mut self) -> &mut SmallVec<[ActiveSegment; 32]> {
-        &mut self.active
+    pub(crate) fn active_slice_mut(&mut self) -> &mut [ActiveSegment] {
+        self.active.as_mut_slice()
+    }
+
+    pub(crate) fn push_active_segment(&mut self, seg: ActiveSegment) {
+        self.active.ensure_mut().push(seg);
+    }
+
+    pub(crate) fn retain_active_segments(&mut self, mut f: impl FnMut(&ActiveSegment) -> bool) {
+        if let Some(active) = self.active.0.as_deref_mut() {
+            active.retain(|s| f(s));
+            self.active.drop_if_empty();
+        }
+    }
+
+    fn ensure_active_mut(&mut self) -> &mut SmallVec<[ActiveSegment; 8]> {
+        self.active.ensure_mut()
     }
 }

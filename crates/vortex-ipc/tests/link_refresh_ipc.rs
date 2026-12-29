@@ -830,19 +830,19 @@ mod server_roundtrip {
         let mut res = Resource::new("https://cdn-old.test/video.bin?sig=expired");
         res.referrer = Some("https://portal.test/download/42".to_owned());
         res.mime_type = Some("video/mp4".to_owned());
-        let (mut dl, _) = Download::new_pending(
-            DownloadId::new(),
-            res,
-            "https://cdn-old.test/video.bin?sig=[REDACTED]".to_owned(),
-            PathBuf::from("C:/Downloads"),
-            "video.bin".to_owned(),
-            CategoryId::video(),
-            QueueId::main_queue(),
-            Priority::Normal,
-            None,
-            1_000,
-            trace,
-        )
+        let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: res,
+            url_redacted: "https://cdn-old.test/video.bin?sig=[REDACTED]".to_owned(),
+            save_dir: PathBuf::from("C:/Downloads"),
+            file_name: "video.bin".to_owned(),
+            category_id: CategoryId::video(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
         .unwrap();
         dl.apply(DownloadCommand::StartProbe, 1_010, trace).unwrap();
         dl.apply(

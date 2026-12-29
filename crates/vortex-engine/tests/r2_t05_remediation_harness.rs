@@ -574,19 +574,19 @@ fn make_download(
 ) -> Download {
     let mut resource = Resource::new(url.to_owned());
     resource.max_chunk_lease_bytes = max_chunk_lease_bytes;
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
         resource,
-        url.to_owned(),
-        dir.to_path_buf(),
-        name.to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+        url_redacted: url.to_owned(),
+        save_dir: dir.to_path_buf(),
+        file_name: name.to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }

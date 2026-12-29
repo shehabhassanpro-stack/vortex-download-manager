@@ -58,19 +58,19 @@ fn build_download_with_progress(
 ) -> Download {
     let mut resource = Resource::new(url);
     resource.max_chunk_lease_bytes = max_chunk_lease_bytes;
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
         resource,
-        url.to_owned(),
+        url_redacted: url.to_owned(),
         save_dir,
-        file_name.to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::High,
-        None,
-        1_764_094_000_000,
-        trace,
-    )
+        file_name: file_name.to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: None,
+        now_ms: 1_764_094_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl.apply(DownloadCommand::StartProbe, 1_764_094_000_010, trace)
         .unwrap();
@@ -722,19 +722,19 @@ async fn w2_t26_c2_057_poison_pill_column_type_seeded_counter_upsert_heal_and_ev
     );
 
     // Re-saving the quarantined ID cleanly MUST reset quarantined = 0
-    let (healed_dl, _) = Download::new_pending(
-        bad_id,
-        Resource::new("https://cdn.example.com/healed.bin"),
-        "https://cdn.example.com/healed.bin".to_owned(),
-        downloads_dir.clone(),
-        "healed.bin".to_owned(),
-        CategoryId::other(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_764_094_000_500,
-        trace,
-    )
+    let (healed_dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: bad_id,
+        resource: Resource::new("https://cdn.example.com/healed.bin"),
+        url_redacted: "https://cdn.example.com/healed.bin".to_owned(),
+        save_dir: downloads_dir.clone(),
+        file_name: "healed.bin".to_owned(),
+        category_id: CategoryId::other(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_764_094_000_500,
+        trace_id: trace,
+    })
     .unwrap();
     repo_reopened.save(&healed_dl, trace).await.unwrap();
     assert!(

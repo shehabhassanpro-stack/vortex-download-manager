@@ -1,6 +1,6 @@
 //! `End-Game Mode` Hedged Request predicate (`Vortex-Architecture-Design.md` §8.4 / `C1-058`).
 
-#![allow(clippy::cast_precision_loss)]
+use crate::numeric::{f64_to_u64_trunc, u64_to_f64};
 
 /// Maximum remaining bytes threshold (`16 MiB`) for activating `End-Game` Hedged Requests (`§8.4`).
 pub const ENDGAME_MAX_REMAINING_BYTES: u64 = 16 * 1024 * 1024;
@@ -12,10 +12,10 @@ pub const ENDGAME_REMAINING_FRACTION: f64 = 0.02;
 pub const ENDGAME_MIN_WORKER_REMAINING_BYTES: u64 = 64 * 1024;
 
 /// Straggler speed ratio threshold (`30%` of peer median speed).
-pub const ENDGAME_STRAGGLER_SPEED_RATIO: f64 = 0.30;
+const ENDGAME_STRAGGLER_SPEED_RATIO: f64 = 0.30;
 
 /// Minimum projected straggler stall time (`1.5s`) before issuing a hedged request.
-pub const ENDGAME_MIN_STRAGGLER_ETA_SECS: f64 = 1.5;
+const ENDGAME_MIN_STRAGGLER_ETA_SECS: f64 = 1.5;
 
 /// Safety margin (`1.0s`) that a hedge worker must beat the victim's projected finish time by (`C1-058`).
 const ENDGAME_HEDGE_TIME_SAVING_SECS: f64 = 1.0;
@@ -55,11 +55,10 @@ pub fn worth_hedging(
         return false;
     }
 
-    let two_percent_capped = ((total_size as f64) * ENDGAME_REMAINING_FRACTION)
+    let two_percent_capped = (u64_to_f64(total_size) * ENDGAME_REMAINING_FRACTION)
         .ceil()
-        .min(ENDGAME_MAX_REMAINING_BYTES as f64);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let endgame_window = (two_percent_capped as u64).min(ENDGAME_MAX_REMAINING_BYTES);
+        .min(u64_to_f64(ENDGAME_MAX_REMAINING_BYTES));
+    let endgame_window = f64_to_u64_trunc(two_percent_capped).min(ENDGAME_MAX_REMAINING_BYTES);
     if total_remaining > endgame_window {
         return false;
     }
@@ -78,10 +77,11 @@ pub fn worth_hedging(
         0.05
     };
     let conn_est_secs = 3.0 * clean_rtt;
-    let peer_transfer_secs = (worker_remaining as f64) / median_speed_bps;
+    let worker_rem_f = u64_to_f64(worker_remaining);
+    let peer_transfer_secs = worker_rem_f / median_speed_bps;
     let min_eta = ENDGAME_MIN_STRAGGLER_ETA_SECS
         .max(conn_est_secs + peer_transfer_secs + ENDGAME_HEDGE_TIME_SAVING_SECS);
-    let victim_eta = (worker_remaining as f64) / worker_speed_bps;
+    let victim_eta = worker_rem_f / worker_speed_bps;
     victim_eta > min_eta
 }
 

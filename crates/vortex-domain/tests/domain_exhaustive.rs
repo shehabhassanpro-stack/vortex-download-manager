@@ -155,19 +155,19 @@ fn value_objects_cover_all_constructors_formatting_and_validation_branches() {
 fn download_fsm_covers_queueing_retries_splits_hash_failure_and_illegal_transitions() {
     let trace = TraceId::from_unix_ms(500);
     let expected_hash = Checksum::new(HashAlgorithm::Md5, &"aa".repeat(16)).unwrap();
-    let (mut dl, added_evt) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://origin.example.com/archive.zip"),
-        "https://origin.example.com/archive.zip".to_owned(),
-        PathBuf::from("D:/Downloads/Compressed"),
-        "archive.zip".to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::High,
-        Some(expected_hash),
-        500,
-        trace,
-    )
+    let (mut dl, added_evt) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://origin.example.com/archive.zip"),
+        url_redacted: "https://origin.example.com/archive.zip".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads/Compressed"),
+        file_name: "archive.zip".to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::High,
+        expected_hash: Some(expected_hash),
+        now_ms: 500,
+        trace_id: trace,
+    })
     .unwrap();
     assert_eq!(added_evt.download_id, dl.id());
     assert!(dl.final_path().ends_with("archive.zip"));
@@ -427,19 +427,19 @@ fn download_fsm_covers_queueing_retries_splits_hash_failure_and_illegal_transiti
     assert_eq!(dl.state().as_slug(), "failed");
 
     // Manual retry from Failed -> Probing -> Complete without checksum!
-    let (mut dl2, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://origin.example.com/tiny.bin"),
-        "https://origin.example.com/tiny.bin".to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "tiny.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Low,
-        None,
-        2_000,
-        trace,
-    )
+    let (mut dl2, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://origin.example.com/tiny.bin"),
+        url_redacted: "https://origin.example.com/tiny.bin".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "tiny.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Low,
+        expected_hash: None,
+        now_ms: 2_000,
+        trace_id: trace,
+    })
     .unwrap();
     assert!(
         dl2.apply(
@@ -499,19 +499,19 @@ fn download_fsm_covers_queueing_retries_splits_hash_failure_and_illegal_transiti
     assert_eq!(dl2.state().as_slug(), "completed");
 
     // Explicit Fail command
-    let (mut dl3, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://origin.example.com/404.bin"),
-        "https://origin.example.com/404.bin".to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "404.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        3_000,
-        trace,
-    )
+    let (mut dl3, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://origin.example.com/404.bin"),
+        url_redacted: "https://origin.example.com/404.bin".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "404.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 3_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl3.apply(
         DownloadCommand::Fail {
@@ -626,19 +626,19 @@ fn range_set_segmentation_and_sanitizer_edge_cases() {
 #[test]
 fn download_fsm_rejects_every_illegal_command_in_pending_state() {
     let trace = TraceId::from_unix_ms(100);
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://origin.example.com/file.bin"),
-        "https://origin.example.com/file.bin".to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "file.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        100,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://origin.example.com/file.bin"),
+        url_redacted: "https://origin.example.com/file.bin".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "file.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 100,
+        trace_id: trace,
+    })
     .unwrap();
     assert_eq!(dl.state().as_slug(), "pending");
 
@@ -717,19 +717,19 @@ fn download_fsm_rejects_every_illegal_command_in_pending_state() {
 /// for exhaustive `11 × 16` FSM matrix verification (`C1-060`).
 fn build_download_in_state(state_idx: usize, trace: TraceId) -> (&'static str, Download) {
     let expected_hash = Checksum::new(HashAlgorithm::Md5, &"aa".repeat(16)).unwrap();
-    let (mut dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new("https://origin.example.com/matrix.bin"),
-        "https://origin.example.com/matrix.bin".to_owned(),
-        PathBuf::from("D:/Downloads"),
-        "matrix.bin".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        Some(expected_hash),
-        1_000,
-        trace,
-    )
+    let (mut dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new("https://origin.example.com/matrix.bin"),
+        url_redacted: "https://origin.example.com/matrix.bin".to_owned(),
+        save_dir: PathBuf::from("D:/Downloads"),
+        file_name: "matrix.bin".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: Some(expected_hash),
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let validators = ResumeValidators {
         etag: EtagValidator::parse(r#""m-tag""#),

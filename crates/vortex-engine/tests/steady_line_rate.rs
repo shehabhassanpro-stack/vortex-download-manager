@@ -121,19 +121,19 @@ async fn wait_completed(
 }
 
 fn new_test_download(url: String, dl_dir: &Path, filename: &str, trace: TraceId) -> Download {
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        Resource::new(url.clone()),
-        url,
-        dl_dir.to_path_buf(),
-        filename.to_owned(),
-        CategoryId::compressed(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_764_250_000_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: Resource::new(url.clone()),
+        url_redacted: url,
+        save_dir: dl_dir.to_path_buf(),
+        file_name: filename.to_owned(),
+        category_id: CategoryId::compressed(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_764_250_000_000,
+        trace_id: trace,
+    })
     .unwrap();
     dl
 }

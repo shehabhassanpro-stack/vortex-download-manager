@@ -320,19 +320,19 @@ async fn range_workers_strip_cookies_and_auth_after_cross_origin_probe_redirect(
         .insert("X-Api-Key".to_owned(), "SECRET_API_KEY".to_owned());
     res.max_chunk_lease_bytes = Some(2 * 1024 * 1024);
 
-    let (dl, _) = Download::new_pending(
-        DownloadId::new(),
-        res,
-        origin_a_url.to_owned(),
-        dl_dir.clone(),
-        "archive.iso".to_owned(),
-        CategoryId::default(),
-        QueueId::main_queue(),
-        Priority::Normal,
-        None,
-        1_000,
-        trace,
-    )
+    let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+        id: DownloadId::new(),
+        resource: res,
+        url_redacted: origin_a_url.to_owned(),
+        save_dir: dl_dir.clone(),
+        file_name: "archive.iso".to_owned(),
+        category_id: CategoryId::default(),
+        queue_id: QueueId::main_queue(),
+        priority: Priority::Normal,
+        expected_hash: None,
+        now_ms: 1_000,
+        trace_id: trace,
+    })
     .unwrap();
     let id = dl.id();
     dl_repo.save(&dl, trace).await.unwrap();

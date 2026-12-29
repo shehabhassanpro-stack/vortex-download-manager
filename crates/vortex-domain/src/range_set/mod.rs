@@ -152,6 +152,7 @@ impl RangeSet {
     }
 
     /// Number of disjoint intervals currently stored (`K <= 32` in typical downloads).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn interval_count(&self) -> usize {
         self.intervals.len()
@@ -172,7 +173,7 @@ impl RangeSet {
 
     /// Returns `true` if `target` is completely covered by a single coalesced interval.
     #[must_use]
-    pub fn contains_range(&self, target: ByteRange) -> bool {
+    pub(crate) fn contains_range(&self, target: ByteRange) -> bool {
         self.intervals
             .range(..=target.start())
             .next_back()
@@ -189,8 +190,13 @@ impl RangeSet {
     }
 
     /// Total completed bytes strictly within `[0, total_size)`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn covered_within(&self, total_size: u64) -> u64 {
+        self.covered_within_inner(total_size)
+    }
+
+    fn covered_within_inner(&self, total_size: u64) -> u64 {
         if total_size == 0 {
             return 0;
         }
@@ -205,7 +211,7 @@ impl RangeSet {
     /// Exact number of uncompleted bytes remaining in `[0, total_size)`.
     #[must_use]
     pub fn remaining_bytes(&self, total_size: u64) -> u64 {
-        total_size.saturating_sub(self.covered_within(total_size))
+        total_size.saturating_sub(self.covered_within_inner(total_size))
     }
 
     /// Streaming zero-`Vec` iterator yielding unassigned `[gap_start, gap_end)` intervals
@@ -220,6 +226,7 @@ impl RangeSet {
     }
 
     /// Computes all uncompleted `[a, b)` gaps inside `[0, total_size)` in ascending order.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn gaps(&self, total_size: u64) -> Vec<ByteRange> {
         self.unassigned_gaps(total_size).collect()
@@ -368,8 +375,7 @@ fn overlay_active_workers(bins: &mut [u8; VISUAL_BIN_COUNT], total: u64, active:
 
 impl Serialize for RangeSet {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let vec: Vec<ByteRange> = self.iter().collect();
-        vec.serialize(serializer)
+        serializer.collect_seq(self.iter())
     }
 }
 

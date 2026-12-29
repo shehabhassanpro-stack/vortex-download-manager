@@ -6,7 +6,9 @@ use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 use crate::DomainResult;
 use crate::download::Download;
 use crate::download::state::{DownloadCommand, DownloadState};
-use crate::events::{DomainEvent, DomainEventEnvelope, NonNanF64, PostProcessStage};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::events::NonNanF64;
+use crate::events::{DomainEvent, DomainEventEnvelope, PostProcessStage};
 
 impl Download {
     pub(crate) fn apply_lifecycle_command(
@@ -23,6 +25,7 @@ impl Download {
                 retry_after_ms,
                 code,
             } => self.apply_schedule_retry(attempt, retry_after_ms, code, now_ms, trace_id),
+            #[cfg(any(test, feature = "test-utils"))]
             DownloadCommand::BackoffElapsed { supports_range } => {
                 self.apply_backoff_elapsed(supports_range, now_ms, trace_id)
             }
@@ -30,6 +33,7 @@ impl Download {
                 reason_code,
                 detail,
             } => self.apply_mark_needs_attention(reason_code, detail, now_ms, trace_id),
+            #[cfg(any(test, feature = "test-utils"))]
             DownloadCommand::RefreshLink(update) => {
                 self.apply_link_refresh(*update, now_ms, trace_id)
             }
@@ -144,6 +148,7 @@ impl Download {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_backoff_elapsed(
         &mut self,
         supports_range: bool,
@@ -303,7 +308,7 @@ impl Download {
                 trace_id,
             ));
         }
-        let Some(expected) = self.expected_hash.clone() else {
+        let Some(expected) = self.expected_hash.as_deref().cloned() else {
             return Err(Self::illegal_transition(
                 "CompleteVerification(no expected_hash)",
                 &self.state,
@@ -357,7 +362,7 @@ impl Download {
             ];
             self.state = DownloadState::Failed {
                 failed_at_ms: now_ms,
-                error: err,
+                error: Box::new(err),
             };
             Ok(events)
         }
@@ -381,7 +386,7 @@ impl Download {
         )];
         self.state = DownloadState::Failed {
             failed_at_ms: now_ms,
-            error,
+            error: Box::new(error),
         };
         events
     }

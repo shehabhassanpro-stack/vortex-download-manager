@@ -27,7 +27,7 @@ struct DownloadWireRef<'a> {
     category_id: &'a CategoryId,
     queue_id: &'a QueueId,
     supports_range: bool,
-    expected_hash: &'a Option<Checksum>,
+    expected_hash: Option<&'a Checksum>,
     times: &'a Timestamps,
 }
 
@@ -63,7 +63,7 @@ impl Serialize for Download {
             category_id: &self.category_id,
             queue_id: &self.queue_id,
             supports_range: self.supports_range(),
-            expected_hash: &self.expected_hash,
+            expected_hash: self.expected_hash.as_deref(),
             times: &self.times,
         };
         wire.serialize(serializer)
@@ -87,7 +87,7 @@ impl TryFrom<RawDownload> for Download {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             id: raw.id,
-            resource: raw.resource,
+            resource: Box::new(raw.resource),
             save_dir: raw.save_dir,
             file_name,
             state: raw.state,
@@ -95,7 +95,7 @@ impl TryFrom<RawDownload> for Download {
             priority: raw.priority,
             category_id: raw.category_id,
             queue_id: raw.queue_id,
-            expected_hash: raw.expected_hash,
+            expected_hash: raw.expected_hash.map(Box::new),
             times: raw.times,
         })
     }

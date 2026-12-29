@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use vortex_error::{ErrorCode, VortexError};
 
 use crate::DomainResult;
+#[cfg(any(test, feature = "test-utils"))]
 use crate::clock::Clock;
 use crate::queue::civil_time::{
     CivilScheduleTime, LocalTimezone, MAX_UTC_OFFSET_MINUTES, MIN_UTC_OFFSET_MINUTES,
@@ -68,6 +69,7 @@ impl QueueSchedule {
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` if any mask, minute, equality, or offset bound is violated.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(
         days_mask: u8,
         start_minute_of_day: u16,
@@ -87,6 +89,7 @@ impl QueueSchedule {
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` if start or end bounds are invalid.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn daily(start_minute_of_day: u16, end_minute_of_day: u16) -> DomainResult<Self> {
         Self::new(WEEKDAY_ALL_MASK, start_minute_of_day, end_minute_of_day)
     }
@@ -95,6 +98,7 @@ impl QueueSchedule {
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` if `days` is empty or time bounds are invalid.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn from_days(
         days: &[Weekday],
         start_minute_of_day: u16,
@@ -108,6 +112,7 @@ impl QueueSchedule {
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` if `utc_offset_minutes` is outside `-720..=840`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_utc_offset(mut self, utc_offset_minutes: i16) -> DomainResult<Self> {
         self.utc_offset_minutes = utc_offset_minutes;
         self.validate()?;
@@ -174,20 +179,31 @@ impl QueueSchedule {
     }
 
     /// Returns `true` if `day` is enabled in `days_mask`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_day_enabled(&self, day: Weekday) -> bool {
+        self.is_day_enabled_inner(day)
+    }
+
+    const fn is_day_enabled_inner(self, day: Weekday) -> bool {
         (self.days_mask & day.bit()) != 0
     }
 
     /// Returns `true` if this schedule crosses midnight (`start_minute_of_day > end_minute_of_day`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_overnight(&self) -> bool {
         self.start_minute_of_day > self.end_minute_of_day
     }
 
     /// Evaluates whether the schedule window is open at `(day, minute_of_day)`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_open_at_day_minute(&self, day: Weekday, minute_of_day: u16) -> bool {
+        self.is_open_at_day_minute_inner(day, minute_of_day)
+    }
+
+    const fn is_open_at_day_minute_inner(self, day: Weekday, minute_of_day: u16) -> bool {
         if self.days_mask == 0
             || (self.days_mask & !WEEKDAY_ALL_MASK) != 0
             || minute_of_day >= MINUTES_PER_DAY
@@ -199,12 +215,12 @@ impl QueueSchedule {
             return false;
         }
         if self.start_minute_of_day < self.end_minute_of_day {
-            self.is_day_enabled(day)
+            self.is_day_enabled_inner(day)
                 && minute_of_day >= self.start_minute_of_day
                 && minute_of_day < self.end_minute_of_day
         } else {
-            (minute_of_day >= self.start_minute_of_day && self.is_day_enabled(day))
-                || (minute_of_day < self.end_minute_of_day && self.is_day_enabled(day.prev()))
+            (minute_of_day >= self.start_minute_of_day && self.is_day_enabled_inner(day))
+                || (minute_of_day < self.end_minute_of_day && self.is_day_enabled_inner(day.prev()))
         }
     }
 
@@ -214,14 +230,22 @@ impl QueueSchedule {
         if civil.weekday_mon0 >= 7 {
             return false;
         }
-        self.is_open_at_day_minute(Weekday::from_mon0(civil.weekday_mon0), civil.minute_of_day)
+        self.is_open_at_day_minute_inner(
+            Weekday::from_mon0(civil.weekday_mon0),
+            civil.minute_of_day,
+        )
     }
 
     /// Deterministically evaluates whether the window is open at `unix_ms` using `self.utc_offset_minutes`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_open_at(&self, unix_ms: i64) -> bool {
+        self.is_open_at_inner(unix_ms)
+    }
+
+    pub(crate) const fn is_open_at_inner(self, unix_ms: i64) -> bool {
         let (day, minute_of_day) = unix_ms_to_weekday_and_minute(unix_ms, self.utc_offset_minutes);
-        self.is_open_at_day_minute(day, minute_of_day)
+        self.is_open_at_day_minute_inner(day, minute_of_day)
     }
 
     /// Evaluates whether the window is open at `unix_ms` in the given DST-capable [`LocalTimezone`].
@@ -235,12 +259,13 @@ impl QueueSchedule {
     /// When `self.utc_offset_minutes == 0`, delegates to `clock.local_civil_time()` (honoring
     /// configured local UTC offsets and DST rules); when a non-zero fixed offset was explicitly
     /// pinned on the schedule, honors `self.utc_offset_minutes`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_open_now(&self, clock: &dyn Clock) -> bool {
         if self.utc_offset_minutes == 0 {
             self.is_active_at(clock.local_civil_time())
         } else {
-            self.is_open_at(clock.now_unix_ms())
+            self.is_open_at_inner(clock.now_unix_ms())
         }
     }
 }

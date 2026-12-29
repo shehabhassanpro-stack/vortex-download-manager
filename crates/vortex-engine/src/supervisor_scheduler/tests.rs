@@ -392,19 +392,19 @@ mod supervisor_scheduler_unit_tests {
     }
 
     fn make_dl(dir: &Path, name: &str, qid: QueueId, prio: Priority, trace: TraceId) -> Download {
-        let (dl, _) = Download::new_pending(
-            DownloadId::new(),
-            Resource::new(format!("https://unit.example/{name}")),
-            format!("https://unit.example/{name}"),
-            dir.to_path_buf(),
-            name.to_owned(),
-            CategoryId::other(),
-            qid,
-            prio,
-            None,
-            10_000,
-            trace,
-        )
+        let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new(format!("https://unit.example/{name}")),
+            url_redacted: format!("https://unit.example/{name}"),
+            save_dir: dir.to_path_buf(),
+            file_name: name.to_owned(),
+            category_id: CategoryId::other(),
+            queue_id: qid,
+            priority: prio,
+            expected_hash: None,
+            now_ms: 10_000,
+            trace_id: trace,
+        })
         .unwrap();
         dl
     }
