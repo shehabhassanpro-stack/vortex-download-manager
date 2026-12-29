@@ -1,13 +1,29 @@
 # Default code ownership for Vortex Download Manager.
 # Reviewers are automatically requested when pull requests touch matched paths.
+# Governance note: migrate `@shehabhassanpro-stack` to a dedicated team handle
+# (for example `@vortex-maintainers`) upon GitHub organization onboarding.
 
 * @shehabhassanpro-stack
 
 # Security-critical surfaces
 /SECURITY.md @shehabhassanpro-stack
 /deny.toml @shehabhassanpro-stack
+/Cargo.toml @shehabhassanpro-stack
+/Cargo.lock @shehabhassanpro-stack
+/pnpm-lock.yaml @shehabhassanpro-stack
+/pnpm-workspace.yaml @shehabhassanpro-stack
+/.github/CODEOWNERS @shehabhassanpro-stack
+/.github/dependabot.yml @shehabhassanpro-stack
 /.github/workflows/ @shehabhassanpro-stack
+/installer/ @shehabhassanpro-stack
+/scripts/ @shehabhassanpro-stack
+/tools/ffmpeg-min-build/ @shehabhassanpro-stack
+/apps/bridge/ @shehabhassanpro-stack
+/apps/desktop/src-tauri/ @shehabhassanpro-stack
 /crates/vortex-net/ @shehabhassanpro-stack
+/crates/vortex-proto-ftp/ @shehabhassanpro-stack
+/crates/vortex-media/ @shehabhassanpro-stack
+/crates/vortex-storage/ @shehabhassanpro-stack
 /crates/vortex-io/ @shehabhassanpro-stack
 /crates/vortex-ipc/ @shehabhassanpro-stack
 /crates/vortex-platform/ @shehabhassanpro-stack

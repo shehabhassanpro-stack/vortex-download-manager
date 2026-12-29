@@ -7,12 +7,29 @@ updates:
       day: "monday"
       time: "07:00"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
       - "rust"
+    groups:
+      rust-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    # Exact RC pins locked in Cargo.toml until specta 2.0.0 GA stabilizes the wire contract
+    ignore:
+      - dependency-name: "specta"
+        versions: ["< 2.0.0"]
+      - dependency-name: "specta-typescript"
+        versions: ["0.0.*"]
+      - dependency-name: "tauri-specta"
+        versions: ["< 2.0.0"]
 
   - package-ecosystem: "npm"
     directory: "/"
@@ -21,12 +38,21 @@ updates:
       day: "monday"
       time: "07:00"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
       - "typescript"
+    groups:
+      npm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -35,9 +61,15 @@ updates:
       day: "monday"
       time: "07:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(ci)"
     labels:
       - "dependencies"
       - "ci"
+    groups:
+      github-actions-all:
+        patterns:
+          - "*"

@@ -9,15 +9,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   rust-windows:
-    name: Rust Full Workspace & Coverage (Windows x64)
+    name: Rust Full Workspace & 14-Crate Coverage (Windows x64)
     runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
 
     steps:
       - name: Checkout repository
@@ -32,45 +38,104 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
 
-      - name: Install Protobuf compiler (protoc)
+      - name: Install protoc, cargo-nextest & cargo-llvm-cov
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: protoc
+          tool: protoc,nextest,cargo-llvm-cov
 
-      - name: Install cargo-nextest & cargo-llvm-cov
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: nextest,cargo-llvm-cov
+      - name: Verify MSRV matches pinned rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $toolchainToml = Get-Content rust-toolchain.toml -Raw
+          if ($cargoToml -notmatch 'rust-version\s*=\s*"([^"]+)"') { throw "Missing rust-version in Cargo.toml" }
+          $msrv = $Matches[1]
+          if ($toolchainToml -notmatch 'channel\s*=\s*"([^"]+)"') { throw "Missing channel in rust-toolchain.toml" }
+          $channel = $Matches[1]
+          if ($channel -ne $msrv -and -not $channel.StartsWith("$msrv.")) {
+            throw "MSRV drift: Cargo.toml rust-version='$msrv' does not match rust-toolchain.toml channel='$channel'"
+          }
+          $rustcVer = (& rustc --version)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($rustcVer -notmatch [regex]::Escape($channel)) {
+            throw "Active rustc '$rustcVer' does not match pinned toolchain '$channel'"
+          }
+          Write-Host "MSRV parity verified: rust-version=$msrv, channel=$channel ($rustcVer)"
+
+      - name: Ensure Tauri frontendDist directory exists for clean-checkout Rust checks
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "apps/desktop/ui/dist")) {
+            New-Item -ItemType Directory -Path "apps/desktop/ui/dist" -Force | Out-Null
+          }
 
       - name: Check formatting (cargo fmt)
         run: cargo fmt --all -- --check
 
+      - name: Standalone thin-bridge & client-only IPC compile gates (C3-059 / C5-004)
+        shell: pwsh
+        run: |
+          cargo check -p vortex-bridge --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check -p vortex-ipc --no-default-features --features client --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run strict Clippy (-D warnings, all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run Architecture Fitness Function (tools/arch-check)
         run: cargo run -p vortex-arch-check --locked
 
       - name: Verify GPLv3-only FFmpeg recipe compliance (C5-025)
-        run: powershell -NoLogo -ExecutionPolicy Bypass -File tools/ffmpeg-min-build/verify-gpl-compliance.ps1
+        shell: pwsh
+        run: ./tools/ffmpeg-min-build/verify-gpl-compliance.ps1
 
-      - name: Run full workspace test suite
+      # Note: R5-T14 adds the `scripts/check-docs-truth.ps1` verification step here once created.
+
+      - name: Run full workspace test suite (16 non-bench crates)
         run: cargo nextest run --workspace --all-features --exclude vortex-bench --locked
+
+      - name: Verify Criterion benchmark harnesses compile
+        run: cargo bench -p vortex-bench --no-run --locked
 
       - name: Verify tauri-specta TypeScript bindings have zero contract drift
         shell: pwsh
         run: |
           cargo test -p vortex-desktop export_specta_typescript_bindings_to_ui --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code apps/desktop/ui/src/bindings/generated.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Enforce >= 90% coverage on error/domain/engine & >= 75% across core crates
+      - name: Enforce >= 90% coverage on error/domain/engine & >= 75% across all 14 production crates
         shell: pwsh
+        env:
+          RUSTC_WRAPPER: ""
         run: |
           cargo llvm-cov clean --workspace
-          cargo llvm-cov nextest -p vortex-error --locked --fail-under-lines 90
-          cargo llvm-cov nextest -p vortex-domain --locked --fail-under-lines 90
-          cargo llvm-cov nextest -p vortex-engine --locked --fail-under-lines 90
-          cargo llvm-cov nextest -p vortex-error -p vortex-observability -p vortex-domain -p vortex-application -p vortex-engine -p vortex-ipc --locked --fail-under-lines 75 --lcov --output-path lcov.info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov nextest -p vortex-error --all-features --locked --fail-under-lines 90
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov nextest -p vortex-domain --all-features --locked --fail-under-lines 90
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov nextest -p vortex-engine --all-features --locked --fail-under-lines 90
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov nextest `
+            -p vortex-error `
+            -p vortex-observability `
+            -p vortex-domain `
+            -p vortex-application `
+            -p vortex-engine `
+            -p vortex-net `
+            -p vortex-proto-ftp `
+            -p vortex-media `
+            -p vortex-storage `
+            -p vortex-io `
+            -p vortex-ipc `
+            -p vortex-platform `
+            -p vortex-bridge `
+            -p vortex-desktop `
+            --all-features --locked --fail-under-lines 75 --lcov --output-path lcov.info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -84,6 +149,10 @@ jobs:
   rust-portable-core:
     name: Portable Core Crates (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -102,20 +171,86 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
 
-      - name: Install cargo-nextest
+      - name: Install protoc & cargo-nextest
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: nextest
+          tool: protoc,nextest
 
-      - name: Clippy on platform-independent core crates
-        run: cargo clippy -p vortex-error -p vortex-observability -p vortex-domain -p vortex-application -p vortex-net -p vortex-io -p vortex-storage -p vortex-engine -p vortex-test-lab -p vortex-arch-check --all-targets -- -D warnings
+      - name: Verify MSRV matches pinned rust-toolchain.toml
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          toolchain_toml = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          m_msrv = re.search(r'rust-version\s*=\s*"([^"]+)"', cargo_toml)
+          m_chan = re.search(r'channel\s*=\s*"([^"]+)"', toolchain_toml)
+          if not m_msrv or not m_chan:
+              raise SystemExit("Missing rust-version or channel")
+          msrv, chan = m_msrv.group(1), m_chan.group(1)
+          if chan != msrv and not chan.startswith(f"{msrv}."):
+              raise SystemExit(f"MSRV mismatch: Cargo.toml={msrv}, rust-toolchain.toml={chan}")
+          rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          if chan not in rustc_ver:
+              raise SystemExit(f"Active rustc '{rustc_ver}' does not match '{chan}'")
+          print(f"MSRV parity verified: rust-version={msrv}, channel={chan} ({rustc_ver})")
+          PY
 
-      - name: Test platform-independent core crates
-        run: cargo nextest run -p vortex-error -p vortex-observability -p vortex-domain -p vortex-application -p vortex-net -p vortex-io -p vortex-storage -p vortex-engine -p vortex-arch-check --locked
+      - name: Standalone client-only vortex-ipc compile check
+        run: cargo check -p vortex-ipc --no-default-features --features client --locked
+
+      - name: Clippy on all 15 portable crates
+        run: >-
+          cargo clippy
+          -p vortex-error
+          -p vortex-observability
+          -p vortex-domain
+          -p vortex-application
+          -p vortex-engine
+          -p vortex-net
+          -p vortex-proto-ftp
+          -p vortex-media
+          -p vortex-storage
+          -p vortex-io
+          -p vortex-ipc
+          -p vortex-platform
+          -p vortex-arch-check
+          -p vortex-test-lab
+          -p vortex-bench
+          --all-targets --all-features --locked -- -D warnings
+
+      - name: Test all 14 portable non-bench crates
+        run: >-
+          cargo nextest run
+          -p vortex-error
+          -p vortex-observability
+          -p vortex-domain
+          -p vortex-application
+          -p vortex-engine
+          -p vortex-net
+          -p vortex-proto-ftp
+          -p vortex-media
+          -p vortex-storage
+          -p vortex-io
+          -p vortex-ipc
+          -p vortex-platform
+          -p vortex-arch-check
+          -p vortex-test-lab
+          --all-features --locked
+
+      - name: Verify portable vortex-bench tests & Criterion harnesses compile
+        shell: bash
+        run: |
+          cargo test -p vortex-bench --no-run --locked
+          cargo bench -p vortex-bench --no-run --locked
+
+      - name: Show sccache statistics
+        run: sccache --show-stats
 
   typescript:
-    name: TypeScript & Design System (Lint / Typecheck / Test + axe-core / Build)
+    name: TypeScript, Design System & MV3 Bundles (Lint / Typecheck / Test / < 200 KiB Gate)
     runs-on: windows-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -136,7 +271,7 @@ jobs:
       - name: Check Prettier formatting
         run: pnpm format:check
 
-      - name: Run ESLint (strict TS + RTL Logical Properties + FSD boundaries)
+      - name: Run ESLint & CSS Logical Properties linter
         run: pnpm lint
 
       - name: Run TypeScript strict typecheck
@@ -145,15 +280,115 @@ jobs:
       - name: Run Vitest suite (Protocol, WCAG AA Contrast & axe-core A11y)
         run: pnpm test
 
-      - name: Build Desktop UI bundle & MV3 Extension
+      - name: Build Desktop UI, Chromium MV3 & Firefox MV3 production bundles
+        shell: pwsh
         run: |
           pnpm build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm build:ext
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build:ext:firefox
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Enforce < 200 KiB UI gzip & dual-browser MV3 extension budgets
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $MaxBytes = 204800
+
+          $uiAssets = @(Get-ChildItem -Path "apps/desktop/ui/dist/assets" -File | Where-Object { $_.Extension -in @(".js", ".css") })
+          if ($uiAssets.Count -eq 0) { throw "No Desktop UI JS/CSS assets found under apps/desktop/ui/dist/assets" }
+          [long]$uiGzip = 0
+          foreach ($asset in $uiAssets) {
+            $raw = [System.IO.File]::ReadAllBytes($asset.FullName)
+            $ms = New-Object System.IO.MemoryStream
+            try {
+              $gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+              try { $gz.Write($raw, 0, $raw.Length) } finally { $gz.Dispose() }
+              $uiGzip += $ms.Length
+            } finally {
+              $ms.Dispose()
+            }
+          }
+          Write-Host ("Desktop UI gzipped JS+CSS: {0:N0} bytes ({1:N2} KiB)" -f $uiGzip, ($uiGzip / 1024.0))
+          if ($uiGzip -ge $MaxBytes) { throw "BUDGET VIOLATION: Desktop UI gzipped bundle ($uiGzip bytes) >= 200 KiB!" }
+
+          foreach ($spec in @(
+            @{ Name = "Chromium MV3"; Dir = "extension/.output/chrome-mv3" },
+            @{ Name = "Firefox MV3"; Dir = "extension/.output/firefox-mv3" }
+          )) {
+            $files = @(Get-ChildItem -Path $spec.Dir -Recurse -File)
+            if ($files.Count -eq 0) { throw "No built extension files found under $($spec.Dir)" }
+            [long]$total = ($files | Measure-Object -Property Length -Sum).Sum
+            Write-Host ("{0} uncompressed bundle: {1:N0} bytes ({2:N2} KiB)" -f $spec.Name, $total, ($total / 1024.0))
+            if ($total -ge $MaxBytes) { throw "BUDGET VIOLATION: $($spec.Name) bundle ($total bytes) >= 200 KiB!" }
+          }
+
+  mvp-budgets:
+    name: MVP Performance, Memory, Sparse I/O & CPU Budgets (Windows x64)
+    runs-on: windows-latest
+    needs: [rust-windows]
+    timeout-minutes: 25
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+
+      - name: Install protoc & cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: protoc,nextest
+
+      - name: Build Desktop UI assets for release vortex-desktop
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build fresh release vortex-bridge (< 1 MB) & vortex-desktop binaries
+        shell: pwsh
+        run: |
+          ./scripts/stage-bridge.ps1 -Profile release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p vortex-desktop --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run MVP performance, memory, sparse I/O & CPU budget suite
+        run: cargo nextest run -p vortex-bench --test mvp_budgets --locked
+
+      - name: Show sccache statistics
+        run: sccache --show-stats
 
   windows-installer-gate:
-    name: Windows Per-User NSIS & MSI Installer (< 15 MB Gate)
+    name: Windows Per-User NSIS & MSI Installer (< 15 MiB Gate)
     runs-on: windows-latest
     needs: [rust-windows, typescript]
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
 
     steps:
       - name: Checkout repository
@@ -184,6 +419,9 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build & verify per-user NSIS + MSI installers (< 15 MB) & vortex-bridge (< 1 MB)
+      - name: Build & verify per-user NSIS + compile-time No-UAC MSI installers (< 15 MiB) & budgets
         shell: pwsh
         run: ./scripts/verify-installers.ps1
+
+      - name: Show sccache statistics
+        run: sccache --show-stats

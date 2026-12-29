@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before proposing a new feature, please check [`docs/Tasks.md`](../../docs/Tasks.md) to see if it is already scheduled in Phase 2–4.
+        Before proposing a new feature, please check [`docs/Tasks.md`](https://github.com/shehabhassanpro-stack/vortex-download-manager/blob/main/docs/Tasks.md) to see if it is already scheduled in Phase 2–4.
 
         **Note on Scope (`ADR-011` & `ADR-014`):** Vortex permanently declines DRM circumvention, CAPTCHA bypassing, and telemetry features.
 

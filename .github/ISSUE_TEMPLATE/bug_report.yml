@@ -16,7 +16,10 @@ body:
       options:
         - Core Download Engine (vortex-engine / vortex-domain)
         - Networking / HTTP/2 / TLS / Host Compatibility (vortex-net)
+        - FTP / FTPS (vortex-proto-ftp)
+        - Media / YouTube / HLS / DASH (vortex-media)
         - Disk I/O / Sparse Files / Storage (vortex-io / vortex-storage)
+        - Platform / OS Integration (vortex-platform)
         - Desktop UI / Tauri Shell (apps/desktop)
         - Browser Extension / Native Bridge (extension / vortex-bridge)
         - Windows Installer (NSIS / MSI)
