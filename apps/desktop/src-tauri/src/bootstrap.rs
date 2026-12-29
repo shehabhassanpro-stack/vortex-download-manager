@@ -421,11 +421,21 @@ fn register_sibling_bridge_best_effort(
     if !bridge_exe.exists() {
         return None;
     }
+    // Preserve clean MSI/NSIS `$INSTDIR` registrations when all 4 HKCU browser keys already
+    // resolve to our sibling `vortex-bridge.exe` (zero split-brain / zero MSI repair churn — `C5-016`).
+    if platform.native_hosts_match_bridge_exe(&bridge_exe) {
+        return None;
+    }
     let ext_ids = vec![OFFICIAL_EXTENSION_ID.to_owned()];
-    platform
-        .register_native_hosts(&bridge_exe, &ext_ids, trace_id)
-        .err()
-        .map(|e| e.code().to_string())
+    if let Err(err) = platform.register_native_hosts(&bridge_exe, &ext_ids, trace_id) {
+        let code = err.code().to_string();
+        tracing::warn!(
+            error_code = %code,
+            "Failed reconciling Windows Native Messaging host registration"
+        );
+        return Some(code);
+    }
+    None
 }
 
 fn wire_shutdown_hooks(

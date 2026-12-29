@@ -30,7 +30,9 @@ pub use crate::native_hosts::{
     FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
     OFFICIAL_FIREFOX_EXTENSION_ID,
 };
-use crate::native_hosts::{check_native_hosts_impl, register_native_hosts_impl};
+use crate::native_hosts::{
+    check_native_hosts_impl, native_hosts_match_bridge_exe_impl, register_native_hosts_impl,
+};
 use crate::power_network::{
     MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker, is_nlm_connectivity_online,
 };
@@ -106,6 +108,18 @@ impl WindowsPlatform {
     pub fn with_installer_manifest_dir(mut self, dir: PathBuf) -> Self {
         self.installer_manifest_dirs.push(dir);
         self
+    }
+
+    /// Returns `true` when all 4 `HKCU` browser keys already point to valid allowed manifests
+    /// resolving to `bridge_exe`, avoiding installer-vs-runtime registry churn (`C5-016`).
+    #[must_use]
+    pub fn native_hosts_match_bridge_exe(&self, bridge_exe: &Path) -> bool {
+        native_hosts_match_bridge_exe_impl(
+            &self.manifest_dir,
+            &self.installer_manifest_dirs,
+            self.registry_prefix_override.as_deref(),
+            bridge_exe,
+        )
     }
 
     /// Registers a pre-power flush hook invoked strictly BEFORE sleep/shutdown OS syscalls (`C3-075`).

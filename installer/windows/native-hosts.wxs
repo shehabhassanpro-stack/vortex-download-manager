@@ -1,24 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Fragment>
-    <!-- Per-user installation default without Admin UAC -->
-    <Property Id="MSIINSTALLPERUSER" Value="1" />
-    <SetProperty Id="ALLUSERS" Value="2" Before="FindRelatedProducts" Sequence="both" />
-
+    <!-- Unified per-user HKCU Native Messaging registration & ICE38-compliant resource files (Brave, Chrome, Edge, Firefox — C5-016 / C5-017) -->
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="VortexNativeMessagingHosts" Guid="8f4a2e61-5d19-4c8b-9a77-3e210b8d94c2" Win64="yes">
-        <RegistryKey Root="HKCU" Key="Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortex.bridge">
-          <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.json" KeyPath="yes" />
+        <!-- Dedicated HKCU KeyPath satisfies ICE38 and ensures MSI repair does not fight runtime-repaired browser entries -->
+        <RegistryKey Root="HKCU" Key="Software\VortexDownloadManager" ForceDeleteOnUninstall="yes">
+          <RegistryValue Name="NativeHostsInstalled" Type="integer" Value="1" KeyPath="yes" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.vortex.bridge">
+
+        <File Id="VortexBridgeExe" Name="vortex-bridge.exe" Source="$(sys.SOURCEFILEDIR)..\..\apps\desktop\src-tauri\target-resources\vortex-bridge.exe" Checksum="yes" />
+        <File Id="VortexBridgeChromiumManifest" Name="com.vortex.bridge.json" Source="$(sys.SOURCEFILEDIR)com.vortex.bridge.json" />
+        <File Id="VortexBridgeFirefoxManifest" Name="com.vortex.bridge.firefox.json" Source="$(sys.SOURCEFILEDIR)com.vortex.bridge.firefox.json" />
+
+        <RegistryKey Root="HKCU" Key="Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortex.bridge" ForceDeleteOnUninstall="yes">
           <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.json" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.vortex.bridge">
+        <RegistryKey Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.vortex.bridge" ForceDeleteOnUninstall="yes">
           <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.json" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Mozilla\NativeMessagingHosts\com.vortex.bridge">
+        <RegistryKey Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.vortex.bridge" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.json" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Mozilla\NativeMessagingHosts\com.vortex.bridge" ForceDeleteOnUninstall="yes">
           <RegistryValue Type="string" Value="[INSTALLDIR]com.vortex.bridge.firefox.json" />
         </RegistryKey>
+
+        <!-- Clean any runtime-repaired manifests under %LOCALAPPDATA%\Vortex\manifests on uninstall (and satisfy ICE64) -->
+        <RemoveFile Id="CleanRuntimeChromiumManifest" Directory="VortexRuntimeManifestsDir" Name="com.vortex.bridge.json" On="uninstall" />
+        <RemoveFile Id="CleanRuntimeFirefoxManifest" Directory="VortexRuntimeManifestsDir" Name="com.vortex.bridge.firefox.json" On="uninstall" />
+        <RemoveFolder Id="CleanRuntimeManifestsDir" Directory="VortexRuntimeManifestsDir" On="uninstall" />
+        <RemoveFolder Id="CleanVortexLocalDataDir" Directory="VortexLocalDataDir" On="uninstall" />
       </Component>
     </DirectoryRef>
   </Fragment>

@@ -1,21 +1,21 @@
 /**
- * Automated End-to-End Test Suite on Real Brave Browser + Tauri v2 Desktop (`P1-T35` & `P1.5-T12`).
+ * Automated End-to-End Test Suite on Chromium/Brave MV3 + Tauri v2 Desktop (`P1-T35`, `P1.5-T12`, `C5-010`).
  *
- * Exercises the FULL production binary pipeline on Windows without mocks:
- *   `Brave (brave.exe + unpacked MV3 extension mpmpknhplomcjbdkbaopakoihjmhpbop)`
+ * Exercises the FULL binary pipeline on Windows without mocks:
+ *   `Browser (Brave / Edge / Chrome / Playwright Chromium + unpacked MV3 extension)`
  *     <--> `vortex-bridge.exe` (`stdio` 4B LE JSON + `FILE_FLAG_OVERLAPPED` full-duplex pipe)
  *     <--> `\\.\pipe\vortex-core-<SID>` (Owner-SID Named Pipe + Protobuf v3)
  *     <--> `vortex-desktop.exe` (`Vortex Core` + `SparseFileSink` + `Tauri v2 WebView2` UI)
  *     <--> `vortex-test-lab.exe` (Deterministic seeded HTTP/1.1 hostile server)
  *
- * Verifies Phase 1.5 Smart Capture Confirmation-First Defaults:
- * 1. Clicking a download in Brave stages it safely (`auto_start_handoff = false`, 0 bytes on disk)
- *    and opens Vortex's Smart Confirmation Dialog inside Tauri WebView2.
- * 2. Pressing `Discard` drops the warm stream cleanly with nothing written to disk.
- * 3. Confirming a captured download reuses the `0ms` warm stream and completes with 100% SHA-256!
- * 4. Single-Use Token (`410`) and Cloudflare JA4 (`403`) preserve Brave's original open TCP socket.
- * 5. Manual `[+ New URL]` workflow in the Edge-to-Edge Mica UI renders the Kinetic Vortex SVG logo
- *    and completes with 100% SHA-256.
+ * Safety & Portability Invariants (`W5-G04` / `C5-010`):
+ * 1. Snapshots and restores ALL 4 `HKCU` browser keys (Brave, Chrome, Edge, AND Firefox) with
+ *    idempotent `SIGINT`/`SIGTERM`/`uncaughtException` cleanup traps (zero host registry corruption).
+ * 2. Resolves browser executable portably (`VORTEX_E2E_BROWSER_EXE` -> Brave -> Edge -> Chrome -> Playwright).
+ * 3. Enforces consistent build profile (`VORTEX_E2E_PROFILE`, default `"debug"` matching `C4-002`
+ *    `#[cfg(any(test, debug_assertions))]` test-override gating — never mutating release binaries).
+ * 4. Terminates child process trees via `taskkill.exe /F /T` and verifies `response.ok`, `350ms` `TH-20`
+ *    Input Grace Lock, and `0` `VortexErrorBoundary` / `[role="alert"]` / `VTX-*` error surfaces.
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -43,12 +43,16 @@ declare const chrome: {
 };
 
 const EXTENSION_ID = "mpmpknhplomcjbdkbaopakoihjmhpbop";
-const BRAVE_EXE = "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe";
+
+/** All 4 browser Native Messaging HKCU keys (Brave, Chrome, Edge, Firefox — `C5-010`). */
 const REG_KEYS = [
   "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.vortex.bridge",
   "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.vortex.bridge",
   "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.vortex.bridge",
+  "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\com.vortex.bridge",
 ] as const;
+
+type BuildProfile = "debug" | "release";
 
 interface TokenStats {
   readonly ok_streams: number;
@@ -66,17 +70,71 @@ function repoRoot(): string {
   return resolve(import.meta.dirname, "..", "..");
 }
 
-function locateBinary(exeName: string): string {
-  const root = repoRoot();
-  const rel = join(root, "target", "release", exeName);
-  if (existsSync(rel)) {
-    return rel;
+function resolveBuildProfile(): BuildProfile {
+  const raw = process.env["VORTEX_E2E_PROFILE"]?.trim().toLowerCase();
+  if (raw === undefined || raw.length === 0 || raw === "debug") {
+    return "debug";
   }
-  const dbg = join(root, "target", "debug", exeName);
-  if (existsSync(dbg)) {
-    return dbg;
+  if (raw === "release") {
+    return "release";
   }
-  throw new Error(`Compiled binary not found: ${exeName}. Build workspace binaries first.`);
+  throw new Error(`Unsupported VORTEX_E2E_PROFILE="${raw}". Expected "debug" or "release".`);
+}
+
+function locateBinary(exeName: string, profile: BuildProfile): string {
+  const candidate = join(repoRoot(), "target", profile, exeName);
+  if (existsSync(candidate)) {
+    return candidate;
+  }
+  throw new Error(
+    `Compiled ${profile} binary not found: ${candidate}. Build all E2E binaries with the same profile (${profile}) first.`,
+  );
+}
+
+function resolveBrowserExecutable(): string {
+  const envOverride = process.env["VORTEX_E2E_BROWSER_EXE"]?.trim();
+  if (envOverride !== undefined && envOverride.length > 0) {
+    if (!existsSync(envOverride)) {
+      throw new Error(`VORTEX_E2E_BROWSER_EXE does not exist: ${envOverride}`);
+    }
+    return envOverride;
+  }
+
+  const pf = process.env["ProgramFiles"];
+  const pf86 = process.env["ProgramFiles(x86)"];
+  const localAppData = process.env["LOCALAPPDATA"];
+  const candidates: string[] = [];
+
+  for (const base of [pf, pf86, localAppData]) {
+    if (base !== undefined && base.length > 0) {
+      candidates.push(join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
+    }
+  }
+  for (const base of [pf86, pf]) {
+    if (base !== undefined && base.length > 0) {
+      candidates.push(join(base, "Microsoft", "Edge", "Application", "msedge.exe"));
+    }
+  }
+  for (const base of [pf, pf86, localAppData]) {
+    if (base !== undefined && base.length > 0) {
+      candidates.push(join(base, "Google", "Chrome", "Application", "chrome.exe"));
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const playwrightExe = chromium.executablePath();
+  if (playwrightExe.length > 0 && existsSync(playwrightExe)) {
+    return playwrightExe;
+  }
+
+  throw new Error(
+    "No supported Chromium browser found for E2E. Set VORTEX_E2E_BROWSER_EXE or install Brave/Edge/Chrome/Playwright Chromium.",
+  );
 }
 
 function sha256File(filePath: string): string {
@@ -90,7 +148,7 @@ function snapshotRegistryKey(key: string): string | null {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const match = /REG_SZ\s+(.+)$/m.exec(out);
+    const match = /REG_(?:EXPAND_)?SZ\s+(.+)$/m.exec(out);
     return match?.[1]?.trim() ?? null;
   } catch {
     return null;
@@ -98,17 +156,70 @@ function snapshotRegistryKey(key: string): string | null {
 }
 
 function restoreRegistryKey(key: string, previousValue: string | null): void {
-  try {
-    if (previousValue === null) {
-      execFileSync("reg.exe", ["delete", key, "/f"], { stdio: "ignore" });
-    } else {
-      execFileSync("reg.exe", ["add", key, "/ve", "/t", "REG_SZ", "/d", previousValue, "/f"], {
+  if (previousValue === null) {
+    if (snapshotRegistryKey(key) === null) {
+      return;
+    }
+    execFileSync("reg.exe", ["delete", key, "/f"], { stdio: "ignore" });
+    return;
+  }
+  execFileSync("reg.exe", ["add", key, "/ve", "/t", "REG_SZ", "/d", previousValue, "/f"], {
+    stdio: "ignore",
+  });
+}
+
+function killProcessTree(proc: ChildProcess | undefined): void {
+  if (proc === undefined || proc.exitCode !== null) {
+    return;
+  }
+  if (process.platform === "win32" && proc.pid !== undefined) {
+    try {
+      execFileSync("taskkill.exe", ["/F", "/T", "/PID", String(proc.pid)], {
         stdio: "ignore",
       });
+      return;
+    } catch {
+      // Process may have exited concurrently; fall back to Node kill
     }
-  } catch {
-    // Best-effort registry cleanup
   }
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    // Already exited
+  }
+}
+
+async function waitForCondition<T>(
+  predicate: () => Promise<T | null | undefined | false> | T | null | undefined | false,
+  timeoutMs: number,
+  description: string,
+  pollIntervalMs = 50,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await predicate();
+    if (result !== null && result !== undefined && result !== false) {
+      return result;
+    }
+    await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, pollIntervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
+}
+
+async function fetchOkText(url: string): Promise<string> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching text from ${url}`);
+  }
+  return resp.text();
+}
+
+async function fetchOkJson<T>(url: string): Promise<T> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching JSON from ${url}`);
+  }
+  return (await resp.json()) as T;
 }
 
 function findFileRecursive(dir: string, targetName: string): string | null {
@@ -135,22 +246,36 @@ async function waitForFileComplete(
   expectedBytes: number,
   timeoutMs: number,
 ): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const found = findFileRecursive(rootDir, fileName);
-    if (found !== null && !existsSync(`${found}.vortex`) && !existsSync(`${found}.crdownload`)) {
+  return waitForCondition(
+    () => {
+      const found = findFileRecursive(rootDir, fileName);
+      if (found === null || existsSync(`${found}.vortex`) || existsSync(`${found}.crdownload`)) {
+        return null;
+      }
       try {
         const st = statSync(found);
-        if (st.size === expectedBytes) {
-          return found;
-        }
+        return st.size === expectedBytes ? found : null;
       } catch {
-        // Still finalizing rename
+        return null;
       }
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error(`Timed out waiting for completed file ${fileName} in ${rootDir}`);
+    },
+    timeoutMs,
+    `completed file ${fileName} (${expectedBytes} bytes) in ${rootDir}`,
+    100,
+  );
+}
+
+async function assertNoUiErrors(uiPage: Page): Promise<void> {
+  const boundaryCount = await uiPage.locator(".vtx-error-boundary").count();
+  expect(boundaryCount).toBe(0);
+
+  const alertCount = await uiPage.locator('[role="alert"]').count();
+  expect(alertCount).toBe(0);
+
+  const bodyText = await uiPage.evaluate(() => document.body.innerText);
+  expect(bodyText).not.toContain("Cannot read properties of undefined");
+  expect(bodyText).not.toContain("An unexpected display error occurred");
+  expect(bodyText).not.toMatch(/\bVTX-[A-Z]+-\d{3}\b/);
 }
 
 async function enableNativeChromeDownloadDelegate(
@@ -171,8 +296,8 @@ async function allocateFreeTcpPort(): Promise<number> {
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
       if (addr !== null && typeof addr === "object") {
-        const p = addr.port;
-        srv.close(() => resolvePort(p));
+        const port = addr.port;
+        srv.close(() => resolvePort(port));
       } else {
         srv.close(() => rejectPort(new Error("Failed allocating ephemeral TCP port")));
       }
@@ -187,24 +312,35 @@ async function spawnTestLab(exePath: string): Promise<{ proc: ChildProcess; base
     windowsHide: true,
   });
 
-  const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
-    const timer = setTimeout(() => rejectUrl(new Error("vortex-test-lab startup timeout")), 10_000);
-    let buf = "";
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      const m = /READY\s+(http:\/\/127\.0\.0\.1:\d+)/.exec(buf);
-      if (m?.[1] !== undefined) {
+  try {
+    const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => {
+        rejectUrl(new Error("vortex-test-lab startup timeout"));
+      }, 10_000);
+      let buf = "";
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        const m = /READY\s+(http:\/\/127\.0\.0\.1:\d+)/.exec(buf);
+        if (m?.[1] !== undefined) {
+          clearTimeout(timer);
+          resolveUrl(m[1]);
+        }
+      });
+      proc.once("exit", (code) => {
         clearTimeout(timer);
-        resolveUrl(m[1]);
-      }
+        rejectUrl(new Error(`vortex-test-lab exited prematurely with code ${String(code)}`));
+      });
+      proc.once("error", (err) => {
+        clearTimeout(timer);
+        rejectUrl(err);
+      });
     });
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      rejectUrl(new Error(`vortex-test-lab exited prematurely with code ${String(code)}`));
-    });
-  });
 
-  return { proc, baseUrl };
+    return { proc, baseUrl };
+  } catch (err) {
+    killProcessTree(proc);
+    throw err;
+  }
 }
 
 function writeTestConfigToml(dataDir: string, vortexDownloadsDir: string): void {
@@ -213,7 +349,7 @@ function writeTestConfigToml(dataDir: string, vortexDownloadsDir: string): void 
     "schema_version = 1",
     "max_connections_per_download = 8",
     "max_concurrent_downloads = 3",
-    "checkpoint_interval_secs = 20",
+    "checkpoint_interval_secs = 10",
     "idle_timeout_secs = 30",
     "max_retries = 10",
     "min_free_disk_bytes = 67108864",
@@ -224,7 +360,7 @@ function writeTestConfigToml(dataDir: string, vortexDownloadsDir: string): void 
     "prevent_sleep_while_active = false",
     "clipboard_monitor_enabled = false",
     'theme = "dark"',
-    'language = "ar"',
+    'language = "en"',
     "",
     "[capture_rules]",
     "enabled = true",
@@ -238,17 +374,17 @@ function writeTestConfigToml(dataDir: string, vortexDownloadsDir: string): void 
   writeFileSync(join(dataDir, "config.toml"), toml, "utf8");
 }
 
-function writeBraveDefaultPreferences(braveProfileDir: string, braveDownloadsDir: string): void {
-  const defaultProfile = join(braveProfileDir, "Default");
+function writeBrowserDefaultPreferences(profileDir: string, browserDownloadsDir: string): void {
+  const defaultProfile = join(profileDir, "Default");
   mkdirSync(defaultProfile, { recursive: true });
   const prefs = {
     download: {
-      default_directory: braveDownloadsDir,
+      default_directory: browserDownloadsDir,
       prompt_for_download: false,
       directory_upgrade: true,
     },
     savefile: {
-      default_directory: braveDownloadsDir,
+      default_directory: browserDownloadsDir,
     },
     safebrowsing: {
       enabled: false,
@@ -257,45 +393,104 @@ function writeBraveDefaultPreferences(braveProfileDir: string, braveDownloadsDir
   writeFileSync(join(defaultProfile, "Preferences"), JSON.stringify(prefs), "utf8");
 }
 
-describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confirmation E2E", () => {
+describe("Real Chromium/Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confirmation E2E", () => {
   const savedRegistry = new Map<string, string | null>();
+  let registryRestored = false;
   let sandboxRoot = "";
   let vortexDownloadsDir = "";
-  let braveDownloadsDir = "";
+  let browserDownloadsDir = "";
   let labProc: ChildProcess | undefined;
   let labUrl = "";
   let desktopProc: ChildProcess | undefined;
   let desktopBrowser: Browser | undefined;
   let desktopPage: Page | undefined;
-  let braveContext: BrowserContext | undefined;
+  let browserContext: BrowserContext | undefined;
+
+  const restoreAllRegistryKeys = (): void => {
+    if (registryRestored || savedRegistry.size === 0) {
+      return;
+    }
+    registryRestored = true;
+    const errors: string[] = [];
+    for (const [key, prev] of savedRegistry.entries()) {
+      try {
+        restoreRegistryKey(key, prev);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${key}: ${msg}`);
+      }
+    }
+    if (errors.length > 0) {
+      console.error(`Failed restoring HKCU Native Messaging keys:\n${errors.join("\n")}`);
+      throw new Error(`HKCU registry restore failed: ${errors.join("; ")}`);
+    }
+  };
+
+  const handleFatalCleanup = (): void => {
+    killProcessTree(desktopProc);
+    killProcessTree(labProc);
+    try {
+      restoreAllRegistryKeys();
+    } catch (err) {
+      console.error("Emergency registry cleanup failed:", err);
+    }
+  };
+
+  const onSigInt = (): void => {
+    handleFatalCleanup();
+    process.exit(130);
+  };
+
+  const onSigTerm = (): void => {
+    handleFatalCleanup();
+    process.exit(143);
+  };
+
+  const onUncaughtException = (err: Error): void => {
+    console.error("Uncaught E2E exception — restoring HKCU registry:", err);
+    handleFatalCleanup();
+    process.exit(1);
+  };
 
   beforeAll(async () => {
-    expect(existsSync(BRAVE_EXE)).toBe(true);
+    const browserExe = resolveBrowserExecutable();
+    expect(existsSync(browserExe)).toBe(true);
 
     const extDist = join(repoRoot(), "extension", ".output", "chrome-mv3");
     expect(existsSync(join(extDist, "manifest.json"))).toBe(true);
 
-    const desktopExe = locateBinary("vortex-desktop.exe");
-    const bridgeExe = locateBinary("vortex-bridge.exe");
-    const labExe = locateBinary("vortex-test-lab.exe");
+    const profile = resolveBuildProfile();
+    const desktopExe = locateBinary("vortex-desktop.exe", profile);
+    const bridgeExe = locateBinary("vortex-bridge.exe", profile);
+    const labExe = locateBinary("vortex-test-lab.exe", profile);
     expect(existsSync(bridgeExe)).toBe(true);
 
-    for (const k of REG_KEYS) {
-      savedRegistry.set(k, snapshotRegistryKey(k));
+    for (const key of REG_KEYS) {
+      savedRegistry.set(key, snapshotRegistryKey(key));
     }
+    registryRestored = false;
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
+    process.once("uncaughtException", onUncaughtException);
 
     sandboxRoot = mkdtempSync(join(tmpdir(), "vortex-e2e-"));
     const dataDir = join(sandboxRoot, "data");
     const logsDir = join(dataDir, "logs");
     vortexDownloadsDir = join(sandboxRoot, "vortex-downloads");
-    braveDownloadsDir = join(sandboxRoot, "brave-downloads");
-    const braveProfileDir = join(sandboxRoot, "brave-profile");
+    browserDownloadsDir = join(sandboxRoot, "browser-downloads");
+    const browserProfileDir = join(sandboxRoot, "browser-profile");
 
-    for (const d of [dataDir, logsDir, vortexDownloadsDir, braveDownloadsDir, braveProfileDir]) {
+    for (const d of [
+      dataDir,
+      logsDir,
+      vortexDownloadsDir,
+      browserDownloadsDir,
+      browserProfileDir,
+    ]) {
       mkdirSync(d, { recursive: true });
     }
     writeTestConfigToml(dataDir, vortexDownloadsDir);
-    writeBraveDefaultPreferences(braveProfileDir, braveDownloadsDir);
+    writeBrowserDefaultPreferences(browserProfileDir, browserDownloadsDir);
 
     const startedLab = await spawnTestLab(labExe);
     labProc = startedLab.proc;
@@ -309,11 +504,10 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       VORTEX_LOG_DIR: logsDir,
       VORTEX_PIPE_SID_OVERRIDE: testSid,
       VORTEX_CORE_EXE: desktopExe,
-      // Explicitly allow loopback Test Lab (`127.0.0.1`) in E2E while keeping production default blocked (`TH-26`)
+      // Honored strictly by debug/test builds (`C4-002`) so release binaries never weaken TH-26 SSRF!
       VORTEX_ALLOW_PRIVATE_NETWORK: "1",
     };
 
-    // Launch REAL Tauri v2 Desktop GUI (`auto_start_handoff = false` confirmation-first!)
     desktopProc = spawn(desktopExe, [], {
       env: {
         ...sharedEnv,
@@ -323,32 +517,30 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       windowsHide: false,
     });
 
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        desktopBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 150));
-      }
-    }
-    expect(desktopBrowser).toBeDefined();
-    if (desktopBrowser === undefined) {
-      throw new Error("Failed connecting to Tauri WebView2 CDP port");
-    }
+    desktopBrowser = await waitForCondition(
+      async () => {
+        try {
+          return await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
+        } catch {
+          return null;
+        }
+      },
+      15_000,
+      `Tauri WebView2 CDP port ${cdpPort}`,
+      150,
+    );
 
-    const pageDeadline = Date.now() + 10_000;
-    while (desktopPage === undefined && Date.now() < pageDeadline) {
-      desktopPage = desktopBrowser.contexts()[0]?.pages()[0];
-      if (desktopPage === undefined) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    }
-    expect(desktopPage).toBeDefined();
-    await desktopPage?.waitForSelector(".vtx-app-shell", { timeout: 10_000 });
+    const activeBrowser = desktopBrowser;
+    desktopPage = await waitForCondition(
+      () => activeBrowser.contexts()[0]?.pages()[0] ?? null,
+      10_000,
+      "Tauri WebView2 main page",
+      100,
+    );
+    await desktopPage.waitForSelector(".vtx-app-shell", { timeout: 10_000 });
 
-    braveContext = await chromium.launchPersistentContext(braveProfileDir, {
-      executablePath: BRAVE_EXE,
+    browserContext = await chromium.launchPersistentContext(browserProfileDir, {
+      executablePath: browserExe,
       headless: false,
       env: sharedEnv,
       args: [
@@ -361,48 +553,44 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       ],
     });
 
-    if (braveContext.serviceWorkers().length === 0) {
-      await braveContext.waitForEvent("serviceworker", { timeout: 15_000 });
+    if (browserContext.serviceWorkers().length === 0) {
+      await browserContext.waitForEvent("serviceworker", { timeout: 15_000 });
     }
   });
 
   afterAll(async () => {
-    if (braveContext !== undefined) {
-      await Promise.race([
-        braveContext.close().catch(() => undefined),
-        new Promise((r) => setTimeout(r, 4_000)),
-      ]);
-    }
-    if (desktopBrowser !== undefined) {
-      await desktopBrowser.close().catch(() => undefined);
-    }
-    if (desktopProc !== undefined) {
-      desktopProc.kill();
-    }
-    if (labProc !== undefined) {
-      labProc.kill();
-    }
-    for (const [key, prev] of savedRegistry.entries()) {
-      restoreRegistryKey(key, prev);
-    }
-    if (sandboxRoot.length > 0) {
-      await new Promise((r) => setTimeout(r, 300));
-      try {
-        rmSync(sandboxRoot, { recursive: true, force: true });
-      } catch {
-        // Ignore transient Windows file lock during temp cleanup
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    process.off("uncaughtException", onUncaughtException);
+
+    try {
+      if (browserContext !== undefined) {
+        await Promise.race([
+          browserContext.close().catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 4_000)),
+        ]);
+      }
+      if (desktopBrowser !== undefined) {
+        await desktopBrowser.close().catch(() => undefined);
+      }
+    } finally {
+      killProcessTree(desktopProc);
+      killProcessTree(labProc);
+      restoreAllRegistryKeys();
+      if (sandboxRoot.length > 0 && existsSync(sandboxRoot)) {
+        rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       }
     }
   });
 
-  it("connects Brave MV3 Extension Popup over vortex-bridge.exe and renders Kinetic Vortex branding", async () => {
-    expect(braveContext).toBeDefined();
+  it("connects Chromium MV3 Extension Popup over vortex-bridge.exe and renders Kinetic Vortex branding", async () => {
+    expect(browserContext).toBeDefined();
     expect(desktopPage).toBeDefined();
-    const ctx = braveContext as BrowserContext;
+    const ctx = browserContext as BrowserContext;
     const uiPage = desktopPage as Page;
 
-    // Verify Kinetic Vortex SVG Logo renders inside the Edge-to-Edge Mica Desktop Shell!
     expect(await uiPage.locator("svg.vtx-logo-svg").count()).toBeGreaterThanOrEqual(1);
+    await assertNoUiErrors(uiPage);
 
     const popupPage = await ctx.newPage();
     await popupPage.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
@@ -428,11 +616,11 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
     await popupPage.close();
   });
 
-  it("opens Smart Confirmation Dialog on Brave capture (no silent auto-start), cleanly discards unwanted capture, then confirms & completes 100% SHA-256", async () => {
-    const ctx = braveContext as BrowserContext;
+  it("opens Smart Confirmation Dialog with 350ms TH-20 grace lock, cleanly discards unwanted capture, then confirms & completes 100% SHA-256", async () => {
+    const ctx = browserContext as BrowserContext;
     const uiPage = desktopPage as Page;
     const page = await ctx.newPage();
-    await enableNativeChromeDownloadDelegate(ctx, page, braveDownloadsDir);
+    await enableNativeChromeDownloadDelegate(ctx, page, browserDownloadsDir);
     await page.goto(`${labUrl}/health`);
 
     // 1. Trigger a capture that the user chooses to DISCARD (verifying zero silent disk writes!)
@@ -441,22 +629,23 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
     await page.setContent(`<a id="dl-discard" href="${discardHref}">Discard Me</a>`);
     await page.click("#dl-discard");
 
-    // Smart Confirmation Modal MUST appear in Vortex Desktop UI
     const confirmDialog = uiPage.locator('[data-testid="smart-confirm-dialog"]');
     await confirmDialog.waitFor({ state: "visible", timeout: 10_000 });
     expect(findFileRecursive(vortexDownloadsDir, discardName)).toBeNull();
 
-    // Discard -> modal vanishes and nothing is ever written to disk!
+    // Verify 350ms TH-20 Input Grace Lock disables [Start Download] initially
+    const startBtn = uiPage.locator('[data-testid="btn-confirm-start"]');
+    expect(await startBtn.isDisabled()).toBe(true);
+
     await uiPage.locator('[data-testid="btn-discard-staged"]').click();
     await confirmDialog.waitFor({ state: "hidden", timeout: 5_000 });
-    await new Promise((r) => setTimeout(r, 250));
     expect(findFileRecursive(vortexDownloadsDir, discardName)).toBeNull();
 
-    // 2. Trigger a real 8 MiB capture -> wait for Smart Confirm -> wait past 350ms Click Guard -> Approve!
+    // 2. Trigger a real 8 MiB capture -> verify grace lock -> wait for unlock -> Approve!
     const fileSize = 8 * 1024 * 1024;
     const seed = 42;
     const fileName = "vortex-captured.vtxblob";
-    const expectedSha = await (await fetch(`${labUrl}/sha256/${seed}/${fileSize}`)).text();
+    const expectedSha = await fetchOkText(`${labUrl}/sha256/${seed}/${fileSize}`);
     const targetHref = `${labUrl}/throttled/${fileSize}?bps=2097152&seed=${seed}&name=${fileName}`;
     await page.setContent(`<a id="dl-normal" href="${targetHref}">Download Captured</a>`);
     await page.click("#dl-normal");
@@ -464,8 +653,6 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
     await confirmDialog.waitFor({ state: "visible", timeout: 10_000 });
     expect(findFileRecursive(vortexDownloadsDir, fileName)).toBeNull();
 
-    // Wait for `350ms` Input Grace Lock to release and click `[ابدأ التحميل]`
-    const startBtn = uiPage.locator('[data-testid="btn-confirm-start"]');
     await uiPage.waitForFunction(
       () => {
         const el = document.querySelector<HTMLButtonElement>('[data-testid="btn-confirm-start"]');
@@ -479,28 +666,29 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
     const savedByVortex = await waitForFileComplete(vortexDownloadsDir, fileName, fileSize, 25_000);
     expect(sha256File(savedByVortex)).toBe(expectedSha);
 
-    const stats = (await (await fetch(`${labUrl}/stats`)).json()) as LabStats;
+    const stats = await fetchOkJson<LabStats>(`${labUrl}/stats`);
     expect(stats.throttled_partial_requests).toBeGreaterThanOrEqual(2);
-    expect(findFileRecursive(braveDownloadsDir, fileName)).toBeNull();
+    expect(findFileRecursive(browserDownloadsDir, fileName)).toBeNull();
+    await assertNoUiErrors(uiPage);
     await page.close();
   });
 
-  it("preserves Brave's original open TCP socket on Single-Use Token (410) AND Cloudflare JA4 (403) via suggest() with zero interruption", async () => {
-    const ctx = braveContext as BrowserContext;
+  it("preserves browser's original open TCP socket on Single-Use Token (410) AND Cloudflare JA4 (403) via suggest() with zero interruption", async () => {
+    const ctx = browserContext as BrowserContext;
     const fileSize = 2 * 1024 * 1024;
     const page = await ctx.newPage();
-    await enableNativeChromeDownloadDelegate(ctx, page, braveDownloadsDir);
+    await enableNativeChromeDownloadDelegate(ctx, page, browserDownloadsDir);
     await page.goto(`${labUrl}/health`);
 
     // 1. Single-Use Token (`410`)
     const tokenKey = "tok-live-e2e";
-    const expectedSingleSha = await (await fetch(`${labUrl}/sha256/77/${fileSize}`)).text();
+    const expectedSingleSha = await fetchOkText(`${labUrl}/sha256/77/${fileSize}`);
     const singleHref = `${labUrl}/single-use/${tokenKey}/${fileSize}?bps=1572864`;
     await page.setContent(`<a id="dl-single" href="${singleHref}">Download Single-Use</a>`);
     await page.click("#dl-single");
 
     const singleSavedPath = await waitForFileComplete(
-      braveDownloadsDir,
+      browserDownloadsDir,
       "single-use.bin",
       fileSize,
       20_000,
@@ -509,20 +697,20 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
 
     // 2. Cloudflare JA4 Lock (`403`)
     const ja4Key = "ja4-live-e2e";
-    const expectedJa4Sha = await (await fetch(`${labUrl}/sha256/88/${fileSize}`)).text();
+    const expectedJa4Sha = await fetchOkText(`${labUrl}/sha256/88/${fileSize}`);
     const ja4Href = `${labUrl}/browser-ja4/${ja4Key}/${fileSize}?bps=1572864`;
     await page.setContent(`<a id="dl-ja4" href="${ja4Href}">Download Cloudflare JA4</a>`);
     await page.click("#dl-ja4");
 
     const ja4SavedPath = await waitForFileComplete(
-      braveDownloadsDir,
+      browserDownloadsDir,
       "ja4-protected.bin",
       fileSize,
       20_000,
     );
     expect(sha256File(ja4SavedPath)).toBe(expectedJa4Sha);
 
-    const stats = (await (await fetch(`${labUrl}/stats`)).json()) as LabStats;
+    const stats = await fetchOkJson<LabStats>(`${labUrl}/stats`);
     expect(stats.single_use[tokenKey]?.ok_streams).toBe(1);
     expect(stats.single_use[tokenKey]?.rejected_probes).toBeGreaterThanOrEqual(1);
     expect(stats.browser_ja4[ja4Key]?.ok_streams).toBe(1);
@@ -547,11 +735,6 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
 
   it("drives the Edge-to-Edge Mica Desktop UI manual New URL dialog to stage and complete a verified download", async () => {
     const uiPage = desktopPage as Page;
-    const tauriDriverUrl = process.env["TAURI_DRIVER_URL"];
-    if (tauriDriverUrl !== undefined && tauriDriverUrl.length > 0) {
-      const wdStatus = await fetch(`${tauriDriverUrl}/status`);
-      expect(wdStatus.ok).toBe(true);
-    }
 
     await uiPage.locator('[data-testid="btn-add-url"]').click();
     const urlInput = uiPage.locator('[data-testid="smart-confirm-dialog"] input[type="url"]');
@@ -559,7 +742,7 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
 
     const size = 2 * 1024 * 1024;
     const seed = 55;
-    const expectedSha = await (await fetch(`${labUrl}/sha256/${seed}/${size}`)).text();
+    const expectedSha = await fetchOkText(`${labUrl}/sha256/${seed}/${size}`);
     const targetUrl = `${labUrl}/throttled/${size}?bps=4194304&seed=${seed}&name=tauri-ui.vtxblob`;
 
     await urlInput.fill(targetUrl);
@@ -572,7 +755,16 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       { timeout: 8_000 },
     );
 
-    await uiPage.locator('[data-testid="btn-confirm-start"]').click();
+    const startBtn = uiPage.locator('[data-testid="btn-confirm-start"]');
+    await uiPage.waitForFunction(
+      () => {
+        const el = document.querySelector<HTMLButtonElement>('[data-testid="btn-confirm-start"]');
+        return el !== null && !el.disabled;
+      },
+      undefined,
+      { timeout: 5_000 },
+    );
+    await startBtn.click();
 
     const completedFile = await waitForFileComplete(
       vortexDownloadsDir,
@@ -581,6 +773,7 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       20_000,
     );
     expect(sha256File(completedFile)).toBe(expectedSha);
+    await assertNoUiErrors(uiPage);
   });
 
   it("completes a strict 1-stream concurrency-capped host (Pixeldrain scenario) with 8 configured connections via Slow-Start Step-Down and 0 UI crashes", async () => {
@@ -592,7 +785,7 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
 
     const size = 8 * 1024 * 1024;
     const seed = 91;
-    const expectedSha = await (await fetch(`${labUrl}/sha256/${seed}/${size}`)).text();
+    const expectedSha = await fetchOkText(`${labUrl}/sha256/${seed}/${size}`);
     const targetUrl = `${labUrl}/concurrency-capped/1/${size}?id=e2e-pixeldrain&bps=4194304&seed=${seed}&name=pixeldrain-capped.vtxblob`;
 
     await urlInput.fill(targetUrl);
@@ -605,7 +798,16 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       { timeout: 8_000 },
     );
 
-    await uiPage.locator('[data-testid="btn-confirm-start"]').click();
+    const startBtn = uiPage.locator('[data-testid="btn-confirm-start"]');
+    await uiPage.waitForFunction(
+      () => {
+        const el = document.querySelector<HTMLButtonElement>('[data-testid="btn-confirm-start"]');
+        return el !== null && !el.disabled;
+      },
+      undefined,
+      { timeout: 5_000 },
+    );
+    await startBtn.click();
 
     const completedFile = await waitForFileComplete(
       vortexDownloadsDir,
@@ -614,9 +816,6 @@ describe("Phase 1.5 Real Brave MV3 + Native Bridge + Vortex Tauri v2 Smart Confi
       25_000,
     );
     expect(sha256File(completedFile)).toBe(expectedSha);
-
-    // Verify ZERO React ErrorBoundary fallbacks ever appeared in the Desktop UI!
-    const bodyText = await uiPage.evaluate(() => document.body.innerText);
-    expect(bodyText).not.toContain("Cannot read properties of undefined");
+    await assertNoUiErrors(uiPage);
   });
 });

@@ -3,6 +3,7 @@
 **/*.rs.bk
 *.pdb
 apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target-resources/
 
 # Node / pnpm / Frontend / Extension
 node_modules/

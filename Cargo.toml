@@ -152,3 +152,63 @@ panic = "unwind"
 
 [profile.release.package.vortex-bridge]
 opt-level = "z"
+
+[profile.release.package.vortex-ipc]
+opt-level = "z"
+
+[profile.release.package.vortex-observability]
+opt-level = "z"
+
+[profile.release.package.vortex-error]
+opt-level = "z"
+
+[profile.release.package.prost]
+opt-level = "z"
+
+[profile.release.package.serde_json]
+opt-level = "z"
+
+[profile.release.package.flate2]
+opt-level = "z"
+
+[profile.release.package.miniz_oxide]
+opt-level = "z"
+
+[profile.release.package.serde]
+opt-level = "z"
+
+[profile.release.package.serde_core]
+opt-level = "z"
+
+[profile.release.package.uuid]
+opt-level = "z"
+
+[profile.release.package.zmij]
+opt-level = "z"
+
+[profile.release.package.itoa]
+opt-level = "z"
+
+[profile.release.package.crc32fast]
+opt-level = "z"
+
+[profile.release.package.simd-adler32]
+opt-level = "z"
+
+[profile.release.package.adler2]
+opt-level = "z"
+
+[profile.release.package.secrecy]
+opt-level = "z"
+
+[profile.release.package.zeroize]
+opt-level = "z"
+
+[profile.release.package.bytes]
+opt-level = "z"
+
+[profile.release.package.libmimalloc-sys]
+opt-level = "z"
+
+[profile.release.package.mimalloc]
+opt-level = "z"

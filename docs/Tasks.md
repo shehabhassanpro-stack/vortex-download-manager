@@ -822,7 +822,7 @@ flowchart LR
 
 ### Wave 5 — Installers/E2E, `test-lab`/`bench`/CI, Layer Modularization & Automated Zero-Stale-Docs Truth Sync (`84` Defects | `14` Shifts)
 
-- [ ] **`R5-T01`** **Wave 5A Unified Windows Native Messaging, Compile-Time Signable No-UAC WiX MSI, Brand Assets, Orphan Purge & Safe 4-Browser E2E** *(Tier: `Neon high`)*
+- [x] **`R5-T01`** **Wave 5A Unified Windows Native Messaging, Compile-Time Signable No-UAC WiX MSI, Brand Assets, Orphan Purge & Safe 4-Browser E2E** *(Tier: `Neon high`)*
   - **Scope:** `installer/windows/{main.wxs,native-hosts.wxs,nsis-hooks.nsh,com.vortex.bridge.json,com.vortex.bridge.firefox.json}`, `scripts/verify-installers.ps1`, delete `scripts/generate-icons.mjs`, `assets/vortex-logo.svg`, `apps/desktop/src-tauri/{tauri.conf.json,icons/*,gen/schemas/*}`, `crates/vortex-platform/src/windows_os.rs` (registry), `apps/desktop/src-tauri/src/bootstrap.rs`, `tests/e2e/brave-and-desktop.e2e.ts`, `tsconfig.e2e.json`, `vitest.e2e.config.ts`.
   - **Defects (`6`):** `C4-009`, `C5-010`, `C5-011`, `C5-016`, `C5-017`, `C5-018`
   - **Blueprints & Gates:** `BP05 §2.3.3..§2.3.6` (`W5-G01`..`W5-G04`, `BP05 §5.3`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 43 | 0 | 15 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 44 | 0 | 14 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **179** | **3** | **47** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **180** | **3** | **46** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

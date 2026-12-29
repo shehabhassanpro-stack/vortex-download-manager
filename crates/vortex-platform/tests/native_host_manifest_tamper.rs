@@ -206,4 +206,110 @@ mod windows_tests {
             ErrorCode::SecPolicyViolation
         );
     }
+
+    #[test]
+    fn w5_g01_installer_relative_manifest_path_validates_independent_of_cwd_and_rejects_traversal()
+    {
+        let trace = TraceId::new();
+        let dir = tempdir().unwrap();
+        let inst_dir = dir.path().join("Vortex Download Manager");
+        fs::create_dir_all(&inst_dir).unwrap();
+        let inst_bridge = inst_dir.join("vortex-bridge.exe");
+        fs::write(&inst_bridge, b"MZ-stub-installer-bridge").unwrap();
+
+        let manifests_dir = dir.path().join("localappdata_manifests");
+        let reg_prefix = format!(r"Software\VortexAutomatedTest\W5G01_{}", TraceId::new());
+        let _reg_guard = HkcuTestKeyGuard::new(&reg_prefix, trace).unwrap();
+
+        let chromium_manifest = inst_dir.join(format!("{NATIVE_HOST_NAME}.json"));
+        let firefox_manifest = inst_dir.join(FIREFOX_NATIVE_HOST_MANIFEST_FILE);
+        fs::write(
+            &chromium_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": NATIVE_HOST_NAME,
+                "description": "Vortex Download Manager Native Messaging Bridge",
+                "path": "vortex-bridge.exe",
+                "type": "stdio",
+                "allowed_origins": [format!("chrome-extension://{OFFICIAL_EXTENSION_ID}/")]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &firefox_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": NATIVE_HOST_NAME,
+                "description": "Vortex Download Manager Native Messaging Bridge",
+                "path": "vortex-bridge.exe",
+                "type": "stdio",
+                "allowed_extensions": [OFFICIAL_FIREFOX_EXTENSION_ID]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for base in [
+            r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+            r"Software\Google\Chrome\NativeMessagingHosts",
+            r"Software\Microsoft\Edge\NativeMessagingHosts",
+        ] {
+            write_hkcu_default_expand_sz(
+                &format!(r"{reg_prefix}\{base}\{NATIVE_HOST_NAME}"),
+                &chromium_manifest.display().to_string(),
+                trace,
+            )
+            .unwrap();
+        }
+        write_hkcu_default_expand_sz(
+            &format!(r"{reg_prefix}\Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+            &firefox_manifest.display().to_string(),
+            trace,
+        )
+        .unwrap();
+
+        let platform = WindowsPlatform::new(manifests_dir)
+            .with_installer_manifest_dir(inst_dir.clone())
+            .with_registry_prefix_for_test(&reg_prefix);
+
+        let statuses = platform.check_native_hosts();
+        assert_eq!(statuses.len(), 4);
+        assert!(
+            statuses.iter().all(|s| s.registered),
+            "Clean MSI/NSIS relative path 'vortex-bridge.exe' must resolve against manifest parent dir independent of CWD: {statuses:?}"
+        );
+        assert!(
+            platform.native_hosts_match_bridge_exe(&inst_bridge),
+            "Valid installed HKCU manifests resolving to inst_bridge must be preserved without boot churn"
+        );
+        let other_bridge = dir.path().join("other-bridge.exe");
+        fs::write(&other_bridge, b"MZ-other").unwrap();
+        assert!(
+            !platform.native_hosts_match_bridge_exe(&other_bridge),
+            "Different bridge binary must trigger reconciliation rather than silently skipping registration"
+        );
+
+        // Path traversal relative path (`..\\evil.exe`) MUST still be rejected fail-closed!
+        let parent_evil = dir.path().join("evil.exe");
+        fs::write(&parent_evil, b"MZ-evil").unwrap();
+        fs::write(
+            &chromium_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": NATIVE_HOST_NAME,
+                "description": "Vortex Download Manager Native Messaging Bridge",
+                "path": "..\\evil.exe",
+                "type": "stdio",
+                "allowed_origins": [format!("chrome-extension://{OFFICIAL_EXTENSION_ID}/")]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let after_traversal = platform.check_native_hosts();
+        for s in after_traversal.iter().filter(|s| s.browser != "Firefox") {
+            assert!(
+                !s.registered,
+                "Relative parent-traversal manifest path must be rejected for {}",
+                s.browser
+            );
+        }
+    }
 }

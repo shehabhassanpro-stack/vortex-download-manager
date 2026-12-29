@@ -1,6 +1,6 @@
 //! Tamper-resistant Native Messaging manifest grammar & verification (`C3-071`, `C3-079`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vortex_application::{AppResult, BrowserIntegrationStatusDto};
@@ -39,6 +39,7 @@ const CHROMIUM_BROWSER_TARGETS: [(&str, &str); 3] = [
 const FIREFOX_BROWSER_TARGET: (&str, &str) = ("Firefox", r"Software\Mozilla\NativeMessagingHosts");
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChromiumNativeHostManifest {
     name: String,
     description: String,
@@ -49,6 +50,7 @@ struct ChromiumNativeHostManifest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FirefoxNativeHostManifest {
     name: String,
     description: String,
@@ -200,41 +202,59 @@ fn read_bounded_manifest_json(manifest_path: &Path, trace_id: TraceId) -> Option
     std::fs::read_to_string(manifest_path).ok()
 }
 
-fn verify_chromium_manifest_file(manifest_path: &Path, trace_id: TraceId) -> bool {
-    let official_origin = format!("chrome-extension://{OFFICIAL_EXTENSION_ID}/");
-    read_bounded_manifest_json(manifest_path, trace_id)
-        .and_then(|s| serde_json::from_str::<ChromiumNativeHostManifest>(&s).ok())
-        .is_some_and(|m| {
-            let bridge = Path::new(&m.path);
-            let bridge_ok =
-                bridge.is_absolute() && verify_regular_non_reparse_file(bridge, trace_id).is_ok();
-            let origins_valid = !m.allowed_origins.is_empty()
-                && m.allowed_origins.iter().all(|o| {
-                    o.strip_prefix("chrome-extension://")
-                        .and_then(|r| r.strip_suffix('/'))
-                        .is_some_and(is_valid_chromium_extension_id)
-                })
-                && m.allowed_origins.iter().any(|o| o == &official_origin);
-            m.name == NATIVE_HOST_NAME && m.host_type == "stdio" && bridge_ok && origins_valid
-        })
+fn resolve_manifest_bridge_path(manifest_path: &Path, raw_bridge_path: &str) -> Option<PathBuf> {
+    let trimmed = raw_bridge_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        return Some(candidate.to_path_buf());
+    }
+    // Relative manifest paths (used by NSIS/WiX `$INSTDIR` manifests) resolve strictly
+    // against `manifest_path.parent()` (never process CWD) and forbid any `..` traversal (`C5-016`).
+    let mut has_normal = false;
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    Some(manifest_path.parent()?.join(candidate))
 }
 
-fn verify_firefox_manifest_file(manifest_path: &Path, trace_id: TraceId) -> bool {
-    read_bounded_manifest_json(manifest_path, trace_id)
-        .and_then(|s| serde_json::from_str::<FirefoxNativeHostManifest>(&s).ok())
-        .is_some_and(|m| {
-            let bridge = Path::new(&m.path);
-            let bridge_ok =
-                bridge.is_absolute() && verify_regular_non_reparse_file(bridge, trace_id).is_ok();
-            let exts_valid = !m.allowed_extensions.is_empty()
-                && m.allowed_extensions
-                    .iter()
-                    .all(|e| is_valid_firefox_extension_id(e))
-                && m.allowed_extensions
-                    .iter()
-                    .any(|e| e == OFFICIAL_FIREFOX_EXTENSION_ID);
-            m.name == NATIVE_HOST_NAME && m.host_type == "stdio" && bridge_ok && exts_valid
+fn verify_chromium_manifest_file(manifest_path: &Path, trace_id: TraceId) -> Option<PathBuf> {
+    let official_origin = format!("chrome-extension://{OFFICIAL_EXTENSION_ID}/");
+    let m = read_bounded_manifest_json(manifest_path, trace_id)
+        .and_then(|s| serde_json::from_str::<ChromiumNativeHostManifest>(&s).ok())?;
+    let bridge = resolve_manifest_bridge_path(manifest_path, &m.path)?;
+    verify_regular_non_reparse_file(&bridge, trace_id).ok()?;
+    let origins_valid = !m.allowed_origins.is_empty()
+        && m.allowed_origins.iter().all(|o| {
+            o.strip_prefix("chrome-extension://")
+                .and_then(|r| r.strip_suffix('/'))
+                .is_some_and(is_valid_chromium_extension_id)
         })
+        && m.allowed_origins.iter().any(|o| o == &official_origin);
+    (m.name == NATIVE_HOST_NAME && m.host_type == "stdio" && origins_valid).then_some(bridge)
+}
+
+fn verify_firefox_manifest_file(manifest_path: &Path, trace_id: TraceId) -> Option<PathBuf> {
+    let m = read_bounded_manifest_json(manifest_path, trace_id)
+        .and_then(|s| serde_json::from_str::<FirefoxNativeHostManifest>(&s).ok())?;
+    let bridge = resolve_manifest_bridge_path(manifest_path, &m.path)?;
+    verify_regular_non_reparse_file(&bridge, trace_id).ok()?;
+    let exts_valid = !m.allowed_extensions.is_empty()
+        && m.allowed_extensions
+            .iter()
+            .all(|e| is_valid_firefox_extension_id(e))
+        && m.allowed_extensions
+            .iter()
+            .any(|e| e == OFFICIAL_FIREFOX_EXTENSION_ID);
+    (m.name == NATIVE_HOST_NAME && m.host_type == "stdio" && exts_valid).then_some(bridge)
 }
 
 fn subkey_for(prefix_override: Option<&str>, base_subkey: &str) -> String {
@@ -324,6 +344,28 @@ fn collect_allowed_manifest_paths(
     allowed
 }
 
+fn verified_browser_registration(
+    subkey: &str,
+    allowed_paths: &[PathBuf],
+    is_firefox: bool,
+    trace_id: TraceId,
+) -> Option<(String, PathBuf)> {
+    let reg_val = read_hkcu_default_sz(subkey)?;
+    let reg_path = Path::new(&reg_val);
+    if !allowed_paths
+        .iter()
+        .any(|cand| canonical_path_eq(reg_path, cand))
+    {
+        return None;
+    }
+    let resolved_bridge = if is_firefox {
+        verify_firefox_manifest_file(reg_path, trace_id)?
+    } else {
+        verify_chromium_manifest_file(reg_path, trace_id)?
+    };
+    Some((reg_val, resolved_bridge))
+}
+
 pub(crate) fn check_native_hosts_impl(
     manifest_dir: &Path,
     installer_dirs: &[PathBuf],
@@ -353,33 +395,76 @@ pub(crate) fn check_native_hosts_impl(
 
     let mut statuses = Vec::with_capacity(CHROMIUM_BROWSER_TARGETS.len() + 1);
     for (browser_name, base_key) in CHROMIUM_BROWSER_TARGETS {
-        let registered =
-            read_hkcu_default_sz(&subkey_for(prefix_override, base_key)).is_some_and(|reg_val| {
-                let reg_path = Path::new(&reg_val);
-                allowed_chromium
-                    .iter()
-                    .any(|cand| canonical_path_eq(reg_path, cand))
-                    && verify_chromium_manifest_file(reg_path, trace_id)
-            });
+        let verified = verified_browser_registration(
+            &subkey_for(prefix_override, base_key),
+            &allowed_chromium,
+            false,
+            trace_id,
+        );
+        let (registered, manifest_path) = match verified {
+            Some((reg_val, _)) => (true, sanitize_path_for_export(&reg_val, None)),
+            None => (false, sanitized_chromium.clone()),
+        };
         statuses.push(BrowserIntegrationStatusDto {
             browser: browser_name.to_owned(),
             registered,
-            manifest_path: sanitized_chromium.clone(),
+            manifest_path,
         });
     }
     let (firefox_name, firefox_base_key) = FIREFOX_BROWSER_TARGET;
-    let firefox_registered = read_hkcu_default_sz(&subkey_for(prefix_override, firefox_base_key))
-        .is_some_and(|reg_val| {
-            let reg_path = Path::new(&reg_val);
-            allowed_firefox
-                .iter()
-                .any(|cand| canonical_path_eq(reg_path, cand))
-                && verify_firefox_manifest_file(reg_path, trace_id)
-        });
+    let verified_ff = verified_browser_registration(
+        &subkey_for(prefix_override, firefox_base_key),
+        &allowed_firefox,
+        true,
+        trace_id,
+    );
+    let (firefox_registered, firefox_path) = match verified_ff {
+        Some((reg_val, _)) => (true, sanitize_path_for_export(&reg_val, None)),
+        None => (false, sanitized_firefox),
+    };
     statuses.push(BrowserIntegrationStatusDto {
         browser: firefox_name.to_owned(),
         registered: firefox_registered,
-        manifest_path: sanitized_firefox,
+        manifest_path: firefox_path,
     });
     statuses
+}
+
+/// Returns `true` when all 4 `HKCU` browser keys already point to valid allowed manifests
+/// whose resolved bridge executable canonically matches `expected_bridge_exe` (`C5-016`).
+pub(crate) fn native_hosts_match_bridge_exe_impl(
+    manifest_dir: &Path,
+    installer_dirs: &[PathBuf],
+    prefix_override: Option<&str>,
+    expected_bridge_exe: &Path,
+) -> bool {
+    let trace_id = TraceId::new();
+    let chromium_file = format!("{NATIVE_HOST_NAME}.json");
+    let allowed_chromium =
+        collect_allowed_manifest_paths(manifest_dir, installer_dirs, &chromium_file);
+    let allowed_firefox = collect_allowed_manifest_paths(
+        manifest_dir,
+        installer_dirs,
+        FIREFOX_NATIVE_HOST_MANIFEST_FILE,
+    );
+
+    let chromium_ok = CHROMIUM_BROWSER_TARGETS.iter().all(|(_, base_key)| {
+        verified_browser_registration(
+            &subkey_for(prefix_override, base_key),
+            &allowed_chromium,
+            false,
+            trace_id,
+        )
+        .is_some_and(|(_, bridge)| canonical_path_eq(&bridge, expected_bridge_exe))
+    });
+    let (_, firefox_base_key) = FIREFOX_BROWSER_TARGET;
+    let firefox_ok = verified_browser_registration(
+        &subkey_for(prefix_override, firefox_base_key),
+        &allowed_firefox,
+        true,
+        trace_id,
+    )
+    .is_some_and(|(_, bridge)| canonical_path_eq(&bridge, expected_bridge_exe));
+
+    chromium_ok && firefox_ok
 }

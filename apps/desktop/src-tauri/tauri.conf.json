@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm --filter @vortex/desktop-ui dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm --filter @vortex/desktop-ui build",
+    "beforeBuildCommand": "pnpm --filter @vortex/desktop-ui build && pnpm -w run stage:bridge",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -19,9 +19,15 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "icon": [
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/32x32.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
     "resources": {
-      "../../../target/release/vortex-bridge.exe": "vortex-bridge.exe",
+      "target-resources/vortex-bridge.exe": "vortex-bridge.exe",
       "../../../installer/windows/com.vortex.bridge.json": "com.vortex.bridge.json",
       "../../../installer/windows/com.vortex.bridge.firefox.json": "com.vortex.bridge.firefox.json"
     },
@@ -36,6 +42,7 @@
       },
       "wix": {
         "upgradeCode": "4d8f29e0-9c44-4b2a-8f31-7e50d2a1b609",
+        "template": "../../../installer/windows/main.wxs",
         "fragmentPaths": ["../../../installer/windows/native-hosts.wxs"],
         "componentRefs": ["VortexNativeMessagingHosts"]
       }
