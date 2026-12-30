@@ -8,12 +8,12 @@ use rustls::ClientConfig;
 use rustls::client::{ClientSessionMemoryCache, Resumption};
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
-use secrecy::ExposeSecret;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use vortex_application::AppResult;
 use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_observability::ExposeSecret;
 
 use crate::pool::ControlSession;
 use crate::protocol::{FtpCredentials, map_ftp_reply_error};
@@ -23,16 +23,30 @@ use crate::transport::DataStream;
 const PER_SESSION_TLS_CACHE_CAPACITY: usize = 8;
 
 /// Builds the base `rustls::ClientConfig` (OS platform verifier + `ring`, zero
-/// `danger_accept_invalid_certs`), or returns the test-supplied `custom_tls_config`.
+/// `danger_accept_invalid_certs`), optionally honoring a test-only `custom_tls_config`.
 ///
 /// # Errors
 /// Returns `VTX-NET-003` if TLS protocol or platform verifier initialization fails.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn build_base_tls_config(
     custom: Option<&Arc<ClientConfig>>,
 ) -> AppResult<Arc<ClientConfig>> {
     if let Some(cfg) = custom {
         return Ok(Arc::clone(cfg));
     }
+    build_platform_tls_config()
+}
+
+/// Builds the production `rustls::ClientConfig` strictly using OS platform verification (`ring`).
+///
+/// # Errors
+/// Returns `VTX-NET-003` if TLS protocol or platform verifier initialization fails.
+#[cfg(not(any(test, feature = "test-utils")))]
+pub(crate) fn build_base_tls_config() -> AppResult<Arc<ClientConfig>> {
+    build_platform_tls_config()
+}
+
+fn build_platform_tls_config() -> AppResult<Arc<ClientConfig>> {
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = ClientConfig::builder_with_provider(crypto_provider)
         .with_safe_default_protocol_versions()
@@ -58,7 +72,7 @@ pub(crate) fn build_base_tls_config(
 /// Per-control-session FTPS TLS connector owning an isolated [`ClientSessionMemoryCache`] so
 /// parallel workers to the same origin never cross-wire or clobber TLS session tickets (`C3-020`).
 #[derive(Clone)]
-pub struct IsolatedFtpsConfig {
+pub(crate) struct IsolatedFtpsConfig {
     connector: TlsConnector,
     server_name: ServerName<'static>,
 }

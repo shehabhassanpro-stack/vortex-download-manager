@@ -3,12 +3,13 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use secrecy::ExposeSecret;
 use url::Url;
 use vortex_application::{AppResult, ResourceRequest};
 use vortex_domain::{CanonicalUrl, FilenameSanitizer, OriginKey};
 use vortex_error::{ErrorCode, TraceId, VortexError};
-use vortex_observability::{RedactedUrl, SecretString, secret_string_from_exact_utf8};
+use vortex_observability::{
+    ExposeSecret, RedactedUrl, SecretString, secret_string_from_exact_utf8,
+};
 use zeroize::Zeroizing;
 
 use super::{
@@ -43,7 +44,7 @@ pub struct FtpUrlTarget {
     /// Redacted URL stripped of `user:pass@` (`Zero-Leakage`).
     pub redacted_url: String,
     /// Zeroized authentication credentials.
-    pub credentials: FtpCredentials,
+    pub(crate) credentials: FtpCredentials,
 }
 
 impl FtpUrlTarget {
@@ -116,7 +117,7 @@ impl FtpUrlTarget {
 
     /// Resolves the concrete [`FtpSecurityMode`] under the configured [`FtpsMode`].
     #[must_use]
-    pub const fn resolve_security_mode(&self, mode: FtpsMode) -> FtpSecurityMode {
+    pub(crate) const fn resolve_security_mode(&self, mode: FtpsMode) -> FtpSecurityMode {
         match mode {
             FtpsMode::Auto => {
                 if !self.use_tls {
@@ -133,6 +134,7 @@ impl FtpUrlTarget {
     }
 
     /// Returns `true` when this target initiates Implicit FTPS (TLS on connect before `220`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn is_implicit_tls(&self, mode: FtpsMode) -> bool {
         matches!(

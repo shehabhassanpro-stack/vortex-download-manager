@@ -18,19 +18,8 @@ pub struct FtpReply {
 }
 
 impl FtpReply {
-    /// Returns the first raw line (including 3-digit status code and separator).
-    #[must_use]
-    pub fn first_line(&self) -> &str {
-        self.lines.first().map_or("", String::as_str)
-    }
-
-    /// Returns the full final raw line (including the 3-digit status code).
-    #[must_use]
-    pub fn last_line(&self) -> &str {
-        self.lines.last().map_or("", String::as_str)
-    }
-
     /// Returns the final reply text (stripped of the 3-digit status code and separator).
+    #[cfg(test)]
     #[must_use]
     pub fn message(&self) -> &str {
         self.lines

@@ -50,32 +50,34 @@ pub(crate) struct FtpByteStream {
     trace_id: TraceId,
 }
 
+/// Initialization payload for [`FtpByteStream`].
+pub(crate) struct FtpStreamInit {
+    pub data: DataStream,
+    pub control: ControlSession,
+    pub pool_return: Weak<FtpControlPoolInner>,
+    pub mode: FtpStreamMode,
+    pub stall_timeout: Duration,
+    pub metrics: TransportMetrics,
+    pub trace_id: TraceId,
+}
+
 impl FtpByteStream {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        data: DataStream,
-        control: ControlSession,
-        pool_return: Weak<FtpControlPoolInner>,
-        mode: FtpStreamMode,
-        stall_timeout: Duration,
-        metrics: TransportMetrics,
-        trace_id: TraceId,
-    ) -> Self {
+    pub(crate) fn new(init: FtpStreamInit) -> Self {
         Self {
-            data: Some(data),
-            control: Some(control),
-            pool_return,
-            mode,
+            data: Some(init.data),
+            control: Some(init.control),
+            pool_return: init.pool_return,
+            mode: init.mode,
             finalizing: None,
             finished: false,
             read_buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
             bytes_delivered: 0,
             stop_offset: Arc::new(AtomicU64::new(u64::MAX)),
-            stall_timeout,
-            stall_sleep: Box::pin(tokio::time::sleep(stall_timeout)),
+            stall_timeout: init.stall_timeout,
+            stall_sleep: Box::pin(tokio::time::sleep(init.stall_timeout)),
             stall_armed: false,
-            metrics,
-            trace_id,
+            metrics: init.metrics,
+            trace_id: init.trace_id,
         }
     }
 
@@ -119,13 +121,22 @@ impl FtpByteStream {
     }
 
     fn compute_limits(&self, stop: u64) -> (u64, bool) {
-        match self.mode {
-            FtpStreamMode::ToEof { expected_bytes } => {
-                let stopped_early = expected_bytes.map_or(stop < u64::MAX, |exp| stop < exp);
-                let cap = expected_bytes.map_or(stop, |exp| exp.min(stop));
-                (cap, stopped_early)
+        compute_stream_limits(self.mode, stop)
+    }
+}
+
+const fn compute_stream_limits(mode: FtpStreamMode, stop: u64) -> (u64, bool) {
+    match mode {
+        FtpStreamMode::ToEof { expected_bytes } => match expected_bytes {
+            Some(exp) => {
+                let cap = if stop < exp { stop } else { exp };
+                (cap, stop < exp)
             }
-            FtpStreamMode::BoundedLease { lease_len } => (lease_len.min(stop), true),
+            None => (stop, stop < u64::MAX),
+        },
+        FtpStreamMode::BoundedLease { lease_len } => {
+            let cap = if stop < lease_len { stop } else { lease_len };
+            (cap, true)
         }
     }
 }
@@ -449,4 +460,57 @@ fn spawn_teardown_abort_and_quit(data: Option<DataStream>, control: Option<Contr
         })
         .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_limit_calculator_distinguishes_natural_eof_from_early_stop_and_bounded_lease() {
+        assert_eq!(
+            compute_stream_limits(
+                FtpStreamMode::ToEof {
+                    expected_bytes: Some(4096)
+                },
+                u64::MAX
+            ),
+            (4096, false)
+        );
+        assert_eq!(
+            compute_stream_limits(
+                FtpStreamMode::ToEof {
+                    expected_bytes: Some(4096)
+                },
+                1024
+            ),
+            (1024, true)
+        );
+        assert_eq!(
+            compute_stream_limits(
+                FtpStreamMode::ToEof {
+                    expected_bytes: None
+                },
+                u64::MAX
+            ),
+            (u64::MAX, false)
+        );
+        assert_eq!(
+            compute_stream_limits(
+                FtpStreamMode::ToEof {
+                    expected_bytes: None
+                },
+                2048
+            ),
+            (2048, true)
+        );
+        assert_eq!(
+            compute_stream_limits(FtpStreamMode::BoundedLease { lease_len: 8192 }, u64::MAX),
+            (8192, true)
+        );
+        assert_eq!(
+            compute_stream_limits(FtpStreamMode::BoundedLease { lease_len: 8192 }, 512),
+            (512, true)
+        );
+    }
 }

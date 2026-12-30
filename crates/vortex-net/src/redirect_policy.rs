@@ -13,7 +13,7 @@ use crate::headers::is_same_origin;
 
 /// Outcome of classifying an HTTP response status code for redirect eligibility (`C3-003`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RedirectStatusClass {
+pub(crate) enum RedirectStatusClass {
     /// RFC 9110 redirectable status (`301 | 302 | 303 | 307 | 308`).
     FollowRedirect,
     /// Deprecated/unsafe proxy redirect (`305 Use Proxy`) — rejected fail-closed (`VTX-SEC-001`).
@@ -25,7 +25,7 @@ pub enum RedirectStatusClass {
 /// Classifies `status` strictly: only `301|302|303|307|308` are followed as HTTP redirects,
 /// `305 Use Proxy` fails closed, and `304 Not Modified` passes through as non-redirect (`C3-003`).
 #[must_use]
-pub const fn classify_redirect_status(status: StatusCode) -> RedirectStatusClass {
+pub(crate) const fn classify_redirect_status(status: StatusCode) -> RedirectStatusClass {
     match status.as_u16() {
         301 | 302 | 303 | 307 | 308 => RedirectStatusClass::FollowRedirect,
         305 => RedirectStatusClass::RejectProxy305,
@@ -35,7 +35,7 @@ pub const fn classify_redirect_status(status: StatusCode) -> RedirectStatusClass
 
 /// Mutable per-request redirect state enforcing cross-origin isolation across hops (`C3-003`).
 #[derive(Debug, Clone)]
-pub struct RedirectSessionState {
+pub(crate) struct RedirectSessionState {
     initial_url: Url,
     current_url: Url,
     send_credentials: bool,
@@ -178,7 +178,7 @@ pub fn evaluate_redirect_target(
 /// returns `"<scheme>://<host>[:<port>]/"` (zero path/query/fragment/userinfo) or `None` on
 /// any `https -> http` downgrade or unparseable referrer.
 #[must_use]
-pub fn scrub_referer_cross_origin(referer: Option<&str>, target_url: &Url) -> Option<String> {
+fn scrub_referer_cross_origin(referer: Option<&str>, target_url: &Url) -> Option<String> {
     let raw = referer?.trim();
     if raw.is_empty() {
         return None;

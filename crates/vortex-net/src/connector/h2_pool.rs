@@ -14,7 +14,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use vortex_application::AppResult;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-use super::{OriginKey, PoolKey};
+#[cfg(any(test, feature = "test-utils"))]
+use super::OriginKey;
+use super::PoolKey;
 use crate::lru_pin::{BoundedLruMap, MAX_ACTIVE_HTTP2_ORIGINS};
 use crate::metrics::SocketMetricsProbe;
 
@@ -25,7 +27,7 @@ pub const HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 pub const HTTP2_CONN_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
 
 /// HTTP/2 max frame size (`64 KiB` frames — `C3-004` / `BP03 §2.3.3`).
-pub const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 64 * 1024;
+const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 64 * 1024;
 
 /// Maximum independent TCP+TLS+H2 connections per `(OriginKey, enforce_public_ip)` bucket.
 const MAX_H2_CONNS_PER_ORIGIN: usize = 8;
@@ -309,6 +311,7 @@ impl H2PoolState {
     }
 
     /// Counts live non-closed H2 connections across both private and public-enforced buckets.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn live_conn_count_for_origin(&self, origin: &OriginKey) -> usize {
         let pool = self
             .active_pool
@@ -329,6 +332,7 @@ impl H2PoolState {
     }
 
     /// Counts total active in-flight H2 streams across live connections for `origin`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn active_streams_for_origin(&self, origin: &OriginKey) -> usize {
         let pool = self
             .active_pool

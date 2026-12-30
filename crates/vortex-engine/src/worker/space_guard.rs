@@ -94,6 +94,8 @@ pub(super) fn compute_jittered_backoff(
         .min(300_000);
     let mut z = seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     let rnd = z ^ (z >> 31);
-    (rnd % (cap + 1)).max(50)
+    let span = cap.saturating_sub(50).saturating_add(1);
+    50_u64.saturating_add(rnd % span)
 }

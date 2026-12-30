@@ -38,7 +38,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 vortex-engine = { workspace = true }
 vortex-io = { workspace = true }
-vortex-net = { workspace = true }
+vortex-net = { workspace = true, features = ["test-utils"] }
 vortex-platform = { workspace = true }
 vortex-storage = { workspace = true }
 vortex-test-lab = { workspace = true }

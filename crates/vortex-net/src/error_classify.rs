@@ -15,7 +15,7 @@ use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, Vor
 use crate::headers::{parse_http_date_epoch_secs, parse_retry_after_ms};
 
 /// Maximum raw and decompressed error-body bytes sniffed on non-2xx responses (`8 KiB` — `C3-014`).
-pub const MAX_ERROR_BODY_SNIFF_BYTES: usize = 8 * 1024;
+const MAX_ERROR_BODY_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Maximum time spent sniffing a non-2xx error body (`500ms`).
 const ERROR_BODY_SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -90,7 +90,7 @@ pub(crate) async fn read_bounded_error_bytes(mut body: Incoming) -> Vec<u8> {
 /// Bounded (`<= 8 KiB`) decompression & control-char sanitization of a non-2xx error body
 /// supporting `identity`, `gzip` / `x-gzip`, and `deflate` (`C3-014` / `TH-27` zip-bomb safe).
 #[must_use]
-pub fn decompress_error_body_bounded(headers: &HeaderMap, raw: &[u8]) -> String {
+pub(crate) fn decompress_error_body_bounded(headers: &HeaderMap, raw: &[u8]) -> String {
     let encoding = headers
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -146,7 +146,7 @@ fn read_bounded_from_reader<R: Read>(reader: R) -> Vec<u8> {
 /// Classifies a non-2xx HTTP response (decompressing `gzip`/`deflate` up to `8 KiB`) into a
 /// canonical [`VortexError`] (`C3-014` / `W3-R3-09`).
 #[must_use]
-pub fn classify_http_error_response(
+pub(crate) fn classify_http_error_response(
     status: StatusCode,
     headers: &HeaderMap,
     raw_body: &[u8],

@@ -18,10 +18,9 @@ use vortex_application::TransportMetrics;
 
 /// Re-export of the canonical Kathleen Nichols 3-point `60s` minimum filter from `vortex-domain`
 /// (`C3-011` / `W3-R3-06`).
-pub use vortex_domain::{DEFAULT_MIN_RTT_WINDOW_NS, WindowedMinFilter};
-
-/// Sliding window duration (`60,000 ms`) for BBR `RTT_min` tracking (`§8.5`).
-pub const MIN_RTT_WINDOW_MS: i64 = 60_000;
+#[cfg(any(test, feature = "test-utils"))]
+pub use vortex_domain::DEFAULT_MIN_RTT_WINDOW_NS;
+pub use vortex_domain::WindowedMinFilter;
 
 /// Converts millisecond timestamp `now_ms` into monotonic nanoseconds for [`WindowedMinFilter`].
 #[must_use]
@@ -117,12 +116,14 @@ impl TrackedTcpStream {
     }
 
     /// Returns a cloned [`SocketMetricsProbe`] tied to this stream's lifetime.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn probe(&self) -> SocketMetricsProbe {
         self.probe.clone()
     }
 
     /// Peer IP address observed when wrapping the stream, if available.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn remote_ip(&self) -> Option<IpAddr> {
         self.probe.remote_ip
@@ -188,6 +189,7 @@ impl AsyncWrite for TrackedTcpStream {
 impl SocketMetricsProbe {
     /// Creates a protocol-only [`SocketMetricsProbe`] (no raw OS socket handle) for proxied
     /// links, non-Windows paths, or deterministic RTT unit tests (`W3-R3-06`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new_protocol_only(
         remote_ip: Option<IpAddr>,
@@ -225,6 +227,7 @@ impl SocketMetricsProbe {
     }
 
     /// Returns `true` once the owning [`TrackedTcpStream`] has revoked its OS socket descriptor.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_socket_revoked(&self) -> bool {
         let slot = self
@@ -235,6 +238,7 @@ impl SocketMetricsProbe {
     }
 
     /// Total number of `WSAIoctl(SIO_TCP_INFO)` kernel invocations executed by this probe lineage.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn ioctl_call_count(&self) -> u64 {
         self.ioctl_calls.load(Ordering::Acquire)
@@ -254,6 +258,7 @@ impl SocketMetricsProbe {
     #[must_use]
     pub fn sample(&self, now_ms: i64) -> TransportMetrics {
         let sample_ns = ms_to_mono_ns(now_ms);
+        #[cfg(windows)]
         if !self.is_proxied
             && let Some((rtt_us, kernel_min_us)) = self.query_kernel_tcp_info()
         {
@@ -298,6 +303,7 @@ impl SocketMetricsProbe {
 
     /// Records a protocol-level RTT measurement (e.g., header-to-header RTT) into the shared
     /// `60s` [`WindowedMinFilter`] and returns updated [`TransportMetrics`] (`W3-R3-06`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn sample_with_protocol_rtt(&self, proto_rtt_us: u64, now_ms: i64) -> TransportMetrics {
         let sample_ns = ms_to_mono_ns(now_ms);
@@ -335,8 +341,7 @@ impl SocketMetricsProbe {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let raw_socket = (*slot_guard)?;
 
-        #[allow(clippy::cast_possible_truncation)]
-        let sock = raw_socket as SOCKET;
+        let sock: SOCKET = usize::try_from(raw_socket).ok()?;
         self.ioctl_calls.fetch_add(1, Ordering::AcqRel);
 
         let mut info_version_v1: u32 = 1;
@@ -396,12 +401,6 @@ impl SocketMetricsProbe {
                 std::mem::size_of::<TCP_INFO_v0>(),
             );
         }
-        None
-    }
-
-    #[cfg(not(windows))]
-    #[allow(clippy::unused_self)]
-    const fn query_kernel_tcp_info(&self) -> Option<(u64, Option<u64>)> {
         None
     }
 }

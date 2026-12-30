@@ -61,6 +61,7 @@ impl TransportPool {
         let (tracked_tcp, metrics_probe) =
             TrackedTcpStream::new(tcp_stream, false, false, min_filter, connect_rtt_us);
 
+        #[cfg(any(test, feature = "test-utils"))]
         if self.enable_http2 && self.http2_prior_knowledge_for_test {
             let h2_conn = self
                 .h2_pool

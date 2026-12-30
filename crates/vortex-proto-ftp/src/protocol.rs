@@ -5,27 +5,30 @@ mod mdtm;
 mod reply;
 mod url;
 
-use secrecy::ExposeSecret;
 use vortex_error::{ErrorCode, TraceId, VortexError};
-use vortex_observability::SecretString;
+use vortex_observability::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
-pub use mdtm::{MdtmTimestamp, parse_mdtm_response, parse_mdtm_validator, parse_size_reply};
-pub(crate) use mdtm::{extract_mdtm_etag_token, parse_mdtm_from_reply, parse_size_from_reply};
-pub use reply::{FtpReply, read_ftp_reply};
+pub(crate) use mdtm::{
+    MdtmTimestamp, extract_mdtm_etag_token, parse_mdtm_from_reply, parse_size_from_reply,
+};
+#[cfg(test)]
+pub(crate) use mdtm::{parse_mdtm_response, parse_mdtm_validator};
+pub(crate) use reply::FtpReply;
+pub use reply::read_ftp_reply;
 pub use url::FtpUrlTarget;
 
 /// Default FTP control port (RFC 959 / RFC 4217 Explicit FTPS).
-pub const DEFAULT_FTP_PORT: u16 = 21;
+pub(crate) const DEFAULT_FTP_PORT: u16 = 21;
 
 /// Standard Implicit FTPS control port (RFC 4217 legacy implicit TLS — default for `ftps://`).
 pub const IMPLICIT_FTPS_PORT: u16 = 990;
 
 /// Maximum bytes accepted in a single FTP control response line (`TH-27` memory-bomb defense).
-pub const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
 
 /// Maximum lines accepted in a multi-line FTP control response (`TH-27` memory-bomb defense).
-pub const MAX_CONTROL_REPLY_LINES: usize = 64;
+pub(crate) const MAX_CONTROL_REPLY_LINES: usize = 64;
 
 /// Controls TLS negotiation mode for FTP/FTPS connections (`RFC 4217`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -42,7 +45,7 @@ pub enum FtpsMode {
 
 /// Resolved concrete transport security mode for an FTP/FTPS control connection (`C3-020`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FtpSecurityMode {
+pub(crate) enum FtpSecurityMode {
     /// Unencrypted FTP control and data channels.
     Plain,
     /// Explicit FTPS (`220` -> `AUTH TLS` `234` -> TLS upgrade -> `PBSZ 0` -> `PROT P`).
@@ -61,7 +64,7 @@ impl FtpSecurityMode {
 
 /// Zeroized FTP login credentials (`Zero-Leakage`: never logged or displayed in plaintext).
 #[derive(Clone)]
-pub struct FtpCredentials {
+pub(crate) struct FtpCredentials {
     /// FTP username (`USER`), zeroized on drop.
     pub username: SecretString,
     /// FTP password (`PASS`), zeroized on drop.
@@ -79,7 +82,11 @@ impl std::fmt::Debug for FtpCredentials {
 
 /// Maps an unexpected FTP reply code to the canonical Vortex [`ErrorCode`].
 #[must_use]
-pub fn map_ftp_reply_error(command: &str, reply: &FtpReply, trace_id: TraceId) -> VortexError {
+pub(crate) fn map_ftp_reply_error(
+    command: &str,
+    reply: &FtpReply,
+    trace_id: TraceId,
+) -> VortexError {
     let code = match reply.code {
         332 | 530 | 532 => ErrorCode::AuthRequired,
         550 | 553 => ErrorCode::ResNotFound,

@@ -59,7 +59,7 @@ pub fn extract_server_checksum(
 
 /// Returns `true` iff `status` and `content_range` prove that the payload covers the entire file.
 #[must_use]
-pub fn is_full_entity_for_content_md5(
+fn is_full_entity_for_content_md5(
     status: StatusCode,
     content_range: Option<ParsedContentRange>,
 ) -> bool {

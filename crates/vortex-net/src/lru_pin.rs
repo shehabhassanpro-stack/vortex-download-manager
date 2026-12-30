@@ -47,7 +47,7 @@ struct LruSlot<K, V> {
 /// Safe `O(1)` access-ordered bounded LRU map backed by `FxHashMap`
 /// and a slab-allocated doubly-linked list (zero `unsafe`, zero `.clear()` wipe-alls — `C3-008`).
 #[derive(Debug)]
-pub struct BoundedLruMap<K, V> {
+pub(crate) struct BoundedLruMap<K, V> {
     capacity: usize,
     nodes: Vec<Option<LruSlot<K, V>>>,
     free_slots: Vec<usize>,
@@ -73,25 +73,13 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
 
     /// Current number of live entries.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.index.len()
-    }
-
-    /// Returns `true` when the map holds zero entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    /// Configured maximum capacity.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Returns `true` if `key` is currently present without altering recency order.
     #[must_use]
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.index.contains_key(key)
     }
 

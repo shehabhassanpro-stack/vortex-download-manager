@@ -134,11 +134,24 @@ mod worker_unit_tests {
         );
         assert_eq!(wrapped.next_chunk().await.unwrap(), None);
 
-        // 4. Backoff respects explicit `Retry-After` and clamps jitter cleanly
+        // 4. Backoff respects explicit `Retry-After` and draws uniformly across `[50, cap]` (`C3-017`)
         assert_eq!(compute_jittered_backoff(1, Some(4_200), 99), 4_200);
         assert_eq!(compute_jittered_backoff(1, Some(10), 99), 50);
         let j = compute_jittered_backoff(3, None, 12345);
         assert!((50..=4_000).contains(&j));
+        let mut floor_hits = 0_usize;
+        for seed in 0_u64..10_000 {
+            let draw = compute_jittered_backoff(0, None, seed);
+            assert!((50..=500).contains(&draw));
+            if draw == 50 {
+                floor_hits += 1;
+            }
+        }
+        // Uniform over 451 outcomes expects ~22 hits (old `.max(50)` bug spiked to ~1,018 hits!).
+        assert!(
+            floor_hits < 80,
+            "backoff jitter must be uniform over [50, 500] without floor spike (got {floor_hits})"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -3,7 +3,9 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,7 +23,7 @@ use crate::resilience::WatchdogByteStream;
 use crate::streams::HyperBodyStream;
 
 /// Strict RAM budget (`16 MiB`) across all queued probe stream chunks (`C3-007` / `W3-R3-03`).
-pub const PROBE_RAM_PUMP_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const PROBE_RAM_PUMP_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum single chunk slice (`1 MiB`) acquired against the `16 MiB` byte semaphore so oversized
 /// upstream frames never deadlock semaphore acquisition (`C3-007`).
@@ -41,10 +43,13 @@ impl Drop for AbortOnDropHandle {
 struct PermittedChunk {
     bytes: Bytes,
     _permit: OwnedSemaphorePermit,
+    #[cfg(test)]
     buffered_bytes: Arc<AtomicUsize>,
+    #[cfg(test)]
     accounted_len: usize,
 }
 
+#[cfg(test)]
 impl Drop for PermittedChunk {
     fn drop(&mut self) {
         self.buffered_bytes
@@ -60,14 +65,16 @@ pub struct BufferedProbeStream {
     clock: Arc<dyn Clock>,
     delivered_offset: u64,
     stop_at_offset: Arc<AtomicU64>,
+    #[cfg(test)]
     buffered_bytes: Arc<AtomicUsize>,
     pump_abort: Option<AbortOnDropHandle>,
 }
 
 impl BufferedProbeStream {
     /// Current number of unread payload bytes buffered in RAM (`<= 16 MiB`).
+    #[cfg(test)]
     #[must_use]
-    pub fn buffered_bytes(&self) -> usize {
+    pub(crate) fn buffered_bytes(&self) -> usize {
         self.buffered_bytes.load(Ordering::Acquire)
     }
 
@@ -83,16 +90,19 @@ impl BufferedProbeStream {
     {
         let (tx, rx) = mpsc::channel::<AppResult<PermittedChunk>>(PROBE_CHANNEL_SLOTS);
         let stop_at_offset = Arc::new(AtomicU64::new(u64::MAX));
+        #[cfg(test)]
         let buffered_bytes = Arc::new(AtomicUsize::new(0));
         let byte_sem = Arc::new(Semaphore::new(PROBE_RAM_PUMP_MAX_BYTES));
 
         let pump_stop = Arc::clone(&stop_at_offset);
+        #[cfg(test)]
         let pump_buffered = Arc::clone(&buffered_bytes);
         let handle = tokio::spawn(run_probe_pump(
             stream,
             tx,
             byte_sem,
             pump_stop,
+            #[cfg(test)]
             pump_buffered,
         ));
 
@@ -102,6 +112,7 @@ impl BufferedProbeStream {
             clock,
             delivered_offset: 0,
             stop_at_offset,
+            #[cfg(test)]
             buffered_bytes,
             pump_abort: Some(AbortOnDropHandle(handle)),
         }
@@ -166,27 +177,28 @@ impl ByteStream for BufferedProbeStream {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_probe_ram_pump(
-    body: Incoming,
-    conn: ActiveHttpConn,
-    origin: OriginKey,
-    pool: TransportPool,
-    clock: Arc<dyn Clock>,
-    expected_total_size: Option<u64>,
-    idle_timeout: Duration,
-    trace_id: TraceId,
-) -> BufferedProbeStream {
-    let metrics_probe = conn.metrics_probe().clone();
+pub(crate) struct ProbePumpInit {
+    pub body: Incoming,
+    pub conn: ActiveHttpConn,
+    pub origin: OriginKey,
+    pub pool: TransportPool,
+    pub clock: Arc<dyn Clock>,
+    pub expected_total_size: Option<u64>,
+    pub idle_timeout: Duration,
+    pub trace_id: TraceId,
+}
+
+pub(crate) fn spawn_probe_ram_pump(init: ProbePumpInit) -> BufferedProbeStream {
+    let metrics_probe = init.conn.metrics_probe().clone();
     let raw_stream = HyperBodyStream::new(
-        body,
-        (origin, conn, pool),
-        expected_total_size,
-        Arc::clone(&clock),
-        trace_id,
+        init.body,
+        (init.origin, init.conn, init.pool),
+        init.expected_total_size,
+        Arc::clone(&init.clock),
+        init.trace_id,
     );
-    let watchdog = WatchdogByteStream::new(raw_stream, idle_timeout, trace_id);
-    BufferedProbeStream::spawn_from_stream(watchdog, metrics_probe, clock)
+    let watchdog = WatchdogByteStream::new(raw_stream, init.idle_timeout, init.trace_id);
+    BufferedProbeStream::spawn_from_stream(watchdog, metrics_probe, init.clock)
 }
 
 async fn run_probe_pump<S: ByteStream>(
@@ -194,7 +206,7 @@ async fn run_probe_pump<S: ByteStream>(
     tx: mpsc::Sender<AppResult<PermittedChunk>>,
     byte_sem: Arc<Semaphore>,
     stop_at_offset: Arc<AtomicU64>,
-    buffered_bytes: Arc<AtomicUsize>,
+    #[cfg(test)] buffered_bytes: Arc<AtomicUsize>,
 ) {
     let mut pumped_bytes = 0_u64;
     loop {
@@ -222,6 +234,7 @@ async fn run_probe_pump<S: ByteStream>(
                     &tx,
                     &byte_sem,
                     &stop_at_offset,
+                    #[cfg(test)]
                     &buffered_bytes,
                     &mut pumped_bytes,
                 )
@@ -245,7 +258,7 @@ async fn enqueue_chunk_slices(
     tx: &mpsc::Sender<AppResult<PermittedChunk>>,
     byte_sem: &Arc<Semaphore>,
     stop_at_offset: &Arc<AtomicU64>,
-    buffered_bytes: &Arc<AtomicUsize>,
+    #[cfg(test)] buffered_bytes: &Arc<AtomicUsize>,
     pumped_bytes: &mut u64,
 ) -> bool {
     while !chunk.is_empty() {
@@ -268,11 +281,14 @@ async fn enqueue_chunk_slices(
         else {
             return false;
         };
+        #[cfg(test)]
         buffered_bytes.fetch_add(slice_len, Ordering::AcqRel);
         let item = PermittedChunk {
             bytes: piece,
             _permit: permit,
+            #[cfg(test)]
             buffered_bytes: Arc::clone(buffered_bytes),
+            #[cfg(test)]
             accounted_len: slice_len,
         };
         *pumped_bytes = pumped_bytes.saturating_add(slice_len as u64);

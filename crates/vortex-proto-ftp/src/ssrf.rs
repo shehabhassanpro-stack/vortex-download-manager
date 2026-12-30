@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use vortex_application::AppResult;
-use vortex_domain::{Clock, SystemClock, is_forbidden_ssrf_ip};
+#[cfg(test)]
+use vortex_domain::SystemClock;
+use vortex_domain::{Clock, is_forbidden_ssrf_ip};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::lru_pin::{
@@ -19,14 +21,18 @@ use crate::lru_pin::{
     normalize_fqdn,
 };
 
+#[cfg(not(any(test, feature = "test-utils")))]
+pub(crate) use happy_eyeballs::interleave_rfc8305_families;
 pub(crate) use happy_eyeballs::{
     connect_configured_socket, race_happy_eyeballs_v2, rotate_per_family_and_interleave,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use happy_eyeballs::{interleave_rfc8305_families, race_happy_eyeballs_with};
-pub use passive::{
-    parse_epsv_port, parse_pasv_addr, verify_passive_data_target,
-    verify_passive_data_target_for_control,
-};
+pub(crate) use passive::verify_passive_data_target_for_control;
+#[cfg(not(any(test, feature = "test-utils")))]
+pub(crate) use passive::{parse_epsv_port, parse_pasv_addr};
+#[cfg(any(test, feature = "test-utils"))]
+pub use passive::{parse_epsv_port, parse_pasv_addr, verify_passive_data_target};
 
 /// Duration (`60s`) a slow or failing peer IP is quarantined from round-robin selection.
 const SLOW_IP_QUARANTINE_DURATION: Duration = Duration::from_secs(60);
@@ -52,7 +58,8 @@ impl FtpResolver {
     ///
     /// # Errors
     /// Returns `VTX-NET-001` if system DNS configuration cannot be initialized.
-    pub fn new() -> AppResult<Self> {
+    #[cfg(test)]
+    pub(crate) fn new() -> AppResult<Self> {
         Self::with_clock(Arc::new(SystemClock::new()))
     }
 
@@ -187,12 +194,14 @@ impl FtpResolver {
     }
 
     /// Current count of public-pinned host entries retained in LRU.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn public_pinned_host_count(&self) -> usize {
         self.public_pinned_hosts.lock().map_or(0, |pins| pins.len())
     }
 
     /// Current count of quarantined peer IPs retained in LRU.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn quarantined_ip_count(&self) -> usize {
         self.quarantined_ips.lock().map_or(0, |q| q.len())
@@ -217,6 +226,7 @@ impl FtpResolver {
     }
 
     /// Pins `host` as public (normalizing trailing dots) for Anti-DNS-Rebinding verification.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pin_host_as_public_for_test(&self, host: &str) {
         let normalized = normalize_fqdn(host);
         if let Ok(mut pins) = self.public_pinned_hosts.lock() {

@@ -11,7 +11,7 @@ use vortex_domain::Clock;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::client::MAX_RESPONSE_HEADERS;
-use crate::client_request::total_header_bytes;
+use crate::client::request::total_header_bytes;
 use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey, TransportPool};
 
 pub(crate) struct EmptyByteStream {

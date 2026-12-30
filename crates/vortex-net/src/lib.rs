@@ -1,53 +1,45 @@
-//! HTTP/1.1-HTTPS network adapter (`HttpByteSource`), kernel TCP RTT metrics (`WSAIoctl(SIO_TCP_INFO)`),
-//! RFC 9110 `If-Range`, SSRF & Cross-Origin guards, and Resilience Engine (`crates/vortex-net` —
-//! Level 3, `P1-T14` → `P1-T17`).
+//! HTTP/1.1 & High-BDP HTTP/2 network adapter (`HttpByteSource`), kernel TCP RTT metrics
+//! (`WSAIoctl(SIO_TCP_INFO)`), RFC 9110 `If-Range`, SSRF & Cross-Origin guards, and Resilience
+//! Engine (`crates/vortex-net` — Level 3, `P1-T14` → `P1-T17`, `R3-T01`, `R3-T02`, `R5-T07`).
 
-pub mod client;
-mod client_request;
-pub mod connector;
-pub mod digest;
-pub mod error_classify;
-pub mod headers;
-pub mod lru_pin;
-pub mod metrics;
-pub mod probe_pump;
-pub mod redirect_policy;
-pub mod resilience;
+mod client;
+mod connector;
+mod digest;
+mod error_classify;
+mod headers;
+mod lru_pin;
+mod metrics;
+mod probe_pump;
+mod redirect_policy;
+mod resilience;
 mod streams;
 
-pub use client::{HttpByteSource, HttpClientConfig, MAX_REDIRECT_HOPS, MAX_RESPONSE_HEADERS};
+pub use client::{HttpByteSource, HttpClientConfig};
+
+#[cfg(any(test, feature = "test-utils"))]
 pub use connector::{
-    HTTP1_READ_BUF_BYTES, HTTP2_CONN_WINDOW_BYTES, HTTP2_MAX_FRAME_SIZE_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, MAX_HTTP1_HEADER_BUF_BYTES, TransportPool,
-    interleave_rfc8305_families, race_happy_eyeballs_with,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, TransportPool, interleave_rfc8305_families,
+    race_happy_eyeballs_with,
 };
-pub use digest::{extract_server_checksum, is_full_entity_for_content_md5};
-pub use error_classify::{
-    MAX_ERROR_BODY_SNIFF_BYTES, classify_http_error_response, decompress_error_body_bounded,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use digest::extract_server_checksum;
+#[cfg(any(test, feature = "test-utils"))]
 pub use headers::{
-    MAX_RETRY_AFTER_MS, ParsedContentRange, extract_resume_validators, is_forbidden_ssrf_ip,
-    is_same_origin, is_stripped_caller_header, parse_content_disposition_filename,
-    parse_content_range, parse_disposition_raw_and_sanitized, parse_disposition_str,
-    parse_http_date_epoch_secs, parse_retry_after_ms,
+    ParsedContentRange, extract_resume_validators, parse_content_range,
+    parse_disposition_raw_and_sanitized, parse_http_date_epoch_secs, parse_retry_after_ms,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use lru_pin::{
-    BoundedLruMap, MAX_CIRCUIT_BREAKER_HOSTS, MAX_PUBLIC_PINNED_HOSTS, MAX_QUARANTINED_IPS,
-    normalize_fqdn,
+    MAX_CIRCUIT_BREAKER_HOSTS, MAX_PUBLIC_PINNED_HOSTS, MAX_QUARANTINED_IPS, normalize_fqdn,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use metrics::{
-    DEFAULT_MIN_RTT_WINDOW_NS, MIN_RTT_WINDOW_MS, SocketMetricsProbe, TrackedTcpStream,
-    WindowedMinFilter,
+    DEFAULT_MIN_RTT_WINDOW_NS, SocketMetricsProbe, TrackedTcpStream, WindowedMinFilter,
 };
-pub use probe_pump::{BufferedProbeStream, PROBE_RAM_PUMP_MAX_BYTES};
-pub use redirect_policy::{
-    RedirectSessionState, RedirectStatusClass, classify_redirect_status, evaluate_redirect_target,
-    scrub_referer_cross_origin,
-};
-pub use resilience::{
-    BASE_BACKOFF_MS, CircuitState, DEFAULT_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_CIRCUIT_OPEN_MS,
-    HostCircuitBreaker, MAX_BACKOFF_MS, WatchdogByteStream, compute_backoff_delay_ms,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use redirect_policy::evaluate_redirect_target;
+#[cfg(any(test, feature = "test-utils"))]
+pub use resilience::{CircuitState, HostCircuitBreaker};
 
 /// Layer identifier used by Composition Root smoke checks.
 #[must_use]
@@ -336,7 +328,6 @@ mod tests {
             rl_err.as_api_error().recoverability().retry_after_ms(),
             Some(3_000)
         );
-        assert_eq!(compute_backoff_delay_ms(0, Some(3_000), 42), 3_000);
     }
 
     #[test]

@@ -1,13 +1,19 @@
 [package]
 name = "vortex-net"
-description = "HTTP/1.1-2-3 network adapter, TLS session resumption, kernel RTT metrics, and SSRF guard"
+description = "HTTP/1.1 & High-BDP HTTP/2 network adapter, TLS session resumption, kernel RTT metrics, and SSRF guard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+test-utils = []
 
 [dependencies]
 vortex-error.workspace = true
@@ -40,3 +46,27 @@ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 vortex-domain = { workspace = true, features = ["test-utils"] }
 vortex-test-lab.workspace = true
+
+[[test]]
+name = "dns_rebinding_lru"
+required-features = ["test-utils"]
+
+[[test]]
+name = "header_and_range_bounds"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t01_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t02_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "redirect_hardening"
+required-features = ["test-utils"]
+
+[[test]]
+name = "ssrf_pool_isolation"
+required-features = ["test-utils"]

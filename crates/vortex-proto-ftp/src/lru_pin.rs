@@ -6,27 +6,27 @@ use std::hash::Hash;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// Maximum public-pinned hosts retained in `O(1)` LRU (`C3-022` / `BP01 §2.5`).
-pub const MAX_PUBLIC_PINNED_HOSTS: usize = 4_096;
+pub(crate) const MAX_PUBLIC_PINNED_HOSTS: usize = 4_096;
 
 /// Maximum quarantined slow/failing peer IPs retained (`C3-022` / `BP01 §2.5`).
-pub const MAX_QUARANTINED_IPS: usize = 2_048;
+pub(crate) const MAX_QUARANTINED_IPS: usize = 2_048;
 
 /// Maximum per-host round-robin IP striping cursors retained (`C3-022`).
-pub const MAX_HOST_RR_CURSORS: usize = 2_048;
+pub(crate) const MAX_HOST_RR_CURSORS: usize = 2_048;
 
 /// Maximum per-origin RTT `WindowedMinFilter` entries retained (`C3-025`).
-pub const MAX_HOST_MIN_FILTERS: usize = 1_024;
+pub(crate) const MAX_HOST_MIN_FILTERS: usize = 1_024;
 
 /// Maximum per-origin `EPSV`/`CWD` capability cache entries retained (`C3-023`).
-pub const MAX_ORIGIN_CAPABILITIES: usize = 1_024;
+pub(crate) const MAX_ORIGIN_CAPABILITIES: usize = 1_024;
 
 /// Maximum distinct authenticated FTP origins held in `FtpControlPool` (`C3-025`).
-pub const MAX_POOL_ORIGINS: usize = 128;
+pub(crate) const MAX_POOL_ORIGINS: usize = 128;
 
 /// Normalizes a hostname / FQDN by trimming outer whitespace, stripping IPv6 brackets `[`/`]`,
 /// stripping all trailing DNS root dots (`.`), and folding ASCII to lowercase (`C3-022`).
 #[must_use]
-pub fn normalize_fqdn(host: &str) -> String {
+pub(crate) fn normalize_fqdn(host: &str) -> String {
     host.trim()
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
@@ -44,7 +44,7 @@ struct LruSlot<K, V> {
 /// Safe `O(1)` access-ordered bounded LRU map backed by `FxHashMap` and a slab-allocated
 /// doubly-linked list (zero `unsafe`, zero `.clear()` wipe-alls — `C3-022`).
 #[derive(Debug)]
-pub struct BoundedLruMap<K, V> {
+pub(crate) struct BoundedLruMap<K, V> {
     capacity: usize,
     nodes: Vec<Option<LruSlot<K, V>>>,
     free_slots: Vec<usize>,
@@ -70,47 +70,33 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
 
     /// Current number of live entries.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.index.len()
     }
 
     /// Returns `true` when the map holds zero entries.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.index.is_empty()
-    }
-
-    /// Configured maximum capacity.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Returns `true` if `key` is currently present without altering recency order.
     #[must_use]
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.index.contains_key(key)
     }
 
     /// Iterates over all live values without altering recency order.
-    pub fn values(&self) -> impl Iterator<Item = &V> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.nodes
             .iter()
             .filter_map(|slot| slot.as_ref().map(|n| &n.value))
     }
 
-    /// Looks up `key` without modifying recency order.
-    #[must_use]
-    pub fn peek(&self, key: &K) -> Option<&V> {
-        let idx = *self.index.get(key)?;
-        self.nodes
-            .get(idx)
-            .and_then(Option::as_ref)
-            .map(|n| &n.value)
-    }
-
     /// Looks up `key` in `O(1)` and promotes it to MRU (`head`).
-    pub fn get(&mut self, key: &K) -> Option<&V> {
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
         self.nodes

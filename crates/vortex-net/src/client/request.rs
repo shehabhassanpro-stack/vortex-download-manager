@@ -18,7 +18,7 @@ use vortex_domain::ByteRange;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::ExposeSecret;
 
-use crate::client::MAX_RESPONSE_HEADERS;
+use super::MAX_RESPONSE_HEADERS;
 use crate::connector::{ActiveHttpConn, MAX_HTTP1_HEADER_BUF_BYTES, OriginKey};
 use crate::digest::extract_server_checksum;
 use crate::error_classify::clean_mime;
@@ -32,6 +32,14 @@ use crate::streams::EmptyByteStream;
 
 /// Maximum time spent draining a `3xx` redirect body to reuse an HTTP/1.1 Keep-Alive socket (`C3-005`).
 const REDIRECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bundled wire-shaping options for [`build_http_request`].
+#[derive(Clone, Copy)]
+pub(crate) struct RequestBuildOptions<'a> {
+    pub range_header: &'a str,
+    pub if_range_header: Option<&'a str>,
+    pub is_http2: bool,
+}
 
 pub(crate) fn origin_key_from_url(url: &Url, trace_id: TraceId) -> AppResult<OriginKey> {
     let Some(host) = url.host_str() else {
@@ -130,37 +138,34 @@ fn authority_for_origin(origin: &OriginKey) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_http_request(
     session: &RedirectSessionState,
     origin: &OriginKey,
     req: &ResourceRequest,
-    range_header: &str,
-    if_range_header: Option<&str>,
-    is_http2: bool,
+    opts: RequestBuildOptions<'_>,
     trace_id: TraceId,
 ) -> AppResult<Request<Empty<Bytes>>> {
-    let wire_uri = sanitize_request_uri_for_wire(session.current_url(), origin, is_http2);
+    let wire_uri = sanitize_request_uri_for_wire(session.current_url(), origin, opts.is_http2);
     let mut builder = Request::builder().method(Method::GET).uri(wire_uri);
 
-    if !is_http2 {
+    if !opts.is_http2 {
         builder = builder.header(HOST, authority_for_origin(origin));
     }
 
     builder = builder
-        .header(RANGE, range_header)
+        .header(RANGE, opts.range_header)
         .header(ACCEPT_ENCODING, "identity");
 
     let has_valid_custom_accept = session.send_custom_headers()
         && req.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("accept")
-                && !is_stripped_caller_header(k, v, is_http2)
+                && !is_stripped_caller_header(k, v, opts.is_http2)
                 && HeaderValue::from_str(v).is_ok()
         });
     if !has_valid_custom_accept {
         builder = builder.header(ACCEPT, "*/*");
     }
-    if let Some(if_range_val) = if_range_header {
+    if let Some(if_range_val) = opts.if_range_header {
         builder = builder.header(IF_RANGE, if_range_val);
     }
 
@@ -177,7 +182,7 @@ pub(crate) fn build_http_request(
         builder = builder.header(REFERER, hv);
     }
 
-    builder = append_caller_and_secret_headers(builder, session, req, is_http2);
+    builder = append_caller_and_secret_headers(builder, session, req, opts.is_http2);
 
     builder.body(Empty::new()).map_err(|e| {
         VortexError::coded(
@@ -462,8 +467,18 @@ mod tests {
         let session = RedirectSessionState::try_new(&req, trace).unwrap();
         let origin = origin_key_from_url(session.current_url(), trace).unwrap();
 
-        let h2_req =
-            build_http_request(&session, &origin, &req, "bytes=0-", None, true, trace).unwrap();
+        let h2_req = build_http_request(
+            &session,
+            &origin,
+            &req,
+            RequestBuildOptions {
+                range_header: "bytes=0-",
+                if_range_header: None,
+                is_http2: true,
+            },
+            trace,
+        )
+        .unwrap();
         assert_eq!(
             h2_req.uri().to_string(),
             "https://cdn.example.com/file.bin?id=1"
@@ -476,10 +491,58 @@ mod tests {
         assert_eq!(h2_req.headers().get(RANGE).unwrap(), "bytes=0-");
         assert_eq!(h2_req.headers().get("x-allowed").unwrap(), "good");
 
-        let h1_req =
-            build_http_request(&session, &origin, &req, "bytes=0-", None, false, trace).unwrap();
+        let h1_req = build_http_request(
+            &session,
+            &origin,
+            &req,
+            RequestBuildOptions {
+                range_header: "bytes=0-",
+                if_range_header: None,
+                is_http2: false,
+            },
+            trace,
+        )
+        .unwrap();
         assert_eq!(h1_req.uri().to_string(), "/file.bin?id=1");
         assert_eq!(h1_req.headers().get(HOST).unwrap(), "cdn.example.com");
         assert_eq!(h1_req.headers().get(RANGE).unwrap(), "bytes=0-");
+    }
+
+    #[test]
+    fn validates_response_header_bounds_and_206_content_range_length_match() {
+        let trace = TraceId::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_static("bytes 100-199/1000"),
+        );
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("100"));
+        let range = ByteRange::new(100, 200, trace).unwrap();
+        assert_eq!(
+            verify_open_range_content_range(&h, range, trace).unwrap(),
+            Some(1000)
+        );
+
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("99"));
+        assert_eq!(
+            verify_open_range_content_range(&h, range, trace)
+                .unwrap_err()
+                .code(),
+            ErrorCode::NetMalformedResponse
+        );
+
+        let mut bomb = HeaderMap::new();
+        for i in 0..=MAX_RESPONSE_HEADERS {
+            bomb.insert(
+                HeaderName::from_bytes(format!("x-h-{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        assert_eq!(
+            validate_response_header_bounds(&bomb, trace)
+                .unwrap_err()
+                .code(),
+            ErrorCode::NetMalformedResponse
+        );
     }
 }

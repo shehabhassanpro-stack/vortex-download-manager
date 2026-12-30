@@ -26,7 +26,7 @@ vortex-error.workspace = true
 vortex-io.workspace = true
 vortex-ipc = { workspace = true, features = ["client"] }
 vortex-media.workspace = true
-vortex-net.workspace = true
+vortex-net = { workspace = true, features = ["test-utils"] }
 vortex-observability.workspace = true
 vortex-storage.workspace = true
 vortex-test-lab.workspace = true

@@ -1,5 +1,5 @@
-//! Network resilience engine: AWS Full-Jitter Backoff, Monotonic Origin-Keyed Single-Trial
-//! Half-Open Circuit Breaker (`C3-010` / `W3-R3-05`), and 30-second Stall Watchdog (`P1-T17`).
+//! Network resilience engine: Monotonic Origin-Keyed Single-Trial Half-Open Circuit Breaker
+//! (`C3-010` / `W3-R3-05`) and 30-second Stall Watchdog (`P1-T17`, `C3-017`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,47 +17,14 @@ use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, Vor
 
 use crate::lru_pin::{BoundedLruMap, MAX_CIRCUIT_BREAKER_HOSTS, normalize_fqdn};
 
-/// Base retry delay (`500 ms` — `§8.6.2`).
-pub const BASE_BACKOFF_MS: u64 = 500;
-
-/// Maximum retry delay ceiling (`300,000 ms` = `5 minutes` — `§8.6.2`).
-pub const MAX_BACKOFF_MS: u64 = 300_000;
-
 /// Default consecutive transient failure count before opening host circuit (`5`).
-pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
+pub(crate) const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 
 /// Default Circuit Breaker open-state cooldown (`15,000 ms`).
-pub const DEFAULT_CIRCUIT_OPEN_MS: u64 = 15_000;
+pub(crate) const DEFAULT_CIRCUIT_OPEN_MS: u64 = 15_000;
 
 /// Default brief retry delay returned when a single `HalfOpen` trial is already in flight.
 const HALF_OPEN_IN_FLIGHT_RETRY_MS: u64 = 250;
-
-/// Computes Full-Jitter Exponential Backoff (`§8.6.2`):
-/// `d_k = Uniform(0, min(d_max, d_base * 2^k))`
-/// giving absolute priority to `server_retry_after_ms` when provided by `429` / `503`.
-#[must_use]
-pub fn compute_backoff_delay_ms(
-    attempt: u32,
-    server_retry_after_ms: Option<u64>,
-    jitter_seed: u64,
-) -> u64 {
-    if let Some(explicit_ms) = server_retry_after_ms {
-        return explicit_ms.clamp(100, MAX_BACKOFF_MS);
-    }
-    let shift = attempt.min(20);
-    let exp_cap = BASE_BACKOFF_MS
-        .saturating_mul(1_u64 << shift)
-        .min(MAX_BACKOFF_MS);
-    if exp_cap == 0 {
-        return BASE_BACKOFF_MS;
-    }
-    // SplitMix64 deterministic/fast uniform draw in `[50ms, exp_cap]`
-    let mut z = jitter_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let rnd = z ^ (z >> 31);
-    (rnd % (exp_cap + 1)).max(50)
-}
 
 /// Circuit breaker state for an origin (`Closed -> Open -> HalfOpen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +74,7 @@ impl HostCircuitBreaker {
     }
 
     /// Current number of tracked failing/open origin entries (`<= 1,024` — `C3-008`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn tracked_host_count(&self) -> usize {
         self.hosts
@@ -287,6 +255,7 @@ impl HostCircuitBreaker {
     }
 
     /// Inspects current [`CircuitState`] for `origin`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn state_of(&self, origin: &str) -> CircuitState {
         let key = normalize_breaker_key(origin);
@@ -458,5 +427,46 @@ mod tests {
         cb.release_half_open_trial("https://cdn.test:443");
         assert!(cb.check_permitted("https://cdn.test:443", trace).is_ok());
         assert!(cb.check_permitted("https://cdn.test:443", trace).is_err());
+    }
+
+    #[tokio::test]
+    async fn watchdog_byte_stream_delivers_ready_chunks_and_fails_on_stall() {
+        use std::collections::VecDeque;
+        use vortex_application::ByteStreamExt;
+
+        struct StallingStream {
+            chunks: VecDeque<Bytes>,
+        }
+
+        impl ByteStream for StallingStream {
+            fn poll_next_chunk(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<AppResult<Option<Bytes>>> {
+                if let Some(chunk) = self.chunks.pop_front() {
+                    Poll::Ready(Ok(Some(chunk)))
+                } else {
+                    Poll::Pending
+                }
+            }
+
+            fn transport_metrics(&self) -> TransportMetrics {
+                TransportMetrics::default()
+            }
+
+            fn set_stop_offset(&self, _stop_offset: u64) {}
+        }
+
+        let trace = TraceId::new();
+        let inner = StallingStream {
+            chunks: VecDeque::from([Bytes::from_static(b"hello")]),
+        };
+        let mut guarded = WatchdogByteStream::new(inner, Duration::from_millis(20), trace);
+        assert_eq!(
+            guarded.next_chunk().await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        let err = guarded.next_chunk().await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NetConnectionLost);
     }
 }

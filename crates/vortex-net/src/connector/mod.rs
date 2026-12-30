@@ -4,47 +4,44 @@
 //! (`C3-002`), and High-BDP Multi-Connection `HTTP/2` Pool (`16/64 MiB` windows — `C3-004`/`C3-005`).
 
 mod dial;
-pub mod h2_pool;
-pub mod happy_eyeballs;
+mod h1_pool;
+pub(crate) mod h2_pool;
+pub(crate) mod happy_eyeballs;
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use hickory_resolver::TokioResolver;
-use http::Request;
-use http_body_util::Empty;
-use hyper::body::Incoming;
-use hyper::client::conn::http1;
 use tokio_rustls::TlsConnector;
 use vortex_application::AppResult;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-pub use h2_pool::{HTTP2_CONN_WINDOW_BYTES, HTTP2_MAX_FRAME_SIZE_BYTES, HTTP2_STREAM_WINDOW_BYTES};
-pub use happy_eyeballs::{interleave_rfc8305_families, race_happy_eyeballs_with};
+pub(crate) use h1_pool::{ActiveHttpConn, H1IdlePool, PooledHttp1Conn};
+#[cfg(any(test, feature = "test-utils"))]
+pub use h2_pool::{HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES};
+pub use happy_eyeballs::interleave_rfc8305_families;
+#[cfg(any(test, feature = "test-utils"))]
+pub use happy_eyeballs::race_happy_eyeballs_with;
 
 use dial::{build_tls_client_config, build_tokio_resolver};
-use h2_pool::{CheckedOutHttp2Conn, H2PoolState};
+use h2_pool::H2PoolState;
 use happy_eyeballs::{
     SLOW_IP_QUARANTINE_DURATION, TLS_FAIL_IP_QUARANTINE_DURATION, stripe_and_order_candidates,
 };
 
 use crate::headers::is_forbidden_ssrf_ip;
 use crate::lru_pin::{
-    BoundedLruMap, MAX_HOST_MIN_FILTERS, MAX_HOST_RR_CURSORS, MAX_IDLE_HTTP1_ORIGINS,
-    MAX_PUBLIC_PINNED_HOSTS, MAX_QUARANTINED_IPS, normalize_fqdn,
+    BoundedLruMap, MAX_HOST_MIN_FILTERS, MAX_HOST_RR_CURSORS, MAX_PUBLIC_PINNED_HOSTS,
+    MAX_QUARANTINED_IPS, normalize_fqdn,
 };
-use crate::metrics::{SocketMetricsProbe, WindowedMinFilter};
-
-/// Maximum idle Keep-Alive HTTP/1.1 sockets retained per origin (`32`).
-const MAX_IDLE_PER_ORIGIN: usize = 32;
+use crate::metrics::WindowedMinFilter;
 
 /// Strict HTTP response header byte ceiling (`64 KiB` — `TH-27` Header-Bomb defense).
-pub const MAX_HTTP1_HEADER_BUF_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HTTP1_HEADER_BUF_BYTES: usize = 64 * 1024;
 
 /// High-throughput HTTP/1.1 socket read buffer (`512 KiB` — `P1.7-T03` / `ADR-021`).
-pub const HTTP1_READ_BUF_BYTES: usize = 512 * 1024;
+pub(crate) const HTTP1_READ_BUF_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct OriginKey {
@@ -59,54 +56,15 @@ pub(crate) struct PoolKey {
     pub enforce_public_ip: bool,
 }
 
-pub(crate) struct PooledHttp1Conn {
-    pub sender: http1::SendRequest<Empty<Bytes>>,
-    pub metrics_probe: SocketMetricsProbe,
-    pub peer_ip: IpAddr,
-    pub enforce_public_ip: bool,
-    pub reused: bool,
-}
-
-/// Active checked-out HTTP/1.1 or HTTP/2 connection.
-pub(crate) enum ActiveHttpConn {
-    Http1(PooledHttp1Conn),
-    Http2(CheckedOutHttp2Conn),
-}
-
-impl ActiveHttpConn {
-    pub(crate) fn metrics_probe(&self) -> &SocketMetricsProbe {
-        match self {
-            Self::Http1(c) => &c.metrics_probe,
-            Self::Http2(c) => &c.metrics_probe,
-        }
-    }
-
-    pub(crate) const fn is_reused(&self) -> bool {
-        match self {
-            Self::Http1(c) => c.reused,
-            Self::Http2(c) => c.reused,
-        }
-    }
-
-    pub(crate) async fn send_request(
-        &mut self,
-        req: Request<Empty<Bytes>>,
-    ) -> Result<http::Response<Incoming>, hyper::Error> {
-        match self {
-            Self::Http1(c) => c.sender.send_request(req).await,
-            Self::Http2(c) => c.sender.send_request(req).await,
-        }
-    }
-}
-
 /// Shared connector + bounded HTTP/1.1 Keep-Alive & High-BDP Multi-Connection HTTP/2 pool.
 #[derive(Clone)]
 pub struct TransportPool {
     resolver: Arc<TokioResolver>,
     tls_connector: TlsConnector,
     enable_http2: bool,
+    #[cfg(any(test, feature = "test-utils"))]
     http2_prior_knowledge_for_test: bool,
-    idle_http1_pool: Arc<Mutex<BoundedLruMap<PoolKey, Vec<PooledHttp1Conn>>>>,
+    h1_pool: H1IdlePool,
     h2_pool: H2PoolState,
     host_min_filters: Arc<Mutex<BoundedLruMap<String, Arc<Mutex<WindowedMinFilter>>>>>,
     public_pinned_hosts: Arc<Mutex<BoundedLruMap<String, bool>>>,
@@ -129,18 +87,19 @@ impl TransportPool {
     ///
     /// # Errors
     /// Returns `VTX-NET-003` or `VTX-NET-001` if DNS or OS TLS certificate verifier init fails.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(connect_timeout: Duration) -> AppResult<Self> {
         Self::new_with_options(connect_timeout, true, false)
     }
 
-    /// Initializes [`TransportPool`] with explicit `HTTP/2` and test prior-knowledge options.
+    /// Initializes [`TransportPool`] with explicit `HTTP/2` options.
     ///
     /// # Errors
     /// Returns `VTX-NET-003` or `VTX-NET-001` if DNS or OS TLS verifier init fails.
-    pub fn new_with_options(
+    pub(crate) fn new_with_options(
         connect_timeout: Duration,
         enable_http2: bool,
-        http2_prior_knowledge_for_test: bool,
+        #[cfg(any(test, feature = "test-utils"))] http2_prior_knowledge_for_test: bool,
     ) -> AppResult<Self> {
         let resolver = build_tokio_resolver()?;
         let tls_cfg = build_tls_client_config(enable_http2)?;
@@ -149,10 +108,9 @@ impl TransportPool {
             resolver: Arc::new(resolver),
             tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
             enable_http2,
+            #[cfg(any(test, feature = "test-utils"))]
             http2_prior_knowledge_for_test,
-            idle_http1_pool: Arc::new(Mutex::new(BoundedLruMap::with_capacity(
-                MAX_IDLE_HTTP1_ORIGINS,
-            ))),
+            h1_pool: H1IdlePool::new(),
             h2_pool: H2PoolState::new(),
             host_min_filters: Arc::new(Mutex::new(BoundedLruMap::with_capacity(
                 MAX_HOST_MIN_FILTERS,
@@ -315,7 +273,7 @@ impl TransportPool {
     }
 
     /// Quarantines an Edge IP that failed a TLS handshake for `120s` (`C3-015`).
-    pub fn quarantine_tls_failed_ip(&self, ip: IpAddr) {
+    pub(super) fn quarantine_tls_failed_ip(&self, ip: IpAddr) {
         self.quarantine_ip_for(ip, TLS_FAIL_IP_QUARANTINE_DURATION);
     }
 
@@ -332,6 +290,7 @@ impl TransportPool {
     }
 
     /// Marks `host` as public-pinned (normalized FQDN, used by Anti-DNS-Rebinding tests — `TH-26`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pin_host_as_public_for_test(&self, host: &str) {
         let mut pins = self
             .public_pinned_hosts
@@ -357,8 +316,11 @@ impl TransportPool {
             return Ok(conn);
         }
 
+        #[cfg(any(test, feature = "test-utils"))]
         let may_use_h2 =
             self.enable_http2 && (origin.scheme == "https" || self.http2_prior_knowledge_for_test);
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let may_use_h2 = self.enable_http2 && origin.scheme == "https";
         if may_use_h2 && let Some(dial_lock) = self.h2_pool.single_flight_lock(&pool_key) {
             let _guard = dial_lock.lock().await;
             if let Some(conn) = self.try_checkout_warm(&pool_key, trace_id).await? {
@@ -393,7 +355,7 @@ impl TransportPool {
             }
         }
 
-        while let Some(mut h1) = self.pop_idle_http1(pool_key) {
+        while let Some(mut h1) = self.h1_pool.pop(pool_key) {
             self.verify_pooled_peer_ip(
                 &pool_key.origin.host,
                 h1.peer_ip,
@@ -409,41 +371,10 @@ impl TransportPool {
         Ok(None)
     }
 
-    fn pop_idle_http1(&self, pool_key: &PoolKey) -> Option<PooledHttp1Conn> {
-        let mut map = self
-            .idle_http1_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let popped = map.get_mut(pool_key)?.pop();
-        if map.peek(pool_key).is_some_and(Vec::is_empty) {
-            let _ = map.remove(pool_key);
-        }
-        popped
-    }
-
     /// Returns a healthy HTTP/1.1 Keep-Alive connection to the bounded idle pool or prunes dead H2.
     pub(crate) fn checkin(&self, origin: OriginKey, conn: ActiveHttpConn) {
         match conn {
-            ActiveHttpConn::Http1(c) => {
-                if c.sender.is_closed() {
-                    return;
-                }
-                let key = PoolKey {
-                    origin,
-                    enforce_public_ip: c.enforce_public_ip,
-                };
-                let mut map = self
-                    .idle_http1_pool
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(list) = map.get_mut(&key) {
-                    if list.len() < MAX_IDLE_PER_ORIGIN {
-                        list.push(c);
-                    }
-                } else {
-                    map.insert(key, vec![c]);
-                }
-            }
+            ActiveHttpConn::Http1(c) => self.h1_pool.checkin(origin, c),
             ActiveHttpConn::Http2(c) => {
                 let key = PoolKey {
                     origin,
@@ -485,6 +416,7 @@ impl TransportPool {
     }
 
     /// Current count of warm idle HTTP/1.1 Keep-Alive or live HTTP/2 connections cached for origin.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn idle_connection_count(&self, scheme: &str, host: &str, port: u16) -> usize {
         let origin = OriginKey {
@@ -492,26 +424,12 @@ impl TransportPool {
             host: host.to_ascii_lowercase(),
             port,
         };
-        let h1: usize = {
-            let map = self
-                .idle_http1_pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            [false, true]
-                .into_iter()
-                .map(|enforce_public_ip| {
-                    let key = PoolKey {
-                        origin: origin.clone(),
-                        enforce_public_ip,
-                    };
-                    map.peek(&key).map_or(0, Vec::len)
-                })
-                .sum()
-        };
-        h1 + self.h2_pool.live_conn_count_for_origin(&origin)
+        self.h1_pool.idle_count_for_origin(&origin)
+            + self.h2_pool.live_conn_count_for_origin(&origin)
     }
 
     /// Active in-flight HTTP/2 stream count across live pooled connections for `(scheme, host, port)`.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn active_http2_streams(&self, scheme: &str, host: &str, port: u16) -> usize {
         let origin = OriginKey {
@@ -523,6 +441,7 @@ impl TransportPool {
     }
 
     /// Current number of hosts retained in the bounded `public_pinned_hosts` LRU (`<= 4,096`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn public_pinned_host_count(&self) -> usize {
         self.public_pinned_hosts
@@ -532,6 +451,7 @@ impl TransportPool {
     }
 
     /// Current number of quarantined edge IPs retained in the bounded LRU (`<= 2,048`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn quarantined_ip_count(&self) -> usize {
         self.quarantined_ips
@@ -541,6 +461,7 @@ impl TransportPool {
     }
 
     /// Returns `true` if `ip` is currently within its quarantine window.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_ip_quarantined(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
