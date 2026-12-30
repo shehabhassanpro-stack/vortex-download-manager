@@ -133,6 +133,7 @@ impl BoundedReadPool {
         self.read_query_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn read_query_count(&self) -> u64 {
         self.read_query_count.load(Ordering::Relaxed)
     }

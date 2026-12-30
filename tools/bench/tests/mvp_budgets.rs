@@ -38,7 +38,9 @@ use vortex_domain::{
     ByteRange, Checksum, DomainEvent, DownloadId, DownloadState, HashAlgorithm, Priority, RangeSet,
     ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor, EventRecvOutcome, EventSubscription};
+use vortex_engine::{
+    BroadcastEventBus, EngineSupervisor, EventRecvOutcome, EventSubscription, SupervisorConfig,
+};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -443,17 +445,17 @@ async fn build_bench_harness(max_conns: u8, tid: TraceId) -> BenchHarness {
     let event_bus = Arc::new(BroadcastEventBus::default());
     let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
 
-    let supervisor = EngineSupervisor::start(
-        spy.clone(),
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
+        byte_source: spy.clone(),
         sink_factory,
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg_mgr.clone(),
-        bus_dyn.clone(),
-        clock.clone(),
-    );
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo.clone(),
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg_mgr.clone(),
+        event_bus: bus_dyn.clone(),
+        clock: clock.clone(),
+    });
 
     let app = ApplicationService::new(ApplicationDeps {
         byte_source: spy,

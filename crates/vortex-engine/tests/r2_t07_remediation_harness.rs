@@ -33,7 +33,7 @@ use vortex_domain::{
     ByteRange, DownloadId, DownloadState, FakeClock, Priority, QueueId, ResumeValidators,
     SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_observability::SecretString;
@@ -98,17 +98,17 @@ async fn w2_t17_c2_041_shutdown_synchronously_drains_all_background_tasks_and_ha
     );
 
     let lab = TestLabServer::spawn().await.unwrap();
-    let sup = EngineSupervisor::start(
-        http.clone(),
-        audited_sink.clone(),
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg_mgr.clone(),
-        event_bus.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http.clone(),
+        sink_factory: audited_sink.clone(),
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo.clone(),
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg_mgr.clone(),
+        event_bus: event_bus.clone(),
         clock,
-    );
+    });
     assert!(
         sup.live_engine_tasks() >= 4,
         "running supervisor must track persistence + reaper + projection + config_scheduler tasks"
@@ -173,17 +173,17 @@ async fn w2_t17_c2_041_shutdown_synchronously_drains_all_background_tasks_and_ha
 
     // Also verify `abort_abruptly()` synchronously drains ALL background tasks with zero leaks!
     let bus_b = Arc::new(BroadcastEventBus::default());
-    let sup_b = EngineSupervisor::start(
-        http,
-        audited_sink,
-        dl_repo,
-        ev_repo,
-        secrets,
+    let sup_b = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
+        sink_factory: audited_sink,
+        download_repo: dl_repo,
+        event_repo: ev_repo,
+        secret_store: secrets,
         platform,
-        cfg_mgr,
-        bus_b.clone(),
-        Arc::new(SystemClock::new()),
-    );
+        config_port: cfg_mgr,
+        event_bus: bus_b.clone(),
+        clock: Arc::new(SystemClock::new()),
+    });
     sup_b.abort_abruptly().await;
     assert_eq!(
         sup_b.live_engine_tasks(),

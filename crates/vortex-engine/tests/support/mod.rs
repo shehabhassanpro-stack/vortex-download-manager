@@ -31,7 +31,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Clock, Download, DownloadId, DownloadState, HashAlgorithm, Priority,
     QueueId, Resource, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{SafeJsUint, TraceId};
 use vortex_io::{SparseFileSink, SparseFileSinkFactory};
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -774,17 +774,17 @@ impl TestEngineHarness {
             Arc::new(HttpByteSource::new(Arc::clone(&clock), http_cfg).unwrap())
         });
 
-        let supervisor = EngineSupervisor::start(
+        let supervisor = EngineSupervisor::start(SupervisorConfig {
             byte_source,
             sink_factory,
-            dl_repo.clone(),
-            ev_repo.clone(),
-            secrets.clone(),
-            platform.clone(),
-            cfg_mgr.clone(),
-            event_bus.clone(),
-            clock.clone(),
-        );
+            download_repo: dl_repo.clone(),
+            event_repo: ev_repo.clone(),
+            secret_store: secrets.clone(),
+            platform: platform.clone(),
+            config_port: cfg_mgr.clone(),
+            event_bus: event_bus.clone(),
+            clock: clock.clone(),
+        });
 
         Self {
             _tmp: Some(tmp),

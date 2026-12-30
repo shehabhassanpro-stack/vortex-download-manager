@@ -38,7 +38,7 @@ mod supervisor_scheduler_unit_tests {
     };
 
     use crate::actors::BroadcastEventBus;
-    use crate::supervisor::{ActorSlot, EngineSupervisor, WaitingDownload};
+    use crate::supervisor::{ActorSlot, EngineSupervisor, SupervisorConfig, WaitingDownload};
     use crate::worker::ActorControlMsg;
 
     struct NoopSleep;
@@ -383,17 +383,17 @@ mod supervisor_scheduler_unit_tests {
         });
         let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
         let sf: Arc<dyn FileSinkFactory> = Arc::new(SparseFileSinkFactory::default());
-        let sup = EngineSupervisor::start(
-            Arc::new(DummySource),
-            sf,
-            repo.clone(),
-            ev_repo,
-            Arc::new(DummySecrets),
-            platform.clone(),
-            cfg,
-            bus,
+        let sup = EngineSupervisor::start(SupervisorConfig {
+            byte_source: Arc::new(DummySource),
+            sink_factory: sf,
+            download_repo: repo.clone(),
+            event_repo: ev_repo,
+            secret_store: Arc::new(DummySecrets),
+            platform: platform.clone(),
+            config_port: cfg,
+            event_bus: bus,
             clock,
-        );
+        });
         sup.attach_db_health(Arc::new(SpyDbHealth {
             order: Arc::clone(&order),
         }));

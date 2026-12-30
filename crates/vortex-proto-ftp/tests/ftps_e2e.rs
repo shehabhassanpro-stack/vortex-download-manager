@@ -24,7 +24,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Checksum, DomainEvent, Download, DownloadId, DownloadState,
     HashAlgorithm, Priority, QueueId, Resource, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, TraceId};
 use vortex_io::SparseFileSinkFactory;
 use vortex_platform::WindowsPlatform;
@@ -108,17 +108,17 @@ async fn run_16mib_segmented_ftps_e2e_with_pause_resume(
         Arc::clone(&ftp_source),
     ));
 
-    let supervisor = EngineSupervisor::start(
-        router,
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
+        byte_source: router,
         sink_factory,
-        dl_repo.clone(),
-        ev_repo,
-        secrets,
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
         platform,
-        cfg_mgr,
-        bus_dyn,
+        config_port: cfg_mgr,
+        event_bus: bus_dyn,
         clock,
-    );
+    });
 
     let url = server.url(scheme, "/pub/archive-16m.bin");
     let dl_id = DownloadId::new();

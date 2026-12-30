@@ -3,8 +3,6 @@
 //! lookahead trigger (`C2-037`), monotonic `Clock` pacing (`C2-038`), and continuous `bytes=0-`
 //! stream carry-over.
 
-#![forbid(unsafe_code)]
-
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -14,7 +12,6 @@ use vortex_domain::ByteRange;
 use vortex_error::{ErrorCode, VortexError};
 
 use super::env::WorkerReport;
-use super::io_pipeline::read_chunk_paced_draining_writes;
 use super::prefetch::{abort_prefetch_if_any, try_spawn_h2_prefetch};
 use super::range_loop::{OpenedLease, RangeWorkerState};
 use super::unbounded::SinglePrefixStream;
@@ -39,6 +36,26 @@ struct ActiveLeaseCursor {
     leftover_from_probe: Option<Bytes>,
 }
 
+impl ActiveLeaseCursor {
+    fn new(http_lease: ByteRange, now_mono_ns: u64, using_continuous_probe: bool) -> Self {
+        let h2_trigger = http_lease.start().saturating_add(
+            (http_lease.len().saturating_mul(H2_LOOKAHEAD_TRIGGER_NUM)) / H2_LOOKAHEAD_TRIGGER_DEN,
+        );
+        Self {
+            lease_t0_ns: now_mono_ns,
+            last_flush_ns: now_mono_ns,
+            last_rtt_poll_ns: now_mono_ns,
+            cursor: http_lease.start(),
+            slab_start: http_lease.start(),
+            lease_end: http_lease.end(),
+            h2_trigger,
+            lease_bytes_read: 0,
+            using_continuous_probe,
+            leftover_from_probe: None,
+        }
+    }
+}
+
 enum ReadAction {
     Continue,
     BreakLease,
@@ -51,21 +68,7 @@ impl RangeWorkerState {
         (http_lease, mut stream, using_continuous_probe): OpenedLease,
     ) -> bool {
         let now_mono_ns = self.env.clock.monotonic_ns();
-        let mut lc = ActiveLeaseCursor {
-            lease_t0_ns: now_mono_ns,
-            last_flush_ns: now_mono_ns,
-            last_rtt_poll_ns: now_mono_ns,
-            cursor: http_lease.start(),
-            slab_start: http_lease.start(),
-            lease_end: http_lease.end(),
-            h2_trigger: http_lease.start().saturating_add(
-                (http_lease.len().saturating_mul(H2_LOOKAHEAD_TRIGGER_NUM))
-                    / H2_LOOKAHEAD_TRIGGER_DEN,
-            ),
-            lease_bytes_read: 0,
-            using_continuous_probe,
-            leftover_from_probe: None,
-        };
+        let mut lc = ActiveLeaseCursor::new(http_lease, now_mono_ns, using_continuous_probe);
         let mut last_applied_stop = u64::MAX;
         let mut last_chunk_len = 16_384_u64;
 
@@ -82,16 +85,17 @@ impl RangeWorkerState {
                 }
             }
             let rem = Some(lc.lease_end.saturating_sub(lc.cursor));
-            let Some(next_res) = read_chunk_paced_draining_writes(
-                self.worker_id,
-                stream.as_mut(),
-                &mut last_chunk_len,
-                rem,
-                &mut self.writes,
-                &self.env,
-                &self.worker_cancel,
-            )
-            .await
+            let Some(next_res) = self
+                .writes
+                .read_chunk_paced_draining(
+                    self.worker_id,
+                    stream.as_mut(),
+                    &mut last_chunk_len,
+                    rem,
+                    &self.env,
+                    &self.worker_cancel,
+                )
+                .await
             else {
                 self.exit_on_cancel(lc.slab_start).await;
                 return false;
@@ -113,8 +117,6 @@ impl RangeWorkerState {
             }
         }
 
-        // C2-033 (`W2-R3-12`): On bounded HTTP `206` leases, drain the trailing `None` EOF frame
-        // BEFORE dropping `stream` so `hyper::Incoming` returns the socket to the Keep-Alive pool!
         if !lc.using_continuous_probe
             && lc.cursor == lc.lease_end
             && !self.drain_bounded_lease_eof(stream.as_mut(), &lc).await
@@ -354,11 +356,8 @@ impl RangeWorkerState {
         if lc.lease_bytes_read >= EARLY_SPEED_MIN_BYTES
             && elapsed_ns >= EARLY_SPEED_MIN_MS.saturating_mul(1_000_000)
         {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                self.worker_speed_bps =
-                    (lc.lease_bytes_read as f64) / ((elapsed_ns as f64 / 1e9).max(0.001));
-            }
+            let secs = (crate::numeric::u64_to_f64(elapsed_ns) / 1e9).max(0.001);
+            self.worker_speed_bps = crate::numeric::u64_to_f64(lc.lease_bytes_read) / secs;
         }
         if let Some(live_m) = live_metrics {
             self.tracker.record_rtt(live_m.rtt_us, live_m.min_rtt_us);
@@ -389,11 +388,8 @@ impl RangeWorkerState {
         self.tracker.flush_live_bytes(&self.env.session_live_bytes);
         self.tracker.clear_lease();
         let elapsed_ns = self.env.clock.monotonic_ns().saturating_sub(lc.lease_t0_ns);
-        #[allow(clippy::cast_precision_loss)]
-        {
-            self.worker_speed_bps =
-                (http_lease.len() as f64) / ((elapsed_ns as f64 / 1e9).max(0.001));
-        }
+        let secs = (crate::numeric::u64_to_f64(elapsed_ns) / 1e9).max(0.001);
+        self.worker_speed_bps = crate::numeric::u64_to_f64(http_lease.len()) / secs;
         let m = stream.transport_metrics();
         self.tracker.record_rtt(m.rtt_us, m.min_rtt_us);
         let probe_limit = self

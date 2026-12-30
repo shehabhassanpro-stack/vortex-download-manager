@@ -1,7 +1,5 @@
 //! Zero-`unsafe`, `O(1)` access-ordered slab-indexed doubly-linked [`BoundedLruMap`] (`C2-010`).
 
-#![forbid(unsafe_code)]
-
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -37,6 +35,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub(super) fn len(&self) -> usize {
         self.index.len()
     }

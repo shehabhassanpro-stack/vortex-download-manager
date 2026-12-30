@@ -48,10 +48,10 @@ use vortex_domain::{
     DownloadState, FakeClock, HashAlgorithm, Priority, QueueId, RangeSet, Resource,
     ResumeValidators,
 };
-use vortex_engine::actors::PersistenceHandle;
 use vortex_engine::{
     ActorControlMsg, BroadcastEventBus, EngineContext, HierarchicalRateLimiter,
-    MultiQueueScheduler, SmartHostProfileCache, SubmitDecision, run_download_actor,
+    MultiQueueScheduler, PersistenceHandle, SmartHostProfileCache, SubmitDecision,
+    run_download_actor,
 };
 use vortex_error::{ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 use vortex_observability::SecretString;

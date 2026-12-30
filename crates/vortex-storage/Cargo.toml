@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-utils = ["dep:ring"]
+
 [dependencies]
 vortex-error.workspace = true
 vortex-observability.workspace = true
@@ -22,13 +26,25 @@ toml.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 base64.workspace = true
-ring.workspace = true
+ring = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
 
+[target.'cfg(not(windows))'.dependencies]
+ring.workspace = true
+
 [dev-dependencies]
+ring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 vortex-domain = { workspace = true, features = ["test-utils"] }
+
+[[test]]
+name = "r2_t01_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "secrets_crypto_and_cascade"
+required-features = ["test-utils"]

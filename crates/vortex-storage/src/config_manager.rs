@@ -55,12 +55,28 @@ enum ConfigParseFailure {
 /// decoupled from strict IPC [`AppConfig`] deserialization.
 #[derive(Deserialize)]
 #[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
+struct ExtendedFeatureFlagsTomlWire {
+    enable_wasm_plugins: bool,
+    enable_youtube_hybrid: bool,
+}
+
+impl Default for ExtendedFeatureFlagsTomlWire {
+    fn default() -> Self {
+        let d = FeatureFlags::default();
+        Self {
+            enable_wasm_plugins: d.enable_wasm_plugins,
+            enable_youtube_hybrid: d.enable_youtube_hybrid,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
 struct FeatureFlagsTomlWire {
     enable_http3: bool,
     enable_ledbat: bool,
-    enable_wasm_plugins: bool,
-    enable_youtube_hybrid: bool,
+    #[serde(flatten)]
+    extended: ExtendedFeatureFlagsTomlWire,
 }
 
 impl Default for FeatureFlagsTomlWire {
@@ -69,8 +85,7 @@ impl Default for FeatureFlagsTomlWire {
         Self {
             enable_http3: d.enable_http3,
             enable_ledbat: d.enable_ledbat,
-            enable_wasm_plugins: d.enable_wasm_plugins,
-            enable_youtube_hybrid: d.enable_youtube_hybrid,
+            extended: ExtendedFeatureFlagsTomlWire::default(),
         }
     }
 }
@@ -102,27 +117,79 @@ impl Default for CaptureRulesTomlWire {
 
 #[derive(Deserialize)]
 #[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
+struct NetworkFlagsTomlWire {
+    auto_scale_connections: bool,
+    enable_http2: bool,
+    allow_private_network: bool,
+}
+
+impl Default for NetworkFlagsTomlWire {
+    fn default() -> Self {
+        let d = AppConfig::default();
+        Self {
+            auto_scale_connections: d.auto_scale_connections,
+            enable_http2: d.enable_http2,
+            allow_private_network: d.allow_private_network,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct BehaviorFlagsTomlWire {
+    auto_start_handoff: bool,
+    warm_instant_webview: bool,
+    prevent_sleep_while_active: bool,
+}
+
+impl Default for BehaviorFlagsTomlWire {
+    fn default() -> Self {
+        let d = AppConfig::default();
+        Self {
+            auto_start_handoff: d.auto_start_handoff,
+            warm_instant_webview: d.warm_instant_webview,
+            prevent_sleep_while_active: d.prevent_sleep_while_active,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct MonitorFlagsTomlWire {
+    clipboard_monitor_enabled: bool,
+    pause_on_metered_network: bool,
+}
+
+impl Default for MonitorFlagsTomlWire {
+    fn default() -> Self {
+        let d = AppConfig::default();
+        Self {
+            clipboard_monitor_enabled: d.clipboard_monitor_enabled,
+            pause_on_metered_network: d.pause_on_metered_network,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
 struct AppConfigTomlWire {
     schema_version: u32,
     max_connections_per_download: u8,
-    auto_scale_connections: bool,
-    enable_http2: bool,
     max_concurrent_downloads: u8,
     checkpoint_interval_secs: SafeJsUint,
     idle_timeout_secs: SafeJsUint,
     max_retries: u32,
     min_free_disk_bytes: SafeJsUint,
     default_download_dir: PathBuf,
-    auto_start_handoff: bool,
-    warm_instant_webview: bool,
-    prevent_sleep_while_active: bool,
-    clipboard_monitor_enabled: bool,
     theme: ThemePreference,
     language: String,
     global_speed_limit_bps: Option<SafeJsUint>,
-    allow_private_network: bool,
-    pause_on_metered_network: bool,
+    #[serde(flatten)]
+    network_flags: NetworkFlagsTomlWire,
+    #[serde(flatten)]
+    behavior_flags: BehaviorFlagsTomlWire,
+    #[serde(flatten)]
+    monitor_flags: MonitorFlagsTomlWire,
     capture_rules: CaptureRulesTomlWire,
     feature_flags: FeatureFlagsTomlWire,
 }
@@ -133,23 +200,18 @@ impl Default for AppConfigTomlWire {
         Self {
             schema_version: d.schema_version,
             max_connections_per_download: d.max_connections_per_download,
-            auto_scale_connections: d.auto_scale_connections,
-            enable_http2: d.enable_http2,
             max_concurrent_downloads: d.max_concurrent_downloads,
             checkpoint_interval_secs: d.checkpoint_interval_secs,
             idle_timeout_secs: d.idle_timeout_secs,
             max_retries: d.max_retries,
             min_free_disk_bytes: d.min_free_disk_bytes,
             default_download_dir: d.default_download_dir,
-            auto_start_handoff: d.auto_start_handoff,
-            warm_instant_webview: d.warm_instant_webview,
-            prevent_sleep_while_active: d.prevent_sleep_while_active,
-            clipboard_monitor_enabled: d.clipboard_monitor_enabled,
             theme: d.theme,
             language: d.language,
             global_speed_limit_bps: d.global_speed_limit_bps,
-            allow_private_network: d.allow_private_network,
-            pause_on_metered_network: d.pause_on_metered_network,
+            network_flags: NetworkFlagsTomlWire::default(),
+            behavior_flags: BehaviorFlagsTomlWire::default(),
+            monitor_flags: MonitorFlagsTomlWire::default(),
             capture_rules: CaptureRulesTomlWire::default(),
             feature_flags: FeatureFlagsTomlWire::default(),
         }
@@ -161,23 +223,23 @@ impl From<AppConfigTomlWire> for AppConfig {
         Self {
             schema_version: w.schema_version,
             max_connections_per_download: w.max_connections_per_download,
-            auto_scale_connections: w.auto_scale_connections,
-            enable_http2: w.enable_http2,
+            auto_scale_connections: w.network_flags.auto_scale_connections,
+            enable_http2: w.network_flags.enable_http2,
             max_concurrent_downloads: w.max_concurrent_downloads,
             checkpoint_interval_secs: w.checkpoint_interval_secs,
             idle_timeout_secs: w.idle_timeout_secs,
             max_retries: w.max_retries,
             min_free_disk_bytes: w.min_free_disk_bytes,
             default_download_dir: w.default_download_dir,
-            auto_start_handoff: w.auto_start_handoff,
-            warm_instant_webview: w.warm_instant_webview,
-            prevent_sleep_while_active: w.prevent_sleep_while_active,
-            clipboard_monitor_enabled: w.clipboard_monitor_enabled,
+            auto_start_handoff: w.behavior_flags.auto_start_handoff,
+            warm_instant_webview: w.behavior_flags.warm_instant_webview,
+            prevent_sleep_while_active: w.behavior_flags.prevent_sleep_while_active,
+            clipboard_monitor_enabled: w.monitor_flags.clipboard_monitor_enabled,
             theme: w.theme,
             language: w.language,
             global_speed_limit_bps: w.global_speed_limit_bps,
-            allow_private_network: w.allow_private_network,
-            pause_on_metered_network: w.pause_on_metered_network,
+            allow_private_network: w.network_flags.allow_private_network,
+            pause_on_metered_network: w.monitor_flags.pause_on_metered_network,
             capture_rules: CaptureRulesConfig {
                 enabled: w.capture_rules.enabled,
                 min_file_size_bytes: w.capture_rules.min_file_size_bytes,
@@ -189,8 +251,8 @@ impl From<AppConfigTomlWire> for AppConfig {
             feature_flags: FeatureFlags {
                 enable_http3: w.feature_flags.enable_http3,
                 enable_ledbat: w.feature_flags.enable_ledbat,
-                enable_wasm_plugins: w.feature_flags.enable_wasm_plugins,
-                enable_youtube_hybrid: w.feature_flags.enable_youtube_hybrid,
+                enable_wasm_plugins: w.feature_flags.extended.enable_wasm_plugins,
+                enable_youtube_hybrid: w.feature_flags.extended.enable_youtube_hybrid,
             },
         }
     }
@@ -245,40 +307,6 @@ impl ConfigManager {
         }
 
         Ok((mgr, recovered_from_backup))
-    }
-
-    /// Exports sanitized JSON configuration string (contains zero secrets by design — `§24.4`).
-    ///
-    /// # Errors
-    /// Returns `VTX-DB-001` on JSON serialization error.
-    pub fn export_clean_json(&self, trace_id: TraceId) -> AppResult<String> {
-        let snap = self.current();
-        serde_json::to_string_pretty(&*snap).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!("Failed exporting config JSON: {e}"),
-            )
-        })
-    }
-
-    /// Validates, atomically saves, and hot-reloads an imported JSON configuration.
-    ///
-    /// # Errors
-    /// Returns `VTX-SEC-001` if JSON is malformed or violates bounds.
-    pub async fn import_clean_json(
-        &self,
-        json_text: &str,
-        trace_id: TraceId,
-    ) -> AppResult<Arc<AppConfig>> {
-        let parsed: AppConfig = serde_json::from_str(json_text).map_err(|e| {
-            VortexError::coded(
-                ErrorCode::SecPolicyViolation,
-                trace_id,
-                format!("Invalid config JSON: {e}"),
-            )
-        })?;
-        self.update(parsed, trace_id).await
     }
 
     fn write_atomic_sync(
@@ -400,7 +428,7 @@ fn parse_and_validate_file(
         ))
     })?;
 
-    let value: toml::Value = raw.parse().map_err(|e| {
+    let table: toml::Table = toml::from_str(&raw).map_err(|e| {
         ConfigParseFailure::Corrupt(VortexError::coded(
             ErrorCode::DbCorruptOrIncompatible,
             trace_id,
@@ -408,22 +436,20 @@ fn parse_and_validate_file(
         ))
     })?;
 
-    if let Some(table) = value.as_table() {
-        if let Some(ver) = table
-            .get("schema_version")
-            .and_then(toml::Value::as_integer)
-            && ver > i64::from(CURRENT_CONFIG_SCHEMA_VERSION)
-        {
-            return Err(ConfigParseFailure::FutureSchema(VortexError::coded(
-                ErrorCode::DbCorruptOrIncompatible,
-                trace_id,
-                format!(
-                    "config.toml schema_version ({ver}) is newer than supported version ({CURRENT_CONFIG_SCHEMA_VERSION}); please update Vortex"
-                ),
-            )));
-        }
-        warn_unknown_top_level_keys(table, trace_id);
+    if let Some(ver) = table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        && ver > i64::from(CURRENT_CONFIG_SCHEMA_VERSION)
+    {
+        return Err(ConfigParseFailure::FutureSchema(VortexError::coded(
+            ErrorCode::DbCorruptOrIncompatible,
+            trace_id,
+            format!(
+                "config.toml schema_version ({ver}) is newer than supported version ({CURRENT_CONFIG_SCHEMA_VERSION}); please update Vortex"
+            ),
+        )));
     }
+    warn_unknown_top_level_keys(&table, trace_id);
 
     let wire: AppConfigTomlWire = toml::from_str(&raw).map_err(|e| {
         ConfigParseFailure::Corrupt(VortexError::coded(
@@ -497,8 +523,7 @@ mod tests {
             ..AppConfig::default()
         };
         let serialized = toml::to_string(&cfg).unwrap();
-        let value: toml::Value = serialized.parse().unwrap();
-        let table = value.as_table().unwrap();
+        let table: toml::Table = toml::from_str(&serialized).unwrap();
         let known: BTreeSet<&str> = KNOWN_TOP_LEVEL_CONFIG_KEYS.iter().copied().collect();
         let actual: BTreeSet<&str> = table.keys().map(String::as_str).collect();
 

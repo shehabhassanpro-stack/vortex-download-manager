@@ -32,7 +32,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, FakeClock, Priority, QueueId, RangeSet, Resource,
     ResumeValidators,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_observability::{FlightEvent, FlightRecorder, SecretString, redact_sensitive_text};
@@ -347,17 +347,17 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
         data: Bytes::from(vec![0x42_u8; 32_768]),
         probe_count: Mutex::new(0),
     });
-    let supervisor = EngineSupervisor::start(
-        mock_source.clone(),
-        sink_factory.clone(),
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg.clone(),
-        bus.clone(),
-        clock.clone(),
-    );
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
+        byte_source: mock_source.clone(),
+        sink_factory: sink_factory.clone(),
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo.clone(),
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg.clone(),
+        event_bus: bus.clone(),
+        clock: clock.clone(),
+    });
 
     let recorder = FlightRecorder::new(500, None);
     let mut fields = BTreeMap::new();
@@ -743,17 +743,17 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         ),
     });
 
-    let supervisor = EngineSupervisor::start(
-        mock_source.clone(),
-        sink_factory.clone(),
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg.clone(),
-        bus.clone(),
-        clock.clone(),
-    );
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
+        byte_source: mock_source.clone(),
+        sink_factory: sink_factory.clone(),
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo.clone(),
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg.clone(),
+        event_bus: bus.clone(),
+        clock: clock.clone(),
+    });
 
     let diag = Arc::new(DiagnosticBundleBuilder::new(
         cfg.clone(),

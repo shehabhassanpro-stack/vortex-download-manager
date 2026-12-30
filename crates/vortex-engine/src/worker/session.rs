@@ -2,8 +2,6 @@
 //! `tokio::select!` (`C2-015`), live `ConfigPort` watch (`C2-024`), isolated `End-Game` hedge
 //! `JoinSet` (`C2-016`), and `10 Hz` progress snapshot publisher (`C2-026`).
 
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock};
@@ -14,13 +12,13 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, ByteStream, FileSink, ProgressSnapshotDto, ResourceRequest,
-    SpaceReservationId, TransportMetrics,
+    SpaceReservationId, TransportMetrics, VolumeSpaceLedger,
 };
 use vortex_domain::{
     Download, DualHorizonEwma, SegmentationPolicy, SlidingWindowSpeed, WorkerId,
     compute_chunk_lease_bytes_for_protocol,
 };
-use vortex_error::{SafeJsUint, TraceId, VortexError};
+use vortex_error::{TraceId, VortexError};
 
 use super::adaptation::apply_live_config_update;
 use super::checkpoint::CheckpointCoordinator;
@@ -32,11 +30,13 @@ use super::scaling::{
     evaluate_endgame_and_rtt_tick,
 };
 use super::session_events::{
-    apply_control_msg, handle_hedge_join_outcome, handle_worker_join_outcome, handle_worker_report,
+    ReportDispatchCtx, apply_control_msg, handle_hedge_join_outcome, handle_worker_join_outcome,
+    handle_worker_report,
 };
+use super::telemetry::publish_rate_snapshot;
 use super::{
     ActorControlMsg, BBR_EVAL_INTERVAL_MS, ENDGAME_POLL_INTERVAL_MS, EngineContext,
-    RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS, SLOW_START_WAVE1_MIN_BYTES, SessionExit,
+    RATE_TICK_INTERVAL_MS, SLOW_START_WAVE1_DELAY_MS, SLOW_START_WAVE1_MIN_BYTES,
     WORKER_EVENT_CAPACITY,
 };
 
@@ -71,7 +71,7 @@ pub(super) struct SessionState {
     pub(super) scaling: ScalingState,
     pub(super) ewma: DualHorizonEwma,
     pub(super) sliding_speed: SlidingWindowSpeed,
-    last_rate_ns: u64,
+    pub(super) last_rate_ns: u64,
     pub(super) fatal_worker_err: Option<VortexError>,
     pub(super) pause_ack_opt: Option<(TraceId, oneshot::Sender<AppResult<()>>)>,
     pub(super) cancel_req_opt: Option<(bool, TraceId, oneshot::Sender<AppResult<()>>)>,
@@ -241,7 +241,17 @@ impl SessionTickers {
     }
 }
 
-pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult<SessionExit> {
+struct SessionLoopCtx<'a> {
+    sink: &'a Arc<dyn FileSink>,
+    ledger: &'a Arc<dyn VolumeSpaceLedger>,
+    report_rx: &'a mut mpsc::Receiver<WorkerReport>,
+    config_rx: &'a mut watch::Receiver<Arc<AppConfig>>,
+    live_cfg: &'a mut Arc<AppConfig>,
+    cp_coord: &'a mut CheckpointCoordinator,
+    tickers: &'a mut SessionTickers,
+}
+
+pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult<()> {
     let (temp_path, meta_path) = (args.download.temp_path(), args.download.meta_sidecar_path());
     let sink_factory = &args.ctx.sink_factory;
     let sink = sink_factory
@@ -250,8 +260,6 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     let _is_sparse = sink
         .prepare(args.download.total_size(), args.trace_id)
         .await?;
-    // C2-032 (`W2-T14`): Non-range / unknown-size downloads restart from byte 0; truncate any
-    // leftover `.vortex` bytes from prior interrupted attempts before streaming byte 0!
     if !args.download.supports_range() || args.download.total_size().is_none() {
         sink.truncate_to_zero(args.trace_id).await?;
         args.download.reset_missing_partial_progress();
@@ -259,8 +267,6 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
 
     let (report_tx, mut report_rx) = mpsc::channel::<WorkerReport>(WORKER_EVENT_CAPACITY);
     let ledger = sink_factory.space_ledger();
-    // Subscribe & snapshot live config BEFORE spawning workers so zero `ConfigPort` updates can
-    // slip between `SessionState::initialize` and the main `select!` loop (`C2-024`).
     let mut config_rx = args.ctx.config_rx.clone();
     let mut live_cfg = Arc::clone(&config_rx.borrow_and_update());
     let (mut state, needs_zero, has_proven) =
@@ -268,7 +274,7 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     launch_initial_workers(&mut state, args.download, needs_zero, has_proven).await;
 
     let mut cp_coord = CheckpointCoordinator::new(
-        args.download.segments().completed().clone(),
+        args.download.segments().completed(),
         args.ctx.clock.monotonic_ns(),
     );
     let mut tickers = SessionTickers::start().await;
@@ -276,13 +282,15 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     run_session_event_loop(
         &mut args,
         &mut state,
-        &sink,
-        &ledger,
-        &mut report_rx,
-        &mut config_rx,
-        &mut live_cfg,
-        &mut cp_coord,
-        &mut tickers,
+        SessionLoopCtx {
+            sink: &sink,
+            ledger: &ledger,
+            report_rx: &mut report_rx,
+            config_rx: &mut config_rx,
+            live_cfg: &mut live_cfg,
+            cp_coord: &mut cp_coord,
+            tickers: &mut tickers,
+        },
     )
     .await;
 
@@ -300,17 +308,10 @@ pub(super) async fn run_transfer_session(mut args: SessionArgs<'_>) -> AppResult
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_session_event_loop(
     args: &mut SessionArgs<'_>,
     state: &mut SessionState,
-    sink: &Arc<dyn FileSink>,
-    ledger: &Arc<dyn vortex_application::VolumeSpaceLedger>,
-    report_rx: &mut mpsc::Receiver<WorkerReport>,
-    config_rx: &mut watch::Receiver<Arc<AppConfig>>,
-    live_cfg: &mut Arc<AppConfig>,
-    cp_coord: &mut CheckpointCoordinator,
-    tickers: &mut SessionTickers,
+    lctx: SessionLoopCtx<'_>,
 ) {
     loop {
         if state.is_finished(args.download) {
@@ -323,8 +324,6 @@ async fn run_session_event_loop(
         }
         maybe_launch_wave1_probe(state, args.download, args.ctx);
 
-        // Fair `tokio::select!` (no `biased;` checkpoint starvation) + guarded `if !*args.ctrl_closed`
-        // (`C2-015` / `W2-T08`) + live `ConfigPort` watch (`C2-024`) + isolated `hedge_joins` (`C2-016`).
         tokio::select! {
             () = args.shutdown_token.cancelled() => {
                 state.os_shutdown_triggered = true;
@@ -336,9 +335,9 @@ async fn run_session_event_loop(
                     break;
                 }
             }
-            Ok(()) = config_rx.changed() => {
-                *live_cfg = Arc::clone(&config_rx.borrow_and_update());
-                apply_live_config_update(state, args.download, live_cfg).await;
+            Ok(()) = lctx.config_rx.changed() => {
+                *lctx.live_cfg = Arc::clone(&lctx.config_rx.borrow_and_update());
+                apply_live_config_update(state, args.download, lctx.live_cfg).await;
             }
             Some(join_res) = state.worker_joins.join_next(), if !state.worker_joins.is_empty() => {
                 if handle_worker_join_outcome(join_res, state, args.download.id(), args.trace_id).is_break() {
@@ -348,23 +347,29 @@ async fn run_session_event_loop(
             Some(hedge_res) = state.hedge_joins.join_next(), if !state.hedge_joins.is_empty() => {
                 handle_hedge_join_outcome(hedge_res, state, args.download, args.trace_id);
             }
-            rep_opt = report_rx.recv() => {
+            rep_opt = lctx.report_rx.recv() => {
                 let Some(rep) = rep_opt else { break; };
-                if handle_worker_report(rep, state, args.download, ledger, args.space_reservation, live_cfg, args.ctx).await.is_break() {
+                let rctx = ReportDispatchCtx {
+                    ledger: lctx.ledger,
+                    space_reservation: args.space_reservation,
+                    cfg: lctx.live_cfg,
+                    ctx: args.ctx,
+                };
+                if handle_worker_report(rep, state, args.download, &rctx).await.is_break() {
                     break;
                 }
             }
-            _ = tickers.bbr.tick() => evaluate_bbr_tick(state, args.download, live_cfg, args.ctx),
-            _ = tickers.endgame.tick() => evaluate_endgame_and_rtt_tick(state, args.download, args.ctx).await,
-            _ = tickers.rate.tick() => publish_rate_snapshot(state, args.download, live_cfg, args.ctx, args.snapshot_tx).await,
-            cp_join = cp_coord.next_join() => {
-                if let Err(err) = cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
+            _ = lctx.tickers.bbr.tick() => evaluate_bbr_tick(state, args.download, lctx.live_cfg, args.ctx),
+            _ = lctx.tickers.endgame.tick() => evaluate_endgame_and_rtt_tick(state, args.download, args.ctx).await,
+            _ = lctx.tickers.rate.tick() => publish_rate_snapshot(state, args.download, lctx.live_cfg, args.ctx, args.snapshot_tx).await,
+            cp_join = lctx.cp_coord.next_join() => {
+                if let Err(err) = lctx.cp_coord.finish_join(cp_join, args.ctx.clock.monotonic_ns(), args.trace_id) {
                     state.fatal_worker_err = Some(err);
                     state.worker_env.cancel.cancel();
                     break;
                 }
             }
-            _ = tickers.checkpoint_poll.tick() => cp_coord.maybe_spawn_paced(args.download, sink, live_cfg, args.ctx, args.trace_id),
+            _ = lctx.tickers.checkpoint_poll.tick() => lctx.cp_coord.maybe_spawn_paced(args.download, lctx.sink, lctx.live_cfg, args.ctx, args.trace_id),
         }
     }
 }
@@ -458,67 +463,4 @@ fn maybe_launch_wave1_probe(state: &mut SessionState, download: &Download, ctx: 
             LaunchPhase::FullLaunched
         };
     }
-}
-
-async fn publish_rate_snapshot(
-    state: &mut SessionState,
-    download: &mut Download,
-    cfg: &AppConfig,
-    ctx: &EngineContext,
-    snapshot_tx: &watch::Sender<Option<ProgressSnapshotDto>>,
-) {
-    let env = &state.worker_env;
-    // Flush any sub-64KiB local worker deltas before sampling `10 Hz` telemetry (`C2-026`)!
-    for tracker in state.scaling.worker_trackers.values() {
-        tracker.flush_live_bytes(&env.session_live_bytes);
-    }
-    let now_ns = ctx.clock.monotonic_ns();
-    #[allow(clippy::cast_precision_loss)]
-    let dt_s = (now_ns.saturating_sub(state.last_rate_ns) as f64) / 1_000_000_000.0;
-    if dt_s >= 0.045 {
-        let delta_bytes = env.session_live_bytes.swap(0, Ordering::Relaxed);
-        state.ewma.observe(delta_bytes, dt_s);
-        state.sliding_speed.observe_at(delta_bytes, now_ns);
-        state.last_rate_ns = now_ns;
-    }
-    let map_snap = env.shared_map.lock().await;
-    download.sync_active_segments_from(&map_snap);
-    drop(map_snap);
-
-    let active_w = u8::try_from(state.active_workers_set.len()).map_or(1, |n| n.max(1));
-    let display_speed = if state.sliding_speed.is_initialized() {
-        state.sliding_speed.bytes_per_sec_at(now_ns)
-    } else {
-        state.ewma.speed_fast_bps()
-    };
-    let eta = state.ewma.eta_secs(download.segments().remaining_bytes());
-    download.update_live_transfer_snapshot(
-        active_w,
-        display_speed,
-        state.ewma.speed_slow_bps(),
-        eta,
-    );
-    let protocol_str = if state.scaling.saw_http2 {
-        "HTTP/2"
-    } else {
-        "HTTP/1.1"
-    };
-    let mode_str = match (state.scaling.hard_cap_active, cfg.auto_scale_connections) {
-        (Some(_), _) => "capped",
-        (None, true) => "auto",
-        (None, false) => "fixed",
-    };
-    let _ = snapshot_tx.send(Some(ProgressSnapshotDto {
-        download_id: download.id().to_string(),
-        state_slug: "downloading".to_owned(),
-        downloaded_bytes: SafeJsUint::saturating_new(download.downloaded_bytes()),
-        total_size: download.total_size().map(SafeJsUint::saturating_new),
-        speed_fast_bps: display_speed,
-        speed_slow_bps: state.ewma.speed_slow_bps(),
-        eta_secs: eta.map(SafeJsUint::saturating_new),
-        active_workers: active_w,
-        bins: download.segments().render_512_bins().to_vec(),
-        protocol: Some(protocol_str.to_owned()),
-        concurrency_mode: Some(mode_str.to_owned()),
-    }));
 }

@@ -18,7 +18,7 @@ use vortex_application::{
     FileSinkFactory, MediaEnginePort, NativeHostRegistryPort, spawn_clipboard_monitor,
 };
 use vortex_domain::SystemClock;
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
 use vortex_ipc::{PipeServerInstanceFactory, spawn_ipc_server};
@@ -162,6 +162,23 @@ async fn open_core_storage_and_heal(
         )
     })??;
 
+    if db_report.recovered_from_corruption {
+        tracing::warn!(
+            %boot_trace,
+            schema_version = db_report.schema_version,
+            sidecars_imported = db_report.sidecars_imported,
+            quarantined_db = db_report.quarantined_db_path.is_some(),
+            "SQLite database auto-recovered from corruption during startup"
+        );
+    } else {
+        tracing::info!(
+            %boot_trace,
+            schema_version = db_report.schema_version,
+            sidecars_imported = db_report.sidecars_imported,
+            "SQLite database opened healthy"
+        );
+    }
+
     let dl_repo = Arc::new(SqliteDownloadRepository::new(db.clone()));
     let cat_repo = Arc::new(SqliteCategoryRepository::new(db.clone()));
     let queue_repo = Arc::new(SqliteQueueRepository::new(db.clone()));
@@ -262,17 +279,17 @@ async fn assemble_core_services(
     )?);
     let event_bus = Arc::new(BroadcastEventBus::default());
     let bus_dyn: Arc<dyn EventBus> = event_bus.clone();
-    let engine = EngineSupervisor::start(
-        Arc::clone(&byte_source),
-        sink_factory.clone(),
-        st.dl_repo.clone(),
-        st.ev_repo.clone(),
-        st.secrets.clone(),
-        platform.clone(),
-        st.cfg_mgr.clone(),
-        Arc::clone(&bus_dyn),
-        clock.clone(),
-    );
+    let engine = EngineSupervisor::start(SupervisorConfig {
+        byte_source: Arc::clone(&byte_source),
+        sink_factory: sink_factory.clone(),
+        download_repo: st.dl_repo.clone(),
+        event_repo: st.ev_repo.clone(),
+        secret_store: st.secrets.clone(),
+        platform: platform.clone(),
+        config_port: st.cfg_mgr.clone(),
+        event_bus: Arc::clone(&bus_dyn),
+        clock: clock.clone(),
+    });
     let diagnostics = build_diagnostics_builder(&st, &sink_factory, platform, obs, clock);
     let root_cancel = CancellationToken::new();
     let media_engine: Arc<dyn MediaEnginePort> = Arc::new(HotReloadMediaEngine::new(

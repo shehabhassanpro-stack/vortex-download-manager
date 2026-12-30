@@ -1,8 +1,6 @@
 //! Bounded `AbortOnDrop` `HTTP/2 85%` lookahead stream prefetch (`C2-037` / `W2-R3-13`) and
 //! clean worker failure teardown.
 
-#![forbid(unsafe_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 

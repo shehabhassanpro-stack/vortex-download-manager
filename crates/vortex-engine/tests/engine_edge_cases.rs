@@ -34,8 +34,8 @@ use vortex_domain::{
     Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
 use vortex_engine::{
-    BroadcastEventBus, EngineSupervisor, PersistenceHandle, PriorityQueueScheduler,
-    actors::child_token, layer_name,
+    BroadcastEventBus, EngineSupervisor, MultiQueueScheduler, PersistenceHandle, SubmitDecision,
+    SupervisorConfig, layer_name,
 };
 use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
@@ -405,17 +405,17 @@ async fn setup_env(
     let secrets = Arc::new(DpapiSecretStore::new(db, clock.clone()));
     let bus = Arc::new(BroadcastEventBus::new(128));
 
-    let sup = EngineSupervisor::start(
-        source,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: source,
         sink_factory,
-        dl_repo.clone(),
-        ev_repo,
-        secrets.clone(),
-        Arc::new(StubPlatform::default()),
-        cfg,
-        bus,
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets.clone(),
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg,
+        event_bus: bus,
         clock,
-    );
+    });
     (sup, dl_repo, secrets)
 }
 
@@ -443,38 +443,62 @@ async fn wait_state(
 fn scheduler_priority_fifo_and_layer_helpers_work() {
     assert_eq!(layer_name(), "vortex-engine");
     let root = CancellationToken::new();
-    let child = child_token(&root);
+    let child = root.child_token();
     root.cancel();
     assert!(child.is_cancelled());
 
-    let mut sched = PriorityQueueScheduler::new(1);
+    let mut sched = MultiQueueScheduler::new(1);
+    let q = QueueId::main_queue();
     let a = DownloadId::new();
     let low = DownloadId::new();
     let high_1 = DownloadId::new();
     let high_2 = DownloadId::new();
     let cancelled = DownloadId::new();
 
-    assert!(sched.try_acquire_or_enqueue(a, Priority::Normal));
+    assert_eq!(
+        sched.submit(a, &q, Priority::Normal, 1_000, false).0,
+        SubmitDecision::StartNow
+    );
     // Re-acquiring active ID is idempotent
-    assert!(sched.try_acquire_or_enqueue(a, Priority::Normal));
-    assert_eq!(sched.active_count(), 1);
+    assert_eq!(
+        sched.submit(a, &q, Priority::Normal, 1_000, false).0,
+        SubmitDecision::StartNow
+    );
+    assert_eq!(sched.total_active_count(), 1);
 
-    assert!(!sched.try_acquire_or_enqueue(low, Priority::Low));
-    assert!(!sched.try_acquire_or_enqueue(cancelled, Priority::Critical));
-    assert!(!sched.try_acquire_or_enqueue(high_1, Priority::High));
-    assert!(!sched.try_acquire_or_enqueue(high_2, Priority::High));
+    assert_eq!(
+        sched.submit(low, &q, Priority::Low, 1_000, false).0,
+        SubmitDecision::Queued
+    );
+    assert_eq!(
+        sched
+            .submit(cancelled, &q, Priority::Critical, 1_000, false)
+            .0,
+        SubmitDecision::Queued
+    );
+    assert_eq!(
+        sched.submit(high_1, &q, Priority::High, 1_000, false).0,
+        SubmitDecision::Queued
+    );
+    assert_eq!(
+        sched.submit(high_2, &q, Priority::High, 1_000, false).0,
+        SubmitDecision::Queued
+    );
 
     // Cancel waiting item before slot frees
     assert_eq!(
-        sched.release_and_promote(cancelled),
+        sched.remove_download(cancelled, 1_000, false),
         Vec::<DownloadId>::new()
     );
 
     // Release active `a` -> `high_1` promoted first (FIFO within `High`)!
-    assert_eq!(sched.release_and_promote(a), vec![high_1]);
-    sched.set_max_parallel(3);
-    assert_eq!(sched.drain_available_promotions(), vec![high_2, low]);
-    assert_eq!(sched.active_count(), 3);
+    assert_eq!(sched.remove_download(a, 1_000, false), vec![high_1]);
+    sched.set_global_max_parallel(3);
+    assert_eq!(
+        sched.evaluate_tick(1_000, 1_000, false, false).to_promote,
+        vec![high_2, low]
+    );
+    assert_eq!(sched.total_active_count(), 3);
 }
 
 #[tokio::test]

@@ -2,25 +2,21 @@
 //! process-global `32–64 MiB` `WriteSlabPort` / `EngineWriteBudget` (`C2-038`), RAII
 //! `RatePermitGuard` paced chunk reads (`C2-037`), and monotonic `Clock` flush pacing (`C2-038`).
 
-#![forbid(unsafe_code)]
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
-use vortex_application::{AppResult, ByteStream, WriteSlabMut};
+use vortex_application::{AppResult, WriteSlabMut};
 use vortex_domain::{ByteRange, WorkerId};
 use vortex_error::{ErrorCode, VortexError};
 
 use super::env::{SharedWorkerEnv, WorkerReport};
+pub(super) use super::paced_read::{read_chunk_paced, read_chunk_paced_with_cancel};
 use super::{
     MAX_INFLIGHT_WRITES_PER_WORKER, PERMIT_QUANTUM_BYTES, SLOW_LINK_FLUSH_MAX_NS,
     SLOW_LINK_FLUSH_MIN_BYTES, TOTAL_WRITE_PERMITS, WORKER_COALESCE_BYTES,
 };
-
-const MIN_READ_PERMIT_BYTES: u64 = 16_384;
-const MAX_READ_PERMIT_BYTES: u64 = 65_536;
 
 /// Result returned by an in-flight double-buffered async `write_at` task so the owning worker
 /// commits `SegmentMap::record_written` and `WorkerReport::ChunkWritten` in strict FIFO byte order.
@@ -339,7 +335,7 @@ pub(super) async fn commit_resolved_write(
     Ok(())
 }
 
-pub(super) async fn commit_completed_write(
+async fn commit_completed_write(
     worker_id: WorkerId,
     mut pending: PendingDiskWrite,
     env: &SharedWorkerEnv,
@@ -350,7 +346,7 @@ pub(super) async fn commit_completed_write(
 
 /// Opportunistically commits finished front writes in strict FIFO order, aborting all trailing
 /// slabs immediately on the first error so zero unwritten gaps enter `SegmentMap` (`C2-032`).
-pub(super) async fn collect_finished_writes(
+async fn collect_finished_writes(
     worker_id: WorkerId,
     inflight: &mut VecDeque<PendingDiskWrite>,
     env: &SharedWorkerEnv,
@@ -453,100 +449,6 @@ pub(super) async fn flush_coalesced_slab(
     )
     .await?;
     drain_inflight_writes(worker_id, &mut one, env).await
-}
-
-/// Acquires an RAII [`crate::RatePermitGuard`] strictly BEFORE `stream.next_chunk()`, concurrently
-/// draining finishing `WorkerWriteQueue` slabs while waiting on the socket (`C2-016`, `C2-032`, `C2-037`).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn read_chunk_paced_draining_writes(
-    worker_id: WorkerId,
-    stream: &mut dyn ByteStream,
-    last_chunk_len: &mut u64,
-    remaining: Option<u64>,
-    writes: &mut WorkerWriteQueue,
-    env: &SharedWorkerEnv,
-    cancel: &CancellationToken,
-) -> Option<AppResult<Option<Bytes>>> {
-    let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
-    let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
-    let qid = env.current_queue_id();
-    let permit = env
-        .rate_limiter
-        .acquire_guarded(&qid, env.download_id, permit_bytes, cancel)
-        .await?;
-
-    let next_res = loop {
-        let has_inflight = !writes.inflight.is_empty();
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return None,
-            join_res = async {
-                match writes.inflight.front_mut() {
-                    Some(front) => (&mut front.handle).await,
-                    None => std::future::pending().await,
-                }
-            }, if has_inflight => {
-                if let Some(front) = writes.inflight.pop_front()
-                    && let Err(disk_err) = commit_resolved_write(worker_id, front, join_res, env).await
-                {
-                    writes.poison_and_abort().await;
-                    return Some(Err(disk_err));
-                }
-            }
-            r = stream.next_chunk() => break r,
-        }
-    };
-
-    if let Ok(Some(chunk)) = &next_res {
-        let actual = chunk.len() as u64;
-        if actual > 0 {
-            *last_chunk_len = actual;
-        }
-        permit.consume(actual);
-    }
-    // On `Ok(None)`, `Err(_)`, or external drop, `RatePermitGuard::drop` refunds 100% automatically!
-    Some(next_res)
-}
-
-/// Acquires an RAII [`crate::RatePermitGuard`] strictly BEFORE `stream.next_chunk()` (`C2-037`).
-pub(super) async fn read_chunk_paced_with_cancel(
-    stream: &mut dyn ByteStream,
-    last_chunk_len: &mut u64,
-    remaining: Option<u64>,
-    env: &SharedWorkerEnv,
-    cancel: &CancellationToken,
-) -> Option<AppResult<Option<Bytes>>> {
-    let base = (*last_chunk_len).clamp(MIN_READ_PERMIT_BYTES, MAX_READ_PERMIT_BYTES);
-    let permit_bytes = remaining.map_or(base, |rem| base.min(rem).max(1));
-    let qid = env.current_queue_id();
-    let permit = env
-        .rate_limiter
-        .acquire_guarded(&qid, env.download_id, permit_bytes, cancel)
-        .await?;
-
-    let next_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return None,
-        r = stream.next_chunk() => r,
-    };
-    if let Ok(Some(chunk)) = &next_res {
-        let actual = chunk.len() as u64;
-        if actual > 0 {
-            *last_chunk_len = actual;
-        }
-        permit.consume(actual);
-    }
-    Some(next_res)
-}
-
-/// Acquires an RAII bandwidth permit using the session-wide cancel token.
-pub(super) async fn read_chunk_paced(
-    stream: &mut dyn ByteStream,
-    last_chunk_len: &mut u64,
-    remaining: Option<u64>,
-    env: &SharedWorkerEnv,
-) -> Option<AppResult<Option<Bytes>>> {
-    read_chunk_paced_with_cancel(stream, last_chunk_len, remaining, env, &env.cancel).await
 }
 
 #[cfg(test)]

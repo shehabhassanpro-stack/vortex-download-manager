@@ -2,13 +2,22 @@
 //! [`SpaceReservationGuard`], and non-blocking live disk watchdog (`C2-047` / `ADR-007` / `INV-IO-3`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, feature = "test-utils"))]
+use std::path::PathBuf;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "test-utils"))]
 use std::time::Duration;
 
-use vortex_application::{AppEvent, AppResult, EventBus, SpaceReservationId, VolumeSpaceLedger};
-use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
+#[cfg(any(test, feature = "test-utils"))]
+use vortex_application::{AppEvent, EventBus};
+use vortex_application::{AppResult, SpaceReservationId, VolumeSpaceLedger};
+#[cfg(any(test, feature = "test-utils"))]
+use vortex_error::VortexError;
+use vortex_error::{ApiError, ErrorCode, TraceId};
 
 use crate::failpoints::check_failpoint;
 use crate::space_os::{query_os_filesystem_name, query_os_free_space};
@@ -17,10 +26,10 @@ pub(crate) use crate::space_os::sanitize_path;
 pub use crate::space_os::{map_disk_io_error, to_os_extended_path, volume_key};
 
 /// Maximum file size supported by FAT / FAT16 filesystems (`2 GiB - 1` = `2,147,483,647` bytes — `C2-047`).
-pub const FAT16_MAX_FILE_BYTES: u64 = i32::MAX as u64;
+const FAT16_MAX_FILE_BYTES: u64 = i32::MAX as u64;
 
 /// Maximum file size supported by FAT32 filesystems (`4 GiB - 1` = `4,294,967,295` bytes — `UX-M02`).
-pub const FAT32_MAX_FILE_BYTES: u64 = u32::MAX as u64;
+const FAT32_MAX_FILE_BYTES: u64 = u32::MAX as u64;
 
 #[derive(Debug)]
 struct ReservationEntry {
@@ -29,6 +38,7 @@ struct ReservationEntry {
 }
 
 /// RAII disk-space reservation guard automatically restoring unconsumed bytes on `Drop` (`C2-047`).
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct SpaceReservationGuard {
     manager: Arc<VolumeSpaceManager>,
@@ -36,6 +46,7 @@ pub struct SpaceReservationGuard {
     remaining: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SpaceReservationGuard {
     /// Underlying logical reservation identifier.
     #[must_use]
@@ -65,6 +76,7 @@ impl SpaceReservationGuard {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Drop for SpaceReservationGuard {
     fn drop(&mut self) {
         let _ = self.remaining.swap(0, Ordering::AcqRel);
@@ -76,9 +88,11 @@ impl Drop for SpaceReservationGuard {
 #[derive(Debug)]
 pub struct VolumeSpaceManager {
     next_id: AtomicU64,
-    per_volume_reserved: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    per_volume_reserved: Mutex<HashMap<String, std::sync::Arc<AtomicU64>>>,
     reservations: Mutex<HashMap<u64, ReservationEntry>>,
+    #[cfg(any(test, feature = "test-utils"))]
     simulated_free_override: AtomicU64,
+    #[cfg(any(test, feature = "test-utils"))]
     simulated_fs_override: Mutex<Option<String>>,
 }
 
@@ -96,18 +110,22 @@ impl VolumeSpaceManager {
             next_id: AtomicU64::new(1),
             per_volume_reserved: Mutex::new(HashMap::new()),
             reservations: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-utils"))]
             simulated_free_override: AtomicU64::new(u64::MAX),
+            #[cfg(any(test, feature = "test-utils"))]
             simulated_fs_override: Mutex::new(None),
         }
     }
 
     /// Sets a simulated physical free byte count for deterministic unit/fault tests (`None` disables).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_simulated_free_bytes(&self, free_bytes: Option<u64>) {
         self.simulated_free_override
             .store(free_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
     }
 
     /// Sets a simulated filesystem name (e.g., `"FAT16"`, `"FAT32"`, `"NTFS"`) for tests.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_simulated_fs_name(&self, fs_name: Option<String>) {
         let mut guard = self
             .simulated_fs_override
@@ -117,8 +135,8 @@ impl VolumeSpaceManager {
     }
 
     /// Returns the filesystem name hosting `target_dir` (e.g., `"NTFS"`, `"exFAT"`, `"FAT32"`, `"FAT16"`).
-    #[must_use]
-    pub fn filesystem_name(&self, target_dir: &Path) -> Option<String> {
+    #[cfg(any(test, feature = "test-utils"))]
+    fn filesystem_name(&self, target_dir: &Path) -> Option<String> {
         let override_name = self
             .simulated_fs_override
             .lock()
@@ -131,6 +149,7 @@ impl VolumeSpaceManager {
     }
 
     /// Returns total logically reserved bytes currently outstanding on `target_dir`'s volume.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn reserved_on_volume(&self, target_dir: &Path) -> u64 {
         let key = volume_key(target_dir);
@@ -145,6 +164,7 @@ impl VolumeSpaceManager {
     ///
     /// # Errors
     /// Returns `VTX-DISK-001` (`DiskInsufficientSpace`) or `VTX-DISK-004` on volume error.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn reserve_guarded(
         self: &Arc<Self>,
         target_dir: &Path,
@@ -165,6 +185,7 @@ impl VolumeSpaceManager {
     ///
     /// # Errors
     /// Returns `VTX-DISK-001`, `VTX-DISK-004`, or `VTX-BUG-001` on blocking panic.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn reserve_guarded_async(
         self: &Arc<Self>,
         target_dir: PathBuf,
@@ -186,15 +207,15 @@ impl VolumeSpaceManager {
         })?
     }
 
-    fn volume_counter(&self, key: &str) -> Arc<AtomicU64> {
+    fn volume_counter(&self, key: &str) -> std::sync::Arc<AtomicU64> {
         let mut guard = self
             .per_volume_reserved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
+        std::sync::Arc::clone(
             guard
                 .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+                .or_insert_with(|| std::sync::Arc::new(AtomicU64::new(0))),
         )
     }
 }
@@ -207,7 +228,7 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
         min_free_reserve: u64,
         trace_id: TraceId,
     ) -> AppResult<SpaceReservationId> {
-        check_failpoint("io.reserve_space", trace_id)?;
+        check_failpoint!("io.reserve_space", trace_id)?;
         let key = volume_key(target_dir);
         let counter = self.volume_counter(&key);
 
@@ -221,7 +242,7 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
         let physical_free = self.available_bytes(target_dir, trace_id)?;
         let already_reserved = counter.load(Ordering::Acquire);
         let required_total = bytes.checked_add(min_free_reserve).ok_or_else(|| {
-            VortexError::coded(
+            vortex_error::VortexError::coded(
                 ErrorCode::DiskInsufficientSpace,
                 trace_id,
                 "Disk space reservation arithmetic overflow",
@@ -230,7 +251,7 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
         let effective_free = physical_free.saturating_sub(already_reserved);
 
         if effective_free < required_total {
-            return Err(VortexError::new(
+            return Err(vortex_error::VortexError::new(
                 ApiError::new(ErrorCode::DiskInsufficientSpace, trace_id)
                     .with_param("drive", key)
                     .with_param("needed", required_total.to_string())
@@ -279,9 +300,12 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
     }
 
     fn available_bytes(&self, target_dir: &Path, trace_id: TraceId) -> AppResult<u64> {
-        let sim = self.simulated_free_override.load(Ordering::Acquire);
-        if sim != u64::MAX {
-            return Ok(sim);
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let sim = self.simulated_free_override.load(Ordering::Acquire);
+            if sim != u64::MAX {
+                return Ok(sim);
+            }
         }
         query_os_free_space(target_dir, trace_id)
     }
@@ -292,7 +316,11 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
         total_size: u64,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        let Some(fs_name) = self.filesystem_name(target_dir) else {
+        #[cfg(any(test, feature = "test-utils"))]
+        let fs_name = self.filesystem_name(target_dir);
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let fs_name = query_os_filesystem_name(target_dir);
+        let Some(fs_name) = fs_name else {
             return Ok(());
         };
         let upper = fs_name.trim().to_ascii_uppercase();
@@ -304,7 +332,7 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
         if let Some(limit) = max_bytes
             && total_size > limit
         {
-            return Err(VortexError::new(
+            return Err(vortex_error::VortexError::new(
                 ApiError::new(ErrorCode::DiskFilesystemLimit, trace_id)
                     .with_param("drive", volume_key(target_dir))
                     .with_param("filesystem", upper)
@@ -319,26 +347,8 @@ impl VolumeSpaceLedger for VolumeSpaceManager {
     }
 }
 
-/// Spawns the live 3-second disk space watchdog (`P1-T12` / `C2-047`), offloading blocking volume
-/// queries to `spawn_blocking` so Tokio async workers never stall.
-pub fn spawn_disk_space_monitor(
-    ledger: Arc<dyn VolumeSpaceLedger>,
-    monitored_dir: PathBuf,
-    min_free_bytes: u64,
-    event_bus: Arc<dyn EventBus>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_disk_space_monitor_with_interval(
-        ledger,
-        monitored_dir,
-        min_free_bytes,
-        Duration::from_secs(3),
-        event_bus,
-        shutdown_rx,
-    )
-}
-
 /// Spawns the disk space watchdog with a custom polling interval (used by deterministic tests).
+#[cfg(any(test, feature = "test-utils"))]
 pub fn spawn_disk_space_monitor_with_interval(
     ledger: Arc<dyn VolumeSpaceLedger>,
     monitored_dir: PathBuf,

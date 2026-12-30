@@ -25,7 +25,9 @@ use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadCommand, DownloadId, DownloadState,
     HashAlgorithm, Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor, PriorityQueueScheduler};
+use vortex_engine::{
+    BroadcastEventBus, EngineSupervisor, MultiQueueScheduler, SubmitDecision, SupervisorConfig,
+};
 use vortex_error::{ErrorCode, TraceId};
 use vortex_net::{HttpByteSource, HttpClientConfig};
 use vortex_storage::{
@@ -177,17 +179,17 @@ async fn build_harness(
     });
     let event_bus = Arc::new(BroadcastEventBus::default());
 
-    let supervisor = EngineSupervisor::start(
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
         byte_source,
-        audited_sink.clone(),
-        dl_repo.clone(),
-        evt_repo,
+        sink_factory: audited_sink.clone(),
+        download_repo: dl_repo.clone(),
+        event_repo: evt_repo,
         secret_store,
-        Arc::new(StubPlatform::default()),
-        cfg_mgr.clone(),
-        event_bus.clone(),
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg_mgr.clone(),
+        event_bus: event_bus.clone(),
         clock,
-    );
+    });
 
     Harness {
         supervisor,
@@ -208,15 +210,27 @@ async fn multi_worker_hybrid_leases_keepalive_priority_scheduler_and_bulkhead_pa
     let trace = TraceId::new();
 
     // Pure scheduler priority ordering check (`Critical > High > Normal > Low` + FIFO tie-breaker)
-    let mut sched = PriorityQueueScheduler::new(1);
+    let mut sched = MultiQueueScheduler::new(1);
+    let q = QueueId::main_queue();
     let id_first = DownloadId::new();
     let id_low = DownloadId::new();
     let id_crit = DownloadId::new();
-    assert!(sched.try_acquire_or_enqueue(id_first, Priority::Normal));
-    assert!(!sched.try_acquire_or_enqueue(id_low, Priority::Low));
-    assert!(!sched.try_acquire_or_enqueue(id_crit, Priority::Critical));
-    assert_eq!(sched.active_count(), 1);
-    let promoted = sched.release_and_promote(id_first);
+    assert_eq!(
+        sched.submit(id_first, &q, Priority::Normal, 1_000, false).0,
+        SubmitDecision::StartNow
+    );
+    assert_eq!(
+        sched.submit(id_low, &q, Priority::Low, 1_000, false).0,
+        SubmitDecision::Queued
+    );
+    assert_eq!(
+        sched
+            .submit(id_crit, &q, Priority::Critical, 1_000, false)
+            .0,
+        SubmitDecision::Queued
+    );
+    assert_eq!(sched.total_active_count(), 1);
+    let promoted = sched.remove_download(id_first, 1_000, false);
     assert_eq!(promoted, vec![id_crit]);
 
     let http = HttpByteSource::new(

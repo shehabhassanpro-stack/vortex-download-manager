@@ -1,8 +1,6 @@
 //! Runtime `ConfigPort` hot-reload concurrency clamping (`C2-024`) and multi-IP Slow-Edge
 //! quarantine with `60s` monotonic TTL & degraded-socket retirement (`C2-025` / `W2-R3-11`).
 
-#![forbid(unsafe_code)]
-
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

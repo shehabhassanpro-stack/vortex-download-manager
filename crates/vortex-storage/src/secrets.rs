@@ -13,12 +13,19 @@ use vortex_error::{ErrorCode, TraceId, VortexError};
 use zeroize::Zeroizing;
 
 use crate::db::{SqliteDatabase, map_sql_err};
+#[cfg(not(any(test, feature = "test-utils")))]
+use crate::secrets_codec::SECRET_BLOB_MAGIC_V2;
+#[cfg(any(test, feature = "test-utils"))]
 pub use crate::secrets_codec::{
-    MAX_SECRET_WIRE_BYTES, SECRET_BLOB_MAGIC_V2, load_or_create_master_key,
-    seal_with_chacha20_poly1305, unseal_with_chacha20_poly1305,
+    SECRET_BLOB_MAGIC_V2, load_or_create_master_key, seal_with_chacha20_poly1305,
+    unseal_with_chacha20_poly1305,
 };
 use crate::secrets_codec::{
     decode_legacy_json_envelope, decode_secret_envelope_fixed, encode_secret_envelope_fixed,
+};
+#[cfg(all(not(windows), not(any(test, feature = "test-utils"))))]
+use crate::secrets_codec::{
+    load_or_create_master_key, seal_with_chacha20_poly1305, unseal_with_chacha20_poly1305,
 };
 
 /// DPAPI/AEAD-backed encrypted secret store persisting opaque `BLOB` ciphertext in SQLite's

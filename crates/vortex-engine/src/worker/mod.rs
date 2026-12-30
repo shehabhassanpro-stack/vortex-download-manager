@@ -29,12 +29,16 @@ mod env;
 mod finalize;
 mod io_pipeline;
 mod lease_pump;
+mod paced_read;
 mod prefetch;
 mod range_loop;
 mod retry;
 mod scaling;
+mod scaling_plan;
 mod session;
 mod session_events;
+mod space_guard;
+mod telemetry;
 mod tracker;
 mod unbounded;
 
@@ -56,18 +60,20 @@ use vortex_error::{ErrorCode, TraceId};
 use crate::actors::PersistenceHandle;
 use crate::host_capability::SmartHostProfileCache;
 use crate::rate_limiter::HierarchicalRateLimiter;
+use crate::scheduler::ActorExitDisposition;
 
 use self::retry::{
     ProbeResolution, RetryContext, apply_probe_and_guard_partial, handle_error_or_schedule_retry,
-    reserve_download_space, resolve_probe_stream,
+    resolve_probe_stream,
 };
 use self::session::{SessionArgs, run_transfer_session};
+use self::space_guard::reserve_download_space;
 
 const WORKER_EVENT_CAPACITY: usize = 256;
 /// Per-worker contiguous disk write coalescing slab (`2 MiB` -> `128x` fewer `WriteFile` syscalls!).
-pub const WORKER_COALESCE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const WORKER_COALESCE_BYTES: usize = 2 * 1024 * 1024;
 /// Per-worker double-buffered async write pipeline depth (`P1.8-T07` / `ADR-022`).
-pub const MAX_INFLIGHT_WRITES_PER_WORKER: usize = 2;
+pub(crate) const MAX_INFLIGHT_WRITES_PER_WORKER: usize = 2;
 const BYTE_BACKPRESSURE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const PERMIT_QUANTUM_BYTES: usize = 64 * 1024;
 /// Total `64 KiB` fallback budget permits shared process-wide (`32 MiB` ceiling — `C2-038`).
@@ -215,22 +221,29 @@ impl OriginAuthPolicy {
     }
 }
 
-enum SessionExit {
-    Completed,
-    PausedOrCancelled,
-}
-
 enum AttemptOutcome {
     Done,
     Retry,
 }
 
-/// Runs the complete lifecycle of a single `DownloadActor` (`Single Writer Principle` — `§10.1`).
+fn exit_disposition_for(state: &DownloadState) -> ActorExitDisposition {
+    match state {
+        DownloadState::Completed { .. } => ActorExitDisposition::Completed,
+        DownloadState::Failed { .. } | DownloadState::NeedsAttention { .. } => {
+            ActorExitDisposition::FailedOrAttention
+        }
+        _ => ActorExitDisposition::PausedOrCancelled,
+    }
+}
+
+/// Runs the complete lifecycle of a single `DownloadActor` (`Single Writer Principle` — `§10.1`),
+/// returning the actor's exact [`ActorExitDisposition`] so the Reaper avoids a full SQLite reload
+/// on every normal actor exit (`C2-012`).
 ///
 /// # Errors
 /// Returns [`vortex_error::VortexError`] when an unrecoverable domain invariant or persistence
 /// failure occurs.
-pub async fn run_download_actor(
+pub(crate) async fn run_download_actor_with_disposition(
     mut download: Download,
     mut preopened: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
     mut ctrl_rx: mpsc::Receiver<ActorControlMsg>,
@@ -238,7 +251,7 @@ pub async fn run_download_actor(
     shutdown_token: CancellationToken,
     ctx: EngineContext,
     initial_trace: TraceId,
-) -> AppResult<()> {
+) -> AppResult<ActorExitDisposition> {
     let (mut base_req, auth_policy) = build_base_request(&download, &ctx, initial_trace).await;
     let mut attempt: u32 = 0;
     let mut ctrl_closed = false;
@@ -264,10 +277,38 @@ pub async fn run_download_actor(
         )
         .await?
         {
-            AttemptOutcome::Done => return Ok(()),
+            AttemptOutcome::Done => return Ok(exit_disposition_for(download.state())),
             AttemptOutcome::Retry => {}
         }
     }
+}
+
+/// Direct `DownloadActor` entrypoint exposed strictly for integration tests (`test-utils`).
+///
+/// # Errors
+/// Returns [`vortex_error::VortexError`] when an unrecoverable domain invariant or persistence
+/// failure occurs.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn run_download_actor(
+    download: Download,
+    preopened: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
+    ctrl_rx: mpsc::Receiver<ActorControlMsg>,
+    snapshot_tx: watch::Sender<Option<ProgressSnapshotDto>>,
+    shutdown_token: CancellationToken,
+    ctx: EngineContext,
+    initial_trace: TraceId,
+) -> AppResult<()> {
+    let _ = run_download_actor_with_disposition(
+        download,
+        preopened,
+        ctrl_rx,
+        snapshot_tx,
+        shutdown_token,
+        ctx,
+        initial_trace,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn run_actor_attempt(
@@ -288,9 +329,9 @@ async fn run_actor_attempt(
             .await?;
     }
 
-    let (probe_info, initial_stream_opt) =
+    let (probe_info, initial_stream) =
         match resolve_probe_stream(download, base_req, preopened, attempt, retry_ctx).await? {
-            ProbeResolution::Ready(info, stream_opt) => (info, stream_opt),
+            ProbeResolution::Ready(info, stream) => (info, stream),
             ProbeResolution::Retry => return Ok(AttemptOutcome::Retry),
             ProbeResolution::Stop => return Ok(AttemptOutcome::Done),
         };
@@ -310,8 +351,6 @@ async fn run_actor_attempt(
         return Ok(AttemptOutcome::Done);
     }
 
-    // RAII `EngineSpaceReservationGuard` guarantees exact volume-byte release on normal exit,
-    // error, cancellation, or unwind (`C2-036` / `W2-T16`).
     let space_guard = reserve_download_space(
         download,
         retry_ctx.cfg,
@@ -325,7 +364,7 @@ async fn run_actor_attempt(
     let session_res = run_transfer_session(SessionArgs {
         download,
         base_req,
-        initial_stream_opt,
+        initial_stream_opt: Some(initial_stream),
         initial_metrics,
         space_reservation: space_guard.id(),
         ctx,
@@ -350,18 +389,17 @@ async fn run_actor_attempt(
 
 async fn handle_session_exit(
     download: &mut Download,
-    session_res: AppResult<SessionExit>,
+    session_res: AppResult<()>,
     bytes_before_session: u64,
     attempt: &mut u32,
     retry_ctx: &mut RetryContext<'_>,
 ) -> AppResult<AttemptOutcome> {
     match session_res {
-        Ok(SessionExit::Completed | SessionExit::PausedOrCancelled) => {
+        Ok(()) => {
             let _ = retry_ctx.snapshot_tx.send(None);
             Ok(AttemptOutcome::Done)
         }
         Err(transfer_err) => {
-            // C2-036 (`W2-T16`): Reset retry attempt counter whenever forward progress occurred!
             if download.downloaded_bytes() > bytes_before_session {
                 *attempt = 0;
             }

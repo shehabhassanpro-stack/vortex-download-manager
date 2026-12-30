@@ -13,7 +13,8 @@ use tempfile::tempdir;
 use vortex_application::{FileSink, FileSinkFactory};
 use vortex_error::{ErrorCode, TraceId};
 use vortex_io::{
-    SafeOpenMode, SparseFileSinkFactory, open_verified_regular_file, rename_verified_no_overwrite,
+    RenamePolicy, SafeOpenMode, SparseFileSinkFactory, open_verified_regular_file,
+    rename_verified_no_overwrite,
 };
 
 #[tokio::test]
@@ -169,10 +170,12 @@ async fn safe_handle_blocks_ancestor_junctions_sibling_prefix_escape_and_missing
             &anchor_root,
             &swap_src,
             &swapped_dst_dir.join("escaped.bin"),
-            false,
-            false,
-            false,
-            &[],
+            RenamePolicy {
+                overwrite_existing: false,
+                allow_unc: false,
+                retry_access_denied: false,
+                delays_ms: &[],
+            },
             trace,
         )
         .unwrap_err();

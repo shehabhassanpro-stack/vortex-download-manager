@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{AppConfig, AppEvent, AppResult, EventBus};
-use vortex_domain::{DownloadCommand, DownloadId, DownloadState};
+use vortex_domain::{DownloadCommand, DownloadId};
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
 
 use crate::rate_limiter::HierarchicalRateLimiter;
@@ -19,7 +19,28 @@ use super::{SupervisorCore, TaskCountGuard};
 pub(crate) struct ReaperActorReg {
     pub(crate) download_id: DownloadId,
     pub(crate) trace_id: TraceId,
-    pub(crate) handle: tokio::task::JoinHandle<AppResult<()>>,
+    pub(crate) handle: tokio::task::JoinHandle<AppResult<ActorExitDisposition>>,
+}
+
+pub(crate) struct BackgroundTaskDeps {
+    pub(crate) reaper_rx: mpsc::UnboundedReceiver<ReaperActorReg>,
+    pub(crate) event_bus: Arc<dyn EventBus>,
+    pub(crate) rate_limiter: Arc<HierarchicalRateLimiter>,
+    pub(crate) config_rx: watch::Receiver<Arc<AppConfig>>,
+    pub(crate) metered_rx: watch::Receiver<bool>,
+    pub(crate) root_cancel: CancellationToken,
+    pub(crate) hard_kill_cancel: CancellationToken,
+    pub(crate) reaper_done_tx: oneshot::Sender<()>,
+}
+
+struct ConfigLoopDeps {
+    weak_core: Weak<SupervisorCore>,
+    rate_limiter: Arc<HierarchicalRateLimiter>,
+    limit_cfg_rx: watch::Receiver<Arc<AppConfig>>,
+    metered_rx: watch::Receiver<bool>,
+    event_rx: broadcast::Receiver<AppEvent>,
+    root_cancel: CancellationToken,
+    task_guard: TaskCountGuard,
 }
 
 pub(crate) fn spawn_reaper_loop(
@@ -32,7 +53,8 @@ pub(crate) fn spawn_reaper_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let _task_guard = task_guard;
-        let mut actor_joins: JoinSet<(DownloadId, TraceId, AppResult<()>)> = JoinSet::new();
+        let mut actor_joins: JoinSet<(DownloadId, TraceId, AppResult<ActorExitDisposition>)> =
+            JoinSet::new();
         let mut exit_tasks: JoinSet<()> = JoinSet::new();
 
         loop {
@@ -73,7 +95,7 @@ pub(crate) fn spawn_reaper_loop(
 }
 
 fn enqueue_actor_monitor(
-    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<()>)>,
+    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<ActorExitDisposition>)>,
     reg: ReaperActorReg,
 ) {
     let ReaperActorReg {
@@ -112,7 +134,7 @@ fn enqueue_actor_monitor(
 
 fn drain_pending_registrations(
     reaper_rx: &mut mpsc::UnboundedReceiver<ReaperActorReg>,
-    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<()>)>,
+    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<ActorExitDisposition>)>,
 ) -> bool {
     let mut found = false;
     while let Ok(reg) = reaper_rx.try_recv() {
@@ -125,7 +147,7 @@ fn drain_pending_registrations(
 async fn abort_all_reaper_work(
     weak_core: &Weak<SupervisorCore>,
     reaper_rx: &mut mpsc::UnboundedReceiver<ReaperActorReg>,
-    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<()>)>,
+    actor_joins: &mut JoinSet<(DownloadId, TraceId, AppResult<ActorExitDisposition>)>,
     exit_tasks: &mut JoinSet<()>,
 ) {
     if let Some(core) = weak_core.upgrade() {
@@ -150,39 +172,32 @@ async fn handle_actor_exit(
     core: &Arc<SupervisorCore>,
     finished_id: DownloadId,
     trace_id: TraceId,
-    outcome: AppResult<()>,
+    outcome: AppResult<ActorExitDisposition>,
 ) {
-    if let Err(err) = &outcome
-        && err.code() == ErrorCode::BugInternalIsolated
-        && let Ok(Some(mut persisted)) = core.download_repo.find(finished_id, trace_id).await
-    {
-        let now = core.ctx.clock.now_unix_ms();
-        let api_err = ApiError::new(ErrorCode::BugInternalIsolated, trace_id)
-            .with_technical_detail(err.as_api_error().technical_detail());
-        if let Ok(evs) = persisted.apply(DownloadCommand::Fail { error: api_err }, now, trace_id) {
-            let _ = core
-                .ctx
-                .persistence
-                .save_and_wait(persisted, evs, trace_id)
-                .await;
-        }
-    }
-
-    let persisted_state = core
-        .download_repo
-        .find(finished_id, trace_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|dl| dl.state().clone());
-
-    let disposition = match persisted_state {
-        Some(DownloadState::Completed { .. }) => ActorExitDisposition::Completed,
-        Some(DownloadState::Failed { .. } | DownloadState::NeedsAttention { .. }) => {
+    // C2-012: Actor returns its exact terminal/intermediate `ActorExitDisposition` directly,
+    // avoiding a redundant SQLite `download_repo.find` round-trip on every normal exit.
+    let disposition = match outcome {
+        Ok(disp) => disp,
+        Err(err) => {
+            if err.code() == ErrorCode::BugInternalIsolated
+                && let Ok(Some(mut persisted)) =
+                    core.download_repo.find(finished_id, trace_id).await
+            {
+                let now = core.ctx.clock.now_unix_ms();
+                let api_err = ApiError::new(ErrorCode::BugInternalIsolated, trace_id)
+                    .with_technical_detail(err.as_api_error().technical_detail());
+                if let Ok(evs) =
+                    persisted.apply(DownloadCommand::Fail { error: api_err }, now, trace_id)
+                {
+                    let _ = core
+                        .ctx
+                        .persistence
+                        .save_and_wait(persisted, evs, trace_id)
+                        .await;
+                }
+            }
             ActorExitDisposition::FailedOrAttention
         }
-        _ if outcome.is_err() => ActorExitDisposition::FailedOrAttention,
-        _ => ActorExitDisposition::PausedOrCancelled,
     };
 
     // C2-005: Preserve per-download speed caps across Pause / Hold / Retry; purge ONLY on
@@ -271,16 +286,16 @@ async fn apply_live_config_reload(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_config_scheduler_loop(
-    weak_core: Weak<SupervisorCore>,
-    rate_limiter: Arc<HierarchicalRateLimiter>,
-    mut limit_cfg_rx: watch::Receiver<Arc<AppConfig>>,
-    mut metered_rx: watch::Receiver<bool>,
-    mut event_rx: broadcast::Receiver<AppEvent>,
-    root_cancel: CancellationToken,
-    task_guard: TaskCountGuard,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_config_scheduler_loop(deps: ConfigLoopDeps) -> tokio::task::JoinHandle<()> {
+    let ConfigLoopDeps {
+        weak_core,
+        rate_limiter,
+        mut limit_cfg_rx,
+        mut metered_rx,
+        mut event_rx,
+        root_cancel,
+        task_guard,
+    } = deps;
     tokio::spawn(async move {
         let _task_guard = task_guard;
         let mut sched_ticker = tokio::time::interval(Duration::from_secs(1));
@@ -333,18 +348,20 @@ pub(crate) fn spawn_config_scheduler_loop(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_background_tasks(
     core: &Arc<SupervisorCore>,
-    reaper_rx: mpsc::UnboundedReceiver<ReaperActorReg>,
-    event_bus: Arc<dyn EventBus>,
-    rate_limiter: Arc<HierarchicalRateLimiter>,
-    config_rx: watch::Receiver<Arc<AppConfig>>,
-    metered_rx: watch::Receiver<bool>,
-    root_cancel: CancellationToken,
-    hard_kill_cancel: CancellationToken,
-    reaper_done_tx: oneshot::Sender<()>,
+    deps: BackgroundTaskDeps,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    let BackgroundTaskDeps {
+        reaper_rx,
+        event_bus,
+        rate_limiter,
+        config_rx,
+        metered_rx,
+        root_cancel,
+        hard_kill_cancel,
+        reaper_done_tx,
+    } = deps;
     let event_rx = event_bus.subscribe();
     vec![
         spawn_reaper_loop(
@@ -361,14 +378,14 @@ pub(crate) fn spawn_background_tasks(
             root_cancel.clone(),
             core.track_task(),
         ),
-        spawn_config_scheduler_loop(
-            Arc::downgrade(core),
+        spawn_config_scheduler_loop(ConfigLoopDeps {
+            weak_core: Arc::downgrade(core),
             rate_limiter,
-            config_rx,
+            limit_cfg_rx: config_rx,
             metered_rx,
             event_rx,
             root_cancel,
-            core.track_task(),
-        ),
+            task_guard: core.track_task(),
+        }),
     ]
 }

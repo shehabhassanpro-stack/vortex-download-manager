@@ -2,8 +2,6 @@
 //! `WorkerReport` handling, symmetric Worker #1 transient retry, and non-cap `ResLinkExpired`
 //! routing (`C2-023` / `W2-R3-09`).
 
-#![forbid(unsafe_code)]
-
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -102,17 +100,30 @@ pub(super) fn apply_control_msg(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ReportDispatchCtx<'a> {
+    pub(super) ledger: &'a Arc<dyn VolumeSpaceLedger>,
+    pub(super) space_reservation: SpaceReservationId,
+    pub(super) cfg: &'a AppConfig,
+    pub(super) ctx: &'a EngineContext,
+}
+
+struct LeaseFinishedInfo {
+    worker_id: WorkerId,
+    rtt_us: Option<u64>,
+    min_rtt_us: Option<u64>,
+    is_http2: bool,
+    reused_conn: bool,
+    speed_bps: f64,
+    now_mono_ns: u64,
+}
+
 pub(super) async fn handle_worker_report(
     rep: WorkerReport,
     state: &mut SessionState,
     download: &mut Download,
-    ledger: &Arc<dyn VolumeSpaceLedger>,
-    space_reservation: SpaceReservationId,
-    cfg: &AppConfig,
-    ctx: &EngineContext,
+    rctx: &ReportDispatchCtx<'_>,
 ) -> ControlFlow<()> {
-    let now_mono_ns = ctx.clock.monotonic_ns();
+    let now_mono_ns = rctx.ctx.clock.monotonic_ns();
     match rep {
         WorkerReport::StreamOpened {
             worker_id,
@@ -136,8 +147,8 @@ pub(super) async fn handle_worker_report(
         } => on_chunk_written(
             state,
             download,
-            ledger,
-            space_reservation,
+            rctx.ledger,
+            rctx.space_reservation,
             worker_id,
             range,
             speed_bps,
@@ -153,13 +164,15 @@ pub(super) async fn handle_worker_report(
             on_lease_finished(
                 state,
                 download,
-                worker_id,
-                rtt_us,
-                min_rtt_us,
-                is_http2,
-                reused_conn,
-                speed_bps,
-                now_mono_ns,
+                LeaseFinishedInfo {
+                    worker_id,
+                    rtt_us,
+                    min_rtt_us,
+                    is_http2,
+                    reused_conn,
+                    speed_bps,
+                    now_mono_ns,
+                },
             )
             .await;
         }
@@ -172,7 +185,8 @@ pub(super) async fn handle_worker_report(
             succeeded,
         } => on_hedge_finished(state, download, victim_id, succeeded),
         WorkerReport::WorkerError { worker_id, error } => {
-            return handle_worker_error(worker_id, error, state, download, cfg, ctx).await;
+            return handle_worker_error(worker_id, error, state, download, rctx.cfg, rctx.ctx)
+                .await;
         }
     }
     ControlFlow::Continue(())
@@ -201,31 +215,29 @@ fn on_chunk_written(
     let _ = download.record_completed_range(range, state.worker_env.trace_id);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn on_lease_finished(
     state: &mut SessionState,
     download: &mut Download,
-    worker_id: WorkerId,
-    rtt_us: Option<u64>,
-    min_rtt_us: Option<u64>,
-    is_http2: bool,
-    reused_conn: bool,
-    speed_bps: f64,
-    now_mono_ns: u64,
+    info: LeaseFinishedInfo,
 ) {
-    state.scaling.saw_http2 = state.scaling.saw_http2 || is_http2;
-    state.scaling.record_rtt(rtt_us, min_rtt_us, now_mono_ns);
-    if speed_bps.is_finite() && speed_bps > 0.0 {
-        if state.active_workers_set.contains(&worker_id) {
-            state.scaling.worker_speeds.insert(worker_id, speed_bps);
+    state.scaling.saw_http2 = state.scaling.saw_http2 || info.is_http2;
+    state
+        .scaling
+        .record_rtt(info.rtt_us, info.min_rtt_us, info.now_mono_ns);
+    if info.speed_bps.is_finite() && info.speed_bps > 0.0 {
+        if state.active_workers_set.contains(&info.worker_id) {
+            state
+                .scaling
+                .worker_speeds
+                .insert(info.worker_id, info.speed_bps);
         }
-        state.scaling.record_peer_speed_baseline(speed_bps);
+        state.scaling.record_peer_speed_baseline(info.speed_bps);
     }
     tracing::trace!(
-        worker_id = worker_id.get(),
-        ?rtt_us,
-        is_http2,
-        reused_conn,
+        worker_id = info.worker_id.get(),
+        rtt_us = ?info.rtt_us,
+        is_http2 = info.is_http2,
+        reused_conn = info.reused_conn,
         "Lease finished"
     );
     let map_snap = state.worker_env.shared_map.lock().await;

@@ -41,7 +41,9 @@ use vortex_domain::{
     DownloadId, DownloadState, FakeClock, HashAlgorithm, PostCompleteAction, Priority, Queue,
     QueueId, QueueSchedule, RangeSet, Resource, ResumeValidators, Weekday,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor, MultiQueueScheduler, SubmitDecision};
+use vortex_engine::{
+    BroadcastEventBus, EngineSupervisor, MultiQueueScheduler, SubmitDecision, SupervisorConfig,
+};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_io::{SparseFileSinkFactory, VolumeSpaceManager};
 use vortex_observability::SecretString;
@@ -1049,17 +1051,17 @@ async fn c2_017_w2_t09_zero_tokio_com_calls_and_transient_pause_hold_retries_cle
     let byte_source = ControlledByteSource::new(4, CHUNK_64K, gate_rx, 1);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
-        platform.clone(),
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
+        platform: platform.clone(),
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     // Part A: Run 8 active downloads and drive 10 scheduler ticks -> ZERO COM calls on Tokio threads!
     let mut ids = Vec::new();
@@ -1241,17 +1243,17 @@ async fn c2_018_w2_r3_06_post_action_30s_safety_gate_and_pre_poweroff_flush() {
     let byte_source = ControlledByteSource::new(2, CHUNK_64K, gate_rx, 2);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
-        platform.clone(),
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
+        platform: platform.clone(),
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     let q_main = QueueId::main_queue();
     let q_night = QueueId::new("night").unwrap();
@@ -1452,17 +1454,17 @@ async fn c2_019_w2_r3_07_main_tracks_global_limit_live_actor_migration_and_delet
     let byte_source = ControlledByteSource::new(8, CHUNK_64K, gate_rx, 1);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
-        platform.clone(),
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
+        platform: platform.clone(),
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     // (1) Upsert `"main"` with max_parallel = 1 while global_max_parallel = 4 ->
     //     `"main"` MUST retain `tracks_global_limit == true` and admit 4 concurrent downloads!
@@ -1611,17 +1613,17 @@ async fn c2_020_w2_t10_cancel_paused_unlinks_partial_files_and_indexed_start_que
     let byte_source = ControlledByteSource::new(2, CHUNK_64K, gate_rx, 2);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
 
-    let sup = EngineSupervisor::start(
+    let sup = EngineSupervisor::start(SupervisorConfig {
         byte_source,
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
         platform,
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     // (a) Paused download on disk with NO live actor + existing `.vortex` & `.vortex.meta` files!
     let mut paused_dl = make_download(
@@ -1726,17 +1728,17 @@ async fn c2_020_w2_t10_parallel_pause_all_and_stop_queue_fan_out_concurrently() 
         delay: Duration::from_millis(400),
     });
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
-        platform.clone(),
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
+        platform: platform.clone(),
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     for i in 0..8 {
         let dl = make_download(
@@ -1842,17 +1844,17 @@ async fn c2_017_external_metered_watch_and_low_disk_space_event_auto_pause_clean
     let byte_source = ControlledByteSource::new(4, CHUNK_64K, gate_rx, 1);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
-        platform.clone(),
-        cfg_port,
-        bus.clone(),
-        clock.clone(),
-    );
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
+        platform: platform.clone(),
+        config_port: cfg_port,
+        event_bus: bus.clone(),
+        clock: clock.clone(),
+    });
 
     // Attach external watch::Receiver<bool> (`W2-T09` `metered_tx.send(true)` path).
     let (metered_tx, metered_rx) = watch::channel(false);
@@ -1913,17 +1915,17 @@ async fn c2_020_control_timeout_escalates_and_returns_bug_internal_isolated() {
     let byte_source = ControlledByteSource::new(4, CHUNK_64K, gate_rx, 1);
     let sink_factory = FaultSinkFactory::new(FlushFaultMode::HangForever);
 
-    let sup = EngineSupervisor::start(
-        byte_source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: byte_source.clone(),
         sink_factory,
-        repo.clone(),
-        Arc::new(NoopEventRepo),
-        Arc::new(NoopSecretStore),
+        download_repo: repo.clone(),
+        event_repo: Arc::new(NoopEventRepo),
+        secret_store: Arc::new(NoopSecretStore),
         platform,
-        cfg_port,
-        bus,
-        clock.clone(),
-    );
+        config_port: cfg_port,
+        event_bus: bus,
+        clock: clock.clone(),
+    });
 
     let dl = make_download(
         dir.path(),

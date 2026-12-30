@@ -2,8 +2,6 @@
 //! `.vortex`/`.vortex.meta` cancel cleanup (`C2-020`), and pre-flushed `30s` post-action
 //! execution (`C2-018`).
 
-#![forbid(unsafe_code)]
-
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;

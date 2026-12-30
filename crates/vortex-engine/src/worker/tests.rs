@@ -18,7 +18,7 @@ mod worker_unit_tests {
         TransportMetrics,
     };
     use vortex_domain::{
-        ByteRange, RangeSet, RttEwma, SegmentMap, SegmentationPolicy, WindowedMinFilter, WorkerId,
+        ByteRange, RttEwma, SegmentMap, SegmentationPolicy, WindowedMinFilter, WorkerId,
     };
     use vortex_error::{ErrorCode, TraceId, VortexError};
 
@@ -28,8 +28,8 @@ mod worker_unit_tests {
     use super::super::io_pipeline::{drain_inflight_writes, enqueue_coalesced_slab};
     use super::super::prefetch::{PrefetchedStreamHandle, fail_worker_cleanly};
     use super::super::range_loop::run_worker_loop;
-    use super::super::retry::compute_jittered_backoff;
     use super::super::scaling::try_claim_retirement_slot;
+    use super::super::space_guard::compute_jittered_backoff;
     use super::super::tracker::{
         LIVE_BYTES_BATCH_THRESHOLD, WorkerLiveTracker, compute_median_speed, update_rtt_bounds,
     };
@@ -197,7 +197,7 @@ mod worker_unit_tests {
         assert_eq!(tracker.rtt_snapshot(), (Some(24_000), Some(18_000)));
 
         let trace = TraceId::new();
-        assert!(resolve_checkpoint_join(Ok(Ok(RangeSet::new())), trace).is_ok());
+        assert!(resolve_checkpoint_join(Ok(Ok(0_u64)), trace).is_ok());
         assert!(
             resolve_checkpoint_join(
                 Ok(Err(VortexError::coded(
@@ -209,9 +209,9 @@ mod worker_unit_tests {
             )
             .is_err()
         );
-        let aborted_handle: tokio::task::JoinHandle<AppResult<RangeSet>> = tokio::spawn(async {
+        let aborted_handle: tokio::task::JoinHandle<AppResult<u64>> = tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            Ok(RangeSet::new())
+            Ok(0_u64)
         });
         aborted_handle.abort();
         assert!(resolve_checkpoint_join(aborted_handle.await, trace).is_err());

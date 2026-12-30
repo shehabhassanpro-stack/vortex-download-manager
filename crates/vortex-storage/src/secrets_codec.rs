@@ -1,11 +1,16 @@
 //! Zero-reallocation fixed-capacity secret envelope codec (`INV-MEM-01`) and CSPRNG
 //! `ring::aead::CHACHA20_POLY1305` authenticated encryption (`INV-MEM-03`, `C2-054`).
 
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 use std::fs::{self, File, OpenOptions};
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 use std::io::Write;
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 use std::path::Path;
 
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use vortex_application::{AppResult, OriginPinnedCredentials};
@@ -15,14 +20,16 @@ use vortex_observability::{ExposeSecret, SecretString};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum permitted encoded secret envelope size (`64 KiB` — `C2-054`).
-pub const MAX_SECRET_WIRE_BYTES: usize = 64 * 1024;
+const MAX_SECRET_WIRE_BYTES: usize = 64 * 1024;
 
 /// Versioned magic prefix on every `v3` `encrypted_secrets.ciphertext` `BLOB` (`C2-054`).
 pub const SECRET_BLOB_MAGIC_V2: &[u8; 5] = b"VTXS\x02";
 
 const WIRE_VERSION_V2: u8 = 0x02;
 const WIRE_HEADER_LEN: usize = 1 + 2 + 4 + 4;
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 const AEAD_NONCE_LEN: usize = 12;
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 const MASTER_KEY_LEN: usize = 32;
 
 /// Encodes [`OriginPinnedCredentials`] into an exact-capacity `Zeroizing<Vec<u8>>` binary
@@ -273,6 +280,7 @@ pub(crate) fn decode_legacy_json_envelope(
 ///
 /// # Errors
 /// Returns `VTX-SEC-001` on CSPRNG or AEAD sealing failure.
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 pub fn seal_with_chacha20_poly1305(
     master_key: &[u8; MASTER_KEY_LEN],
     plaintext: &[u8],
@@ -326,6 +334,7 @@ pub fn seal_with_chacha20_poly1305(
 ///
 /// # Errors
 /// Returns `VTX-SEC-001` (`SecPolicyViolation`) on header mismatch, truncation, or tag/AAD failure.
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 pub fn unseal_with_chacha20_poly1305(
     master_key: &[u8; MASTER_KEY_LEN],
     blob: &[u8],
@@ -385,6 +394,7 @@ pub fn unseal_with_chacha20_poly1305(
 ///
 /// # Errors
 /// Returns `VTX-SEC-001` if the key file is a symlink, corrupt, or cannot be created securely.
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 pub fn load_or_create_master_key(
     key_path: &Path,
     trace_id: TraceId,
@@ -428,6 +438,7 @@ pub fn load_or_create_master_key(
     Ok(key)
 }
 
+#[cfg(any(not(windows), test, feature = "test-utils"))]
 fn write_master_key_atomic(
     key_path: &Path,
     key: &[u8; MASTER_KEY_LEN],

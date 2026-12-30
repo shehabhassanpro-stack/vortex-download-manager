@@ -3,8 +3,6 @@
 //! reservation, RAII [`RatePermitGuard`], fair FIFO waiters, and pause-preserving per-download
 //! caps (`ADR-018` / `SADD §8.9` / `P2-T03` / `C2-003`..`C2-005` / `C2-011`).
 
-#![forbid(unsafe_code)]
-
 mod bucket;
 
 use std::collections::HashMap;
@@ -18,9 +16,9 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vortex_domain::{Clock, DownloadId, QueueId};
 
-pub use bucket::{MIN_BURST_BYTES, TokenBucket, burst_capacity_bytes};
-
-use bucket::{ArcWaiterGuard, NS_PER_SEC, evaluate_tier_waits, lock_mut};
+use bucket::{ArcWaiterGuard, NS_PER_SEC, TokenBucket, evaluate_tier_waits, lock_mut};
+#[cfg(test)]
+use bucket::{MIN_BURST_BYTES, burst_capacity_bytes};
 
 #[derive(Debug, Default)]
 struct TierMap<K> {
@@ -33,6 +31,7 @@ impl<K: Eq + Hash> TierMap<K> {
         self.active_count.load(Ordering::Relaxed) == 0
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn len(&self) -> usize {
         usize::try_from(self.active_count.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
     }
@@ -72,6 +71,7 @@ pub struct RatePermitGuard<'a> {
 
 impl RatePermitGuard<'_> {
     /// Bytes reserved by this permit (`<= min_tier_burst`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn granted_bytes(&self) -> u64 {
         self.granted_bytes
@@ -91,6 +91,7 @@ impl RatePermitGuard<'_> {
     }
 
     /// Marks the entire granted permit as consumed without refunding.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn commit_all(mut self) {
         self.consumed_bytes = self.granted_bytes;
         self.reconciled = true;
@@ -141,12 +142,14 @@ impl HierarchicalRateLimiter {
     }
 
     /// Current global speed limit (`None` = unlimited).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn global_limit_bps(&self) -> Option<u64> {
         self.global.limit_bps()
     }
 
     /// Returns the configured per-download speed limit preserved across pause/hold (`C2-005`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn download_limit_bps(&self, download_id: DownloadId) -> Option<u64> {
         let caps = self
@@ -157,6 +160,7 @@ impl HierarchicalRateLimiter {
     }
 
     /// Count of tracked per-download speed caps retained in `configured_caps` (`C2-005`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn tracked_download_caps_count(&self) -> usize {
         self.configured_caps
@@ -166,6 +170,7 @@ impl HierarchicalRateLimiter {
     }
 
     /// Count of active per-download buckets in the download `TierMap` (`C2-005`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn active_download_buckets_count(&self) -> usize {
         self.downloads.len()
@@ -214,11 +219,6 @@ impl HierarchicalRateLimiter {
         }
     }
 
-    /// Backward-compatible alias for [`Self::purge_download_state`].
-    pub fn remove_download(&self, download_id: DownloadId) {
-        self.purge_download_state(download_id);
-    }
-
     /// Returns `true` whenever any active tier (`Global`, `Queue`, or `Download`) throttles this transfer.
     #[must_use]
     pub fn is_throttled(&self, q: &QueueId, d: DownloadId) -> bool {
@@ -233,6 +233,7 @@ impl HierarchicalRateLimiter {
     ///
     /// # Errors
     /// Returns the maximum deficit [`Duration`] across all limiting tiers without mutating any tier.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn try_acquire(&self, q: &QueueId, d: DownloadId, bytes: u64) -> Result<(), Duration> {
         self.try_acquire_clamped(q, d, bytes).map(|_| ())
     }
@@ -242,6 +243,7 @@ impl HierarchicalRateLimiter {
     ///
     /// # Errors
     /// Returns the maximum deficit [`Duration`] across active tiers.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn try_acquire_clamped(
         &self,
         q: &QueueId,
@@ -290,6 +292,7 @@ impl HierarchicalRateLimiter {
 
     /// Acquires `bytes` across `Global -> Queue -> Download` strictly before socket read.
     /// Returns `false` immediately if `cancel` fires.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn acquire(
         &self,
         q: &QueueId,
@@ -520,7 +523,7 @@ mod tests {
 
         assert!(rl.try_acquire(&q, d2, 250_000).is_ok());
 
-        rl.remove_download(d1);
+        rl.purge_download_state(d1);
         assert!(rl.try_acquire(&q, d1, 65_536).is_ok());
 
         rl.set_queue_limit(q.clone(), None);

@@ -9,4 +9,4 @@ mod events;
 pub use catalog::{SqliteCategoryRepository, SqliteQueueRepository};
 pub use downloads::SqliteDownloadRepository;
 pub(crate) use downloads::insert_recovered_download_if_absent;
-pub use events::{EVENT_RETENTION_MS, SqliteEventLogRepository};
+pub use events::SqliteEventLogRepository;

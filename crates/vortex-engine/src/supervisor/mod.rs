@@ -2,47 +2,37 @@
 //! (`L1: std::sync::Mutex<SupervisorInner>` -> `L2: MultiQueueScheduler`), single-flight
 //! [`ActorSlot`] reservation, RAII [`SlotReservationGuard`] rollback, cycle-free
 //! `Weak<SupervisorCore>` supervision, and tiered `4.5s` graceful shutdown (`C2-001`, `C2-002`,
-//! `C2-005`, `C2-006`, `C2-007`, `C2-008`).
+//! `C2-005`, `C2-006`, `C2-007`, `C2-008`, `C2-012`).
 
+mod bootstrap;
 mod metered;
 mod port_impl;
 mod reaper;
 mod slots;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppResult, ByteSource, ByteStream, ConfigPort, DatabaseHealthPort, DownloadRepository,
-    EventBus, EventLogRepository, FileSinkFactory, PlatformIntegration, ProgressSnapshotDto,
-    ResourceInfo, SecretStore,
+    AppResult, ByteStream, DatabaseHealthPort, DownloadRepository, EventBus, ProgressSnapshotDto,
+    ResourceInfo,
 };
-use vortex_domain::{Clock, Download, DownloadId};
+use vortex_domain::{Download, DownloadId};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-use crate::actors::PersistenceHandle;
-use crate::host_capability::HostCapabilityCache;
-use crate::rate_limiter::HierarchicalRateLimiter;
-use crate::scheduler::MultiQueueScheduler;
-use crate::worker::{EngineContext, TOTAL_WRITE_PERMITS, run_download_actor};
+use crate::worker::{EngineContext, run_download_actor_with_disposition};
 
+pub use bootstrap::SupervisorConfig;
 use metered::MeteredNetworkWatcher;
-use reaper::{ReaperActorReg, spawn_background_tasks};
+use reaper::ReaperActorReg;
 pub(crate) use slots::{
     ActorSlot, QueuedRollbackGuard, ReservedPromotion, SlotReservationGuard, SupervisorInner,
     WaitingDownload,
 };
 
 pub(crate) type PreopenedProbe = Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>;
-
-const SHUTDOWN_PHASE1_GRACEFUL_MS: u64 = 3_500;
-const SHUTDOWN_PHASE2_HARD_KILL_MS: u64 = 300;
-const SHUTDOWN_PHASE3_PERSISTENCE_MS: u64 = 600;
-const SHUTDOWN_WATCHER_JOIN_MS: u64 = 500;
 
 /// RAII live-task counter guard held by every supervised engine background/actor task (`W2-T17`).
 pub(crate) struct TaskCountGuard {
@@ -83,6 +73,7 @@ impl SupervisorCore {
     pub(crate) fn track_task(&self) -> TaskCountGuard {
         TaskCountGuard::new(Arc::clone(&self.live_tasks))
     }
+
     #[inline]
     pub(crate) fn lock_inner(&self) -> MutexGuard<'_, SupervisorInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -140,9 +131,9 @@ impl SupervisorCore {
         out
     }
 
-    /// Spawns `run_download_actor` directly (zero bounded `spawn_tx` backpressure cycle!),
-    /// registers its `JoinHandle` on the unbounded Reaper queue, and upgrades
-    /// `ActorSlot::Spawning -> ActorSlot::Active` (`C2-001`, `C2-002`, `C2-006`).
+    /// Spawns `run_download_actor_with_disposition` directly (zero bounded `spawn_tx` backpressure
+    /// cycle!), registers its `JoinHandle` on the unbounded Reaper queue, and upgrades
+    /// `ActorSlot::Spawning -> ActorSlot::Active` (`C2-001`, `C2-002`, `C2-006`, `C2-012`).
     pub(crate) fn finalize_actor_spawn(
         self: &Arc<Self>,
         download: Download,
@@ -159,7 +150,7 @@ impl SupervisorCore {
         let actor_ctx = self.ctx.clone();
         let inner_handle = tokio::spawn(async move {
             let _task_guard = actor_task_guard;
-            run_download_actor(
+            run_download_actor_with_disposition(
                 download,
                 preopened_probe,
                 ctrl_rx,
@@ -280,291 +271,22 @@ impl Drop for EngineSupervisor {
     }
 }
 
-impl EngineSupervisor {
-    /// Boots the Actor Supervision Tree (`PersistenceActor`, cycle-free `Weak`-held Bulkhead
-    /// Reaper, `10 Hz` UI Projection publisher, and Config/Scheduler watcher).
-    #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-    pub fn start(
-        byte_source: Arc<dyn ByteSource>,
-        sink_factory: Arc<dyn FileSinkFactory>,
-        download_repo: Arc<dyn DownloadRepository>,
-        event_repo: Arc<dyn EventLogRepository>,
-        secret_store: Arc<dyn SecretStore>,
-        platform: Arc<dyn PlatformIntegration>,
-        config_port: Arc<dyn ConfigPort>,
-        event_bus: Arc<dyn EventBus>,
-        clock: Arc<dyn Clock>,
-    ) -> Arc<Self> {
-        let (persistence, persist_join) = PersistenceHandle::spawn(
-            Arc::clone(&download_repo),
-            event_repo,
-            Arc::clone(&event_bus),
-        );
-        let config_rx = config_port.subscribe();
-        let initial_max = usize::from(config_rx.borrow().max_concurrent_downloads);
-        let initial_pause_metered = config_rx.borrow().pause_on_metered_network;
-        let metered_watcher =
-            MeteredNetworkWatcher::spawn(Arc::clone(&platform), initial_pause_metered);
-        let rate_limiter = Arc::new(HierarchicalRateLimiter::new(
-            config_rx
-                .borrow()
-                .global_speed_limit_bps
-                .map(vortex_error::SafeJsUint::get),
-            Arc::clone(&clock),
-        ));
-        let ctx = build_engine_context(
-            byte_source,
-            sink_factory,
-            persistence,
-            secret_store,
-            platform,
-            clock,
-            config_rx.clone(),
-            Arc::clone(&rate_limiter),
-        );
-        let root_cancel = CancellationToken::new();
-        let hard_kill_cancel = CancellationToken::new();
-        let (reaper_tx, reaper_rx) = mpsc::unbounded_channel();
-        let (reaper_done_tx, reaper_done_rx) = oneshot::channel();
-        let core = build_supervisor_core(
-            initial_max,
-            reaper_tx,
-            download_repo,
-            Arc::clone(&event_bus),
-            ctx,
-            Arc::clone(&metered_watcher),
-            root_cancel.clone(),
-            hard_kill_cancel.clone(),
-        );
-        let bg_joins = spawn_background_tasks(
-            &core,
-            reaper_rx,
-            event_bus,
-            rate_limiter,
-            config_rx,
-            metered_watcher.subscribe(),
-            root_cancel,
-            hard_kill_cancel,
-            reaper_done_tx,
-        );
-        let bg_aborts = bg_joins
-            .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .collect();
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-        Arc::new(Self {
-            core,
-            reaper_done_rx: AsyncMutex::new(Some(reaper_done_rx)),
-            persistence_join: AsyncMutex::new(Some(persist_join)),
-            persistence_alive: AtomicBool::new(true),
-            bg_task_joins: AsyncMutex::new(bg_joins),
-            bg_abort_handles: SyncMutex::new(bg_aborts),
-        })
-    }
+    use super::*;
 
-    /// Attaches a [`DatabaseHealthPort`] so `30s` post-completion OS power actions execute
-    /// `PRAGMA wal_checkpoint(TRUNCATE)` strictly AFTER `PersistenceActor::flush_all` and strictly
-    /// BEFORE invoking OS sleep/shutdown/exit (`C2-018` / `W2-R3-06`).
-    pub fn attach_db_health(&self, db_health: Arc<dyn DatabaseHealthPort>) {
-        let _ = self.core.db_health.set(db_health);
-    }
-
-    /// Attaches an external `watch::Receiver<bool>` metered-network feed (e.g., Wave 3
-    /// `vortex-win32-mta` or deterministic test channel), stopping internal OS polling (`C2-017`).
-    pub fn attach_metered_watch(&self, metered_rx: watch::Receiver<bool>) {
-        self.core
-            .metered_watcher
-            .attach_external_watch(metered_rx, self.core.root_cancel.clone());
-    }
-
-    /// Returns the shared 3-tier [`HierarchicalRateLimiter`] (`Global -> Queue -> Download`).
-    #[must_use]
-    pub fn rate_limiter(&self) -> &Arc<HierarchicalRateLimiter> {
-        &self.core.ctx.rate_limiter
-    }
-
-    /// Total `BBRv3` `ProbeSaturationRollback` events observed by this supervisor instance.
-    #[must_use]
-    pub fn bbr_saturation_rollbacks(&self) -> u64 {
-        self.core
-            .ctx
-            .bbr_saturation_rollbacks
-            .load(Ordering::Relaxed)
-    }
-
-    /// Number of currently live background & actor Tokio tasks owned by this supervisor
-    /// (`0` deterministically once [`Self::shutdown_gracefully`] or [`Self::abort_abruptly`] returns — `W2-T17`).
-    #[must_use]
-    pub fn live_engine_tasks(&self) -> usize {
-        self.core.live_tasks.load(Ordering::Acquire)
-            + usize::from(self.persistence_alive.load(Ordering::Acquire))
-    }
-
-    /// Aborts all running actor tasks immediately **without** flushing buffers or committing SQLite
-    /// checkpoints — used in crash-recovery torture tests (`P1-T20`) to simulate abrupt power loss.
-    pub async fn abort_abruptly(&self) {
+    #[test]
+    fn task_count_guard_increments_and_decrements_deterministically() {
+        let counter = Arc::new(AtomicUsize::new(0));
         {
-            let mut guard = self.core.lock_inner();
-            guard.shutting_down = true;
-            for slot in guard.actors.values() {
-                slot.cancel_token().cancel();
-                slot.abort_if_active();
-            }
-            guard.waiting.clear();
+            let _g1 = TaskCountGuard::new(Arc::clone(&counter));
+            let _g2 = TaskCountGuard::new(Arc::clone(&counter));
+            assert_eq!(counter.load(Ordering::Acquire), 2);
         }
-        self.core.hard_kill_cancel.cancel();
-        self.core.root_cancel.cancel();
-        self.core.metered_watcher.shutdown();
-        self.core.ctx.persistence.signal_stop_immediate();
-        if let Some(rx) = self.reaper_done_rx.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
-        }
-        if let Some(pj) = self.persistence_join.lock().await.take() {
-            pj.abort();
-            let _ = pj.await;
-        }
-        self.persistence_alive.store(false, Ordering::Release);
-        self.abort_and_join_background_watchers().await;
-        self.core.lock_inner().sleep_guard = None;
-    }
-
-    pub(crate) async fn execute_tiered_shutdown(&self, trace_id: TraceId) -> AppResult<()> {
-        {
-            let mut guard = self.core.lock_inner();
-            guard.shutting_down = true;
-            for slot in guard.actors.values() {
-                slot.cancel_token().cancel();
-            }
-            guard.waiting.clear();
-        }
-        // Phase 1 (`0..3,500ms`): Graceful actor checkpoint flush.
-        self.core.root_cancel.cancel();
-        if let Some(mut rx) = self.reaper_done_rx.lock().await.take() {
-            let phase1 =
-                tokio::time::timeout(Duration::from_millis(SHUTDOWN_PHASE1_GRACEFUL_MS), &mut rx)
-                    .await;
-            if phase1.is_err() {
-                // Phase 2 (`3,500..3,800ms`): Hard-kill fallback for wedged actors (`C2-008`).
-                tracing::warn!(
-                    %trace_id,
-                    "Graceful shutdown Phase 1 (3.5s) timed out; escalating to hard-kill abort"
-                );
-                self.core.hard_kill_cancel.cancel();
-                {
-                    let guard = self.core.lock_inner();
-                    for slot in guard.actors.values() {
-                        slot.abort_if_active();
-                    }
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(SHUTDOWN_PHASE2_HARD_KILL_MS),
-                    &mut rx,
-                )
-                .await;
-            }
-        }
-        self.abort_and_join_background_watchers().await;
-        self.core.metered_watcher.shutdown();
-
-        // Phase 3 (`3,800..4,400ms`): FIFO drain and join `PersistenceActor` (`C2-007`, `C2-008`).
-        let mut persist_handle = self.persistence_join.lock().await.take();
-        let phase3 = tokio::time::timeout(
-            Duration::from_millis(SHUTDOWN_PHASE3_PERSISTENCE_MS),
-            async {
-                let _ = self.core.ctx.persistence.shutdown_and_flush(trace_id).await;
-                if let Some(pj) = persist_handle.take() {
-                    let _ = pj.await;
-                }
-            },
-        )
-        .await;
-        if phase3.is_err() {
-            self.core.ctx.persistence.signal_stop_immediate();
-            if let Some(pj) = persist_handle.take() {
-                pj.abort();
-                let _ = pj.await;
-            }
-        }
-        self.persistence_alive.store(false, Ordering::Release);
-        self.core.lock_inner().sleep_guard = None;
-        Ok(())
-    }
-
-    async fn abort_and_join_background_watchers(&self) {
-        {
-            let mut handles = self
-                .bg_abort_handles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for h in handles.drain(..) {
-                h.abort();
-            }
-        }
-        let joins: Vec<_> = {
-            let mut guard = self.bg_task_joins.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        for j in joins {
-            let _ = tokio::time::timeout(Duration::from_millis(SHUTDOWN_WATCHER_JOIN_MS), j).await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_supervisor_core(
-    initial_max: usize,
-    reaper_tx: mpsc::UnboundedSender<ReaperActorReg>,
-    download_repo: Arc<dyn DownloadRepository>,
-    event_bus: Arc<dyn EventBus>,
-    ctx: EngineContext,
-    metered_watcher: Arc<MeteredNetworkWatcher>,
-    root_cancel: CancellationToken,
-    hard_kill_cancel: CancellationToken,
-) -> Arc<SupervisorCore> {
-    Arc::new(SupervisorCore {
-        inner: SyncMutex::new(SupervisorInner {
-            scheduler: MultiQueueScheduler::new(initial_max),
-            actors: HashMap::new(),
-            waiting: HashMap::new(),
-            sleep_guard: None,
-            shutting_down: false,
-        }),
-        reaper_tx,
-        download_repo,
-        event_bus,
-        ctx,
-        metered_watcher,
-        db_health: OnceLock::new(),
-        root_cancel,
-        hard_kill_cancel,
-        live_tasks: Arc::new(AtomicUsize::new(0)),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_engine_context(
-    byte_source: Arc<dyn ByteSource>,
-    sink_factory: Arc<dyn FileSinkFactory>,
-    persistence: PersistenceHandle,
-    secret_store: Arc<dyn SecretStore>,
-    platform: Arc<dyn PlatformIntegration>,
-    clock: Arc<dyn Clock>,
-    config_rx: watch::Receiver<Arc<vortex_application::AppConfig>>,
-    rate_limiter: Arc<HierarchicalRateLimiter>,
-) -> EngineContext {
-    let host_capabilities = Arc::new(HostCapabilityCache::new(Arc::clone(&clock)));
-    EngineContext {
-        byte_source,
-        sink_factory,
-        persistence,
-        secret_store,
-        platform,
-        clock,
-        config_rx,
-        host_capabilities,
-        rate_limiter,
-        bbr_saturation_rollbacks: Arc::new(AtomicU64::new(0)),
-        write_budget: Arc::new(Semaphore::new(TOTAL_WRITE_PERMITS)),
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

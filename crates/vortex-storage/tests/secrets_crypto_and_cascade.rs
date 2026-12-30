@@ -258,7 +258,7 @@ async fn secret_store_uses_csprng_aead_zeroizes_buffers_enforces_64kib_and_casca
 
 #[test]
 fn chacha20_poly1305_aead_nonce_uniqueness_tamper_aad_and_master_key_roundtrip() {
-    use vortex_storage::secrets::{
+    use vortex_storage::{
         SECRET_BLOB_MAGIC_V2, load_or_create_master_key, seal_with_chacha20_poly1305,
         unseal_with_chacha20_poly1305,
     };

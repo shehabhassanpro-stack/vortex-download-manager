@@ -29,7 +29,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, DownloadState, EtagValidator, Priority, QueueId,
     Resource, ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_observability::{ExposeSecret, SecretString};
@@ -319,17 +319,17 @@ async fn range_workers_strip_cookies_and_auth_after_cross_origin_probe_redirect(
         recorded_range_reqs: Mutex::new(Vec::new()),
     });
 
-    let sup = EngineSupervisor::start(
-        source.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: source.clone(),
         sink_factory,
-        dl_repo.clone(),
-        evt_repo,
-        secret_store.clone(),
-        Arc::new(MockPlatform),
-        cfg_mgr,
+        download_repo: dl_repo.clone(),
+        event_repo: evt_repo,
+        secret_store: secret_store.clone(),
+        platform: Arc::new(MockPlatform),
+        config_port: cfg_mgr,
         event_bus,
         clock,
-    );
+    });
 
     let mut res = Resource::new(origin_a_url);
     res.referrer = Some("https://origin-a.example/private?token=SECRET_REF".to_owned());

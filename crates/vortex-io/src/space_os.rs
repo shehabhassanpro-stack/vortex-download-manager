@@ -5,12 +5,56 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use vortex_application::AppResult;
 use vortex_error::{ApiError, ErrorCode, TraceId, VortexError};
-use vortex_observability::sanitize_path_for_export;
 
-/// Sanitizes an OS path for export/log/error messages so `%USERPROFILE%` never leaks (`TH-08`).
+/// Sanitizes an OS path for export/log/error messages so `%USERPROFILE%` and UNC shares
+/// never leak (`TH-08`, `C2-052`).
 #[must_use]
 pub(crate) fn sanitize_path(path: &Path) -> String {
-    sanitize_path_for_export(&path.display().to_string(), None)
+    let raw = path.display().to_string();
+    let mut out = scrub_unc_prefix(&raw);
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        && !profile.is_empty()
+    {
+        out = replace_ascii_case_insensitive(&out, &profile, "<USERPROFILE>");
+    }
+    out
+}
+
+fn scrub_unc_prefix(raw: &str) -> String {
+    let (prefix, rest) = if let Some(r) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        (r"\\?\UNC\", r)
+    } else if let Some(r) = raw.strip_prefix(r"\\") {
+        (r"\\", r)
+    } else {
+        return raw.to_owned();
+    };
+    let mut parts = rest.splitn(3, '\\');
+    let _host = parts.next();
+    let _share = parts.next();
+    match parts.next() {
+        Some(tail) if !tail.is_empty() => {
+            format!("{prefix}<REDACTED_HOST>\\<REDACTED_SHARE>\\{tail}")
+        }
+        _ => format!("{prefix}<REDACTED_HOST>\\<REDACTED_SHARE>"),
+    }
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_owned();
+    }
+    let hay_lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    if let Some(pos) = hay_lower.find(&needle_lower)
+        && let (Some(before), Some(after)) =
+            (haystack.get(..pos), haystack.get(pos + needle.len()..))
+    {
+        return format!("{before}{replacement}{after}");
+    }
+    haystack.to_owned()
 }
 
 /// Converts `path` into an extended-length Windows `\\?\` path when absolute on Windows so paths
@@ -385,4 +429,29 @@ pub(crate) fn query_os_free_space(target_dir: &Path, trace_id: TraceId) -> AppRe
     };
     std::fs::metadata(probe_dir).map_err(|e| map_disk_io_error(&e, target_dir, trace_id))?;
     Ok(64 * 1024 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_path_scrubs_unc_shares_and_user_profile_prefix() {
+        assert_eq!(
+            sanitize_path(Path::new(r"\\nas-corp\private\downloads\a.iso")),
+            r"\\<REDACTED_HOST>\<REDACTED_SHARE>\downloads\a.iso"
+        );
+        assert_eq!(
+            sanitize_path(Path::new(r"\\?\UNC\filesvr\team\b.bin")),
+            r"\\?\UNC\<REDACTED_HOST>\<REDACTED_SHARE>\b.bin"
+        );
+        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+            && !profile.is_empty()
+        {
+            let sample = Path::new(&profile).join("Downloads").join("file.iso");
+            let scrubbed = sanitize_path(&sample);
+            assert!(scrubbed.starts_with("<USERPROFILE>"));
+            assert!(!scrubbed.contains(&profile));
+        }
+    }
 }

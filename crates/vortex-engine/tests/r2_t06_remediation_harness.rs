@@ -54,7 +54,7 @@ use vortex_domain::{
 };
 use vortex_engine::{
     ActorControlMsg, BroadcastEventBus, EngineContext, EngineSupervisor, HierarchicalRateLimiter,
-    PersistenceHandle, SmartHostProfileCache, run_download_actor,
+    PersistenceHandle, SmartHostProfileCache, SupervisorConfig, run_download_actor,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
@@ -1300,17 +1300,17 @@ async fn w2_r3_12_c2_033_http1_keepalive_drains_eof_for_100_percent_reuse_across
         HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap(),
     );
 
-    let sup = EngineSupervisor::start(
-        http,
-        Arc::new(SparseFileSinkFactory::default()),
-        dl_repo.clone(),
-        evt_repo,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
+        sink_factory: Arc::new(SparseFileSinkFactory::default()),
+        download_repo: dl_repo.clone(),
+        event_repo: evt_repo,
         secret_store,
-        SwitchablePlatform::new(true),
-        cfg_mgr,
-        Arc::new(BroadcastEventBus::default()),
+        platform: SwitchablePlatform::new(true),
+        config_port: cfg_mgr,
+        event_bus: Arc::new(BroadcastEventBus::default()),
         clock,
-    );
+    });
 
     let url = format!("http://{addr}/file-32m.bin");
     let mut resource = Resource::new(url.clone());

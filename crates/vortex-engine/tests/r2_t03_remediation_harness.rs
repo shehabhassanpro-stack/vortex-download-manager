@@ -43,7 +43,7 @@ use vortex_domain::{
 };
 use vortex_engine::{
     BroadcastEventBus, DualPlaneEventBus, EngineSupervisor, EventRecvOutcome,
-    HierarchicalRateLimiter, MAX_HOST_CAPABILITY_ENTRIES, SmartHostProfileCache,
+    HierarchicalRateLimiter, MAX_HOST_CAPABILITY_ENTRIES, SmartHostProfileCache, SupervisorConfig,
 };
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_io::{AlignedSlabPool, SparseFileSinkFactory, VolumeSpaceManager};
@@ -290,6 +290,7 @@ struct InMemDownloadRepo {
     find_delay: Duration,
     write_delay: Duration,
     completed_writes: Arc<AtomicUsize>,
+    find_calls: AtomicUsize,
     find_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     gate_armed: AtomicBool,
 }
@@ -301,6 +302,7 @@ impl InMemDownloadRepo {
             find_delay: Duration::ZERO,
             write_delay: Duration::ZERO,
             completed_writes: Arc::new(AtomicUsize::new(0)),
+            find_calls: AtomicUsize::new(0),
             find_gate: None,
             gate_armed: AtomicBool::new(false),
         })
@@ -312,6 +314,7 @@ impl InMemDownloadRepo {
             find_delay,
             write_delay,
             completed_writes: Arc::new(AtomicUsize::new(0)),
+            find_calls: AtomicUsize::new(0),
             find_gate: None,
             gate_armed: AtomicBool::new(false),
         })
@@ -323,9 +326,14 @@ impl InMemDownloadRepo {
             find_delay: Duration::ZERO,
             write_delay: Duration::ZERO,
             completed_writes: Arc::new(AtomicUsize::new(0)),
+            find_calls: AtomicUsize::new(0),
             find_gate: Some((entered, release)),
             gate_armed: AtomicBool::new(true),
         })
+    }
+
+    fn find_calls(&self) -> usize {
+        self.find_calls.load(Ordering::SeqCst)
     }
 
     fn insert_sync(&self, dl: Download) {
@@ -411,6 +419,7 @@ impl DownloadRepository for InMemDownloadRepo {
     }
 
     async fn find(&self, id: DownloadId, _trace_id: TraceId) -> AppResult<Option<Download>> {
+        self.find_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, release)) = &self.find_gate
             && self.gate_armed.swap(false, Ordering::SeqCst)
         {
@@ -537,7 +546,14 @@ impl ByteStream for PacedSlowStream {
 
 enum MockNetMode {
     InstantPayload(Vec<u8>),
-    SlowStream { total: usize, delay: Duration },
+    PanicOnUrlThenInstant {
+        panic_substr: &'static str,
+        payload: Vec<u8>,
+    },
+    SlowStream {
+        total: usize,
+        delay: Duration,
+    },
     WedgedForever(Arc<AtomicUsize>, Arc<Notify>),
 }
 
@@ -584,6 +600,30 @@ impl ByteSource for MockByteSource {
                 Ok(ProbeOutcome::Transferable {
                     info: Box::new(info),
                     initial_stream: Box::new(SimpleStream::from_payload(bytes.clone())),
+                })
+            }
+            MockNetMode::PanicOnUrlThenInstant {
+                panic_substr,
+                payload,
+            } => {
+                assert!(
+                    !req.url.contains(panic_substr),
+                    "Deterministic panic trap for Reaper find_gate ({panic_substr})"
+                );
+                let info = ResourceInfo {
+                    final_url: req.url.clone(),
+                    total_size: Some(payload.len() as u64),
+                    supports_range: false,
+                    mime_type: Some("application/octet-stream".to_owned()),
+                    suggested_filename: None,
+                    raw_suggested_filename: None,
+                    validators: ResumeValidators::default(),
+                    server_checksum: None,
+                    transport_metrics: TransportMetrics::default(),
+                };
+                Ok(ProbeOutcome::Transferable {
+                    info: Box::new(info),
+                    initial_stream: Box::new(SimpleStream::from_payload(payload.clone())),
                 })
             }
             MockNetMode::SlowStream { total, delay } => {
@@ -671,17 +711,17 @@ fn make_supervisor(
         Arc::new(VolumeSpaceManager::new()),
         Arc::new(AlignedSlabPool::default()),
     ));
-    EngineSupervisor::start(
-        net,
+    EngineSupervisor::start(SupervisorConfig {
+        byte_source: net,
         sink_factory,
-        repo,
-        Arc::new(InMemEventRepo),
-        Arc::new(InMemSecrets),
+        download_repo: repo,
+        event_repo: Arc::new(InMemEventRepo),
+        secret_store: Arc::new(InMemSecrets),
         platform,
-        cfg_port,
-        bus,
+        config_port: cfg_port,
+        event_bus: bus,
         clock,
-    )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +746,10 @@ async fn c2_001_w2_t01_reaper_never_self_deadlocks_under_burst_and_200_downloads
     let drop_probe = Arc::new(());
     let sleep_cnt = Arc::new(AtomicUsize::new(0));
     let net = MockByteSource::new(
-        MockNetMode::InstantPayload(vec![42_u8; 64]),
+        MockNetMode::PanicOnUrlThenInstant {
+            panic_substr: "gate-first.bin",
+            payload: vec![42_u8; 64],
+        },
         probes,
         Arc::clone(&drop_probe),
     );
@@ -721,7 +764,8 @@ async fn c2_001_w2_t01_reaper_never_self_deadlocks_under_burst_and_200_downloads
         drop_probe,
     );
 
-    // Trigger 1 quick download so Reaper enters `on_actor_exited` and pauses at `find_gate`.
+    // Trigger 1 panicked download so Reaper enters `handle_actor_exit` panic-recovery `find_gate`,
+    // while all subsequent normal exits skip `download_repo.find` entirely (`C2-012`).
     let first = make_download(dir.path(), "gate-first.bin", 1_000);
     repo.insert_sync(first.clone());
     sup.start_download(first, None, trace).await.unwrap();
@@ -742,17 +786,22 @@ async fn c2_001_w2_t01_reaper_never_self_deadlocks_under_burst_and_200_downloads
     tokio::time::sleep(Duration::from_millis(80)).await;
     find_release.notify_one();
 
-    // Must complete all 145 submissions + 146 total downloads without self-deadlocking!
+    // Must complete all 145 normal burst downloads without self-deadlocking!
     tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(res) = submitters.join_next().await {
             res.unwrap().unwrap();
         }
-        while repo.completed_count() < 146 {
+        while repo.completed_count() < 145 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("C2-001: Reaper self-deadlocked on bounded spawn_tx(128)!");
+    assert!(
+        repo.find_calls() <= 20,
+        "C2-012: normal actor exits must skip download_repo.find() (observed {} finds across 146 exits)",
+        repo.find_calls()
+    );
 
     sup.shutdown_gracefully(trace).await.unwrap();
 
@@ -798,6 +847,33 @@ async fn c2_001_w2_t01_reaper_never_self_deadlocks_under_burst_and_200_downloads
     .await
     .expect("W2-T01: 200 downloads with max_concurrent=8 must drain cleanly");
     assert_eq!(repo2.completed_count(), 200);
+    assert!(
+        repo2.find_calls() < 200,
+        "C2-012: 200 normal actor exits must not execute 200 SQLite find() reloads (observed {})",
+        repo2.find_calls()
+    );
+    // Deterministic 0-reload proof on a non-queued single normal completion (`C2-012`):
+    let finds_before_solo = repo2.find_calls();
+    let solo = make_download(dir2.path(), "c2-012-zero-reload.bin", 9_000);
+    let solo_id = solo.id();
+    repo2.insert_sync(solo.clone());
+    sup2.start_download(solo, None, trace).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if repo2.completed_count() >= 201 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("solo download should complete");
+    let _ = solo_id;
+    assert_eq!(
+        repo2.find_calls(),
+        finds_before_solo,
+        "C2-012: normal non-queued actor exit must execute 0 download_repo.find() reloads"
+    );
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "200 fast downloads took {:?}",

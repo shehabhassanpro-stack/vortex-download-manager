@@ -34,8 +34,6 @@ pub enum SafeOpenMode {
         /// Open with `FILE_FLAG_OVERLAPPED` on Windows for true IOCP scatter-write parallelism.
         overlapped: bool,
     },
-    /// Exclusive creation (`write + create_new`).
-    CreateNewExclusive,
 }
 
 const RESERVED_WINDOWS_DEVICES: &[&str] = &[
@@ -255,33 +253,42 @@ pub fn open_verified_regular_file(
     open_verified_os(anchor_dir, parent, target_path, mode, trace_id)
 }
 
+/// Policy options controlling verified atomic renames (`C2-045`).
+#[derive(Debug, Clone, Copy)]
+pub struct RenamePolicy<'a> {
+    /// Permit replacing an existing regular file at `dst`.
+    pub overwrite_existing: bool,
+    /// Permit UNC paths (must remain `false` for local-only storage).
+    pub allow_unc: bool,
+    /// Retry `ERROR_ACCESS_DENIED` (5) alongside sharing violations (e.g., transient AV locks).
+    pub retry_access_denied: bool,
+    /// Delay schedule (in ms) between bounded retry attempts.
+    pub delays_ms: &'a [u64],
+}
+
 /// Verifies `src` and `dst` parents on EVERY retry attempt and renames atomically via
 /// `MoveFileExW(MOVEFILE_WRITE_THROUGH)` without `MOVEFILE_REPLACE_EXISTING` unless
-/// `overwrite_existing == true` (`C2-045`).
+/// `policy.overwrite_existing == true` (`C2-045`).
 ///
 /// # Errors
 /// Returns `VTX-SEC-001` on reparse-point swap or traversal, `VTX-DISK-003` if locked past
-/// retries, `VTX-DISK-002` if destination already exists when `!overwrite_existing`, or `VTX-DISK-*`.
-#[allow(clippy::too_many_arguments)]
+/// retries, `VTX-DISK-002` if destination already exists when `!policy.overwrite_existing`, or `VTX-DISK-*`.
 pub fn rename_verified_no_overwrite(
     anchor_dir: &Path,
     src: &Path,
     dst: &Path,
-    overwrite_existing: bool,
-    allow_unc: bool,
-    retry_access_denied: bool,
-    delays_ms: &[u64],
+    policy: RenamePolicy<'_>,
     trace_id: TraceId,
 ) -> AppResult<()> {
-    validate_lexical_path(anchor_dir, allow_unc, false, trace_id)?;
-    validate_lexical_path(src, allow_unc, true, trace_id)?;
-    validate_lexical_path(dst, allow_unc, true, trace_id)?;
+    validate_lexical_path(anchor_dir, policy.allow_unc, false, trace_id)?;
+    validate_lexical_path(src, policy.allow_unc, true, trace_id)?;
+    validate_lexical_path(dst, policy.allow_unc, true, trace_id)?;
     validate_lexical_containment(anchor_dir, src, true, trace_id)?;
     validate_lexical_containment(anchor_dir, dst, true, trace_id)?;
 
-    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+    for (attempt, &delay_ms) in policy.delays_ms.iter().enumerate() {
         verify_rename_endpoints(anchor_dir, src, dst, trace_id)?;
-        if check_failpoint("io.rename_sharing_violation", trace_id).is_err() {
+        if check_failpoint!("io.rename_sharing_violation", trace_id).is_err() {
             tracing::warn!(
                 error_code = %ErrorCode::DiskFileLocked,
                 %trace_id,
@@ -291,9 +298,9 @@ pub fn rename_verified_no_overwrite(
             std::thread::sleep(Duration::from_millis(delay_ms));
             continue;
         }
-        match move_file_once(src, dst, overwrite_existing) {
+        match move_file_once(src, dst, policy.overwrite_existing) {
             Ok(()) => return Ok(()),
-            Err(err) if is_retryable_rename_err(&err, retry_access_denied) => {
+            Err(err) if is_retryable_rename_err(&err, policy.retry_access_denied) => {
                 tracing::warn!(
                     error_code = %ErrorCode::DiskFileLocked,
                     %trace_id,
@@ -307,14 +314,15 @@ pub fn rename_verified_no_overwrite(
     }
 
     verify_rename_endpoints(anchor_dir, src, dst, trace_id)?;
-    if check_failpoint("io.rename_sharing_violation", trace_id).is_err() {
+    if check_failpoint!("io.rename_sharing_violation", trace_id).is_err() {
         return Err(VortexError::coded(
             ErrorCode::DiskFileLocked,
             trace_id,
             "Verified rename remained locked by ERROR_SHARING_VIOLATION after retries",
         ));
     }
-    move_file_once(src, dst, overwrite_existing).map_err(|e| map_disk_io_error(&e, dst, trace_id))
+    move_file_once(src, dst, policy.overwrite_existing)
+        .map_err(|e| map_disk_io_error(&e, dst, trace_id))
 }
 
 /// Verifies `path` is not a symlink/reparse point before unlinking a sidecar/temp artifact.

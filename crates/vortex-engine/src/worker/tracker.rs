@@ -8,8 +8,6 @@
 //! - Lock-free `AtomicU64::fetch_min` tracks true `min_rtt_us` (initialized to `u64::MAX`).
 //! - Local `unflushed_live_bytes` batches `session_live_bytes` increments in `>= 64 KiB` quanta (`C2-026`).
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -102,7 +100,6 @@ impl WorkerLiveTracker {
     }
 
     /// Atomically updates `cursor`, cumulative `lease_bytes`, and monotonic EWMA speed (`C2-022`).
-    #[allow(clippy::cast_precision_loss)]
     pub(super) fn record_bytes(&self, delta_bytes: u64, new_cursor: u64, now_mono_ns: u64) {
         self.seqlock_write(|t| {
             let prev_rx = t.lease_bytes.load(Ordering::Relaxed);
@@ -116,7 +113,8 @@ impl WorkerLiveTracker {
             t.lease_bytes.store(next_rx, Ordering::Relaxed);
 
             if dt_ns >= TRACKER_EWMA_MIN_DELTA_NS {
-                let inst_bps = (accum as f64) * 1_000_000_000.0 / (dt_ns as f64);
+                let inst_bps = crate::numeric::u64_to_f64(accum) * 1_000_000_000.0
+                    / crate::numeric::u64_to_f64(dt_ns);
                 let prev_ewma = f64::from_bits(t.ewma_speed_bits.load(Ordering::Relaxed));
                 let next_ewma = if prev_ewma.is_finite() && prev_ewma > 0.0 {
                     0.35 * inst_bps + 0.65 * prev_ewma
@@ -203,7 +201,6 @@ impl WorkerLiveTracker {
     }
 
     /// Returns a tear-free seqlock snapshot evaluated strictly at monotonic `now_mono_ns` (`C2-022`).
-    #[allow(clippy::cast_precision_loss)]
     pub(super) fn snapshot_at_mono_ns(&self, now_mono_ns: u64) -> Option<WorkerLiveSnapshot> {
         for _ in 0..SEQLOCK_MAX_SPINS {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -241,12 +238,12 @@ impl WorkerLiveTracker {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn compute_effective_speed(ewma_bps: f64, rx: u64, elapsed_ns: u64, idle_ns: u64) -> f64 {
     let avg_bps = if rx == 0 {
         0.0
     } else {
-        (rx as f64) * 1_000_000_000.0 / (elapsed_ns.max(1_000_000) as f64)
+        crate::numeric::u64_to_f64(rx) * 1_000_000_000.0
+            / crate::numeric::u64_to_f64(elapsed_ns.max(1_000_000))
     };
     let clean_ewma = if ewma_bps.is_finite() && ewma_bps > 0.0 {
         ewma_bps

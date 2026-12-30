@@ -4,8 +4,6 @@
 //! `checkpoint_interval_secs` (`1..=120s`), aborts detached background checkpoints immediately on
 //! `Cancel` or `Drop`, and invokes compile-gated `failpoints::eval("engine::mid_checkpoint")`.
 
-#![forbid(unsafe_code)]
-
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -25,11 +23,11 @@ use super::{
 /// Implements [`Drop`] (`AbortOnDrop`) so no detached background checkpoint can ever outlive an
 /// aborted, panicked, or cancelled `DownloadActor` (`C2-035`).
 pub(super) struct CheckpointCoordinator {
-    durable_ranges: RangeSet,
+    durable_bytes: u64,
     last_checkpoint_ns: u64,
     epoch: u64,
     bg_cancel: CancellationToken,
-    in_flight: Option<tokio::task::JoinHandle<AppResult<RangeSet>>>,
+    in_flight: Option<tokio::task::JoinHandle<AppResult<u64>>>,
 }
 
 impl Drop for CheckpointCoordinator {
@@ -42,9 +40,9 @@ impl Drop for CheckpointCoordinator {
 }
 
 impl CheckpointCoordinator {
-    pub(super) fn new(initial_durable: RangeSet, now_ns: u64) -> Self {
+    pub(super) fn new(initial_durable: &RangeSet, now_ns: u64) -> Self {
         Self {
-            durable_ranges: initial_durable,
+            durable_bytes: initial_durable.total_bytes(),
             last_checkpoint_ns: now_ns,
             epoch: 0,
             bg_cancel: CancellationToken::new(),
@@ -59,9 +57,7 @@ impl CheckpointCoordinator {
     }
 
     /// Cancel-safe future awaiting completion of the active background checkpoint (if any).
-    pub(super) async fn next_join(
-        &mut self,
-    ) -> Result<AppResult<RangeSet>, tokio::task::JoinError> {
+    pub(super) async fn next_join(&mut self) -> Result<AppResult<u64>, tokio::task::JoinError> {
         if let Some(handle) = self.in_flight.as_mut() {
             handle.await
         } else {
@@ -72,13 +68,13 @@ impl CheckpointCoordinator {
     /// Commits a resolved background checkpoint join into durable state.
     pub(super) fn finish_join(
         &mut self,
-        res: Result<AppResult<RangeSet>, tokio::task::JoinError>,
+        res: Result<AppResult<u64>, tokio::task::JoinError>,
         now_ns: u64,
         trace_id: TraceId,
     ) -> AppResult<()> {
         self.in_flight = None;
-        let committed = resolve_checkpoint_join(res, trace_id)?;
-        self.durable_ranges = committed;
+        let committed_bytes = resolve_checkpoint_join(res, trace_id)?;
+        self.durable_bytes = committed_bytes;
         self.last_checkpoint_ns = now_ns;
         Ok(())
     }
@@ -100,7 +96,7 @@ impl CheckpointCoordinator {
             .segments()
             .completed()
             .total_bytes()
-            .saturating_sub(self.durable_ranges.total_bytes());
+            .saturating_sub(self.durable_bytes);
         let elapsed_secs = ctx
             .clock
             .monotonic_ns()
@@ -121,9 +117,15 @@ impl CheckpointCoordinator {
             let epoch = self.next_epoch();
             let candidate = download.segments().completed().clone();
             let cancel = self.bg_cancel.child_token();
-            self.in_flight = Some(spawn_background_checkpoint(
-                download, candidate, epoch, sink, cancel, ctx, trace_id,
-            ));
+            self.in_flight = Some(spawn_background_checkpoint(BgCheckpointRequest {
+                download,
+                candidate,
+                epoch,
+                sink,
+                cancel,
+                ctx,
+                trace_id,
+            }));
         }
     }
 
@@ -131,8 +133,8 @@ impl CheckpointCoordinator {
     /// `.vortex.meta` and SQLite WAL commits remain strictly monotonic (`S_bg <= S_final`).
     pub(super) async fn await_inflight(&mut self, trace_id: TraceId) -> AppResult<()> {
         if let Some(handle) = self.in_flight.take() {
-            let committed = resolve_checkpoint_join(handle.await, trace_id)?;
-            self.durable_ranges = committed;
+            let committed_bytes = resolve_checkpoint_join(handle.await, trace_id)?;
+            self.durable_bytes = committed_bytes;
         }
         Ok(())
     }
@@ -149,7 +151,7 @@ impl CheckpointCoordinator {
     }
 
     pub(super) fn durable_total_bytes(&self) -> u64 {
-        self.durable_ranges.total_bytes()
+        self.durable_bytes
     }
 }
 
@@ -176,7 +178,7 @@ pub(super) async fn execute_durable_checkpoint(
         .await?;
 
     // Compile-gated fault-injection hook strictly between Flush and SQLite COMMIT (`C2-040`)!
-    crate::failpoints::eval("engine::mid_checkpoint", trace_id)?;
+    crate::failpoints::eval_failpoint!("engine::mid_checkpoint", trace_id)?;
 
     // STEP 2: `SQLite COMMIT` ONLY AFTER `FlushFileBuffers` succeeded!
     ctx.persistence
@@ -191,18 +193,31 @@ pub(super) async fn execute_durable_checkpoint(
         .await
 }
 
-/// Spawns the single-in-flight Epoch-Snapshot Non-Blocking Background Checkpointer (`C2-035`, `C2-040`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_background_checkpoint(
-    download: &Download,
+struct BgCheckpointRequest<'a> {
+    download: &'a Download,
     candidate: RangeSet,
     epoch: u64,
-    sink: &Arc<dyn FileSink>,
+    sink: &'a Arc<dyn FileSink>,
     cancel: CancellationToken,
-    ctx: &EngineContext,
+    ctx: &'a EngineContext,
     trace_id: TraceId,
-) -> tokio::task::JoinHandle<AppResult<RangeSet>> {
+}
+
+/// Spawns the single-in-flight Epoch-Snapshot Non-Blocking Background Checkpointer (`C2-035`, `C2-040`).
+fn spawn_background_checkpoint(
+    req: BgCheckpointRequest<'_>,
+) -> tokio::task::JoinHandle<AppResult<u64>> {
+    let BgCheckpointRequest {
+        download,
+        candidate,
+        epoch,
+        sink,
+        cancel,
+        ctx,
+        trace_id,
+    } = req;
     let now_ms = ctx.clock.now_unix_ms();
+    let candidate_bytes = candidate.total_bytes();
     let sidecar = build_sidecar_snapshot(download, candidate.clone(), now_ms);
     let download_id = download.id();
     let state_snapshot = download.state().clone();
@@ -212,23 +227,23 @@ pub(super) fn spawn_background_checkpoint(
     tokio::spawn(async move {
         let flush_res = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(RangeSet::new()),
+            () = cancel.cancelled() => return Ok(0),
             r = sink_bg.flush_durable_fenced(&sidecar, epoch, true, trace_id) => r,
         };
         flush_res?;
 
         if cancel.is_cancelled() {
-            return Ok(RangeSet::new());
+            return Ok(0);
         }
-        crate::failpoints::eval("engine::mid_checkpoint", trace_id)?;
+        crate::failpoints::eval_failpoint!("engine::mid_checkpoint", trace_id)?;
 
         if cancel.is_cancelled() {
-            return Ok(RangeSet::new());
+            return Ok(0);
         }
         persistence_bg
             .commit_checkpoint(
                 download_id,
-                candidate.clone(),
+                candidate,
                 state_snapshot,
                 now_ms,
                 vec![],
@@ -236,15 +251,15 @@ pub(super) fn spawn_background_checkpoint(
             )
             .await?;
 
-        Ok(candidate)
+        Ok(candidate_bytes)
     })
 }
 
-/// Flattens the `JoinHandle<AppResult<RangeSet>>` outcome of a detached background checkpoint.
+/// Flattens the `JoinHandle<AppResult<u64>>` outcome of a detached background checkpoint.
 pub(super) fn resolve_checkpoint_join(
-    res: Result<AppResult<RangeSet>, tokio::task::JoinError>,
+    res: Result<AppResult<u64>, tokio::task::JoinError>,
     trace_id: TraceId,
-) -> AppResult<RangeSet> {
+) -> AppResult<u64> {
     match res {
         Ok(inner) => inner,
         Err(join_err) => Err(VortexError::coded(

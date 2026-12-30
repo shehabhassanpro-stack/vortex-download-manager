@@ -35,7 +35,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Checksum, Download, DownloadId, DownloadState, EtagValidator,
     HashAlgorithm, Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
 use vortex_observability::SecretString;
@@ -333,17 +333,17 @@ async fn motw_av_runs_before_rename_purges_quarantined_temp_and_resets_segments_
             corrupt_first_probe: false,
         });
 
-        let sup = EngineSupervisor::start(
-            source,
-            Arc::new(SparseFileSinkFactory::default()),
-            dl_repo.clone(),
-            evt_repo,
-            secret_store.clone(),
-            platform.clone(),
-            cfg_mgr,
-            Arc::new(BroadcastEventBus::default()),
-            clock.clone(),
-        );
+        let sup = EngineSupervisor::start(SupervisorConfig {
+            byte_source: source,
+            sink_factory: Arc::new(SparseFileSinkFactory::default()),
+            download_repo: dl_repo.clone(),
+            event_repo: evt_repo,
+            secret_store: secret_store.clone(),
+            platform: platform.clone(),
+            config_port: cfg_mgr,
+            event_bus: Arc::new(BroadcastEventBus::default()),
+            clock: clock.clone(),
+        });
 
         let url = "https://releases.example.com/installer.exe";
         let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {
@@ -472,17 +472,17 @@ async fn motw_av_runs_before_rename_purges_quarantined_temp_and_resets_segments_
             corrupt_first_probe: true,
         });
 
-        let sup = EngineSupervisor::start(
-            source,
-            Arc::new(SparseFileSinkFactory::default()),
-            dl_repo.clone(),
-            evt_repo,
+        let sup = EngineSupervisor::start(SupervisorConfig {
+            byte_source: source,
+            sink_factory: Arc::new(SparseFileSinkFactory::default()),
+            download_repo: dl_repo.clone(),
+            event_repo: evt_repo,
             secret_store,
-            platform.clone(),
-            cfg_mgr,
-            Arc::new(BroadcastEventBus::default()),
+            platform: platform.clone(),
+            config_port: cfg_mgr,
+            event_bus: Arc::new(BroadcastEventBus::default()),
             clock,
-        );
+        });
 
         let url = "https://cdn.example.com/verified.bin";
         let (dl, _) = Download::new_pending(vortex_domain::NewDownloadParams {

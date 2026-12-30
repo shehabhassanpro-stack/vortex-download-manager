@@ -16,7 +16,7 @@ use vortex_application::{AppResult, SidecarMetadata};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::fs_guard::{
-    SafeOpenMode, open_verified_regular_file, remove_verified_regular_file,
+    RenamePolicy, SafeOpenMode, open_verified_regular_file, remove_verified_regular_file,
     rename_verified_no_overwrite,
 };
 use crate::space::map_disk_io_error;
@@ -176,10 +176,12 @@ async fn run_atomic_sidecar_commit(
                 &anchor_dir,
                 &tmp_meta,
                 &meta_path,
-                true,
-                false,
-                true,
-                SIDECAR_RETRY_DELAYS_MS,
+                RenamePolicy {
+                    overwrite_existing: true,
+                    allow_unc: false,
+                    retry_access_denied: true,
+                    delays_ms: SIDECAR_RETRY_DELAYS_MS,
+                },
                 trace_id,
             )
         })();

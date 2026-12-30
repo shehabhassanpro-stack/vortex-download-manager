@@ -21,7 +21,7 @@ use vortex_application::{
     FileSinkFactory, ProbeOutcome, ResourceRequest,
 };
 use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, TraceId};
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -101,17 +101,17 @@ async fn build_test_harness_with_config(
 
     let http = Arc::new(HttpByteSource::new(clock.clone(), http_cfg).unwrap());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        http.clone(),
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http.clone(),
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
-        Arc::new(StubPlatform::default()),
-        cfg_mgr.clone(),
-        bus,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg_mgr.clone(),
+        event_bus: bus,
         clock,
-    );
+    });
     (sup, repo, http, cfg_mgr, dl_dir)
 }
 

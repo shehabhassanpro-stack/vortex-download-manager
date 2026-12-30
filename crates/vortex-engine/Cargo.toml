@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 failpoints = []
+test-utils = []
 
 [dependencies]
 vortex-error.workspace = true
@@ -32,7 +33,55 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
 vortex-domain = { workspace = true, features = ["test-utils"] }
 vortex-application = { workspace = true, features = ["test-utils"] }
-vortex-io.workspace = true
+vortex-io = { workspace = true, features = ["test-utils"] }
 vortex-net.workspace = true
-vortex-storage.workspace = true
+vortex-storage = { workspace = true, features = ["test-utils"] }
 vortex-test-lab.workspace = true
+
+[[test]]
+name = "engine_edge_cases"
+required-features = ["test-utils"]
+
+[[test]]
+name = "host_resilience_and_security"
+required-features = ["test-utils"]
+
+[[test]]
+name = "link_refresh_flow"
+required-features = ["test-utils"]
+
+[[test]]
+name = "multi_queue_scheduler"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r2_t03_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r2_t04_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r2_t05_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r2_t06_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r2_t07_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "steady_line_rate"
+required-features = ["test-utils"]
+
+[[test]]
+name = "throughput_and_bbr"
+required-features = ["test-utils"]
+
+[[test]]
+name = "torture_and_bulkhead"
+required-features = ["test-utils"]

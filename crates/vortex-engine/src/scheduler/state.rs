@@ -1,8 +1,6 @@
 //! Per-queue runtime state, countdown timer arithmetic, and excess-eviction selection for
 //! [`super::MultiQueueScheduler`] (`C2-014`, `C2-017`, `C2-018`, `C2-019`).
 
-#![forbid(unsafe_code)]
-
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_application::AppEvent;
 use vortex_domain::{
@@ -29,17 +27,13 @@ impl PendingCountdown {
         }
     }
 
-    pub(super) const fn remaining_secs(&self, now_mono_ms: u64) -> u32 {
+    pub(super) fn remaining_secs(&self, now_mono_ms: u64) -> u32 {
         if now_mono_ms >= self.deadline_mono_ms {
             return 0;
         }
         let secs = (self.deadline_mono_ms - now_mono_ms).div_ceil(1_000);
-        #[allow(clippy::cast_possible_truncation)]
-        if secs > POST_ACTION_COUNTDOWN_SECS as u64 {
-            POST_ACTION_COUNTDOWN_SECS
-        } else {
-            secs as u32
-        }
+        let clamped = secs.min(u64::from(POST_ACTION_COUNTDOWN_SECS));
+        u32::try_from(clamped).unwrap_or(POST_ACTION_COUNTDOWN_SECS)
     }
 }
 

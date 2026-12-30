@@ -18,11 +18,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::fs_guard::{SafeOpenMode, open_verified_regular_file};
-use crate::space::{map_disk_io_error, sanitize_path};
+use crate::space::map_disk_io_error;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::space::sanitize_path;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use vortex_application::AppResult;
-use vortex_domain::{Checksum, HashAlgorithm};
+#[cfg(any(test, feature = "test-utils"))]
+use vortex_domain::Checksum;
+use vortex_domain::HashAlgorithm;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Maximum simultaneous file hash verifications (`C2-048`).
@@ -32,10 +36,7 @@ pub const MAX_CONCURRENT_VERIFIERS: usize = 2;
 pub const MAX_POOLED_HASH_BUFFERS: usize = 4;
 
 /// Streaming read buffer size for `BLAKE3`, `SHA-256`, `SHA-1`, and `MD5` hashing (`2 MiB`).
-pub const STREAM_HASH_BUF_BYTES: usize = 2 * 1024 * 1024;
-
-/// Legacy exported constant alias retained for crate-root compatibility.
-pub const BLAKE3_RAYON_BUF_BYTES: usize = STREAM_HASH_BUF_BYTES;
+const STREAM_HASH_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 static VERIFY_LIMITER: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIERS)));
@@ -97,18 +98,21 @@ pub struct IntegrityVerifier;
 
 impl IntegrityVerifier {
     /// Current number of active concurrent file verifiers (`<= MAX_CONCURRENT_VERIFIERS`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn active_verifier_count() -> usize {
         ACTIVE_VERIFIERS.load(Ordering::Acquire)
     }
 
     /// Number of reusable `2 MiB` buffers currently held in the pool (`<= MAX_POOLED_HASH_BUFFERS`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn pooled_buffer_count() -> usize {
         HASH_BUF_POOL.lock().map_or(0, |g| g.len())
     }
 
     /// Cumulative `2 MiB` hash buffer allocations performed across the process.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn total_buffer_allocations() -> u64 {
         TOTAL_BUF_ALLOCATIONS.load(Ordering::Relaxed)
@@ -119,6 +123,7 @@ impl IntegrityVerifier {
     ///
     /// # Errors
     /// Returns `VTX-SEC-001` on reparse-point violation or `VTX-DISK-*` on I/O failure.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn compute_file_digest_sync(
         path: &Path,
         algorithm: HashAlgorithm,
@@ -182,23 +187,11 @@ impl IntegrityVerifier {
         })?
     }
 
-    /// Verifies `path` synchronously against `expected`, returning the verified lowercase hex digest.
-    ///
-    /// # Errors
-    /// Returns `VTX-INTG-001` on digest mismatch, `VTX-SEC-001` on `TH-29`, or `VTX-DISK-*`.
-    pub fn verify_file_sync(
-        path: &Path,
-        expected: &Checksum,
-        trace_id: TraceId,
-    ) -> AppResult<String> {
-        let actual_hex = Self::compute_file_digest_sync(path, expected.algorithm(), trace_id)?;
-        check_expected_digest(path, expected, actual_hex, trace_id)
-    }
-
     /// Verifies `path` asynchronously against `expected` under `Semaphore(2)`.
     ///
     /// # Errors
     /// Returns `VTX-INTG-001`, `VTX-SEC-001`, `VTX-DISK-*`, or `VTX-BUG-001`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn verify_file(
         path: &Path,
         expected: &Checksum,
@@ -211,6 +204,7 @@ impl IntegrityVerifier {
     ///
     /// # Errors
     /// Returns `VTX-INTG-001` on mismatch, `VTX-BUG-001` on cancellation/panic, `VTX-SEC-001`, or `VTX-DISK-*`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn verify_file_cancellable(
         path: &Path,
         expected: &Checksum,
@@ -232,6 +226,7 @@ fn cancelled_error(trace_id: TraceId) -> VortexError {
     )
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn check_expected_digest(
     path: &Path,
     expected: &Checksum,

@@ -10,21 +10,24 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::RwLock as AsyncRwLock;
-use tokio_util::sync::CancellationToken;
 use vortex_application::{AppResult, FileSink, SidecarMetadata};
 use vortex_domain::HashAlgorithm;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::failpoints::check_failpoint;
 use crate::fs_guard::{
-    SafeOpenMode, ensure_verified_dir, open_verified_regular_file, remove_verified_regular_file,
-    rename_verified_no_overwrite, validate_lexical_containment, validate_lexical_path,
+    RenamePolicy, SafeOpenMode, ensure_verified_dir, open_verified_regular_file,
+    remove_verified_regular_file, rename_verified_no_overwrite, validate_lexical_containment,
+    validate_lexical_path,
 };
 use crate::integrity::IntegrityVerifier;
-use crate::iocp::{IocpDispatcher, allocated_bytes_on_disk};
+use crate::iocp::IocpDispatcher;
 use crate::sidecar_io::SidecarCoordinator;
-use crate::sink_factory::{derive_anchor_dir, validate_read_bounds};
-use crate::slab::{AlignedSlabPool, SECTOR_ALIGN_BYTES};
+use crate::sink_factory::{
+    derive_anchor_dir, sync_file_data, try_clear_sparse_non_fatal, validate_read_bounds,
+    write_aligned_via_pool,
+};
+use crate::slab::AlignedSlabPool;
 use crate::space::{map_disk_io_error, sanitize_path, to_os_extended_path};
 
 pub use crate::sink_factory::SparseFileSinkFactory;
@@ -66,21 +69,6 @@ impl std::fmt::Debug for SparseFileSink {
 }
 
 impl SparseFileSink {
-    /// Opens or creates a `.vortex` sink anchored at `temp_path.parent()`.
-    ///
-    /// # Errors
-    /// Returns `VTX-SEC-001` on `TH-29` violation, `VTX-DISK-*` on OS failure, or `VTX-BUG-001`.
-    pub fn open_sync(
-        temp_path: &Path,
-        meta_path: &Path,
-        pool: Arc<AlignedSlabPool>,
-        trace_id: TraceId,
-    ) -> AppResult<Self> {
-        let iocp = Arc::new(IocpDispatcher::new(trace_id)?);
-        let anchor_dir = derive_anchor_dir(temp_path, trace_id)?;
-        Self::open_in_anchor(&anchor_dir, temp_path, meta_path, pool, iocp, trace_id)
-    }
-
     /// Opens or creates a `.vortex` sink strictly contained within `anchor_dir` bound to `iocp`.
     ///
     /// # Errors
@@ -159,13 +147,13 @@ impl SparseFileSink {
         epoch: u64,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        check_failpoint("io.before_flush", trace_id)?;
+        check_failpoint!("io.before_flush", trace_id)?;
         {
             let _barrier = self.io_gate.write().await;
             let file = self.clone_open_file(trace_id)?;
             sync_file_data(file, self.temp_path.clone(), trace_id).await?;
         }
-        check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+        check_failpoint!("io.after_flush_before_sidecar", trace_id)?;
         self.sidecar
             .write_sidecar_fenced(sidecar, epoch, trace_id)
             .await
@@ -191,8 +179,13 @@ impl SparseFileSink {
         if let Some(file) = file_opt {
             sync_file_data(Arc::clone(&file), self.temp_path.clone(), trace_id).await?;
             if is_sparse {
-                self.try_clear_sparse_non_fatal(Arc::clone(&file), trace_id)
-                    .await;
+                try_clear_sparse_non_fatal(
+                    &self.iocp,
+                    &self.temp_path,
+                    Arc::clone(&file),
+                    trace_id,
+                )
+                .await;
             }
             drop(file);
             self.release_open_handle(trace_id)?;
@@ -209,10 +202,12 @@ impl SparseFileSink {
                 &anchor,
                 &temp_path,
                 &dest_path,
-                overwrite_existing,
-                false,
-                false,
-                FINALIZE_RETRY_DELAYS_MS,
+                RenamePolicy {
+                    overwrite_existing,
+                    allow_unc: false,
+                    retry_access_denied: false,
+                    delays_ms: FINALIZE_RETRY_DELAYS_MS,
+                },
                 trace_id,
             )?;
             let _ = remove_verified_regular_file(&anchor, &meta_path, trace_id);
@@ -283,96 +278,12 @@ impl SparseFileSink {
         guard.file = None;
         Ok(())
     }
-
-    async fn try_clear_sparse_non_fatal(&self, file: Arc<File>, trace_id: TraceId) {
-        let simulated_refusal = check_failpoint("io.set_sparse_false_refused", trace_id).is_err();
-        let fully_allocated = if simulated_refusal {
-            false
-        } else {
-            let path_clone = self.temp_path.clone();
-            let file_clone = Arc::clone(&file);
-            tokio::task::spawn_blocking(move || {
-                let Ok(meta) = file_clone.metadata() else {
-                    return false;
-                };
-                let logical_len = meta.len();
-                if logical_len == 0 {
-                    return true;
-                }
-                allocated_bytes_on_disk(&path_clone, trace_id)
-                    .is_ok_and(|allocated| allocated >= logical_len)
-            })
-            .await
-            .unwrap_or(false)
-        };
-        let cleared = fully_allocated && self.iocp.set_sparse_flag(file, false).await;
-        if !cleared {
-            tracing::warn!(
-                %trace_id,
-                path = %sanitize_path(&self.temp_path),
-                "NTFS declined clearing sparse flag (SetSparse=FALSE); proceeding safely with atomic rename"
-            );
-        }
-    }
-
-    async fn write_aligned_via_pool(
-        &self,
-        file: Arc<File>,
-        offset: u64,
-        data: Bytes,
-        trace_id: TraceId,
-    ) -> AppResult<u64> {
-        if (data.as_ptr() as usize).is_multiple_of(SECTOR_ALIGN_BYTES) {
-            return self
-                .iocp
-                .write_all(file, offset, data, &self.temp_path, trace_id)
-                .await;
-        }
-        let slab_cap = self.pool.slab_bytes();
-        let cancel = CancellationToken::new();
-        let mut cursor = 0_usize;
-        let mut syscalls = 0_u64;
-        while cursor < data.len() {
-            let cur_offset = offset.checked_add(cursor as u64).ok_or_else(|| {
-                VortexError::coded(
-                    ErrorCode::BugInternalIsolated,
-                    trace_id,
-                    "write_at offset overflow",
-                )
-            })?;
-            let step = (data.len() - cursor).min(slab_cap);
-            let mut slab = self.pool.acquire_slab(&cancel, trace_id).await?;
-            let Some(chunk) = data.get(cursor..cursor + step) else {
-                break;
-            };
-            if !slab.try_append(chunk) {
-                return Err(VortexError::coded(
-                    ErrorCode::BugInternalIsolated,
-                    trace_id,
-                    "Aligned slab staging copy exceeded capacity",
-                ));
-            }
-            let frozen = slab.freeze();
-            syscalls += self
-                .iocp
-                .write_all(
-                    Arc::clone(&file),
-                    cur_offset,
-                    frozen,
-                    &self.temp_path,
-                    trace_id,
-                )
-                .await?;
-            cursor += step;
-        }
-        Ok(syscalls)
-    }
 }
 
 #[async_trait]
 impl FileSink for SparseFileSink {
     async fn prepare(&self, total_size: Option<u64>, trace_id: TraceId) -> AppResult<bool> {
-        check_failpoint("io.prepare", trace_id)?;
+        check_failpoint!("io.prepare", trace_id)?;
         let _barrier = self.io_gate.write().await;
         let file = self.clone_open_file(trace_id)?;
         let sparse_supported = self
@@ -445,27 +356,34 @@ impl FileSink for SparseFileSink {
                 "write_at offset + len overflowed u64",
             ));
         }
-        check_failpoint("io.write_at", trace_id)?;
+        check_failpoint!("io.write_at", trace_id)?;
 
         let _shared = self.io_gate.read().await;
         let file = self.clone_open_file(trace_id)?;
         let len = data.len() as u64;
-        let calls = self
-            .write_aligned_via_pool(file, offset, data, trace_id)
-            .await?;
+        let calls = write_aligned_via_pool(
+            &self.pool,
+            &self.iocp,
+            &self.temp_path,
+            file,
+            offset,
+            data,
+            trace_id,
+        )
+        .await?;
         self.write_syscalls.fetch_add(calls, Ordering::Relaxed);
         self.written_bytes.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
 
     async fn flush_durable(&self, sidecar: &SidecarMetadata, trace_id: TraceId) -> AppResult<()> {
-        check_failpoint("io.before_flush", trace_id)?;
+        check_failpoint!("io.before_flush", trace_id)?;
         {
             let _barrier = self.io_gate.write().await;
             let file = self.clone_open_file(trace_id)?;
             sync_file_data(file, self.temp_path.clone(), trace_id).await?;
         }
-        check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+        check_failpoint!("io.after_flush_before_sidecar", trace_id)?;
         let _ = self.sidecar.write_sidecar_auto(sidecar, trace_id).await?;
         Ok(())
     }
@@ -475,13 +393,13 @@ impl FileSink for SparseFileSink {
         sidecar: &SidecarMetadata,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        check_failpoint("io.before_flush", trace_id)?;
+        check_failpoint!("io.before_flush", trace_id)?;
         {
             let _shared = self.io_gate.read().await;
             let file = self.clone_open_file(trace_id)?;
             sync_file_data(file, self.temp_path.clone(), trace_id).await?;
         }
-        check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+        check_failpoint!("io.after_flush_before_sidecar", trace_id)?;
         let _ = self.sidecar.write_sidecar_auto(sidecar, trace_id).await?;
         Ok(())
     }
@@ -493,7 +411,7 @@ impl FileSink for SparseFileSink {
         concurrent: bool,
         trace_id: TraceId,
     ) -> AppResult<()> {
-        check_failpoint("io.before_flush", trace_id)?;
+        check_failpoint!("io.before_flush", trace_id)?;
         if concurrent {
             let _shared = self.io_gate.read().await;
             let file = self.clone_open_file(trace_id)?;
@@ -503,7 +421,7 @@ impl FileSink for SparseFileSink {
             let file = self.clone_open_file(trace_id)?;
             sync_file_data(file, self.temp_path.clone(), trace_id).await?;
         }
-        check_failpoint("io.after_flush_before_sidecar", trace_id)?;
+        check_failpoint!("io.after_flush_before_sidecar", trace_id)?;
         self.sidecar
             .write_sidecar_fenced(sidecar, epoch, trace_id)
             .await
@@ -519,8 +437,13 @@ impl FileSink for SparseFileSink {
         if let Some(file) = file_opt {
             sync_file_data(Arc::clone(&file), self.temp_path.clone(), trace_id).await?;
             if is_sparse {
-                self.try_clear_sparse_non_fatal(Arc::clone(&file), trace_id)
-                    .await;
+                try_clear_sparse_non_fatal(
+                    &self.iocp,
+                    &self.temp_path,
+                    Arc::clone(&file),
+                    trace_id,
+                )
+                .await;
             }
             drop(file);
             self.release_open_handle(trace_id)?;
@@ -557,19 +480,4 @@ impl FileSink for SparseFileSink {
         self.finalize_verified(&self.anchor_dir, final_path, false, trace_id)
             .await
     }
-}
-
-async fn sync_file_data(file: Arc<File>, temp_path: PathBuf, trace_id: TraceId) -> AppResult<()> {
-    tokio::task::spawn_blocking(move || {
-        file.sync_data()
-            .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))
-    })
-    .await
-    .map_err(|e| {
-        VortexError::coded(
-            ErrorCode::BugInternalIsolated,
-            trace_id,
-            format!("sync_data blocking task panicked: {e}"),
-        )
-    })?
 }

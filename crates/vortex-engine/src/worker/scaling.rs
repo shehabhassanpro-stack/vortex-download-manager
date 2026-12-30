@@ -2,8 +2,6 @@
 //! Half-Open probe ceiling & live `ConfigPort` watch (`C2-024`), `60s` `WindowedMinFilter` live
 //! RTT aggregation, and multi-IP Slow-Edge quarantine (`C2-025`).
 
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -12,8 +10,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use vortex_application::{AppConfig, TransportMetrics};
 use vortex_domain::{
     AdaptiveConcurrencyConfig, AdaptiveConcurrencyController, ConcurrencyDecision,
-    ConcurrencyObservation, Download, OriginKey, RttEwma, StepDownReason, WindowedMinFilter,
-    WorkerId, extract_url_host,
+    ConcurrencyObservation, Download, RttEwma, StepDownReason, WindowedMinFilter, WorkerId,
 };
 use vortex_error::ErrorCode;
 
@@ -21,23 +18,12 @@ use super::EngineContext;
 use super::adaptation::evaluate_slow_edge_quarantine;
 use super::endgame::evaluate_endgame_hedging;
 use super::env::LaunchPhase;
+pub(super) use super::scaling_plan::{ConcurrencyPlan, compute_initial_concurrency};
 use super::session::SessionState;
 pub(super) use super::tracker::{WorkerLiveTracker, compute_median_speed, update_rtt_bounds};
 
 /// Minimum remaining bytes (`2 MiB`) required to justify replenishing a dropped worker deficit.
 const DEFICIT_REPLENISH_MIN_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Initial concurrency target & cached host-profile state computed before launching workers.
-pub(super) struct ConcurrencyPlan {
-    pub(super) origin_host: String,
-    pub(super) origin_scheme: String,
-    pub(super) max_by_size: u16,
-    pub(super) user_max_connections: u16,
-    pub(super) auto_scale_ceiling: u16,
-    pub(super) hard_cap_active: Option<u16>,
-    pub(super) has_proven_workers: bool,
-    pub(super) effective_max_workers: u16,
-}
 
 /// Cohesive concurrency, RTT, slow-edge, and `End-Game` hedging state owned by [`SessionState`].
 pub(super) struct ScalingState {
@@ -201,106 +187,6 @@ pub(super) fn try_claim_retirement_slot(
         .is_ok()
 }
 
-/// Computes initial target concurrency, hard ceiling (`<= 32`), canonical `(scheme, host, port)`
-/// origin key, and `SmartHostProfileCache` Half-Open probe state bounded strictly by
-/// `cfg.max_connections_per_download` (`C2-024` / `W2-R3-10`).
-pub(super) fn compute_initial_concurrency(
-    download: &Download,
-    cfg: &AppConfig,
-    ctx: &EngineContext,
-) -> ConcurrencyPlan {
-    let effective_url = download.resource().effective_url();
-    let origin_scheme = extract_url_scheme(effective_url);
-    let origin_host = OriginKey::from_url(effective_url)
-        .map(String::from)
-        .or_else(|| extract_url_host(effective_url))
-        .unwrap_or_default();
-
-    let max_by_size: u16 = match (download.supports_range(), download.total_size()) {
-        (_, Some(0)) => 0,
-        (true, Some(sz)) if sz > 0 => u16::try_from((sz / (1024 * 1024)).clamp(1, 32)).unwrap_or(1),
-        _ => 1,
-    };
-    let user_max_connections = u16::from(cfg.max_connections_per_download).clamp(1, 32);
-    let user_initial_workers = user_max_connections.min(max_by_size);
-    let auto_scale_ceiling: u16 = if cfg.auto_scale_connections && download.supports_range() {
-        max_by_size.min(32)
-    } else {
-        user_initial_workers
-    };
-
-    let hard_cap_active: Option<u16> = if origin_host.is_empty() || max_by_size <= 1 {
-        None
-    } else {
-        ctx.host_capabilities.hard_cap(&origin_host)
-    };
-    let proven_workers: Option<u16> = if origin_host.is_empty() || !download.supports_range() {
-        None
-    } else {
-        ctx.host_capabilities.proven_concurrency(&origin_host)
-    };
-
-    let (effective_max_workers, auto_scale_ceiling, hard_cap_active) = resolve_initial_worker_cap(
-        download.supports_range(),
-        &origin_host,
-        max_by_size,
-        user_max_connections,
-        user_initial_workers,
-        auto_scale_ceiling,
-        hard_cap_active,
-        proven_workers,
-        ctx,
-    );
-
-    ConcurrencyPlan {
-        origin_host,
-        origin_scheme,
-        max_by_size,
-        user_max_connections,
-        auto_scale_ceiling,
-        hard_cap_active,
-        has_proven_workers: proven_workers.is_some(),
-        effective_max_workers,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_initial_worker_cap(
-    supports_range: bool,
-    origin_host: &str,
-    max_by_size: u16,
-    user_max_connections: u16,
-    user_initial_workers: u16,
-    mut auto_scale_ceiling: u16,
-    mut hard_cap_active: Option<u16>,
-    proven_workers: Option<u16>,
-    ctx: &EngineContext,
-) -> (u16, u16, Option<u16>) {
-    let effective = if max_by_size == 0 {
-        0
-    } else if !supports_range || max_by_size == 1 {
-        1
-    } else if let Some(cap) = hard_cap_active {
-        if let Some(probe_cap) = ctx.host_capabilities.try_claim_half_open_probe(origin_host) {
-            // C2-024 (`W2-R3-10`): Half-Open probe MUST NEVER exceed `max_connections_per_download`!
-            let bounded_probe = probe_cap.min(user_max_connections).min(max_by_size).max(1);
-            auto_scale_ceiling = auto_scale_ceiling.min(bounded_probe);
-            hard_cap_active = None;
-            bounded_probe
-        } else {
-            user_initial_workers.min(cap).max(1)
-        }
-    } else if let Some(proven) = proven_workers {
-        proven
-            .max(user_initial_workers)
-            .min(auto_scale_ceiling)
-            .max(1)
-    } else {
-        user_initial_workers.max(1)
-    };
-    (effective, auto_scale_ceiling, hard_cap_active)
-}
-
 /// Applies non-fatal concurrency step-down on explicit `429`/`ResConcurrencyCapped`/`ResQuotaOrCaptcha`
 /// while keeping `AimdBackoff` recovery ticks unlocked on transient `429` (`C2-024`).
 pub(super) fn apply_concurrency_step_down(
@@ -456,10 +342,30 @@ pub(super) async fn evaluate_endgame_and_rtt_tick(
     let now_mono_ns = ctx.clock.monotonic_ns();
     aggregate_live_worker_rtts(&mut state.scaling, now_mono_ns);
     let median_bps = compute_live_peer_median(&mut state.scaling, now_mono_ns);
+    sync_live_worker_speeds_to_map(state, now_mono_ns).await;
     replenish_worker_deficit(state, download);
     evaluate_slow_edge_quarantine(state, download, ctx, now_mono_ns, median_bps).await;
     evaluate_endgame_hedging(state, download, now_mono_ns, median_bps);
     state.worker_env.work_notify.notify_waiters();
+}
+
+async fn sync_live_worker_speeds_to_map(state: &SessionState, now_mono_ns: u64) {
+    let mut updates: Vec<(WorkerId, f64)> = Vec::new();
+    for (&wid, tracker) in &state.scaling.worker_trackers {
+        if let Some(snap) = tracker.snapshot_at_mono_ns(now_mono_ns)
+            && snap.elapsed_mono_ns >= 500_000_000
+            && snap.speed_bps.is_finite()
+        {
+            updates.push((wid, snap.speed_bps));
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let mut map = state.worker_env.shared_map.lock().await;
+    for (wid, speed_bps) in updates {
+        map.update_worker_speed(wid, speed_bps);
+    }
 }
 
 fn aggregate_live_worker_rtts(sc: &mut ScalingState, now_mono_ns: u64) {
@@ -535,9 +441,4 @@ pub(super) fn replenish_worker_deficit(state: &mut SessionState, download: &Down
     for _ in 0..to_add {
         let _ = state.spawn_one_worker();
     }
-}
-
-fn extract_url_scheme(url: &str) -> String {
-    url.split_once("://")
-        .map_or_else(|| "https".to_owned(), |(s, _)| s.to_ascii_lowercase())
 }

@@ -364,3 +364,62 @@ fn escape_like_literal(raw: &str) -> String {
     }
     out
 }
+
+pub(crate) const UPSERT_DOWNLOAD_SQL: &str = "
+INSERT INTO downloads (
+    id, url, final_url, referrer, top_level_site, user_agent, mime_type,
+    headers_json, has_secrets, file_name, save_dir, total_size, downloaded,
+    supports_range, state_slug, state_json, validators_json, priority,
+    queue_id, category_id, expected_hash, created_at_ms, started_at_ms,
+    updated_at_ms, completed_at_ms, quarantined, max_chunk_lease_bytes
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    ?8, ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17, ?18,
+    ?19, ?20, ?21, ?22, ?23,
+    ?24, ?25, 0, ?26
+)
+ON CONFLICT(id) DO UPDATE SET
+    url = excluded.url,
+    final_url = excluded.final_url,
+    referrer = excluded.referrer,
+    top_level_site = excluded.top_level_site,
+    user_agent = excluded.user_agent,
+    mime_type = excluded.mime_type,
+    headers_json = excluded.headers_json,
+    has_secrets = excluded.has_secrets,
+    file_name = excluded.file_name,
+    save_dir = excluded.save_dir,
+    total_size = excluded.total_size,
+    downloaded = excluded.downloaded,
+    supports_range = excluded.supports_range,
+    state_slug = excluded.state_slug,
+    state_json = excluded.state_json,
+    validators_json = excluded.validators_json,
+    priority = excluded.priority,
+    queue_id = excluded.queue_id,
+    category_id = excluded.category_id,
+    expected_hash = excluded.expected_hash,
+    started_at_ms = excluded.started_at_ms,
+    updated_at_ms = excluded.updated_at_ms,
+    completed_at_ms = excluded.completed_at_ms,
+    quarantined = 0,
+    max_chunk_lease_bytes = excluded.max_chunk_lease_bytes
+";
+
+pub(crate) const INSERT_RECOVERED_DOWNLOAD_SQL: &str = "
+INSERT INTO downloads (
+    id, url, final_url, referrer, top_level_site, user_agent, mime_type,
+    headers_json, has_secrets, file_name, save_dir, total_size, downloaded,
+    supports_range, state_slug, state_json, validators_json, priority,
+    queue_id, category_id, expected_hash, created_at_ms, started_at_ms,
+    updated_at_ms, completed_at_ms, quarantined, max_chunk_lease_bytes
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    ?8, ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17, ?18,
+    ?19, ?20, ?21, ?22, ?23,
+    ?24, ?25, 0, ?26
+)
+ON CONFLICT(id) DO NOTHING
+";

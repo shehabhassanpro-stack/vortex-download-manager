@@ -2,23 +2,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 use vortex_application::{AppResult, FileSink, FileSinkFactory, VolumeSpaceLedger, WriteSlabPort};
 use vortex_domain::HashAlgorithm;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
+use crate::failpoints::check_failpoint;
 use crate::fs_guard::{SafeOpenMode, open_verified_regular_file, validate_lexical_path};
 use crate::integrity::IntegrityVerifier;
-use crate::iocp::IocpDispatcher;
+use crate::iocp::{IocpDispatcher, allocated_bytes_on_disk};
 use crate::sidecar_io::MAX_SINK_READ_AT_BYTES;
 use crate::sink::SparseFileSink;
-use crate::slab::AlignedSlabPool;
-use crate::space::{VolumeSpaceManager, map_disk_io_error};
+use crate::slab::{AlignedSlabPool, SECTOR_ALIGN_BYTES};
+use crate::space::{VolumeSpaceManager, map_disk_io_error, sanitize_path};
 
 /// Default [`FileSinkFactory`] sharing a [`VolumeSpaceManager`], [`AlignedSlabPool`], and lazy
 /// [`IocpDispatcher`].
@@ -38,12 +41,6 @@ impl SparseFileSinkFactory {
             slab_pool,
             iocp: Arc::new(Mutex::new(None)),
         }
-    }
-
-    /// Accesses the concrete [`VolumeSpaceManager`].
-    #[must_use]
-    pub const fn volume_space_manager(&self) -> &Arc<VolumeSpaceManager> {
-        &self.space_manager
     }
 
     /// Accesses the shared [`AlignedSlabPool`].
@@ -228,4 +225,106 @@ fn read_existing_slice_sync(
     }
     buf.truncate(total_read);
     Ok(Bytes::from(buf))
+}
+
+pub(crate) async fn sync_file_data(
+    file: Arc<File>,
+    temp_path: PathBuf,
+    trace_id: TraceId,
+) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || {
+        file.sync_data()
+            .map_err(|e| map_disk_io_error(&e, &temp_path, trace_id))
+    })
+    .await
+    .map_err(|e| {
+        VortexError::coded(
+            ErrorCode::BugInternalIsolated,
+            trace_id,
+            format!("sync_data blocking task panicked: {e}"),
+        )
+    })?
+}
+
+pub(crate) async fn try_clear_sparse_non_fatal(
+    iocp: &IocpDispatcher,
+    temp_path: &Path,
+    file: Arc<File>,
+    trace_id: TraceId,
+) {
+    let simulated_refusal = check_failpoint!("io.set_sparse_false_refused", trace_id).is_err();
+    let fully_allocated = if simulated_refusal {
+        false
+    } else {
+        let path_clone = temp_path.to_path_buf();
+        let file_clone = Arc::clone(&file);
+        tokio::task::spawn_blocking(move || {
+            let Ok(meta) = file_clone.metadata() else {
+                return false;
+            };
+            let logical_len = meta.len();
+            if logical_len == 0 {
+                return true;
+            }
+            allocated_bytes_on_disk(&path_clone, trace_id)
+                .is_ok_and(|allocated| allocated >= logical_len)
+        })
+        .await
+        .unwrap_or(false)
+    };
+    let cleared = fully_allocated && iocp.set_sparse_flag(file, false).await;
+    if !cleared {
+        tracing::warn!(
+            %trace_id,
+            path = %sanitize_path(temp_path),
+            "NTFS declined clearing sparse flag (SetSparse=FALSE); proceeding safely with atomic rename"
+        );
+    }
+}
+
+pub(crate) async fn write_aligned_via_pool(
+    pool: &AlignedSlabPool,
+    iocp: &IocpDispatcher,
+    temp_path: &Path,
+    file: Arc<File>,
+    offset: u64,
+    data: Bytes,
+    trace_id: TraceId,
+) -> AppResult<u64> {
+    if (data.as_ptr() as usize).is_multiple_of(SECTOR_ALIGN_BYTES) {
+        return iocp
+            .write_all(file, offset, data, temp_path, trace_id)
+            .await;
+    }
+    let slab_cap = pool.slab_bytes();
+    let cancel = CancellationToken::new();
+    let mut cursor = 0_usize;
+    let mut syscalls = 0_u64;
+    while cursor < data.len() {
+        let cur_offset = offset.checked_add(cursor as u64).ok_or_else(|| {
+            VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                "write_at offset overflow",
+            )
+        })?;
+        let step = (data.len() - cursor).min(slab_cap);
+        let mut slab = pool.acquire_slab(&cancel, trace_id).await?;
+        let Some(chunk) = data.get(cursor..cursor + step) else {
+            break;
+        };
+        if !slab.try_append(chunk) {
+            return Err(VortexError::coded(
+                ErrorCode::BugInternalIsolated,
+                trace_id,
+                "Aligned slab staging copy exceeded capacity",
+            ));
+        }
+        let frozen = slab.freeze();
+        syscalls += iocp
+            .write_all(Arc::clone(&file), cur_offset, frozen, temp_path, trace_id)
+            .await?;
+        cursor += step;
+    }
+    Ok(syscalls)
 }

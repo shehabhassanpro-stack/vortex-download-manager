@@ -7,11 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 use vortex_domain::Clock;
 
 /// Minimum burst floor (`64 KiB` — matches `SADD §8.9` and max read permit quantum).
-pub const MIN_BURST_BYTES: u64 = 65_536;
+pub(super) const MIN_BURST_BYTES: u64 = 65_536;
 
 /// Fixed-point scale factor (`1 byte = 1_000_000_000` nanosecond-byte units, zero `f64` drift).
 pub(super) const NS_PER_SEC: i128 = 1_000_000_000;
@@ -25,7 +24,7 @@ pub(super) fn lock_mut<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Computes burst capacity for a positive `limit_bps`: `max(limit_bps / 4, 65_536)`.
 #[must_use]
-pub const fn burst_capacity_bytes(limit_bps: u64) -> u64 {
+pub(super) const fn burst_capacity_bytes(limit_bps: u64) -> u64 {
     let q = limit_bps / 4;
     if q > MIN_BURST_BYTES {
         q
@@ -127,46 +126,7 @@ impl BucketState {
     }
 }
 
-/// RAII cleanup guard ensuring a cancelled or finished waiter leaves the FIFO queue and passes
-/// its wakeup baton to the next queued waiter without ever losing a wakeup (`C2-011`).
-pub(super) struct FifoWaiterGuard<'a> {
-    bucket: Option<&'a TokenBucket>,
-    waiter: Arc<Notify>,
-}
-
-impl<'a> FifoWaiterGuard<'a> {
-    pub(super) fn new(waiter: Arc<Notify>) -> Self {
-        Self {
-            bucket: None,
-            waiter,
-        }
-    }
-
-    pub(super) fn track(&mut self, bucket: &'a TokenBucket) {
-        if let Some(prev) = self.bucket
-            && !std::ptr::eq(prev, bucket)
-        {
-            prev.detach_waiter(&self.waiter, true);
-        }
-        self.bucket = Some(bucket);
-    }
-
-    pub(super) fn clear_after_acquire(&mut self) {
-        if let Some(prev) = self.bucket.take() {
-            prev.detach_waiter(&self.waiter, false);
-        }
-    }
-}
-
-impl Drop for FifoWaiterGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(prev) = self.bucket.take() {
-            prev.detach_waiter(&self.waiter, true);
-        }
-    }
-}
-
-/// Owned-Arc variant of [`FifoWaiterGuard`] for cross-tier hierarchical acquisition (`C2-011`).
+/// Owned-Arc FIFO waiter cleanup guard for cross-tier hierarchical acquisition (`C2-011`).
 pub(super) struct ArcWaiterGuard {
     bucket: Option<Arc<TokenBucket>>,
     waiter: Arc<Notify>,
@@ -250,7 +210,7 @@ pub(super) fn evaluate_tier_waits(
 
 /// Single-tier monotonic Token-Bucket rate limiter (`ADR-018`, `C2-003`, `C2-004`, `C2-011`).
 #[derive(Debug)]
-pub struct TokenBucket {
+pub(super) struct TokenBucket {
     pub(super) limit_atomic: AtomicU64,
     pub(super) state: Mutex<BucketState>,
     clock: Arc<dyn Clock>,
@@ -270,6 +230,7 @@ impl TokenBucket {
     }
 
     /// Configured limit in bytes/sec via lock-free `Relaxed` load (`None` = unlimited).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn limit_bps(&self) -> Option<u64> {
         let v = self.limit_atomic.load(Ordering::Relaxed);
@@ -299,7 +260,8 @@ impl TokenBucket {
     ///
     /// # Errors
     /// Returns the remaining [`Duration`] needed for the bucket to refill enough tokens.
-    pub fn try_acquire(&self, requested_bytes: u64) -> Result<(), Duration> {
+    #[cfg(test)]
+    pub(super) fn try_acquire(&self, requested_bytes: u64) -> Result<(), Duration> {
         self.try_acquire_clamped(requested_bytes).map(|_| ())
     }
 
@@ -307,7 +269,8 @@ impl TokenBucket {
     ///
     /// # Errors
     /// Returns the remaining [`Duration`] needed for enough tokens to refill.
-    pub fn try_acquire_clamped(&self, requested_bytes: u64) -> Result<u64, Duration> {
+    #[cfg(test)]
+    pub(super) fn try_acquire_clamped(&self, requested_bytes: u64) -> Result<u64, Duration> {
         if requested_bytes == 0 || self.limit_atomic.load(Ordering::Relaxed) == 0 {
             return Ok(requested_bytes);
         }
@@ -345,73 +308,6 @@ impl TokenBucket {
             }
             if delta_bytes > 0 {
                 st.wake_head();
-            }
-        }
-    }
-
-    /// Refunds unused bytes (short trailing read or EOF) and wakes ONLY the FIFO head waiter (`C2-011`).
-    pub fn refund(&self, unused_bytes: u64) {
-        if unused_bytes > 0 && self.limit_atomic.load(Ordering::Relaxed) > 0 {
-            self.adjust_bytes(i128::from(unused_bytes), true);
-        }
-    }
-
-    /// Acquires `bytes`, waiting in strict FIFO order until available or returning `false` on cancel.
-    pub async fn acquire(&self, bytes: u64, cancel: &CancellationToken) -> bool {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        if bytes == 0 || self.limit_atomic.load(Ordering::Relaxed) == 0 {
-            return true;
-        }
-        let waiter = Arc::new(Notify::new());
-        let mut guard = FifoWaiterGuard::new(Arc::clone(&waiter));
-        loop {
-            if cancel.is_cancelled() {
-                return false;
-            }
-            let wait_res = {
-                let mut st = lock_mut(&self.state);
-                st.refill(self.clock.as_ref());
-                if st.limit_bps.is_none() {
-                    Ok(())
-                } else {
-                    let effective = bytes.min(st.burst_bytes).max(1);
-                    let wait = st.required_wait_for(effective);
-                    if wait.is_zero() && st.is_fifo_head_or_unblocked(Some(&waiter)) {
-                        st.available_fp = st
-                            .available_fp
-                            .saturating_sub(i128::from(effective).saturating_mul(NS_PER_SEC));
-                        st.remove_waiter(&waiter);
-                        if st.available_fp > 0 {
-                            st.wake_head();
-                        }
-                        Ok(())
-                    } else {
-                        st.enqueue_waiter(&waiter);
-                        if wait.is_zero() {
-                            st.wake_head();
-                            Err(Duration::from_nanos(MIN_WAIT_NS))
-                        } else {
-                            Err(wait)
-                        }
-                    }
-                }
-            };
-            match wait_res {
-                Ok(()) => {
-                    guard.clear_after_acquire();
-                    return true;
-                }
-                Err(wait) => {
-                    guard.track(self);
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return false,
-                        () = waiter.notified() => {}
-                        () = tokio::time::sleep(wait) => {}
-                    }
-                }
             }
         }
     }

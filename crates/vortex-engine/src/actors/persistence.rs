@@ -12,7 +12,7 @@ use vortex_domain::{
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 /// Commands processed sequentially by [`PersistenceActor`] (single SQLite writer — `§10.1`).
-pub enum PersistenceMsg {
+pub(crate) enum PersistenceMsg {
     /// Persist full `Download` aggregate + optional emitted domain events.
     SaveDownload {
         /// Aggregate snapshot.
@@ -21,8 +21,8 @@ pub enum PersistenceMsg {
         events: Vec<DomainEventEnvelope>,
         /// Correlation trace ID.
         trace_id: TraceId,
-        /// Optional completion acknowledgement.
-        ack: Option<oneshot::Sender<AppResult<()>>>,
+        /// Mandatory completion acknowledgement (`C2-013`).
+        ack: oneshot::Sender<AppResult<()>>,
     },
     /// Step 2 of Durable Checkpoint Protocol (strictly AFTER `FlushFileBuffers`!).
     CommitCheckpoint {
@@ -112,7 +112,7 @@ impl PersistenceHandle {
                 download: Box::new(download),
                 events,
                 trace_id,
-                ack: Some(ack_tx),
+                ack: ack_tx,
             })
             .await
             .map_err(|_| closed_err(trace_id, "PersistenceActor channel closed"))?;
@@ -277,9 +277,7 @@ async fn dispatch_msg(
         } => {
             let res = download_repo.save(&download, trace_id).await;
             publish_if_ok(&res, events, trace_id, event_repo, event_bus).await;
-            if let Some(reply) = ack {
-                let _ = reply.send(res);
-            }
+            let _ = ack.send(res);
             None
         }
         PersistenceMsg::CommitCheckpoint {
@@ -338,5 +336,173 @@ async fn publish_if_ok(
         for env in events {
             event_bus.publish(AppEvent::Domain(Box::new(env)));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use vortex_application::{AppResult, DownloadListFilter};
+    use vortex_domain::{
+        ByteRange, CategoryId, Download, DownloadId, DownloadState, NewDownloadParams, Priority,
+        QueueId, RangeSet, Resource,
+    };
+    use vortex_error::TraceId;
+
+    use super::*;
+    use crate::actors::BroadcastEventBus;
+
+    struct StubDownloadRepo {
+        saves: AtomicUsize,
+        checkpoints: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DownloadRepository for StubDownloadRepo {
+        async fn save(&self, _dl: &Download, _t: TraceId) -> AppResult<()> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn checkpoint(
+            &self,
+            _id: DownloadId,
+            _c: &RangeSet,
+            _s: &DownloadState,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<()> {
+            self.checkpoints.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn update_verified_checksum(
+            &self,
+            _id: DownloadId,
+            _v: Option<&vortex_domain::Checksum>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(true)
+        }
+        async fn update_queue_and_priority(
+            &self,
+            _id: DownloadId,
+            _q: Option<&QueueId>,
+            _p: Option<Priority>,
+            _u: i64,
+            _t: TraceId,
+        ) -> AppResult<bool> {
+            Ok(true)
+        }
+        async fn find(&self, _id: DownloadId, _t: TraceId) -> AppResult<Option<Download>> {
+            Ok(None)
+        }
+        async fn exists_non_terminal_with_url(&self, _u: &str, _t: TraceId) -> AppResult<bool> {
+            Ok(false)
+        }
+        async fn find_active_or_completed_by_normalized_url(
+            &self,
+            _u: &str,
+            _f: Option<&str>,
+            _t: TraceId,
+        ) -> AppResult<Option<Download>> {
+            Ok(None)
+        }
+        async fn list_filtered_page(
+            &self,
+            _f: &DownloadListFilter,
+            _t: TraceId,
+        ) -> AppResult<Vec<Download>> {
+            Ok(Vec::new())
+        }
+        async fn list_all(&self, _t: TraceId) -> AppResult<Vec<Download>> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, _id: DownloadId, _t: TraceId) -> AppResult<bool> {
+            Ok(true)
+        }
+        fn quarantined_count(&self) -> u64 {
+            0
+        }
+    }
+
+    struct StubEventRepo {
+        appended: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EventLogRepository for StubEventRepo {
+        async fn append(&self, events: &[DomainEventEnvelope], _t: TraceId) -> AppResult<()> {
+            self.appended.fetch_add(events.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        async fn list_for_download(
+            &self,
+            _id: DownloadId,
+            _limit: usize,
+            _t: TraceId,
+        ) -> AppResult<Vec<DomainEventEnvelope>> {
+            Ok(Vec::new())
+        }
+        async fn prune_before(&self, _cutoff: i64, _t: TraceId) -> AppResult<u64> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn persistence_actor_commits_saves_checkpoints_and_drains_on_shutdown() {
+        let dl_repo = Arc::new(StubDownloadRepo {
+            saves: AtomicUsize::new(0),
+            checkpoints: AtomicUsize::new(0),
+        });
+        let ev_repo = Arc::new(StubEventRepo {
+            appended: AtomicUsize::new(0),
+        });
+        let bus = Arc::new(BroadcastEventBus::default());
+        let (handle, join) = PersistenceHandle::spawn(dl_repo.clone(), ev_repo.clone(), bus);
+
+        let trace = TraceId::new();
+        let (dl, ev) = Download::new_pending(NewDownloadParams {
+            id: DownloadId::new(),
+            resource: Resource::new("https://cdn.example.com/a.bin"),
+            url_redacted: "https://cdn.example.com/a.bin".to_owned(),
+            save_dir: PathBuf::from("C:/Downloads"),
+            file_name: "a.bin".to_owned(),
+            category_id: CategoryId::other(),
+            queue_id: QueueId::main_queue(),
+            priority: Priority::Normal,
+            expected_hash: None,
+            now_ms: 1_000,
+            trace_id: trace,
+        })
+        .unwrap();
+
+        handle
+            .save_and_wait(dl.clone(), vec![ev], trace)
+            .await
+            .unwrap();
+        let mut ranges = RangeSet::new();
+        ranges.insert(ByteRange::new(0, 1024, trace).unwrap());
+        handle
+            .commit_checkpoint(dl.id(), ranges, dl.state().clone(), 2_000, vec![], trace)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .update_queue_and_priority(dl.id(), None, Some(Priority::High), 3_000, trace)
+                .await
+                .unwrap()
+        );
+        handle.flush_all(trace).await.unwrap();
+        handle.shutdown_and_flush(trace).await.unwrap();
+        join.await.unwrap();
+
+        assert_eq!(dl_repo.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(dl_repo.checkpoints.load(Ordering::SeqCst), 1);
+        assert_eq!(ev_repo.appended.load(Ordering::SeqCst), 1);
     }
 }

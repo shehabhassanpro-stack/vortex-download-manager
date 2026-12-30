@@ -1,8 +1,6 @@
 //! Parallel queue control (`start_queue`, `stop_queue`, `pause_all`), indexed per-queue
 //! startup queries, and pause/cancel entrypoints for [`SupervisorCore`] (`C2-017`, `C2-020`).
 
-#![forbid(unsafe_code)]
-
 use std::sync::Arc;
 
 use tokio::task::JoinSet;

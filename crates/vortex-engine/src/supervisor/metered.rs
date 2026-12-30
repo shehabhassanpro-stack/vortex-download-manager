@@ -5,8 +5,6 @@
 //! `tokio::sync::watch::Receiver<bool>` so Tokio worker threads execute **zero** synchronous COM
 //! `INetworkCostManager` calls.
 
-#![forbid(unsafe_code)]
-
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;

@@ -1,8 +1,6 @@
 //! Post-session worker/report drain barrier (`C2-030`), fenced `Cancel`/`Pause`/error exit
 //! (`C2-035`), and strict fail-closed pre-rename integrity + `MotW`/AV finalization (`C2-034`).
 
-#![forbid(unsafe_code)]
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,9 +9,9 @@ use vortex_application::{AppResult, FileSink};
 use vortex_domain::{Download, DownloadCommand, DownloadState, PostProcessStage};
 use vortex_error::{ErrorCode, Recoverability, TraceId, VortexError};
 
+use super::EngineContext;
 use super::checkpoint::{CheckpointCoordinator, execute_durable_checkpoint};
 use super::session::{SessionState, WorkerReport};
-use super::{EngineContext, SessionExit};
 
 pub(super) struct FinalizeContext<'a> {
     pub(super) state: &'a mut SessionState,
@@ -27,65 +25,53 @@ pub(super) struct FinalizeContext<'a> {
     pub(super) trace_id: TraceId,
 }
 
+struct StagingPaths<'a> {
+    temp_path: &'a Path,
+    meta_path: &'a Path,
+}
+
 /// Runs post-loop worker join, concurrent `report_rx` drain, `CheckpointCoordinator` barrier,
 /// and `Cancel` / `Pause` / error-flush / pre-rename `MotW` + `Finalize` handoff (`C2-034`, `C2-035`).
-pub(super) async fn finalize_transfer_session(fctx: FinalizeContext<'_>) -> AppResult<SessionExit> {
-    let FinalizeContext {
-        state,
-        download,
-        sink,
-        temp_path,
-        meta_path,
-        cp_coord,
-        report_rx,
-        ctx,
-        trace_id,
-    } = fctx;
+pub(super) async fn finalize_transfer_session(mut fctx: FinalizeContext<'_>) -> AppResult<()> {
+    fctx.state.worker_env.cancel.cancel();
+    fctx.state.worker_env.work_notify.notify_waiters();
+    drain_workers_and_reports(fctx.state, fctx.download, fctx.report_rx, fctx.trace_id).await;
 
-    state.worker_env.cancel.cancel();
-    state.worker_env.work_notify.notify_waiters();
-    drain_workers_and_reports(state, download, report_rx, trace_id).await;
-
-    if state.cancel_req_opt.is_some() {
-        cp_coord.abort_and_fence_for_cancel(&sink).await;
-    } else if let Err(err) = cp_coord.await_inflight(trace_id).await
-        && state.fatal_worker_err.is_none()
+    if fctx.state.cancel_req_opt.is_some() {
+        fctx.cp_coord.abort_and_fence_for_cancel(&fctx.sink).await;
+    } else if let Err(err) = fctx.cp_coord.await_inflight(fctx.trace_id).await
+        && fctx.state.fatal_worker_err.is_none()
     {
-        state.fatal_worker_err = Some(err);
+        fctx.state.fatal_worker_err = Some(err);
     }
 
-    if let Some(early_res) = handle_early_session_exit(
-        state, download, &sink, &temp_path, &meta_path, cp_coord, ctx, trace_id,
-    )
-    .await
-    {
-        drop(sink);
+    if let Some(early_res) = handle_early_session_exit(&mut fctx).await {
+        drop(fctx.sink);
         return early_res;
     }
 
-    if download.total_size().is_none() {
-        let actual_total = download.downloaded_bytes();
-        let _ = download.lock_unknown_total_size(actual_total, trace_id);
+    if fctx.download.total_size().is_none() {
+        let actual_total = fctx.download.downloaded_bytes();
+        let _ = fctx
+            .download
+            .lock_unknown_total_size(actual_total, fctx.trace_id);
     }
 
-    if let Some(total) = download.total_size()
-        && !download.segments().completed().is_complete(total)
+    if let Some(total) = fctx.download.total_size()
+        && !fctx.download.segments().completed().is_complete(total)
     {
-        drop(sink);
+        drop(fctx.sink);
         return Err(VortexError::coded(
             ErrorCode::NetConnectionLost,
-            trace_id,
+            fctx.trace_id,
             format!(
                 "Incomplete transfer before finalize: {} of {total} bytes",
-                download.downloaded_bytes()
+                fctx.download.downloaded_bytes()
             ),
         ));
     }
 
-    complete_and_finalize_file(
-        state, download, sink, &temp_path, &meta_path, cp_coord, ctx, trace_id,
-    )
-    .await
+    complete_and_finalize_file(fctx).await
 }
 
 /// Drains `report_rx` CONCURRENTLY while reaping `worker_joins` & `hedge_joins` (`C2-030`).
@@ -156,44 +142,39 @@ fn record_post_loop_worker_panic(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_early_session_exit(
-    state: &mut SessionState,
-    download: &mut Download,
-    sink: &Arc<dyn FileSink>,
-    temp_path: &Path,
-    meta_path: &Path,
-    cp_coord: &mut CheckpointCoordinator,
-    ctx: &EngineContext,
-    trace_id: TraceId,
-) -> Option<AppResult<SessionExit>> {
-    if let Some((delete_partial, _c_trace, ack)) = state.cancel_req_opt.take() {
+async fn handle_early_session_exit(fctx: &mut FinalizeContext<'_>) -> Option<AppResult<()>> {
+    if let Some((delete_partial, _c_trace, ack)) = fctx.state.cancel_req_opt.take() {
         if delete_partial {
-            let _ = tokio::fs::remove_file(temp_path).await;
-            let _ = tokio::fs::remove_file(meta_path).await;
+            let _ = tokio::fs::remove_file(&fctx.temp_path).await;
+            let _ = tokio::fs::remove_file(&fctx.meta_path).await;
         }
         let _ = ack.send(Ok(()));
-        return Some(Ok(SessionExit::PausedOrCancelled));
+        return Some(Ok(()));
     }
 
-    if state.pause_ack_opt.is_some() || state.os_shutdown_triggered {
-        return Some(
-            handle_pause_or_shutdown_exit(state, download, sink, cp_coord, ctx, trace_id).await,
-        );
+    if fctx.state.pause_ack_opt.is_some() || fctx.state.os_shutdown_triggered {
+        return Some(handle_pause_or_shutdown_exit(fctx).await);
     }
 
-    if let Some(err) = state.fatal_worker_err.take() {
-        let candidate = download.segments().completed().clone();
-        if candidate.total_bytes() > cp_coord.durable_total_bytes() {
-            let epoch = cp_coord.next_epoch();
-            if let Err(cp_err) =
-                execute_durable_checkpoint(download, &candidate, epoch, sink, ctx, vec![], trace_id)
-                    .await
+    if let Some(err) = fctx.state.fatal_worker_err.take() {
+        let candidate = fctx.download.segments().completed().clone();
+        if candidate.total_bytes() > fctx.cp_coord.durable_total_bytes() {
+            let epoch = fctx.cp_coord.next_epoch();
+            if let Err(cp_err) = execute_durable_checkpoint(
+                fctx.download,
+                &candidate,
+                epoch,
+                &fctx.sink,
+                fctx.ctx,
+                vec![],
+                fctx.trace_id,
+            )
+            .await
             {
                 tracing::warn!(
                     error_code = %cp_err.code(),
-                    download_id = %download.id(),
-                    %trace_id,
+                    download_id = %fctx.download.id(),
+                    trace_id = %fctx.trace_id,
                     "Best-effort error checkpoint failed; preserving primary WorkerError (C2-035)"
                 );
             }
@@ -203,38 +184,44 @@ async fn handle_early_session_exit(
     None
 }
 
-async fn handle_pause_or_shutdown_exit(
-    state: &mut SessionState,
-    download: &mut Download,
-    sink: &Arc<dyn FileSink>,
-    cp_coord: &mut CheckpointCoordinator,
-    ctx: &EngineContext,
-    trace_id: TraceId,
-) -> AppResult<SessionExit> {
-    let p_trace = state.pause_ack_opt.as_ref().map_or(trace_id, |(t, _)| *t);
-    let now_ms = ctx.clock.now_unix_ms();
-    let evs = download.apply(DownloadCommand::Pause, now_ms, p_trace)?;
-    let candidate = download.segments().completed().clone();
-    let epoch = cp_coord.next_epoch();
-    let res =
-        execute_durable_checkpoint(download, &candidate, epoch, sink, ctx, evs, p_trace).await;
+async fn handle_pause_or_shutdown_exit(fctx: &mut FinalizeContext<'_>) -> AppResult<()> {
+    let p_trace = fctx
+        .state
+        .pause_ack_opt
+        .as_ref()
+        .map_or(fctx.trace_id, |(t, _)| *t);
+    let now_ms = fctx.ctx.clock.now_unix_ms();
+    let evs = fctx
+        .download
+        .apply(DownloadCommand::Pause, now_ms, p_trace)?;
+    let candidate = fctx.download.segments().completed().clone();
+    let epoch = fctx.cp_coord.next_epoch();
+    let res = execute_durable_checkpoint(
+        fctx.download,
+        &candidate,
+        epoch,
+        &fctx.sink,
+        fctx.ctx,
+        evs,
+        p_trace,
+    )
+    .await;
 
     if let Err(ref db_err) = res {
         tracing::error!(
             error_code = %db_err.code(),
-            download_id = %download.id(),
+            download_id = %fctx.download.id(),
             trace_id = %p_trace,
             "Pause/shutdown durable checkpoint commit failed; surfacing error (C2-035)"
         );
     }
-    if let Some((_, ack)) = state.pause_ack_opt.take() {
+    if let Some((_, ack)) = fctx.state.pause_ack_opt.take() {
         match ack.send(res) {
             Err(Err(unsent_err)) => Err(unsent_err),
-            Ok(()) | Err(Ok(())) => Ok(SessionExit::PausedOrCancelled),
+            Ok(()) | Err(Ok(())) => Ok(()),
         }
     } else {
-        res?;
-        Ok(SessionExit::PausedOrCancelled)
+        res
     }
 }
 
@@ -250,17 +237,23 @@ enum PreRenameHashCheck {
 /// 4. Close write handle (`sink.close_for_scan`), then run `apply_motw_and_av_scan` on `.vortex`
 ///    strictly BEFORE atomic rename (purging `.vortex`, `.vortex.meta`, `segments`, & secrets on block!).
 /// 5. Atomic same-volume rename `.vortex -> final_path` preserving `:Zone.Identifier` ADS!
-#[allow(clippy::too_many_arguments)]
-async fn complete_and_finalize_file(
-    state: &SessionState,
-    download: &mut Download,
-    sink: Arc<dyn FileSink>,
-    temp_path: &Path,
-    meta_path: &Path,
-    cp_coord: &mut CheckpointCoordinator,
-    ctx: &EngineContext,
-    trace_id: TraceId,
-) -> AppResult<SessionExit> {
+async fn complete_and_finalize_file(fctx: FinalizeContext<'_>) -> AppResult<()> {
+    let FinalizeContext {
+        state,
+        download,
+        sink,
+        temp_path,
+        meta_path,
+        cp_coord,
+        ctx,
+        trace_id,
+        ..
+    } = fctx;
+    let paths = StagingPaths {
+        temp_path: &temp_path,
+        meta_path: &meta_path,
+    };
+
     let full_completed = download.segments().completed().clone();
     let post_evs = download.apply(
         DownloadCommand::BeginPostProcessing {
@@ -282,11 +275,11 @@ async fn complete_and_finalize_file(
     .await?;
 
     let computed_hash_opt =
-        match verify_pre_rename_hash(download, &sink, temp_path, meta_path, ctx, trace_id).await? {
+        match verify_pre_rename_hash(download, &sink, &paths, ctx, trace_id).await? {
             PreRenameHashCheck::Proceed(hash_opt) => hash_opt,
             PreRenameHashCheck::MismatchPurged => {
                 drop(sink);
-                return Ok(SessionExit::Completed);
+                return Ok(());
             }
         };
 
@@ -302,22 +295,19 @@ async fn complete_and_finalize_file(
         );
     }
 
-    // Close write handle before scanning `.vortex` strictly BEFORE atomic rename (`C2-034`)!
     sink.close_for_scan(trace_id).await?;
     if let Err(av_err) = ctx
         .platform
         .apply_motw_and_av_scan(
-            temp_path,
+            paths.temp_path,
             download.resource().effective_url(),
             download.resource().referrer.as_deref(),
             trace_id,
         )
         .await
     {
-        return handle_quarantine_or_scan_error(
-            download, sink, temp_path, meta_path, av_err, ctx, trace_id,
-        )
-        .await;
+        return handle_quarantine_or_scan_error(download, sink, &paths, av_err, ctx, trace_id)
+            .await;
     }
 
     let final_path = download.final_path();
@@ -330,15 +320,14 @@ async fn complete_and_finalize_file(
 async fn handle_quarantine_or_scan_error(
     download: &mut Download,
     sink: Arc<dyn FileSink>,
-    temp_path: &Path,
-    meta_path: &Path,
+    paths: &StagingPaths<'_>,
     av_err: VortexError,
     ctx: &EngineContext,
     trace_id: TraceId,
-) -> AppResult<SessionExit> {
+) -> AppResult<()> {
     sink.fence_cancelled().await;
     drop(sink);
-    purge_rejected_staging_files(download, temp_path, meta_path, ctx, trace_id).await;
+    purge_rejected_staging_files(download, paths, ctx, trace_id).await;
 
     if matches!(
         av_err.as_api_error().recoverability(),
@@ -354,7 +343,7 @@ async fn handle_quarantine_or_scan_error(
         ctx.persistence
             .save_and_wait(download.clone(), evs, trace_id)
             .await?;
-        return Ok(SessionExit::Completed);
+        return Ok(());
     }
     Err(av_err)
 }
@@ -362,8 +351,7 @@ async fn handle_quarantine_or_scan_error(
 async fn verify_pre_rename_hash(
     download: &mut Download,
     sink: &Arc<dyn FileSink>,
-    temp_path: &Path,
-    meta_path: &Path,
+    paths: &StagingPaths<'_>,
     ctx: &EngineContext,
     trace_id: TraceId,
 ) -> AppResult<PreRenameHashCheck> {
@@ -402,7 +390,7 @@ async fn verify_pre_rename_hash(
 
     sink.fence_cancelled().await;
     let _ = sink.close_for_scan(trace_id).await;
-    purge_rejected_staging_files(download, temp_path, meta_path, ctx, trace_id).await;
+    purge_rejected_staging_files(download, paths, ctx, trace_id).await;
 
     ctx.persistence
         .save_and_wait(download.clone(), fail_events, trace_id)
@@ -412,13 +400,12 @@ async fn verify_pre_rename_hash(
 
 async fn purge_rejected_staging_files(
     download: &mut Download,
-    temp_path: &Path,
-    meta_path: &Path,
+    paths: &StagingPaths<'_>,
     ctx: &EngineContext,
     trace_id: TraceId,
 ) {
-    let _ = tokio::fs::remove_file(temp_path).await;
-    let _ = tokio::fs::remove_file(meta_path).await;
+    let _ = tokio::fs::remove_file(paths.temp_path).await;
+    let _ = tokio::fs::remove_file(paths.meta_path).await;
     download.reset_missing_partial_progress();
     let _ = ctx.secret_store.delete(download.id(), trace_id).await;
 }
@@ -429,7 +416,7 @@ async fn persist_completed_download(
     final_size_bytes: u64,
     ctx: &EngineContext,
     trace_id: TraceId,
-) -> AppResult<SessionExit> {
+) -> AppResult<()> {
     let now_ms = ctx.clock.now_unix_ms();
     let mut final_events = download.apply(
         DownloadCommand::AdvanceAfterPostProcessing { final_size_bytes },
@@ -453,5 +440,5 @@ async fn persist_completed_download(
     ctx.persistence
         .save_and_wait(download.clone(), final_events, trace_id)
         .await?;
-    Ok(SessionExit::Completed)
+    Ok(())
 }

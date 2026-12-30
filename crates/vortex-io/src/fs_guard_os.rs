@@ -266,9 +266,6 @@ mod win_impl {
                 }
                 truncate_after = truncate_after_verify;
             }
-            SafeOpenMode::CreateNewExclusive => {
-                opts.read(false).write(true).create_new(true);
-            }
         }
         opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(flags);
@@ -375,9 +372,6 @@ mod unix_impl {
             } => {
                 opts.read(true).write(true).create(true).truncate(false);
                 truncate_after = truncate_after_verify;
-            }
-            SafeOpenMode::CreateNewExclusive => {
-                opts.read(false).write(true).create_new(true);
             }
         }
         opts.custom_flags(O_NOFOLLOW);

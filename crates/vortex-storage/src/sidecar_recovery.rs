@@ -19,10 +19,10 @@ use crate::db::SqliteDatabase;
 use crate::repos::insert_recovered_download_if_absent;
 
 /// Maximum directory traversal depth below each scan root (`root` = 0, category subdirs = 1..=2).
-pub const MAX_SIDECAR_SCAN_DEPTH: usize = 2;
+const MAX_SIDECAR_SCAN_DEPTH: usize = 2;
 
 /// Strict byte ceiling for `.vortex.meta` sidecar JSON files (`64 KiB`).
-pub const MAX_SIDECAR_JSON_BYTES: u64 = 64 * 1024;
+const MAX_SIDECAR_JSON_BYTES: u64 = 64 * 1024;
 
 /// Summary produced by [`recover_orphan_sidecars`] / [`recover_orphan_sidecars_sync`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub(crate) fn import_sidecars_from_dirs_sync(
 ///
 /// # Errors
 /// Returns mapped SQLite errors if inserting recovered rows fails.
-pub fn recover_orphan_sidecars_sync<S: BuildHasher>(
+pub(crate) fn recover_orphan_sidecars_sync<S: BuildHasher>(
     db: &SqliteDatabase,
     scan_dirs: &[PathBuf],
     allowed_roots: &[PathBuf],
@@ -123,7 +123,7 @@ pub fn recover_orphan_sidecars_sync<S: BuildHasher>(
 ///
 /// # Errors
 /// Propagates SQLite errors or `VTX-BUG-001` on blocking task panic.
-pub async fn recover_orphan_sidecars<S: BuildHasher + Send + 'static>(
+pub(crate) async fn recover_orphan_sidecars<S: BuildHasher + Send + 'static>(
     db: SqliteDatabase,
     scan_dirs: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,

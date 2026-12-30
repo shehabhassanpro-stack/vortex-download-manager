@@ -34,7 +34,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadCommand, DownloadId, DownloadState, EtagValidator,
     Priority, QueueId, Resource, ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -218,17 +218,17 @@ async fn build_harness(byte_source: Arc<dyn ByteSource>, max_conns: u8) -> TestH
         .unwrap();
     let cfg_port: Arc<dyn ConfigPort> = cfg_mgr;
 
-    let supervisor = EngineSupervisor::start(
-        Arc::clone(&byte_source),
-        sink_factory.clone(),
-        dl_repo.clone(),
-        ev_repo.clone(),
-        secrets.clone(),
-        platform.clone(),
-        cfg_port.clone(),
-        bus_dyn.clone(),
-        clock.clone(),
-    );
+    let supervisor = EngineSupervisor::start(SupervisorConfig {
+        byte_source: Arc::clone(&byte_source),
+        sink_factory: sink_factory.clone(),
+        download_repo: dl_repo.clone(),
+        event_repo: ev_repo.clone(),
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg_port.clone(),
+        event_bus: bus_dyn.clone(),
+        clock: clock.clone(),
+    });
 
     let app = Arc::new(
         ApplicationService::new(ApplicationDeps {

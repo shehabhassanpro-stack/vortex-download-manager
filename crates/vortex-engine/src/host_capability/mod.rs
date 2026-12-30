@@ -1,12 +1,9 @@
-//! Smart per-origin profile cache (`SmartHostProfileCache` / `HostCapabilityCache` — `P1.6-T04`,
-//! `P1.7-T06`, `C2-010`).
+//! Smart per-origin profile cache (`SmartHostProfileCache` — `P1.6-T04`, `P1.7-T06`, `C2-010`).
 //!
 //! Backed by an `O(1)` access-ordered [`BoundedLruMap`] (`capacity = 1,024`), keyed strictly by
 //! canonical `(scheme, host, port)` [`OriginKey`], driven exclusively by `Clock::monotonic_ns()`
 //! (100% immune to NTP wall-clock jumps), and requiring a sustained `>= 2.0s` Half-Open probe
 //! before clearing an active server concurrency cap.
-
-#![forbid(unsafe_code)]
 
 mod lru;
 
@@ -17,20 +14,20 @@ use vortex_domain::{Clock, OriginKey};
 use lru::BoundedLruMap;
 
 /// Default profile TTL (`30 minutes`) for cached per-origin entries (`P1.6-T04` / `P1.7-T06`).
-pub const DEFAULT_HOST_CAPABILITY_TTL_MS: i64 = 30 * 60 * 1_000;
+const DEFAULT_HOST_CAPABILITY_TTL_MS: i64 = 30 * 60 * 1_000;
 
 /// Monotonic decay TTL (`10 minutes`) for discovered server concurrency caps (`C2-010`).
-pub const DEFAULT_CAP_DECAY_TTL_MS: i64 = 10 * 60 * 1_000;
+const DEFAULT_CAP_DECAY_TTL_MS: i64 = 10 * 60 * 1_000;
 
 /// Half-Open recovery probe interval (`5 minutes`) before gently trying `hard_cap + 1` (`P1.7-T06`).
-pub const HALF_OPEN_PROBE_INTERVAL_MS: i64 = 5 * 60 * 1_000;
+const HALF_OPEN_PROBE_INTERVAL_MS: i64 = 5 * 60 * 1_000;
 
 /// Maximum distinct origins retained in the `O(1)` access-ordered LRU (`1,024` — `C2-010`).
 pub const MAX_HOST_CAPABILITY_ENTRIES: usize = 1_024;
 
 /// Minimum sustained duration (`2.0s`) a Half-Open probe must survive without `429`/`503`
 /// before clearing an active `hard_cap` (`C2-010`).
-pub const VERIFIED_PROBE_MIN_NS: u64 = 2_000_000_000;
+const VERIFIED_PROBE_MIN_NS: u64 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy)]
 struct HostProfileEntry {
@@ -39,7 +36,6 @@ struct HostProfileEntry {
     half_open_probe_after_mono_ns: u64,
     half_open_probe_started_mono_ns: Option<u64>,
     proven_optimal_workers: Option<u16>,
-    prefers_h2: bool,
     expires_mono_ns: u64,
 }
 
@@ -52,9 +48,6 @@ pub struct SmartHostProfileCache {
     half_open_interval_ns: u64,
     entries: Arc<Mutex<BoundedLruMap<String, HostProfileEntry>>>,
 }
-
-/// Backward-compatible alias retained from Phase 1.6 (`P1.6-T04`).
-pub type HostCapabilityCache = SmartHostProfileCache;
 
 impl std::fmt::Debug for SmartHostProfileCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,8 +81,9 @@ impl SmartHostProfileCache {
     }
 
     /// Creates a new [`SmartHostProfileCache`] with an explicit monotonic TTL in milliseconds.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_ttl_ms(clock: Arc<dyn Clock>, ttl_ms: i64) -> Self {
+    pub(crate) fn with_ttl_ms(clock: Arc<dyn Clock>, ttl_ms: i64) -> Self {
         let clamped_ms = ttl_ms.max(1_000);
         let half_open_ms = HALF_OPEN_PROBE_INTERVAL_MS.min((clamped_ms / 2).max(500));
         let profile_ttl_ns = ms_to_ns(clamped_ms);
@@ -105,6 +99,7 @@ impl SmartHostProfileCache {
     }
 
     /// Number of currently cached origins.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries
@@ -114,25 +109,21 @@ impl SmartHostProfileCache {
     }
 
     /// Returns `true` when zero origins are cached.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Returns `requested` clamped to any active discovered hard cap for `origin`.
+    #[cfg(test)]
     #[must_use]
-    pub fn effective_limit(&self, origin: &str, requested: u16) -> u16 {
+    pub(crate) fn effective_limit(&self, origin: &str, requested: u16) -> u16 {
         if requested <= 1 {
             return requested;
         }
         self.hard_cap(origin)
             .map_or(requested, |cap| requested.min(cap).max(1))
-    }
-
-    /// Returns the currently valid cached hard concurrency ceiling for `origin`, if any.
-    #[must_use]
-    pub fn cached_limit(&self, origin: &str) -> Option<u16> {
-        self.hard_cap(origin)
     }
 
     /// Returns the currently valid discovered `hard_cap` for `origin`, promoting it to MRU (`C2-010`).
@@ -171,24 +162,6 @@ impl SmartHostProfileCache {
             return None;
         }
         entry.proven_optimal_workers
-    }
-
-    /// Returns whether `origin` previously negotiated HTTP/2 successfully within the TTL window.
-    #[must_use]
-    pub fn prefers_h2(&self, origin: &str) -> bool {
-        let Some(key) = normalize_origin_key(origin) else {
-            return false;
-        };
-        let now = self.clock.monotonic_ns();
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = map.get_mut(&key).copied() else {
-            return false;
-        };
-        if now >= entry.expires_mono_ns {
-            map.remove(&key);
-            return false;
-        }
-        entry.prefers_h2
     }
 
     /// If `origin` has an active `hard_cap` whose Half-Open probe window elapsed, atomically claims
@@ -237,7 +210,6 @@ impl SmartHostProfileCache {
             .filter(|p| now < p.cap_expires_mono_ns)
             .and_then(|p| p.hard_cap)
             .map_or(clamped, |prev_cap| prev_cap.min(clamped).max(1));
-        let prefers_h2 = prev.is_some_and(|p| p.prefers_h2);
 
         map.insert(
             key,
@@ -247,7 +219,6 @@ impl SmartHostProfileCache {
                 half_open_probe_after_mono_ns: next_probe,
                 half_open_probe_started_mono_ns: None,
                 proven_optimal_workers: None,
-                prefers_h2,
                 expires_mono_ns: expires,
             },
         );
@@ -261,7 +232,7 @@ impl SmartHostProfileCache {
         origin: &str,
         active_streams: u16,
         sustained_ns: u64,
-        prefers_h2: bool,
+        _prefers_h2: bool,
     ) -> bool {
         let Some(key) = normalize_origin_key(origin) else {
             return false;
@@ -313,7 +284,6 @@ impl SmartHostProfileCache {
                 half_open_probe_after_mono_ns,
                 half_open_probe_started_mono_ns: probe_started,
                 proven_optimal_workers: proven,
-                prefers_h2: prefers_h2 || prev.is_some_and(|p| p.prefers_h2),
                 expires_mono_ns: expires,
             },
         );
@@ -374,18 +344,16 @@ mod tests {
         assert!(format!("{cache:?}").contains("SmartHostProfileCache"));
         cache.record_concurrency_cap("   .", 2);
         cache.record_proven_concurrency("", 8, true);
-        assert_eq!(cache.cached_limit(""), None);
+        assert_eq!(cache.hard_cap(""), None);
         assert_eq!(cache.proven_concurrency(""), None);
-        assert!(!cache.prefers_h2(""));
         assert_eq!(cache.try_claim_half_open_probe(""), None);
 
-        // Uncapped fast origin remembers proven concurrency + HTTP/2 preference
+        // Uncapped fast origin remembers proven concurrency
         cache.record_proven_concurrency("https://cdn.fast.test:443", 12, true);
         assert_eq!(
             cache.proven_concurrency("https://cdn.fast.test/file.bin"),
             Some(12)
         );
-        assert!(cache.prefers_h2("https://cdn.fast.test:443"));
         assert_eq!(cache.effective_limit("https://cdn.fast.test:443", 16), 16);
 
         // Distinct port and scheme are isolated (never cross-poisoned!)
@@ -396,7 +364,7 @@ mod tests {
 
         // Narrower cap tightens ceiling and suppresses proven concurrency
         cache.record_concurrency_cap("https://pixeldrain.com:443", 1);
-        assert_eq!(cache.cached_limit("https://pixeldrain.com:443"), Some(1));
+        assert_eq!(cache.hard_cap("https://pixeldrain.com:443"), Some(1));
         assert_eq!(cache.proven_concurrency("https://pixeldrain.com:443"), None);
 
         // Before Half-Open interval (`30s` for `60s` TTL): no probe yet
@@ -437,20 +405,18 @@ mod tests {
             cache.proven_concurrency("https://pixeldrain.com:443"),
             Some(2)
         );
-        assert!(cache.prefers_h2("https://pixeldrain.com:443"));
 
         // Advancing monotonic clock past TTL clears expiration cleanly across all accessors
         clock.advance_ms(60_001);
-        assert_eq!(cache.cached_limit("https://pixeldrain.com:443"), None);
+        assert_eq!(cache.hard_cap("https://pixeldrain.com:443"), None);
         assert_eq!(cache.proven_concurrency("https://pixeldrain.com:443"), None);
-        assert!(!cache.prefers_h2("https://pixeldrain.com:443"));
         assert_eq!(cache.effective_limit("https://pixeldrain.com:443", 8), 8);
     }
 
     #[test]
     fn access_ordered_lru_retains_hot_origin_and_evicts_cold_past_1024_cap() {
         let clock = Arc::new(FakeClock::new(1_000));
-        let cache = HostCapabilityCache::new(clock.clone());
+        let cache = SmartHostProfileCache::new(clock.clone());
         assert_eq!(MAX_HOST_CAPABILITY_ENTRIES, 1_024);
 
         cache.record_concurrency_cap("https://hot.example:443", 2);

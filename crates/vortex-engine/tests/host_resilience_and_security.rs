@@ -20,7 +20,7 @@ use vortex_application::{
     SecretStore,
 };
 use vortex_domain::{CategoryId, Download, DownloadId, Priority, QueueId, Resource, SystemClock};
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, SuggestedAction, TraceId};
 use vortex_io::{AlignedSlabPool, SparseFileSinkFactory, VolumeSpaceManager};
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -94,17 +94,17 @@ async fn concurrency_capped_1_stream_host_completes_100_percent_with_exact_sha25
     );
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        http,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
-        Arc::new(StubPlatform::default()),
-        cfg_mgr,
-        bus,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg_mgr,
+        event_bus: bus,
         clock,
-    );
+    });
 
     // 8 MiB leaves >= 5 MiB unleased after Worker #1's initial 3 MiB lease so Worker #2 genuinely
     // steals a tail, requests stream #2, receives `403`, triggers Non-Fatal Concurrency Step-Down,
@@ -297,17 +297,17 @@ async fn missing_partial_vortex_file_on_resume_resets_cleanly_with_zero_sparse_h
     );
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        http,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
-        Arc::new(StubPlatform::default()),
-        cfg_mgr,
-        bus,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg_mgr,
+        event_bus: bus,
         clock,
-    );
+    });
 
     let size: u64 = 2 * 1024 * 1024;
     let seed: u64 = 55;
@@ -402,17 +402,17 @@ async fn fat32_4gib_limit_fails_pre_flight_with_vtx_disk_005_ux_m02() {
         HttpByteSource::new(clock.clone(), HttpClientConfig::for_local_testing()).unwrap(),
     );
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        http,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
-        Arc::new(StubPlatform::default()),
-        Arc::new(cfg_mgr),
-        bus,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
+        platform: Arc::new(StubPlatform::default()),
+        config_port: Arc::new(cfg_mgr),
+        event_bus: bus,
         clock,
-    );
+    });
 
     // Virtual 5 GiB file on Test Lab -> blocked immediately before disk allocation!
     let five_gib: u64 = 5 * 1024 * 1024 * 1024;
@@ -535,17 +535,17 @@ async fn worker_strips_cross_origin_secrets_and_freezes_retries_offline_ux_m10_t
     let spy = NetworkMetricsSpySource::wrap(http);
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        Arc::clone(&spy) as Arc<dyn ByteSource>,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: Arc::clone(&spy) as Arc<dyn ByteSource>,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets.clone(),
-        platform.clone(),
-        cfg_mgr,
-        bus,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets.clone(),
+        platform: platform.clone(),
+        config_port: cfg_mgr,
+        event_bus: bus,
         clock,
-    );
+    });
 
     // 1. Cross-Origin Secret Stripping in `worker.rs` (`TH-28`, `C2-041`): stored creds belong to
     // another origin; inspect EVERY outgoing request via spy to prove zero Cookie/Authorization leak!
@@ -720,17 +720,17 @@ async fn repr_digest_auto_capture_passes_and_tampered_digest_blocks_finalize_wit
     );
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let bus: Arc<dyn EventBus> = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
-        http,
+    let sup = EngineSupervisor::start(SupervisorConfig {
+        byte_source: http,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
         platform,
-        cfg_mgr,
-        bus,
+        config_port: cfg_mgr,
+        event_bus: bus,
         clock,
-    );
+    });
 
     // 1a. Automatic RFC 9530 `Repr-Digest: sha-256=:...:` capture & verification pass
     let size_sha: u64 = 1_048_576;

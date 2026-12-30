@@ -24,6 +24,18 @@ use super::{
     SupervisorCore, WaitingDownload,
 };
 
+enum StartAdmission {
+    AlreadyTracked,
+    StartNow {
+        cancel: CancellationToken,
+        slot_guard: SlotReservationGuard,
+        events: Vec<vortex_application::AppEvent>,
+    },
+    Queued {
+        events: Vec<vortex_application::AppEvent>,
+    },
+}
+
 impl SupervisorCore {
     pub(crate) async fn start_download_inner(
         self: &Arc<Self>,
@@ -38,25 +50,26 @@ impl SupervisorCore {
         let now_ms = self.ctx.clock.now_unix_ms();
         let (metered_hold, _) = self.current_metered_flags();
 
-        let Some((spawn_slot, events)) =
-            self.admit_start_under_lock(&download, now_ms, metered_hold, trace_id)?
-        else {
-            return Ok(());
-        };
-        for ev in events {
-            self.event_bus.publish(ev);
-        }
-        if let Some((slot_cancel, slot_guard)) = spawn_slot {
-            return self.finalize_actor_spawn(
-                download,
-                preopened_probe,
-                slot_cancel,
+        match self.admit_start_under_lock(&download, now_ms, metered_hold, trace_id)? {
+            StartAdmission::AlreadyTracked => Ok(()),
+            StartAdmission::StartNow {
+                cancel,
                 slot_guard,
-                trace_id,
-            );
+                events,
+            } => {
+                for ev in events {
+                    self.event_bus.publish(ev);
+                }
+                self.finalize_actor_spawn(download, preopened_probe, cancel, slot_guard, trace_id)
+            }
+            StartAdmission::Queued { events } => {
+                for ev in events {
+                    self.event_bus.publish(ev);
+                }
+                self.persist_and_park_waiting(id, download, preopened_probe, now_ms, trace_id)
+                    .await
+            }
         }
-        self.persist_and_park_waiting(id, download, preopened_probe, now_ms, trace_id)
-            .await
     }
 
     pub(crate) async fn resume_download_inner(
@@ -100,19 +113,13 @@ impl SupervisorCore {
             .await
     }
 
-    #[allow(clippy::type_complexity)]
     fn admit_start_under_lock(
         self: &Arc<Self>,
         download: &Download,
         now_ms: i64,
         metered_hold: bool,
         trace_id: TraceId,
-    ) -> AppResult<
-        Option<(
-            Option<(CancellationToken, SlotReservationGuard)>,
-            Vec<vortex_application::AppEvent>,
-        )>,
-    > {
+    ) -> AppResult<StartAdmission> {
         let id = download.id();
         let mut guard = self.lock_inner();
         if guard.shutting_down {
@@ -126,7 +133,7 @@ impl SupervisorCore {
             || guard.waiting.contains_key(&id)
             || guard.scheduler.is_tracked(id)
         {
-            return Ok(None);
+            return Ok(StartAdmission::AlreadyTracked);
         }
         let cfg_max = usize::from(self.ctx.config_rx.borrow().max_concurrent_downloads);
         guard.scheduler.set_global_max_parallel(cfg_max);
@@ -148,9 +155,13 @@ impl SupervisorCore {
             );
             guard.ensure_sleep_guard(self, trace_id);
             let slot_guard = SlotReservationGuard::new(Arc::clone(self), id, true);
-            Ok(Some((Some((cancel, slot_guard)), events)))
+            Ok(StartAdmission::StartNow {
+                cancel,
+                slot_guard,
+                events,
+            })
         } else {
-            Ok(Some((None, events)))
+            Ok(StartAdmission::Queued { events })
         }
     }
 

@@ -2,8 +2,6 @@
 //! all-queues-idle `30s` post-action safety gate for [`super::MultiQueueScheduler`]
 //! (`C2-014`, `C2-017`, `C2-018`).
 
-#![forbid(unsafe_code)]
-
 use vortex_application::AppEvent;
 use vortex_domain::{
     DownloadId, POST_ACTION_COUNTDOWN_SECS, PostCompleteAction, Priority, QueueId,
@@ -60,6 +58,7 @@ impl MultiQueueScheduler {
     }
 
     /// Backward-compatible wrapper around [`Self::on_actor_exited_with_disposition`].
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn on_actor_exited(
         &mut self,
         id: DownloadId,

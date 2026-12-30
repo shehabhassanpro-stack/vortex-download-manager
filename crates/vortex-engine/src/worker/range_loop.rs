@@ -2,8 +2,6 @@
 //! single-write gating (`C2-016`), event-driven idle-worker wakeup (`C2-038`), `HTTP/2 85%`
 //! lookahead stream prefetch (`C2-037`), and continuous `bytes=0-` probe stream reuse.
 
-#![forbid(unsafe_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -155,10 +153,7 @@ impl RangeWorkerState {
         self.proto.warm_conn = metrics.reused_connection;
         self.proto.using_http2 = metrics.is_http2;
         if let Some(us) = metrics.rtt_us {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                self.rtt_secs = (us as f64 / 1_000_000.0).clamp(0.000_1, 5.0);
-            }
+            self.rtt_secs = (crate::numeric::u64_to_f64(us) / 1_000_000.0).clamp(0.000_1, 5.0);
         }
         self.emit_stream_opened(&metrics);
     }

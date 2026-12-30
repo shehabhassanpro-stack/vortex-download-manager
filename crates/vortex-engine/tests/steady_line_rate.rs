@@ -32,7 +32,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, HashAlgorithm, Priority, QueueId, Resource,
     SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_net::{HttpByteSource, HttpClientConfig};
@@ -78,17 +78,17 @@ async fn setup_harness(
     cfg_mgr.update(cfg, trace).await.unwrap();
 
     let bus = Arc::new(BroadcastEventBus::default());
-    let sup = EngineSupervisor::start(
+    let sup = EngineSupervisor::start(SupervisorConfig {
         byte_source,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
-        Arc::new(StubPlatform::default()),
-        cfg_mgr,
-        bus.clone() as Arc<dyn EventBus>,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
+        platform: Arc::new(StubPlatform::default()),
+        config_port: cfg_mgr,
+        event_bus: bus.clone() as Arc<dyn EventBus>,
         clock,
-    );
+    });
     (sup, repo, bus, dl_dir)
 }
 

@@ -1,8 +1,6 @@
 //! Unbounded / non-range single-stream worker and zero-copy [`SinglePrefixStream`] wrapper
 //! (extracted from `io_pipeline.rs` for `<= 450` Prod LOC modularity & monotonic `Clock` pacing — `C2-038`).
 
-#![forbid(unsafe_code)]
-
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

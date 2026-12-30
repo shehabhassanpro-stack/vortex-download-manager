@@ -49,7 +49,7 @@ use vortex_domain::{
     ByteRange, CategoryId, Download, DownloadId, DownloadState, Priority, QueueId, Resource,
     ResumeValidators, SystemClock,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_io::SparseFileSinkFactory;
 use vortex_media::{
@@ -787,17 +787,17 @@ async fn spawn_test_supervisor(
     let platform: Arc<dyn PlatformIntegration> = Arc::new(TestPlatform {
         acl_calls: AtomicUsize::new(0),
     });
-    let sup = EngineSupervisor::start(
+    let sup = EngineSupervisor::start(SupervisorConfig {
         byte_source,
         sink_factory,
-        repo.clone(),
-        ev_repo,
-        secrets,
+        download_repo: repo.clone(),
+        event_repo: ev_repo,
+        secret_store: secrets,
         platform,
-        cfg_mgr,
-        bus as Arc<dyn EventBus>,
+        config_port: cfg_mgr,
+        event_bus: bus as Arc<dyn EventBus>,
         clock,
-    );
+    });
     (sup, repo)
 }
 

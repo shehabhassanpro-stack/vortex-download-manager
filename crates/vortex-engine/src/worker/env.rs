@@ -3,8 +3,6 @@
 //! (`C2-030`), event-driven `work_notify` (`C2-038`), bounded H2 prefetch cap atomics (`C2-037`),
 //! worker telemetry report enum (`WorkerReport`), and staggered launch phase.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};

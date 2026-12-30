@@ -3,8 +3,6 @@
 //! via [`ReservedPromotion`], live actor queue migration (`C2-019`), and pre-flushed `30s`
 //! post-action safety execution (`C2-018`).
 
-#![forbid(unsafe_code)]
-
 mod actors;
 mod control;
 
@@ -79,12 +77,13 @@ impl SupervisorCore {
         trace_id: TraceId,
     ) {
         for item in promotions {
-            Box::pin(self.promote_single_reserved(item, trace_id)).await;
+            self.promote_single_reserved(item, trace_id).await;
         }
     }
 
     async fn promote_single_reserved(self: &Arc<Self>, item: ReservedPromotion, trace_id: TraceId) {
         let ReservedPromotion { id, cancel, guard } = item;
+        // Bind before `if let` so the `MutexGuard` drops BEFORE `finalize_actor_spawn` re-locks `L1`!
         let waiting_opt = self.lock_inner().waiting.remove(&id);
         if let Some(mut next) = waiting_opt {
             let now_ms = self.ctx.clock.now_unix_ms();
@@ -100,13 +99,24 @@ impl SupervisorCore {
             );
             return;
         }
+        self.resume_suspended_promotion(id, cancel, guard, trace_id)
+            .await;
+    }
 
+    async fn resume_suspended_promotion(
+        self: &Arc<Self>,
+        id: DownloadId,
+        cancel: tokio_util::sync::CancellationToken,
+        guard: crate::supervisor::SlotReservationGuard,
+        trace_id: TraceId,
+    ) {
         // Previously active download durably paused by scheduler (window closed / metered network):
         // reload from SQLite and resume cleanly (`Paused -> Probing`, zero retry consumption!).
         // Any `Err` / `None` / `Completed` returns early so `guard` rolls back slot & sleep_guard (`C2-006`)!
-        let Ok(Some(mut stored)) = self.download_repo.find(id, trace_id).await else {
+        let Ok(Some(stored)) = self.download_repo.find(id, trace_id).await else {
             return;
         };
+        let mut stored = Box::new(stored);
         if matches!(stored.state(), DownloadState::Completed { .. }) {
             return;
         }
@@ -124,11 +134,11 @@ impl SupervisorCore {
             && self
                 .ctx
                 .persistence
-                .save_and_wait(stored.clone(), evs, trace_id)
+                .save_and_wait((*stored).clone(), evs, trace_id)
                 .await
                 .is_ok()
         {
-            let _ = self.finalize_actor_spawn(stored, None, cancel, guard, trace_id);
+            let _ = self.finalize_actor_spawn(*stored, None, cancel, guard, trace_id);
         }
     }
 

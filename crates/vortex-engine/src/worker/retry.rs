@@ -3,43 +3,22 @@
 //! validation (`C2-036`), `UX-M10` legal FSM offline freeze (`C2-031`), and guarded retry-backoff
 //! control loop (`C2-015` / `W2-T08`).
 
-#![forbid(unsafe_code)]
-
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
     AppConfig, AppResult, ByteStream, FallbackReason, ProbeOutcome, ProgressSnapshotDto,
-    ResourceInfo, ResourceRequest, SpaceReservationId, VolumeSpaceLedger,
+    ResourceInfo, ResourceRequest,
 };
 use vortex_domain::{Download, DownloadCommand, DownloadState};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
+use super::space_guard::compute_jittered_backoff;
 use super::{ActorControlMsg, EngineContext, OriginAuthPolicy};
 
-/// RAII guard guaranteeing logical disk space reservation release on normal exit, error,
-/// cancellation, or panic unwind (`C2-036` / `W2-T16`).
-pub(super) struct EngineSpaceReservationGuard {
-    ledger: Arc<dyn VolumeSpaceLedger>,
-    id: SpaceReservationId,
-}
-
-impl EngineSpaceReservationGuard {
-    pub(super) const fn id(&self) -> SpaceReservationId {
-        self.id
-    }
-}
-
-impl Drop for EngineSpaceReservationGuard {
-    fn drop(&mut self) {
-        self.ledger.release(self.id);
-    }
-}
-
 pub(super) enum ProbeResolution {
-    Ready(Box<ResourceInfo>, Option<Box<dyn ByteStream>>),
+    Ready(Box<ResourceInfo>, Box<dyn ByteStream>),
     Retry,
     Stop,
 }
@@ -65,7 +44,7 @@ pub(super) async fn resolve_probe_stream(
     retry_ctx: &mut RetryContext<'_>,
 ) -> AppResult<ProbeResolution> {
     if let Some((info, stream)) = preopened.take() {
-        return Ok(ProbeResolution::Ready(info, Some(stream)));
+        return Ok(ProbeResolution::Ready(info, stream));
     }
 
     retry_ctx.auth_policy.sync_request_for_target_url(
@@ -86,7 +65,7 @@ pub(super) async fn resolve_probe_stream(
         Ok(ProbeOutcome::Transferable {
             info,
             initial_stream,
-        }) => Ok(ProbeResolution::Ready(info, Some(initial_stream))),
+        }) => Ok(ProbeResolution::Ready(info, initial_stream)),
         Ok(ProbeOutcome::FallbackToBrowser { reason, detail, .. }) => {
             let code = match reason {
                 FallbackReason::WafTlsBound => ErrorCode::ResQuotaOrCaptcha,
@@ -284,55 +263,6 @@ pub(super) async fn mark_needs_attention(
     Ok(())
 }
 
-pub(super) async fn reserve_download_space(
-    download: &mut Download,
-    cfg: &AppConfig,
-    ctx: &EngineContext,
-    snapshot_tx: &watch::Sender<Option<ProgressSnapshotDto>>,
-    trace_id: TraceId,
-) -> AppResult<EngineSpaceReservationGuard> {
-    let ledger = ctx.sink_factory.space_ledger();
-    if let Some(total) = download.total_size()
-        && let Err(fs_err) = ledger.check_file_size_supported(download.save_dir(), total, trace_id)
-    {
-        let _ = mark_needs_attention(
-            download,
-            fs_err.code(),
-            fs_err.as_api_error().technical_detail().to_owned(),
-            ctx,
-            snapshot_tx,
-            trace_id,
-        )
-        .await;
-        return Err(fs_err);
-    }
-
-    let remaining_needed = download
-        .segments()
-        .remaining_bytes()
-        .unwrap_or(16 * 1024 * 1024);
-    match ledger.reserve(
-        download.save_dir(),
-        remaining_needed,
-        cfg.min_free_disk_bytes.get(),
-        trace_id,
-    ) {
-        Ok(id) => Ok(EngineSpaceReservationGuard { ledger, id }),
-        Err(space_err) => {
-            let _ = mark_needs_attention(
-                download,
-                space_err.code(),
-                space_err.as_api_error().technical_detail().to_owned(),
-                ctx,
-                snapshot_tx,
-                trace_id,
-            )
-            .await;
-            Err(space_err)
-        }
-    }
-}
-
 pub(super) async fn handle_error_or_schedule_retry(
     download: &mut Download,
     err: &VortexError,
@@ -518,21 +448,4 @@ async fn handle_wait_control_msg(
             Ok(true)
         }
     }
-}
-
-pub(super) fn compute_jittered_backoff(
-    attempt: u32,
-    retry_after_ms: Option<u64>,
-    seed: u64,
-) -> u64 {
-    if let Some(server_ms) = retry_after_ms {
-        return server_ms.clamp(50, 300_000);
-    }
-    let cap = 500_u64
-        .saturating_mul(1_u64 << attempt.min(16))
-        .min(300_000);
-    let mut z = seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let rnd = z ^ (z >> 31);
-    (rnd % (cap + 1)).max(50)
 }

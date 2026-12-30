@@ -363,7 +363,7 @@ mod checkpoint_unit_tests {
 
         let spy = SpyCheckpointSink::new(None);
         let sink: Arc<dyn FileSink> = spy.clone();
-        let mut coord = CheckpointCoordinator::new(RangeSet::new(), clock.monotonic_ns());
+        let mut coord = CheckpointCoordinator::new(&RangeSet::new(), clock.monotonic_ns());
         assert_eq!(coord.durable_total_bytes(), 0);
 
         // 1. Dirty 4 MiB (< 128 MiB) at t = 10s (< 60s configured interval) -> MUST NOT spawn!
@@ -417,7 +417,7 @@ mod checkpoint_unit_tests {
         let gate = Arc::new(Notify::new());
         let spy = SpyCheckpointSink::new(Some(Arc::clone(&gate)));
         let sink: Arc<dyn FileSink> = spy.clone();
-        let mut coord = CheckpointCoordinator::new(RangeSet::new(), clock.monotonic_ns());
+        let mut coord = CheckpointCoordinator::new(&RangeSet::new(), clock.monotonic_ns());
 
         clock.advance_ms(6_000);
         coord.maybe_spawn_paced(&dl, &sink, &cfg, &ctx, trace);
@@ -434,7 +434,7 @@ mod checkpoint_unit_tests {
         // Also test `Drop` (`AbortOnDrop`) on a fresh coordinator with a blocked background task!
         let spy2 = SpyCheckpointSink::new(Some(Arc::new(Notify::new())));
         let sink2: Arc<dyn FileSink> = spy2.clone();
-        let mut coord2 = CheckpointCoordinator::new(RangeSet::new(), 0);
+        let mut coord2 = CheckpointCoordinator::new(&RangeSet::new(), 0);
         coord2.maybe_spawn_paced(&dl, &sink2, &cfg, &ctx, trace);
         spy2.flush_entered.notified().await;
         drop(coord2);
@@ -502,7 +502,7 @@ mod checkpoint_unit_tests {
 
     #[test]
     fn next_epoch_is_strictly_monotonic() {
-        let mut coord = CheckpointCoordinator::new(RangeSet::new(), 0);
+        let mut coord = CheckpointCoordinator::new(&RangeSet::new(), 0);
         assert_eq!(coord.next_epoch(), 1);
         assert_eq!(coord.next_epoch(), 2);
         assert_eq!(coord.next_epoch(), 3);

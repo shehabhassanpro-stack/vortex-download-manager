@@ -29,7 +29,7 @@ use vortex_domain::{
     PostCompleteAction, Priority, Queue, QueueId, QueueSchedule, Resource, ResumeValidators,
     Weekday,
 };
-use vortex_engine::{BroadcastEventBus, EngineSupervisor};
+use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_storage::{
@@ -297,17 +297,17 @@ impl TestHarness {
         let (gate_tx, gate_rx) = watch::channel(!gate_mid);
         let byte_source = Arc::new(GatedByteSource::new(gate_rx, gate_mid));
 
-        let supervisor = EngineSupervisor::start(
-            byte_source.clone(),
+        let supervisor = EngineSupervisor::start(SupervisorConfig {
+            byte_source: byte_source.clone(),
             sink_factory,
-            dl_repo.clone(),
-            ev_repo.clone(),
-            secrets.clone(),
-            platform.clone(),
-            cfg_mgr.clone(),
-            bus_dyn.clone(),
-            clock.clone(),
-        );
+            download_repo: dl_repo.clone(),
+            event_repo: ev_repo.clone(),
+            secret_store: secrets.clone(),
+            platform: platform.clone(),
+            config_port: cfg_mgr.clone(),
+            event_bus: bus_dyn.clone(),
+            clock: clock.clone(),
+        });
 
         let app = Arc::new(
             ApplicationService::new(ApplicationDeps {

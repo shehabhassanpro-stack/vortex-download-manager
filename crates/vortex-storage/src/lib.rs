@@ -2,30 +2,33 @@
 //! unified depth-2 sidecar recovery, Poison-Pill repositories, serialized atomic `ConfigManager`,
 //! and volatile DPAPI/AEAD `SecretStore` (`crates/vortex-storage` — Level 3, `P1-T07` → `P1-T10`, `R2-T01`).
 
-pub mod config_manager;
-pub mod db;
+mod config_manager;
+mod db;
 mod db_backup;
 mod db_migrations;
 mod db_pool;
 mod download_decode;
 mod download_queries;
-pub mod repos;
-pub mod secrets;
+mod repos;
+mod secrets;
 mod secrets_codec;
-pub mod sidecar_recovery;
+mod sidecar_recovery;
 
 pub use config_manager::ConfigManager;
-pub use db::{
-    CURRENT_DB_SCHEMA_VERSION, DbOpenReport, MAX_DB_BACKUPS, READ_POOL_SIZE, SqliteDatabase,
-};
+pub use db::{DbOpenReport, SqliteDatabase};
 pub use repos::{
-    EVENT_RETENTION_MS, SqliteCategoryRepository, SqliteDownloadRepository,
-    SqliteEventLogRepository, SqliteQueueRepository,
+    SqliteCategoryRepository, SqliteDownloadRepository, SqliteEventLogRepository,
+    SqliteQueueRepository,
 };
-pub use secrets::{DpapiSecretStore, MAX_SECRET_WIRE_BYTES};
-pub use sidecar_recovery::{
-    MAX_SIDECAR_JSON_BYTES, MAX_SIDECAR_SCAN_DEPTH, SidecarRecoveryReport, recover_orphan_sidecars,
-    recover_orphan_sidecars_sync,
+pub use secrets::DpapiSecretStore;
+pub use sidecar_recovery::SidecarRecoveryReport;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use db::CURRENT_DB_SCHEMA_VERSION;
+#[cfg(any(test, feature = "test-utils"))]
+pub use secrets::{
+    SECRET_BLOB_MAGIC_V2, load_or_create_master_key, seal_with_chacha20_poly1305,
+    unseal_with_chacha20_poly1305,
 };
 
 /// Layer identifier used by Composition Root smoke checks.

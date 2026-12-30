@@ -3,16 +3,17 @@
 //! daily/weekly & overnight time windows, metered-network holds, live queue migration (`C2-019`),
 //! and all-queues-idle cancellable `30-second` post-action safety gates (`P2-T13`, `R2-T04`).
 
-#![forbid(unsafe_code)]
-
 mod eval;
 mod state;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_application::{AppEvent, PostActionCountdownDto};
+use vortex_application::AppEvent;
+#[cfg(any(test, feature = "test-utils"))]
+use vortex_application::PostActionCountdownDto;
 use vortex_domain::{DownloadId, PostCompleteAction, Priority, Queue, QueueId};
 
-pub use self::state::PRIORITY_AGING_INTERVAL_MS;
+#[cfg(test)]
+pub(super) use self::state::PRIORITY_AGING_INTERVAL_MS;
 use self::state::{DownloadTrack, QueueRuntimeState};
 
 /// Immediate admission result when submitting a download into [`MultiQueueScheduler`].
@@ -244,6 +245,7 @@ impl MultiQueueScheduler {
     }
 
     /// Submits a download into `queue_id` at `priority` (alias of [`Self::try_reserve_slot`]).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn submit(
         &mut self,
         id: DownloadId,
@@ -398,6 +400,7 @@ impl MultiQueueScheduler {
     }
 
     /// Returns all currently active post-action countdowns.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn active_post_action_countdowns(&self, now_mono_ms: u64) -> Vec<PostActionCountdownDto> {
         self.queues
@@ -425,12 +428,14 @@ impl MultiQueueScheduler {
     }
 
     /// Returns the queue currently owning `id` if tracked (`C2-019`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn download_queue(&self, id: DownloadId) -> Option<&QueueId> {
         self.tracked.get(&id).map(|t| &t.queue_id)
     }
 
     /// Returns `true` if `queue_id` currently tracks the global concurrency limit (`C2-019`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn queue_tracks_global_limit(&self, queue_id: &QueueId) -> bool {
         self.queues
@@ -439,6 +444,7 @@ impl MultiQueueScheduler {
     }
 
     /// Returns `true` if `id` holds an uncommitted two-phase slot reservation (`INV-ENG-2`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_slot_reserved(&self, id: DownloadId) -> bool {
         self.reserved_slots.contains(&id)

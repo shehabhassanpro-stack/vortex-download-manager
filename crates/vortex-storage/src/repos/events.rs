@@ -10,7 +10,7 @@ use vortex_error::TraceId;
 use crate::db::{SqliteDatabase, map_sql_err};
 
 /// Default retention window for `download_events` audit rows (`90 days` — `P1-T08`).
-pub const EVENT_RETENTION_MS: i64 = 90_i64 * 24 * 60 * 60 * 1_000;
+const EVENT_RETENTION_MS: i64 = 90_i64 * 24 * 60 * 60 * 1_000;
 
 /// SQLite audit trail repository (`download_events` table, 90-day auto-retention — `P1-T08`).
 #[derive(Debug, Clone)]

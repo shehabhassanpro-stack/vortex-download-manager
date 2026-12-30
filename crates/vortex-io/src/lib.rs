@@ -4,48 +4,42 @@
 //! `IntegrityVerifier` (`C2-048`), compile-gated `failpoints` (`C2-050`), and `4 KiB`-aligned
 //! zero-copy `AlignedSlabPool` (`C2-051`) (`crates/vortex-io` — Level 3).
 
-pub mod failpoints;
-pub mod fs_guard;
+mod failpoints;
+mod fs_guard;
 mod fs_guard_os;
-pub mod integrity;
-pub mod iocp;
+mod integrity;
+mod iocp;
 mod iocp_ops;
-pub mod sidecar_io;
-pub mod sink;
+mod sidecar_io;
+mod sink;
 mod sink_factory;
-pub mod slab;
-pub mod space;
+mod slab;
+mod space;
 mod space_os;
 
-#[cfg(feature = "failpoints")]
-pub use failpoints::{
-    FailAction, ScopedFailpoint, ScopedFailpointGuard, clear_all_failpoints, configure_failpoint,
-    remove_failpoint,
-};
-pub use failpoints::{check_failpoint, eval as eval_failpoint};
-pub use fs_guard::{
-    NTFS_MAX_EXTENDED_PATH_UTF16, SafeOpenMode, ensure_verified_dir, open_verified_regular_file,
-    rename_verified_no_overwrite, validate_lexical_containment, validate_lexical_path,
-};
-pub use integrity::{
-    BLAKE3_RAYON_BUF_BYTES, IntegrityVerifier, MAX_CONCURRENT_VERIFIERS, MAX_POOLED_HASH_BUFFERS,
-    STREAM_HASH_BUF_BYTES,
-};
-pub use iocp::{
-    IocpDispatcher, MAX_IOCP_CHUNK_BYTES, WIN32_INVALID_FILE_SIZE, allocated_bytes_on_disk,
-    decode_compressed_file_size,
-};
-pub use sidecar_io::{MAX_SINK_READ_AT_BYTES, SidecarCoordinator, SidecarFenceState};
 pub use sink::{SparseFileSink, SparseFileSinkFactory};
-pub use slab::{
-    AlignedSlabPool, AlignedStagingBuffer, AlignedWriteSlabMut, DEFAULT_COALESCE_BYTES,
-    DEFAULT_MAX_SLABS, MAX_CONFIGURED_SLABS, SECTOR_ALIGN_BYTES,
+pub use slab::{AlignedSlabPool, AlignedWriteSlabMut};
+pub use space::VolumeSpaceManager;
+
+#[cfg(feature = "failpoints")]
+pub use failpoints::{FailAction, ScopedFailpoint, ScopedFailpointGuard};
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use failpoints::eval as eval_failpoint;
+#[cfg(any(test, feature = "test-utils"))]
+pub use fs_guard::{
+    RenamePolicy, SafeOpenMode, open_verified_regular_file, rename_verified_no_overwrite,
 };
-pub use space::{
-    FAT16_MAX_FILE_BYTES, FAT32_MAX_FILE_BYTES, SpaceReservationGuard, VolumeSpaceManager,
-    map_disk_io_error, spawn_disk_space_monitor, spawn_disk_space_monitor_with_interval,
-    to_os_extended_path, volume_key,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use integrity::{IntegrityVerifier, MAX_CONCURRENT_VERIFIERS, MAX_POOLED_HASH_BUFFERS};
+#[cfg(any(test, feature = "test-utils"))]
+pub use iocp::{WIN32_INVALID_FILE_SIZE, decode_compressed_file_size};
+#[cfg(any(test, feature = "test-utils"))]
+pub use sidecar_io::SidecarCoordinator;
+#[cfg(any(test, feature = "test-utils"))]
+pub use slab::SECTOR_ALIGN_BYTES;
+#[cfg(any(test, feature = "test-utils"))]
+pub use space::{map_disk_io_error, spawn_disk_space_monitor_with_interval, volume_key};
 
 /// Layer identifier used by Composition Root smoke checks.
 #[must_use]
@@ -146,7 +140,7 @@ mod tests {
         let trace = TraceId::new();
 
         let pool = Arc::new(AlignedSlabPool::default());
-        assert!(pool.checkout().is_4k_aligned());
+        assert!(pool.try_acquire_slab().unwrap().is_4k_aligned());
         let factory = SparseFileSinkFactory::new(Arc::new(VolumeSpaceManager::new()), pool);
         let sink = factory.open(&temp_path, &meta_path, trace).await.unwrap();
 

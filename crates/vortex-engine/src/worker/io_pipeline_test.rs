@@ -30,9 +30,7 @@ mod io_pipeline_unit_tests {
     };
     use vortex_error::{ErrorCode, TraceId, VortexError};
 
-    use super::super::{
-        WorkerWriteQueue, read_chunk_paced_draining_writes, read_chunk_paced_with_cancel,
-    };
+    use super::super::{WorkerWriteQueue, read_chunk_paced_with_cancel};
     use crate::rate_limiter::HierarchicalRateLimiter;
     use crate::worker::env::{SharedWorkerEnv, WorkerReport};
     use crate::worker::{
@@ -418,19 +416,19 @@ mod io_pipeline_unit_tests {
         });
 
         let mut last_len = 16_384_u64;
-        let chunk = read_chunk_paced_draining_writes(
-            wid,
-            &mut stream,
-            &mut last_len,
-            Some(64 * 1024),
-            &mut q,
-            &env,
-            &cancel,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        let chunk = q
+            .read_chunk_paced_draining(
+                wid,
+                &mut stream,
+                &mut last_len,
+                Some(64 * 1024),
+                &env,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(chunk.len(), 16 * 1024);
         assert!(
             q.inflight.is_empty(),

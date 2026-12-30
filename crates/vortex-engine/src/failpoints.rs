@@ -7,9 +7,7 @@
 //!   fast-path synchronization and per-name isolated RAII [`ScopedFailpointGuard`]s so
 //!   parallel tests never collide or leak armed failpoints.
 
-#![forbid(unsafe_code)]
-
-#[cfg(not(feature = "failpoints"))]
+#[cfg(all(not(feature = "failpoints"), feature = "test-utils"))]
 use vortex_error::{TraceId, VortexError};
 
 #[cfg(feature = "failpoints")]
@@ -150,8 +148,24 @@ pub use active::{FailAction, ScopedFailpoint, ScopedFailpointGuard, eval};
 ///
 /// # Errors
 /// Never returns an error when the `failpoints` feature is disabled.
-#[cfg(not(feature = "failpoints"))]
+#[cfg(all(not(feature = "failpoints"), feature = "test-utils"))]
 #[inline]
 pub const fn eval(_name: &str, _trace_id: TraceId) -> Result<(), VortexError> {
     Ok(())
 }
+
+#[cfg(feature = "failpoints")]
+macro_rules! eval_failpoint {
+    ($name:expr, $trace_id:expr) => {
+        crate::failpoints::eval($name, $trace_id)
+    };
+}
+
+#[cfg(not(feature = "failpoints"))]
+macro_rules! eval_failpoint {
+    ($name:expr, $trace_id:expr) => {
+        Ok::<(), vortex_error::VortexError>(())
+    };
+}
+
+pub(crate) use eval_failpoint;

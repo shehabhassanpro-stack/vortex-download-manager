@@ -1,8 +1,6 @@
 //! Victim-cancelling `End-Game Mode` hedged racing with strict single-write invariant and
 //! isolated hedge panic recovery (`C2-016` / `W2-R3-05`, `BP03 §2.2.5`).
 
-#![forbid(unsafe_code)]
-
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
 use bytes::BytesMut;
@@ -150,12 +148,11 @@ fn collect_endgame_candidates(
 ) -> Vec<(WorkerId, ByteRange, f64)> {
     let sc = &state.scaling;
     let total_rem = total.saturating_sub(download.downloaded_bytes());
-    #[allow(clippy::cast_precision_loss)]
     let rtt_secs = sc
         .rtt_ewma
         .current_us()
         .or(sc.latest_rtt_us)
-        .map_or(0.05, |us| (us as f64) / 1_000_000.0);
+        .map_or(0.05, |us| crate::numeric::u64_to_f64(us) / 1_000_000.0);
 
     sc.worker_trackers
         .iter()
@@ -420,10 +417,10 @@ async fn flush_hedge_slab(
     Ok(())
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn compute_hedge_speed(bytes: u64, start_ns: u64, env: &SharedWorkerEnv) -> f64 {
-    let elapsed_s = (env.clock.monotonic_ns().saturating_sub(start_ns) as f64 / 1e9).max(0.001);
-    (bytes as f64) / elapsed_s
+    let elapsed_ns = env.clock.monotonic_ns().saturating_sub(start_ns);
+    let secs = (crate::numeric::u64_to_f64(elapsed_ns) / 1e9).max(0.001);
+    crate::numeric::u64_to_f64(bytes) / secs
 }
 
 async fn finish_hedge(

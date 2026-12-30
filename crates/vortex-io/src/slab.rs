@@ -22,13 +22,13 @@ use vortex_error::{ErrorCode, TraceId, VortexError};
 pub const SECTOR_ALIGN_BYTES: usize = 4096;
 
 /// Default coalescing threshold (`2 MiB = 512 * 4 KiB`, within the `1–4 MiB` spec window).
-pub const DEFAULT_COALESCE_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_COALESCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default process-global slab budget count (`16 × 2 MiB = 32 MiB` — `C2-051`).
-pub const DEFAULT_MAX_SLABS: usize = 16;
+const DEFAULT_MAX_SLABS: usize = 16;
 
 /// Hard upper slab count ceiling (`32 × 2 MiB = 64 MiB` — `C2-051`).
-pub const MAX_CONFIGURED_SLABS: usize = 32;
+const MAX_CONFIGURED_SLABS: usize = 32;
 
 struct RawAlignedBlock {
     ptr: NonNull<u8>,
@@ -294,72 +294,6 @@ impl Drop for AlignedWriteSlabMut {
     }
 }
 
-/// Backwards-compatible `4 KiB`-aligned staging buffer leased via [`AlignedSlabPool::checkout`].
-pub struct AlignedStagingBuffer {
-    block: RawAlignedBlock,
-    len: usize,
-}
-
-impl std::fmt::Debug for AlignedStagingBuffer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AlignedStagingBuffer")
-            .field("capacity_bytes", &self.capacity())
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl AlignedStagingBuffer {
-    /// Total capacity in bytes (always a multiple of `4,096`).
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.block.cap
-    }
-
-    /// Current occupied byte count.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if `len() == 0`.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Memory address alignment check (`addr % 4096 == 0`).
-    #[must_use]
-    pub fn is_4k_aligned(&self) -> bool {
-        self.block.is_4k_aligned()
-    }
-
-    /// Appends `src` if it fits within `capacity()`, returning `true` on success.
-    pub fn try_append(&mut self, src: &[u8]) -> bool {
-        if !self.block.copy_at(self.len, src) {
-            return false;
-        }
-        self.len += src.len();
-        true
-    }
-
-    /// Truncates the occupied length to at most `new_len` bytes.
-    pub fn truncate(&mut self, new_len: usize) {
-        self.len = self.len.min(new_len);
-    }
-
-    /// Resets `len` to `0` while keeping the `4 KiB`-aligned allocation intact.
-    pub const fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    /// Returns the occupied bytes as a contiguous `4 KiB`-aligned slice.
-    #[must_use]
-    pub fn as_contiguous_bytes(&self) -> &[u8] {
-        self.block.as_slice(self.len)
-    }
-}
-
 /// Bounded `Semaphore`-governed pool of `4 KiB`-aligned staging slabs (`EngineWriteBudget` — `C2-051`).
 #[derive(Debug, Clone)]
 pub struct AlignedSlabPool {
@@ -485,25 +419,6 @@ impl AlignedSlabPool {
             pool: Arc::clone(&self.inner),
             budget_permit: Some(permit),
         })
-    }
-
-    /// Checks out a clean `4 KiB`-aligned staging buffer (legacy synchronous helper).
-    #[must_use]
-    pub fn checkout(&self) -> AlignedStagingBuffer {
-        let block = self
-            .inner
-            .checkout_block()
-            .or_else(|| RawAlignedBlock::try_alloc(SECTOR_ALIGN_BYTES))
-            .unwrap_or_else(|| RawAlignedBlock {
-                ptr: NonNull::dangling(),
-                cap: 0,
-            });
-        AlignedStagingBuffer { block, len: 0 }
-    }
-
-    /// Returns a staging buffer to the pool (dropping it if the pool is already at capacity).
-    pub fn checkin(&self, buf: AlignedStagingBuffer) {
-        self.inner.return_block(buf.block);
     }
 }
 

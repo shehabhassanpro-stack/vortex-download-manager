@@ -14,14 +14,16 @@ use vortex_domain::Clock;
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
 use crate::db_backup::{create_verified_backup_from_conn, find_latest_healthy_backup};
+#[cfg(any(test, feature = "test-utils"))]
 pub use crate::db_migrations::CURRENT_DB_SCHEMA_VERSION;
+#[cfg(not(any(test, feature = "test-utils")))]
+use crate::db_migrations::CURRENT_DB_SCHEMA_VERSION;
 use crate::db_migrations::{run_migrations_sync, seed_defaults_sync};
-pub use crate::db_pool::READ_POOL_SIZE;
-use crate::db_pool::{BoundedReadPool, SQLITE_BUSY_TIMEOUT_MS};
+use crate::db_pool::{BoundedReadPool, READ_POOL_SIZE, SQLITE_BUSY_TIMEOUT_MS};
 use crate::sidecar_recovery::import_sidecars_from_dirs_sync;
 
 /// Maximum number of rolling SQLite backup files retained alongside `vortex.db`.
-pub const MAX_DB_BACKUPS: usize = 3;
+pub(crate) const MAX_DB_BACKUPS: usize = 3;
 
 /// Outcome report returned when opening and verifying `vortex.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +138,7 @@ impl SqliteDatabase {
     ///
     /// # Errors
     /// Propagates [`Self::open_with_self_healing`] errors or `VTX-BUG-001` if the blocking task panics.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn open_with_self_healing_async(
         db_path: PathBuf,
         scan_dirs: Vec<PathBuf>,
@@ -219,25 +222,16 @@ impl SqliteDatabase {
         op(&mut guard)
     }
 
-    /// Imports valid `.vortex.meta` sidecar files discovered in `scan_dirs` (non-clobbering,
-    /// `TH-29`-checked, companion `.vortex`-verified — `C2-055`).
-    ///
-    /// # Errors
-    /// Returns `VTX-DB-001` only if writing recovered rows into SQLite fails.
-    pub fn import_sidecars_from_dirs(
-        &self,
-        scan_dirs: &[PathBuf],
-        trace_id: TraceId,
-    ) -> AppResult<usize> {
-        import_sidecars_from_dirs_sync(self, scan_dirs, scan_dirs, trace_id)
-    }
-
     /// Creates a crash-atomic verified SQLite Online Backup (`vortex.db.bak.<ts>`) and prunes
     /// older backups sorted by parsed `u64` timestamp beyond [`MAX_DB_BACKUPS`] (`C2-053`).
-    ///
+    #[cfg(any(test, feature = "test-utils"))]
     /// # Errors
     /// Returns mapped SQLite/disk errors if backup, verification, `sync_all`, or rename fails.
     pub fn create_backup_sync(&self, trace_id: TraceId) -> AppResult<PathBuf> {
+        self.create_backup_sync_inner(trace_id)
+    }
+
+    fn create_backup_sync_inner(&self, trace_id: TraceId) -> AppResult<PathBuf> {
         self.with_conn_sync(trace_id, |src_conn| {
             create_verified_backup_from_conn(
                 src_conn,
@@ -249,13 +243,14 @@ impl SqliteDatabase {
         })
     }
 
-    /// Exposes the underlying `vortex.db` file path.
+    /// Exposes the underlying `vortex.db` file path internally for sibling modules.
     #[must_use]
-    pub fn db_path(&self) -> &Path {
+    pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }
 
     /// Total read SQL statements executed on this database's read pool (used for `O(1)` query gates).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn read_query_count(&self) -> u64 {
         self.read_pool.read_query_count()
@@ -288,7 +283,7 @@ impl DatabaseHealthPort for SqliteDatabase {
 
     async fn create_backup(&self, trace_id: TraceId) -> AppResult<PathBuf> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.create_backup_sync(trace_id))
+        tokio::task::spawn_blocking(move || db.create_backup_sync_inner(trace_id))
             .await
             .map_err(|e| {
                 VortexError::coded(
