@@ -26,8 +26,8 @@ use vortex_observability::{
     FlightRecorder, LocalMetrics, ObservabilityConfig, ObservabilityHandle, init_observability,
 };
 use vortex_platform::{
-    DiagnosticBundleBuilder, GracefulShutdownCoordinator, OFFICIAL_EXTENSION_ID, ValidatedSid,
-    WindowsPlatform, create_owner_only_pipe_server, enforce_owner_only_directory_acl,
+    DiagnosticBundleBuilder, DiagnosticsDeps, GracefulShutdownCoordinator, OFFICIAL_EXTENSION_ID,
+    ValidatedSid, WindowsPlatform, create_owner_only_pipe_server, enforce_owner_only_directory_acl,
     install_os_shutdown_listeners, query_current_user_validated_sid, run_startup_self_healing,
     spawn_connectivity_monitor, user_named_pipe_path,
 };
@@ -248,18 +248,18 @@ fn build_diagnostics_builder(
     obs: &CoreObsInit,
     clock: &Arc<SystemClock>,
 ) -> Arc<DiagnosticBundleBuilder> {
-    Arc::new(DiagnosticBundleBuilder::new(
-        st.cfg_mgr.clone(),
-        st.dl_repo.clone(),
-        Arc::new(st.db.clone()),
-        sink_factory.space_ledger(),
-        platform.clone(),
-        obs.flight_recorder.clone(),
-        obs.observability.clone(),
-        obs.log_dir.clone(),
-        Arc::clone(&obs.pipe_active),
-        clock.clone(),
-    ))
+    Arc::new(DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: st.cfg_mgr.clone(),
+        download_repo: st.dl_repo.clone(),
+        db_health: Arc::new(st.db.clone()),
+        space_ledger: sink_factory.space_ledger(),
+        platform: platform.clone(),
+        flight_recorder: obs.flight_recorder.clone(),
+        observability: obs.observability.clone(),
+        log_dir: obs.log_dir.clone(),
+        pipe_active_flag: Arc::clone(&obs.pipe_active),
+        clock: clock.clone(),
+    }))
 }
 
 async fn assemble_core_services(

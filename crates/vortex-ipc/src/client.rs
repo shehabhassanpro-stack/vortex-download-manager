@@ -13,7 +13,7 @@ use crate::framing::{MAX_PIPE_FRAME_BYTES, encode_frame, read_header_or_clean_eo
 use crate::proto;
 
 /// Canonical Windows Named Pipe prefix required for all Vortex IPC client connections (`TH-05`).
-pub const VORTEX_PIPE_PREFIX: &str = r"\\.\pipe\vortex-core-";
+const VORTEX_PIPE_PREFIX: &str = r"\\.\pipe\vortex-core-";
 
 #[cfg(windows)]
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;

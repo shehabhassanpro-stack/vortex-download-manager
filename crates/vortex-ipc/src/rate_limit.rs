@@ -7,22 +7,24 @@ use std::time::{Duration, Instant};
 use vortex_error::{ApiError, ErrorCode, Recoverability, SafeJsUint, TraceId, VortexError};
 
 /// Default maximum steady-state IPC message rate per connected client (`100 msg/s`).
-pub const DEFAULT_IPC_RATE_LIMIT_PER_SEC: f64 = 100.0;
+pub(crate) const DEFAULT_IPC_RATE_LIMIT_PER_SEC: f64 = 100.0;
 
 /// Tightened initial token-bucket burst capacity (`40` frames — `TH-32`).
-pub const DEFAULT_IPC_BURST_CAPACITY: f64 = 40.0;
+pub(crate) const DEFAULT_IPC_BURST_CAPACITY: f64 = 40.0;
 
 /// Aggregate steady-state IPC message rate across all concurrent pipe slots (`400 msg/s`).
-pub const DEFAULT_GLOBAL_IPC_RATE_LIMIT_PER_SEC: f64 = 400.0;
+#[cfg(any(test, feature = "server"))]
+const DEFAULT_GLOBAL_IPC_RATE_LIMIT_PER_SEC: f64 = 400.0;
 
 /// Aggregate initial burst capacity across all concurrent pipe slots (`120` frames).
-pub const DEFAULT_GLOBAL_IPC_BURST_CAPACITY: f64 = 120.0;
+#[cfg(any(test, feature = "server"))]
+const DEFAULT_GLOBAL_IPC_BURST_CAPACITY: f64 = 120.0;
 
 /// Violation-free elapsed window required to decay one strike point (`5.0s`, `C3-060`).
-pub const STRIKE_DECAY_WINDOW: Duration = Duration::from_secs(5);
+pub(crate) const STRIKE_DECAY_WINDOW: Duration = Duration::from_secs(5);
 
 /// Cumulative strike threshold triggering immediate client disconnection (`TH-32`).
-pub const MAX_STRIKE_POINTS: u32 = 3;
+pub(crate) const MAX_STRIKE_POINTS: u32 = 3;
 
 fn sanitize_rate_param(raw: f64, fallback: f64) -> f64 {
     if raw.is_finite() && raw >= 1.0 {
@@ -48,6 +50,7 @@ impl IpcRateLimiter {
     /// Creates a new [`IpcRateLimiter`] initialized with equal burst capacity and steady-state rate.
     ///
     /// Non-finite or `< 1.0` inputs safely clamp to [`DEFAULT_IPC_RATE_LIMIT_PER_SEC`].
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new(rate_per_sec: f64, now: Instant) -> Self {
         let clamped_rate = sanitize_rate_param(rate_per_sec, DEFAULT_IPC_RATE_LIMIT_PER_SEC);
@@ -127,10 +130,17 @@ impl IpcRateLimiter {
         if raw_ms >= max_safe {
             return u64::from(u32::MAX);
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            raw_ms as u64
+        // Exact integer ceiling without float-to-int cast (`f64::from(u32)` is lossless).
+        let (mut lo, mut hi) = (1_u32, u32::MAX);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if f64::from(mid) < raw_ms {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
+        u64::from(lo)
     }
 
     /// Consumes 1 message token at instant `now`, or rejects with `VTX-IPC-004` (`IpcRateLimited`)
@@ -174,15 +184,17 @@ impl IpcRateLimiter {
 /// Shared aggregate flood budget across all `MAX_CONCURRENT_PIPE_CLIENTS` server tasks (`C3-060`).
 ///
 /// Prevents rapid reconnect loops from multiplying the per-client `40`-token burst across slots.
+#[cfg(any(test, feature = "server"))]
 #[derive(Debug)]
-pub struct GlobalPipeFloodBudget {
+pub(crate) struct GlobalPipeFloodBudget {
     aggregate: Mutex<IpcRateLimiter>,
 }
 
+#[cfg(any(test, feature = "server"))]
 impl GlobalPipeFloodBudget {
     /// Creates a new aggregate flood budget (`400 msg/s`, burst `120`).
     #[must_use]
-    pub fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             aggregate: Mutex::new(IpcRateLimiter::with_burst(
                 DEFAULT_GLOBAL_IPC_RATE_LIMIT_PER_SEC,
@@ -196,7 +208,11 @@ impl GlobalPipeFloodBudget {
     ///
     /// # Errors
     /// Returns `VTX-IPC-004` (`IpcRateLimited`) with `retry_after_ms` when global budget is empty.
-    pub fn check_and_consume(&self, now: Instant, trace_id: TraceId) -> Result<(), VortexError> {
+    pub(crate) fn check_and_consume(
+        &self,
+        now: Instant,
+        trace_id: TraceId,
+    ) -> Result<(), VortexError> {
         let mut guard = self
             .aggregate
             .lock()

@@ -407,21 +407,21 @@ async fn build_bench_harness(max_conns: u8, tid: TraceId) -> BenchHarness {
     let (platform, diagnostics): (Arc<dyn PlatformIntegration>, Arc<dyn DiagnosticsPort>) = {
         use std::sync::atomic::AtomicBool;
         use vortex_observability::FlightRecorder;
-        use vortex_platform::{DiagnosticBundleBuilder, WindowsPlatform};
+        use vortex_platform::{DiagnosticBundleBuilder, DiagnosticsDeps, WindowsPlatform};
 
         let p = Arc::new(WindowsPlatform::new(data_dir.path().join("manifests")));
-        let d = Arc::new(DiagnosticBundleBuilder::new(
-            cfg_mgr.clone(),
-            dl_repo.clone(),
-            Arc::new(db),
-            sink_factory.space_ledger(),
-            p.clone(),
-            FlightRecorder::new(500, None),
-            None,
-            data_dir.path().join("logs"),
-            Arc::new(AtomicBool::new(true)),
-            clock.clone(),
-        ));
+        let d = Arc::new(DiagnosticBundleBuilder::new(DiagnosticsDeps {
+            config_port: cfg_mgr.clone(),
+            download_repo: dl_repo.clone(),
+            db_health: Arc::new(db),
+            space_ledger: sink_factory.space_ledger(),
+            platform: p.clone(),
+            flight_recorder: FlightRecorder::new(500, None),
+            observability: None,
+            log_dir: data_dir.path().join("logs"),
+            pipe_active_flag: Arc::new(AtomicBool::new(true)),
+            clock: clock.clone(),
+        }));
         (p, d)
     };
 

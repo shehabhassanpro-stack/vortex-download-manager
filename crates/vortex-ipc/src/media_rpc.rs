@@ -12,8 +12,8 @@ use zeroize::Zeroize;
 
 use crate::proto;
 use crate::server::{make_error_reply, make_reply, unix_now_ms};
+use crate::validation::fields::string_to_secret_zeroizing;
 use crate::validation::{validate_media_detected, validate_media_download, validate_media_inspect};
-use crate::validation_fields::string_to_secret_zeroizing;
 
 pub(crate) fn handle_media_detected(
     req_msg_id: &str,
@@ -195,5 +195,36 @@ fn subtitle_option_to_proto(sub: MediaSubtitleOptionDto) -> proto::MediaSubtitle
         language: sub.language,
         label: sub.label,
         is_auto_generated: sub.is_auto_generated,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_and_subtitle_option_mappers_preserve_wire_fields() {
+        let stream = stream_option_to_proto(MediaStreamOptionDto {
+            format_id: "split-315+140".to_owned(),
+            label: "2160p60".to_owned(),
+            container: "mp4".to_owned(),
+            approx_size_bytes: Some(SafeJsUint::from(1024_u32)),
+            audio_only: false,
+            height: Some(2160),
+            fps: Some(60),
+        });
+        assert_eq!(stream.format_id, "split-315+140");
+        assert_eq!(stream.approx_size_bytes, Some(1024));
+        assert_eq!(stream.height, Some(2160));
+        assert_eq!(stream.fps, Some(60));
+
+        let sub = subtitle_option_to_proto(MediaSubtitleOptionDto {
+            language: "ar".to_owned(),
+            label: "Arabic".to_owned(),
+            is_auto_generated: true,
+        });
+        assert_eq!(sub.language, "ar");
+        assert!(sub.is_auto_generated);
     }
 }

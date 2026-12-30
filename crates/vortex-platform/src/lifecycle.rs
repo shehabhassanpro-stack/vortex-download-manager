@@ -15,11 +15,8 @@ use tokio_util::sync::CancellationToken;
 use vortex_application::{AppEvent, AppResult, DatabaseHealthPort, EngineControlPort, EventBus};
 use vortex_error::{ErrorCode, TraceId, VortexError};
 
-pub use crate::self_healing::{
-    MAX_SELF_HEAL_SCAN_DEPTH, MAX_SELF_HEAL_SIDECAR_BYTES, SelfHealingSummary,
-    run_startup_self_healing,
-};
-pub use crate::shutdown_window::{OS_SHUTDOWN_BARRIER_TIMEOUT, ShutdownWindowHandle};
+pub use crate::self_healing::{SelfHealingSummary, run_startup_self_healing};
+pub use crate::shutdown_window::ShutdownWindowHandle;
 
 type PreWalHook = Arc<dyn Fn(TraceId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 type PostWalHook = Arc<dyn Fn() + Send + Sync>;
@@ -244,15 +241,22 @@ impl GracefulShutdownCoordinator {
 /// on `coordinator` for deterministic teardown (`§24.3`, `C3-072`, `W3-T08`).
 pub fn install_os_shutdown_listeners(coordinator: Arc<GracefulShutdownCoordinator>) {
     let coord_slot = Arc::clone(&coordinator);
-    if let Some(handle) = install_os_shutdown_listeners_with_handle(coordinator) {
+    if let Some(handle) = install_os_shutdown_listeners_inner(coordinator) {
         coord_slot.attach_shutdown_window(handle);
     }
 }
 
 /// Installs OS shutdown listeners and returns the owned [`ShutdownWindowHandle`] explicitly so
 /// callers/tests can inspect the top-level `HWND` and tear it down deterministically (`C3-072`).
+#[cfg(any(test, feature = "test-utils"))]
 #[must_use]
 pub fn install_os_shutdown_listeners_with_handle(
+    coordinator: Arc<GracefulShutdownCoordinator>,
+) -> Option<ShutdownWindowHandle> {
+    install_os_shutdown_listeners_inner(coordinator)
+}
+
+fn install_os_shutdown_listeners_inner(
     coordinator: Arc<GracefulShutdownCoordinator>,
 ) -> Option<ShutdownWindowHandle> {
     let notify = Arc::new(Notify::new());
@@ -287,6 +291,7 @@ pub fn spawn_connectivity_monitor(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(100)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -303,4 +308,17 @@ pub fn spawn_connectivity_monitor(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_window_slot_starts_empty_and_summary_defaults_cleanly() {
+        let summary = SelfHealingSummary::default();
+        assert_eq!(summary.reconciled_dirty_ids.len(), 0);
+        assert_eq!(summary.imported_sidecar_ids.len(), 0);
+        assert_eq!(summary.cleaned_orphan_files, 0);
+    }
 }

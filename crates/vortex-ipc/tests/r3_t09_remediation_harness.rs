@@ -38,7 +38,7 @@ fn truncated_1_to_3_byte_headers_return_ipc_frame_invalid_while_0_bytes_returns_
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", feature = "test-utils"))]
 mod async_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -420,5 +420,5 @@ mod async_harness {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", feature = "test-utils"))]
 mod common;

@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Synchronous barrier ceiling waited inside `WM_ENDSESSION(wparam != 0)` (`4.8s` <= `5s` OS budget).
-pub const OS_SHUTDOWN_BARRIER_TIMEOUT: Duration = Duration::from_millis(4_800);
+const OS_SHUTDOWN_BARRIER_TIMEOUT: Duration = Duration::from_millis(4_800);
 
 /// Shared coordination state observed by the dedicated `vortex-wm-endsession` window procedure.
 pub(crate) struct ShutdownWindowState {
@@ -67,30 +67,35 @@ impl fmt::Debug for ShutdownWindowHandle {
 
 impl ShutdownWindowHandle {
     /// Raw Win32 `HWND` handle value (`0` on non-Windows targets).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub const fn hwnd_raw(&self) -> isize {
         self.hwnd_raw
     }
 
     /// Returns whether `ShutdownBlockReasonCreate` is currently active on the listener window.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_block_reason_active(&self) -> bool {
         self.state.block_reason_active.load(Ordering::Acquire)
     }
 
     /// Count of `WM_QUERYENDSESSION` messages received by this listener window.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn query_count(&self) -> usize {
         self.state.query_received.load(Ordering::Acquire)
     }
 
     /// Count of aborted `WM_ENDSESSION(wparam == 0)` messages cleanly ignored.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn aborted_count(&self) -> usize {
         self.state.aborted_received.load(Ordering::Acquire)
     }
 
     /// Count of confirmed `WM_ENDSESSION(wparam != 0)` messages processed through the barrier.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn confirmed_count(&self) -> usize {
         self.state.confirmed_received.load(Ordering::Acquire)
@@ -381,7 +386,8 @@ mod win_impl {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::time::Instant;

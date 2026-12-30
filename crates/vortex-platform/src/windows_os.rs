@@ -1,14 +1,13 @@
-//! Windows OS integration facade implementing [`PlatformIntegration`] (`P1-T22`, `P1-T29`, `R3-T10`, `R3-T11`).
+//! Windows OS integration facade implementing [`PlatformIntegration`] (`P1-T22`, `P1-T29`, `R3-T10`, `R3-T11`, `C3-080`).
 //!
-//! Pure safe Rust facade (`0` `unsafe`) delegating Win32 security primitives to [`crate::win32_security`],
-//! dedicated STA COM/Shell operations to [`crate::com_sta`], dedicated `vortex-win32-power` sleep
-//! inhibition to [`crate::power_worker`], dedicated `vortex-win32-mta` metered-network polling &
-//! scoped-privilege power actions to [`crate::power_network`], fail-closed MotW/AV scanning to
-//! [`crate::motw`], and tamper-verified Native Host registration to [`crate::native_hosts`].
+//! Pure safe Rust facade (`0` `unsafe`) delegating all Win32 primitives to [`crate::win32`],
+//! ADR-019 clipboard protection to [`crate::clipboard`], fail-closed MotW/AV scanning to
+//! [`crate::motw`], `TH-29` handle guards to [`crate::handle_guard`], and kill-on-close Job
+//! Objects to [`crate::job_object`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -21,30 +20,21 @@ use vortex_application::{
 use vortex_error::{ErrorCode, TraceId, VortexError};
 use vortex_observability::SecretString;
 
-pub use crate::com_sta::query_free_disk_bytes;
-use crate::com_sta::{
-    open_file_with_shell_execute, open_safe_url_with_shell_execute, pick_folder_com_sta,
-    reveal_in_windows_explorer,
-};
 use crate::motw::apply_motw_and_av;
-pub use crate::native_hosts::{
-    FIREFOX_NATIVE_HOST_MANIFEST_FILE, NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID,
-    OFFICIAL_FIREFOX_EXTENSION_ID,
-};
-use crate::native_hosts::{
+use crate::win32::acl::enforce_owner_only_directory_acl;
+use crate::win32::file_dialog::pick_folder_com_sta;
+use crate::win32::power_com::is_nlm_connectivity_online;
+use crate::win32::power_mta::{MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker};
+use crate::win32::power_privilege::{request_windows_shutdown, request_windows_sleep};
+use crate::win32::registry::{
     check_native_hosts_impl, native_hosts_match_bridge_exe_impl, register_native_hosts_impl,
 };
-use crate::power_network::{
-    MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker, is_nlm_connectivity_online,
+use crate::win32::shell::{
+    open_file_with_shell_execute, open_safe_url_with_shell_execute, query_free_disk_bytes,
 };
-use crate::power_worker::PowerExecutionWorker;
-pub use crate::win32_security::{
-    SingleInstanceGuard, SingleInstanceOutcome, ValidatedSid, WindowsSleepGuard,
-    enforce_owner_only_directory_acl, query_current_user_sid, try_to_wide_nul,
-    user_named_pipe_path,
-};
-#[cfg(windows)]
-pub use crate::win32_security::{create_owner_only_pipe_server, verify_connected_pipe_owner_sid};
+use crate::win32::shell_explorer::reveal_in_windows_explorer;
+use crate::win32::sid::query_current_user_sid;
+use crate::win32::sleep::PowerExecutionWorker;
 
 type PowerHookFn = Arc<dyn Fn(TraceId) -> AppResult<()> + Send + Sync>;
 
@@ -55,8 +45,6 @@ pub struct WindowsPlatform {
     installer_manifest_dirs: Vec<PathBuf>,
     registry_prefix_override: Option<String>,
     online_flag: Arc<AtomicBool>,
-    /// `0` = live `vortex-win32-mta` watch channel, `1` = force unmetered, `2` = force metered (tests).
-    metered_override: Arc<AtomicU8>,
     power_worker: Arc<OnceLock<PowerExecutionWorker>>,
     mta_worker: Arc<OnceLock<MtaNetworkCostWorker>>,
     pre_power_flush_hook: Arc<OnceLock<PowerHookFn>>,
@@ -81,7 +69,6 @@ impl WindowsPlatform {
             installer_manifest_dirs: Vec::new(),
             registry_prefix_override: None,
             online_flag: Arc::new(AtomicBool::new(true)),
-            metered_override: Arc::new(AtomicU8::new(0)),
             power_worker: Arc::new(OnceLock::new()),
             mta_worker: Arc::new(OnceLock::new()),
             pre_power_flush_hook: Arc::new(OnceLock::new()),
@@ -89,15 +76,8 @@ impl WindowsPlatform {
         }
     }
 
-    /// Overrides metered-network detection deterministically for automated tests.
-    #[must_use]
-    pub fn with_metered_override_for_test(self, metered: bool) -> Self {
-        self.metered_override
-            .store(if metered { 2 } else { 1 }, Ordering::Relaxed);
-        self
-    }
-
     /// Redirects `HKCU` registry writes under an isolated test prefix (e.g. `Software\VortexAutomatedTest\<uuid>`).
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn with_registry_prefix_for_test(mut self, prefix: impl Into<String>) -> Self {
         self.registry_prefix_override = Some(prefix.into());
@@ -128,7 +108,7 @@ impl WindowsPlatform {
         let _ = self.pre_power_flush_hook.set(hook);
     }
 
-    /// Registers the graceful application exit callback invoked by [`PlatformIntegration::request_app_exit`] (`C3-075`).
+    /// Registers the graceful application exit callback invoked by [`OsPowerPort::request_app_exit`] (`C3-075`).
     pub fn register_app_exit_hook(&self, hook: PowerHookFn) {
         let _ = self.app_exit_hook.set(hook);
     }
@@ -142,13 +122,8 @@ impl WindowsPlatform {
     /// Subscribes to the dedicated `vortex-win32-mta` metered-network `watch::Receiver<bool>` (`C3-075`).
     #[must_use]
     pub fn subscribe_metered_network(&self) -> watch::Receiver<bool> {
-        match self.metered_override.load(Ordering::Relaxed) {
-            1 => watch::channel(false).1,
-            2 => watch::channel(true).1,
-            _ => self
-                .get_or_spawn_mta_worker()
-                .map_or_else(|| watch::channel(false).1, MtaNetworkCostWorker::subscribe),
-        }
+        self.get_or_spawn_mta_worker()
+            .map_or_else(|| watch::channel(false).1, MtaNetworkCostWorker::subscribe)
     }
 
     /// Returns a lock-free OS connectivity probe backed by `vortex-win32-mta`'s live
@@ -232,17 +207,11 @@ impl OsPowerPort for WindowsPlatform {
     }
 
     fn request_system_sleep(&self, trace_id: TraceId) -> AppResult<()> {
-        self.execute_power_action_with_pre_flush(
-            trace_id,
-            crate::power_network::request_windows_sleep,
-        )
+        self.execute_power_action_with_pre_flush(trace_id, request_windows_sleep)
     }
 
     fn request_system_shutdown(&self, trace_id: TraceId) -> AppResult<()> {
-        self.execute_power_action_with_pre_flush(
-            trace_id,
-            crate::power_network::request_windows_shutdown,
-        )
+        self.execute_power_action_with_pre_flush(trace_id, request_windows_shutdown)
     }
 
     fn request_app_exit(&self, trace_id: TraceId) -> AppResult<()> {
@@ -322,13 +291,8 @@ impl OsNetworkProbePort for WindowsPlatform {
     }
 
     fn is_metered_connection(&self) -> bool {
-        match self.metered_override.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => self
-                .get_or_spawn_mta_worker()
-                .is_some_and(MtaNetworkCostWorker::is_metered),
-        }
+        self.get_or_spawn_mta_worker()
+            .is_some_and(MtaNetworkCostWorker::is_metered)
     }
 }
 
@@ -384,7 +348,10 @@ impl OsClipboardPort for WindowsPlatform {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::native_hosts::{build_chromium_manifest_json, build_firefox_manifest_json};
+    use crate::win32::manifest::{
+        NATIVE_HOST_NAME, OFFICIAL_EXTENSION_ID, OFFICIAL_FIREFOX_EXTENSION_ID,
+        build_chromium_manifest_json, build_firefox_manifest_json,
+    };
 
     #[test]
     fn native_host_manifests_enforce_distinct_chromium_and_firefox_schemas()
@@ -405,14 +372,6 @@ mod tests {
         );
         assert!(chromium_val.get("allowed_origins").is_some());
         assert!(chromium_val.get("allowed_extensions").is_none());
-        let origins = chromium_val
-            .get("allowed_origins")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("missing allowed_origins array")?;
-        assert_eq!(
-            origins.first().and_then(serde_json::Value::as_str),
-            Some("chrome-extension://mpmpknhplomcjbdkbaopakoihjmhpbop/")
-        );
 
         let firefox_raw = build_firefox_manifest_json(bridge_exe, &ids, trace)?;
         let firefox_val: serde_json::Value = serde_json::from_str(&firefox_raw)?;

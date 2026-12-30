@@ -8,8 +8,8 @@ use vortex_error::{ApiError, ErrorCode, TraceId};
 use crate::framing::PROTOCOL_VERSION;
 use crate::proto;
 use crate::server::{make_error_reply, make_reply, unix_now_ms};
+use crate::validation::fields::{extract_sensitive_headers, zeroize_handoff_secrets};
 use crate::validation::validate_link_refresh_candidate;
-use crate::validation_fields::{extract_sensitive_headers, zeroize_handoff_secrets};
 
 /// Builds a server-to-extension `linkRefresh.begin` push [`proto::Envelope`].
 #[must_use]
@@ -95,5 +95,37 @@ pub(crate) async fn handle_link_refresh_candidate(
             )
         }
         Err(err) => make_error_reply(req_msg_id, err.as_api_error()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_link_refresh_begin_push_populates_expected_wire_fields() {
+        let dl_id = DownloadId::new();
+        let tid = TraceId::new();
+        let payload = LinkRefreshBeginPayload {
+            download_id: dl_id,
+            referrer_url: "https://example.com/page".to_owned(),
+            expected_name: "movie.mp4".to_owned(),
+            expected_mime: "video/mp4".to_owned(),
+            expected_size_bytes: Some(4_096),
+            trace_id: tid,
+        };
+        let env = build_link_refresh_begin_push(&payload);
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(env.reply_to, "");
+        assert_eq!(env.trace_id, tid.to_string());
+        match env.body {
+            Some(proto::envelope::Body::LinkRefreshBegin(b)) => {
+                assert_eq!(b.download_id, dl_id.to_string());
+                assert_eq!(b.expected_name, "movie.mp4");
+                assert_eq!(b.expected_size_bytes, Some(4_096));
+            }
+            other => panic!("expected LinkRefreshBegin push, got {other:?}"),
+        }
     }
 }

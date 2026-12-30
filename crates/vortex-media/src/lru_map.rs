@@ -40,21 +40,17 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
     }
 
     /// Current number of live entries.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn len(&self) -> usize {
         self.index.len()
     }
 
     /// Returns `true` when the map holds zero entries.
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
-    }
-
-    /// Configured maximum capacity.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Looks up `key` without modifying recency order.

@@ -23,10 +23,10 @@ use vortex_error::{ErrorCode, TraceId, VortexError};
 use crate::handle_guard::verify_open_file_handle;
 
 /// Maximum directory depth walked below each scan root (`root = 0`, category subdirs `1..=2`).
-pub const MAX_SELF_HEAL_SCAN_DEPTH: usize = 2;
+const MAX_SELF_HEAL_SCAN_DEPTH: usize = 2;
 
 /// Maximum `.vortex.meta` sidecar JSON size read during startup self-healing (`64 KiB`).
-pub const MAX_SELF_HEAL_SIDECAR_BYTES: u64 = 64 * 1024;
+const MAX_SELF_HEAL_SIDECAR_BYTES: u64 = 64 * 1024;
 
 /// Summary returned by [`run_startup_self_healing`] (`§24.2`, `P1-T22`, `C3-073`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -429,5 +429,43 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_path_components_rejects_relative_unc_and_parent_traversal() {
+        assert!(has_forbidden_path_components(Path::new("relative/dir")));
+        assert!(has_forbidden_path_components(Path::new(r"\\evil\share")));
+        assert!(has_forbidden_path_components(Path::new(
+            r"C:\Downloads\..\Windows"
+        )));
+        assert!(!has_forbidden_path_components(Path::new(
+            r"C:\Downloads\Vortex"
+        )));
+    }
+
+    #[test]
+    fn orphan_cleanup_removes_only_zero_byte_untracked_partials_without_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero = dir.path().join("empty.vortex");
+        let non_empty = dir.path().join("partial.vortex");
+        let with_meta = dir.path().join("tracked.vortex");
+        fs::write(&zero, b"").unwrap();
+        fs::write(&non_empty, b"bytes").unwrap();
+        fs::write(&with_meta, b"").unwrap();
+        fs::write(dir.path().join("tracked.vortex.meta"), b"{}").unwrap();
+
+        let known = HashSet::new();
+        assert!(try_remove_verified_zero_byte_orphan(&zero, &known));
+        assert!(!zero.exists());
+        assert!(!try_remove_verified_zero_byte_orphan(&non_empty, &known));
+        assert!(non_empty.exists());
+        assert!(!try_remove_verified_zero_byte_orphan(&with_meta, &known));
+        assert!(with_meta.exists());
     }
 }

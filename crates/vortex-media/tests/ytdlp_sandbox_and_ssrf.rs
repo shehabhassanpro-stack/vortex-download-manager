@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
-use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
@@ -392,7 +392,7 @@ async fn install_spy_toolchains(root: &Path) -> (Arc<MediaToolchainManager>, Ins
                 version: "2026.06.01".to_owned(),
                 filename: format!("yt-dlp{suffix}"),
                 url: yt_url.clone(),
-                sha256: hex::encode(Sha256::digest(&bins.yt_dlp_bytes)),
+                sha256: hex::encode(digest(&SHA256, &bins.yt_dlp_bytes).as_ref()),
                 size_bytes: u64::try_from(bins.yt_dlp_bytes.len()).unwrap(),
                 license: "Unlicense".to_owned(),
             },
@@ -400,7 +400,7 @@ async fn install_spy_toolchains(root: &Path) -> (Arc<MediaToolchainManager>, Ins
                 version: "7.1.1".to_owned(),
                 filename: format!("ffmpeg{suffix}"),
                 url: ff_url.clone(),
-                sha256: hex::encode(Sha256::digest(&bins.ffmpeg_bytes)),
+                sha256: hex::encode(digest(&SHA256, &bins.ffmpeg_bytes).as_ref()),
                 size_bytes: u64::try_from(bins.ffmpeg_bytes.len()).unwrap(),
                 license: "GPL-3.0-or-later".to_owned(),
             },

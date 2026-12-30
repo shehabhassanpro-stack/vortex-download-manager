@@ -35,7 +35,8 @@ use windows_sys::Win32::System::Threading::{
     ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use crate::pipe_policy::{format_autospawn_mutex_name, map_overlapped_err, pipe_sec_err};
+use crate::autospawn::format_autospawn_mutex_name;
+use crate::pipe_policy::{map_overlapped_err, pipe_sec_err};
 
 const PIPE_CLIENT_FLAGS: u32 =
     FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;

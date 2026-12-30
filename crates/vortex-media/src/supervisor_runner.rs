@@ -58,8 +58,7 @@ impl MediaJobProgressState {
             .has_total
             .load(Ordering::Relaxed)
             .then(|| SafeJsUint::saturating_new(self.total_size.load(Ordering::Relaxed)));
-        #[allow(clippy::cast_precision_loss)]
-        let speed = self.speed_bps.load(Ordering::Relaxed) as f64;
+        let speed = crate::media_paths::u64_to_f64(self.speed_bps.load(Ordering::Relaxed));
         let state_slug = if self.is_muxing.load(Ordering::Relaxed) {
             "post_processing"
         } else if self.is_queued.load(Ordering::Relaxed) {
@@ -223,6 +222,10 @@ impl MediaJobSupervisor {
                 info!(
                     trace_id = %ctx.trace_id,
                     download_id = %ctx.id,
+                    profile_id = %media_res.profile_id,
+                    muxed_with_ffmpeg = media_res.muxed_with_ffmpeg,
+                    embedded_subtitles = media_res.embedded_subtitles,
+                    embedded_chapters = media_res.embedded_chapters,
                     final_path = %committed_path.display(),
                     final_size,
                     "Completed supervised {} media job",

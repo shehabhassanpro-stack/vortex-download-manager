@@ -1,6 +1,7 @@
 //! Binary length-delimited Protobuf framing, capability negotiation, strict header reader,
 //! and `ApiError` conversion (`P0-T14`, `C3-062`, `C3-064`).
 
+#[cfg(any(test, feature = "server", feature = "test-utils"))]
 use std::collections::BTreeSet;
 use std::io::Read;
 
@@ -192,8 +193,9 @@ pub fn negotiate_version(
 }
 
 /// Computes the deterministic sorted intersection of client and core capability sets.
+#[cfg(any(test, feature = "server"))]
 #[must_use]
-pub fn negotiate_capabilities(client_caps: &[String], core_caps: &[&str]) -> Vec<String> {
+pub(crate) fn negotiate_capabilities(client_caps: &[String], core_caps: &[&str]) -> Vec<String> {
     let core_set: BTreeSet<&str> = core_caps.iter().copied().collect();
     let mut matched = BTreeSet::new();
     for cap in client_caps {

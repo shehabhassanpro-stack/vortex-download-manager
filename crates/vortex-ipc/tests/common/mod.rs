@@ -187,7 +187,13 @@ impl EventBus for TestEventBus {
     }
 }
 
-struct StubDownloadRepo(Mutex<Vec<Download>>);
+pub struct StubDownloadRepo(Mutex<Vec<Download>>);
+
+impl StubDownloadRepo {
+    pub fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+}
 
 #[async_trait]
 impl DownloadRepository for StubDownloadRepo {
@@ -347,16 +353,27 @@ impl ConfigPort for StubConfigPort {
     }
 }
 
-struct StubEngine;
+pub struct StubEngine {
+    pub started: Mutex<Vec<DownloadId>>,
+}
+
+impl StubEngine {
+    pub fn new() -> Self {
+        Self {
+            started: Mutex::new(Vec::new()),
+        }
+    }
+}
 
 #[async_trait]
 impl DownloadLifecyclePort for StubEngine {
     async fn start_download(
         &self,
-        _d: Download,
+        dl: Download,
         _p: Option<(Box<ResourceInfo>, Box<dyn ByteStream>)>,
         _t: TraceId,
     ) -> AppResult<()> {
+        self.started.lock().unwrap().push(dl.id());
         Ok(())
     }
     async fn pause_download(&self, _id: DownloadId, _t: TraceId) -> AppResult<()> {
@@ -614,6 +631,57 @@ impl DiagnosticsPort for StubDiagnostics {
     }
 }
 
+pub struct TestAppBundle {
+    pub app: Arc<ApplicationService>,
+    pub bus: Arc<TestEventBus>,
+    pub repo: Arc<StubDownloadRepo>,
+    pub engine: Arc<StubEngine>,
+}
+
+pub fn build_test_app_bundle(
+    temp_dir: &Path,
+    byte_source: Arc<dyn ByteSource>,
+    media_engine: Option<Arc<dyn MediaEnginePort>>,
+    sink_factory: Option<Arc<dyn vortex_application::FileSinkFactory>>,
+    clock: Arc<dyn vortex_domain::Clock>,
+    logs: Vec<LogEntryDto>,
+    bus_capacity: usize,
+) -> TestAppBundle {
+    let cfg = AppConfig {
+        default_download_dir: temp_dir.to_path_buf(),
+        ..AppConfig::default()
+    };
+    let (cfg_tx, _) = watch::channel(Arc::new(cfg));
+    let bus = Arc::new(TestEventBus::new(bus_capacity));
+    let repo = Arc::new(StubDownloadRepo::new());
+    let engine = Arc::new(StubEngine::new());
+    let mut svc = ApplicationService::new(ApplicationDeps {
+        byte_source,
+        engine: Arc::clone(&engine) as Arc<dyn vortex_application::EngineControlPort>,
+        download_repo: Arc::clone(&repo) as Arc<dyn DownloadRepository>,
+        category_repo: Arc::new(StubCategoryRepo),
+        event_repo: Arc::new(StubEventRepo),
+        secret_store: Arc::new(StubSecretStore),
+        config_port: Arc::new(StubConfigPort(cfg_tx)),
+        platform: Arc::new(StubPlatform),
+        diagnostics: Arc::new(StubDiagnostics { logs }),
+        event_bus: bus.clone(),
+        clock,
+    });
+    if let Some(media) = media_engine {
+        svc = svc.with_media_engine(media);
+    }
+    if let Some(sf) = sink_factory {
+        svc = svc.with_sink_factory(sf);
+    }
+    TestAppBundle {
+        app: Arc::new(svc),
+        bus,
+        repo,
+        engine,
+    }
+}
+
 pub fn build_test_app_and_bus(
     temp_dir: &Path,
     byte_source: Arc<dyn ByteSource>,
@@ -621,29 +689,16 @@ pub fn build_test_app_and_bus(
     logs: Vec<LogEntryDto>,
     bus_capacity: usize,
 ) -> (Arc<ApplicationService>, Arc<TestEventBus>) {
-    let cfg = AppConfig {
-        default_download_dir: temp_dir.to_path_buf(),
-        ..AppConfig::default()
-    };
-    let (cfg_tx, _) = watch::channel(Arc::new(cfg));
-    let bus = Arc::new(TestEventBus::new(bus_capacity));
-    let app = Arc::new(
-        ApplicationService::new(ApplicationDeps {
-            byte_source,
-            engine: Arc::new(StubEngine),
-            download_repo: Arc::new(StubDownloadRepo(Mutex::new(Vec::new()))),
-            category_repo: Arc::new(StubCategoryRepo),
-            event_repo: Arc::new(StubEventRepo),
-            secret_store: Arc::new(StubSecretStore),
-            config_port: Arc::new(StubConfigPort(cfg_tx)),
-            platform: Arc::new(StubPlatform),
-            diagnostics: Arc::new(StubDiagnostics { logs }),
-            event_bus: bus.clone(),
-            clock: Arc::new(SystemClock::new()),
-        })
-        .with_media_engine(media_engine),
+    let bundle = build_test_app_bundle(
+        temp_dir,
+        byte_source,
+        Some(media_engine),
+        None,
+        Arc::new(SystemClock::new()),
+        logs,
+        bus_capacity,
     );
-    (app, bus)
+    (bundle.app, bundle.bus)
 }
 
 pub fn make_env(

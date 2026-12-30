@@ -18,134 +18,93 @@
 
 #![forbid(unsafe_code)]
 
-pub mod catalog;
-mod catalog_profiles;
-pub mod cookies;
-pub mod dash;
-mod dash_multiperiod;
-mod dash_resolve;
-mod dash_segments;
-mod dash_xml;
-pub mod fs_guard;
-pub mod hls;
-mod hls_crypto;
-mod hls_tags;
-mod inspection_cache;
-pub mod lru_map;
-pub mod manifest;
-pub mod models;
-pub mod muxer;
-mod muxer_args;
-mod muxer_process;
-mod muxer_staging;
-mod muxer_subtitles;
-pub mod orchestrator;
-mod orchestrator_space;
-mod orchestrator_staging;
-mod orchestrator_tracks;
-mod playlist_dispatch;
-pub mod port_adapter;
-pub mod port_mapping;
-mod segment_budget;
-mod segment_checkpoint;
-pub mod segment_fetcher;
-mod segment_http;
-mod segment_key_cache;
-pub mod stream_catalog;
-mod stream_plan;
-mod streaming;
-pub mod supervisor_bridge;
-pub mod supervisor_control;
+mod catalog;
+mod cookies;
+mod dash;
+mod fs_guard;
+mod hls;
+mod lru_map;
+mod manifest;
+mod media_paths;
+mod models;
+mod muxer;
+mod orchestrator;
+mod port_adapter;
+mod segment_fetcher;
+mod stream_catalog;
+mod supervisor_bridge;
+mod supervisor_control;
 mod supervisor_runner;
-pub mod toolchain;
-mod toolchain_install;
-mod toolchain_types;
-mod toolchain_verify;
+mod toolchain;
 mod track_transfer;
-mod track_transfer_ranges;
-pub mod trust_state;
-pub mod ytdlp;
-mod ytdlp_process;
+mod trust_state;
+mod ytdlp;
 
-pub use catalog::parse_ytdlp_json;
-pub use cookies::{
-    EphemeralCookieFile, MAX_EPHEMERAL_COOKIE_BYTES, cookie_header_to_netscape,
-    purge_orphaned_cookie_files,
-};
-pub use dash::{
-    DashAdaptationSet, DashAddressingPlan, DashByteRange, DashLazyTemplateCursor, DashManifest,
-    DashMediaKind, DashPeriod, DashRepresentation, DashSegment, DashSegmentIter, DashTimelineRun,
-    MAX_DASH_PRINTF_WIDTH, MAX_DASH_REPRESENTATIONS, MAX_DASH_SEGMENTS_PER_REPRESENTATION,
-    MAX_DASH_TOTAL_JOB_SEGMENTS, MAX_DASH_XML_DEPTH, MAX_DASH_XML_NODES, parse_dash_mpd,
-    parse_iso8601_duration_ms, parse_iso8601_duration_secs,
-};
-pub use fs_guard::{
-    open_verified_regular_file, validate_lexical_and_ancestors, validate_lexical_containment,
-    validate_lexical_path,
-};
-pub use hls::{
-    HLS_AES128_IV_LEN, HLS_AES128_KEY_LEN, HlsByteRange, HlsEncryption, HlsInitSegment,
-    HlsMasterPlaylist, HlsMediaPlaylist, HlsPlaylist, HlsRendition, HlsRenditionKind, HlsSegment,
-    HlsVariant, MAX_HLS_VARIANTS, MAX_STREAM_MANIFEST_BYTES, MAX_STREAM_SEGMENTS,
-    decrypt_aes128_cbc, decrypt_aes128_cbc_in_place, parse_hls_playlist, resolve_hls_iv,
-};
-pub use lru_map::BoundedLruMap;
+// Curated production public API surface (`BP05 §2.5.4`, `C3-042`, `C3-055`).
+pub use dash::{DashAddressingPlan, DashManifest, parse_dash_mpd};
 pub use manifest::{
-    ALLOWED_ARTIFACT_LICENSES, ArtifactSpec, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_HEX_LEN,
-    ED25519_SIGNATURE_LEN, MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES,
-    TARGET_AARCH64_APPLE_DARWIN, TARGET_AARCH64_UNKNOWN_LINUX_GNU, TARGET_AARCH64_WINDOWS_MSVC,
-    TARGET_X86_64_APPLE_DARWIN, TARGET_X86_64_UNKNOWN_LINUX_GNU, TARGET_X86_64_WINDOWS_MSVC,
-    TOOLCHAIN_MANIFEST_SCHEMA_VERSION, TargetToolchains, ToolchainManifest, current_target_triple,
-    is_all_zero_public_key, verify_and_parse_manifest, verify_detached_ed25519_signature,
+    ArtifactSpec, ED25519_PUBLIC_KEY_LEN, TOOLCHAIN_MANIFEST_SCHEMA_VERSION, TargetToolchains,
+    ToolchainManifest, current_target_triple, is_all_zero_public_key,
 };
 pub use models::{
     AudioTranscodeTarget, MediaAuthContext, MediaChapter, PlaylistEntry, QualityProfile,
     QualityProfileKind, ResolvedMedia, ResolvedPlaylist, ResolvedVideo, StreamSource,
-    SubtitleTrack, YOUTUBE_RANGE_LEASE_CAP_BYTES, dedup_media_request_headers,
-    sanitize_subtitle_lang_tag,
+    SubtitleTrack,
 };
-pub use muxer::{
-    FFMPEG_DEFAULT_TIMEOUT_SECS, FFMPEG_MAX_STDERR_BYTES, FfmpegMuxer, LocalSubtitleInput,
-    MuxConfig, MuxOutput, MuxRequest, normalize_segmented_webvtt_chunk, render_ffmetadata_chapters,
-    select_subtitle_codec_for_container,
-};
+pub use muxer::{LocalSubtitleInput, MuxConfig};
 pub use orchestrator::{
-    DEFAULT_WORKERS_PER_MEDIA_TRACK, DYNAMIC_SPACE_GROWTH_QUANTUM_BYTES,
-    MEDIA_MUX_SAFETY_FLOOR_BYTES, MediaDownloadOrchestrator, MediaDownloadRequest,
-    MediaDownloadResult, MediaOrchestratorConfig, SpaceReservationGuard,
-    UNKNOWN_SIZE_INITIAL_RESERVE_BYTES, required_media_disk_bytes, sanitize_media_title,
+    MediaDownloadOrchestrator, MediaDownloadRequest, MediaDownloadResult, MediaOrchestratorConfig,
 };
-pub use playlist_dispatch::MAX_PLAYLIST_BATCH_ITEMS;
-pub use port_adapter::VortexMediaEngineAdapter;
-pub use port_mapping::{
-    ALLOWED_DIRECT_MEDIA_EXTENSIONS, is_direct_media_ext, resolved_playlist_to_dto,
-    select_stream_subtitles, select_video_subtitles, validate_direct_media_ext,
-};
-pub use segment_fetcher::{
-    AesKeyCache, DEFAULT_AES_KEY_CACHE_CAPACITY, DEFAULT_SEGMENT_CONCURRENCY,
-    MAX_AES_KEY_CACHE_CAPACITY, MAX_SEGMENT_CONCURRENCY, MAX_SEGMENT_FETCH_ATTEMPTS,
-    MAX_SINGLE_SEGMENT_BYTES, MEDIA_SEGMENT_WINDOW_BUDGET_BYTES, MIN_SEGMENT_CONCURRENCY,
-    SegmentTrackJob, StreamFetchScope, download_segmented_track,
+pub use port_adapter::{
+    ALLOWED_DIRECT_MEDIA_EXTENSIONS, MAX_PLAYLIST_BATCH_ITEMS, VortexMediaEngineAdapter,
+    is_direct_media_ext, resolved_playlist_to_dto, select_stream_subtitles, select_video_subtitles,
+    validate_direct_media_ext,
 };
 pub use stream_catalog::{
     MultiPeriodTrackPlan, ResolvedStreamManifest, SegmentByteRange, SegmentEncryption, SegmentSpec,
     StreamDownloadRequest, StreamManifestFormat, StreamProfile, StreamSubtitleOption,
-    StreamTrackSource, TrackSegmentPlan, sniff_container_ext, sniff_container_from_magic,
+    StreamTrackSource, TrackSegmentPlan,
 };
-pub use supervisor_bridge::{
-    DEFAULT_MAX_CONCURRENT_MEDIA_JOBS, MEDIA_PROGRESS_TICK_MS, MediaJobSupervisor,
-};
+pub use supervisor_bridge::{DEFAULT_MAX_CONCURRENT_MEDIA_JOBS, MediaJobSupervisor};
 pub use supervisor_control::MediaAwareEngineControl;
 pub use toolchain::{
-    FFMPEG_MIN_TOOL_NAME, InstalledTool, InstalledToolchains, MediaToolchainConfig,
-    MediaToolchainManager, RequiredTool, ToolchainStatus, YT_DLP_TOOL_NAME,
-    default_toolchains_root,
+    InstalledTool, InstalledToolchains, MediaToolchainConfig, MediaToolchainManager, RequiredTool,
+    ToolchainStatus,
 };
-pub use trust_state::{
-    AuthenticatedToolchainBundle, MANIFEST_FILENAME, MANIFEST_SIG_FILENAME, STATE_FILENAME,
+pub use ytdlp::{ResolveMode, YtDlpConfig, YtDlpResolver};
+
+// Test-only & integration-harness surface gated behind `test-utils` (`C3-042`, `C3-055`).
+#[cfg(any(test, feature = "test-utils"))]
+pub use catalog::parse_ytdlp_json;
+#[cfg(any(test, feature = "test-utils"))]
+pub use cookies::{EphemeralCookieFile, cookie_header_to_netscape, purge_orphaned_cookie_files};
+#[cfg(any(test, feature = "test-utils"))]
+pub use dash::DashLazyTemplateCursor;
+#[cfg(any(test, feature = "test-utils"))]
+pub use hls::{
+    HlsPlaylist, MAX_STREAM_MANIFEST_BYTES, MAX_STREAM_SEGMENTS, decrypt_aes128_cbc,
+    decrypt_aes128_cbc_in_place, parse_hls_playlist, resolve_hls_iv,
 };
-pub use ytdlp::{
-    HostResolverFn, ResolveMode, YTDLP_DEFAULT_TIMEOUT_SECS, YTDLP_MAX_STDERR_BYTES,
-    YTDLP_PLAYLIST_MAX_STDOUT_BYTES, YTDLP_SINGLE_VIDEO_MAX_STDOUT_BYTES,
-    YTDLP_SOCKET_TIMEOUT_SECS, YtDlpConfig, YtDlpResolver, validate_ytdlp_target_url,
+#[cfg(any(test, feature = "test-utils"))]
+pub use manifest::verify_detached_ed25519_signature;
+#[cfg(any(test, feature = "test-utils"))]
+pub use models::{
+    YOUTUBE_RANGE_LEASE_CAP_BYTES, dedup_media_request_headers, sanitize_subtitle_lang_tag,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use muxer::{
+    FfmpegMuxer, MuxOutput, MuxRequest, normalize_segmented_webvtt_chunk,
+    select_subtitle_codec_for_container,
+};
+#[cfg(any(test, feature = "test-utils"))]
+pub use orchestrator::{
+    MEDIA_MUX_SAFETY_FLOOR_BYTES, SpaceReservationGuard, required_media_disk_bytes,
+};
+#[cfg(any(test, feature = "test-utils"))]
+pub use segment_fetcher::{AesKeyCache, SegmentTrackJob, download_segmented_track};
+#[cfg(any(test, feature = "test-utils"))]
+pub use stream_catalog::{sniff_container_ext, sniff_container_from_magic};
+#[cfg(any(test, feature = "test-utils"))]
+pub use toolchain::default_toolchains_root;
+#[cfg(any(test, feature = "test-utils"))]
+pub use ytdlp::HostResolverFn;

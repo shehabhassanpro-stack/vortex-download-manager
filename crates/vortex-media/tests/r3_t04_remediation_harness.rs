@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use sha2::{Digest as _, Sha256};
+use ring::digest::{SHA256, digest};
 use tempfile::tempdir;
 
 #[cfg(windows)]
@@ -290,7 +290,7 @@ fn recipe_dir() -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(digest(&SHA256, bytes).as_ref())
 }
 
 fn run_verifier(extra_args: &[&str], env_overrides: &[(&str, &str)]) -> Output {

@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
-use sha2::{Digest as _, Sha256};
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -353,7 +353,7 @@ async fn setup_installed_manager(
                 version: "2026.06.01".to_owned(),
                 filename: format!("yt-dlp{suffix}"),
                 url: yt_url.clone(),
-                sha256: hex::encode(Sha256::digest(&bins.yt_dlp)),
+                sha256: hex::encode(digest(&SHA256, &bins.yt_dlp).as_ref()),
                 size_bytes: u64::try_from(bins.yt_dlp.len()).unwrap(),
                 license: "Unlicense".to_owned(),
             },
@@ -361,7 +361,7 @@ async fn setup_installed_manager(
                 version: "7.1.1".to_owned(),
                 filename: format!("ffmpeg{suffix}"),
                 url: ff_url.clone(),
-                sha256: hex::encode(Sha256::digest(&bins.ffmpeg)),
+                sha256: hex::encode(digest(&SHA256, &bins.ffmpeg).as_ref()),
                 size_bytes: u64::try_from(bins.ffmpeg.len()).unwrap(),
                 license: "GPL-3.0-or-later".to_owned(),
             },
@@ -430,7 +430,7 @@ async fn r3_t05_c3_029_state_json_tamper_cannot_redirect_to_unsigned_binary() {
     let rogue_bytes = b"MZ-rogue-unsigned-sidecar".repeat(16);
     fs::write(&rogue, &rogue_bytes).unwrap();
     installed.yt_dlp.executable_path = rogue;
-    installed.yt_dlp.sha256 = hex::encode(Sha256::digest(&rogue_bytes));
+    installed.yt_dlp.sha256 = hex::encode(digest(&SHA256, &rogue_bytes).as_ref());
     installed.yt_dlp.size_bytes = u64::try_from(rogue_bytes.len()).unwrap();
 
     let forged_state = serde_json::json!({
@@ -476,7 +476,7 @@ async fn r3_t05_c3_030_https_post_redirect_downgrade_rejected() {
                 version: "2026.06.01".to_owned(),
                 filename: "yt-dlp.exe".to_owned(),
                 url: yt_url.clone(),
-                sha256: hex::encode(Sha256::digest(&yt)),
+                sha256: hex::encode(digest(&SHA256, &yt).as_ref()),
                 size_bytes: u64::try_from(yt.len()).unwrap(),
                 license: "Unlicense".to_owned(),
             },
@@ -484,7 +484,7 @@ async fn r3_t05_c3_030_https_post_redirect_downgrade_rejected() {
                 version: "7.1.1".to_owned(),
                 filename: "ffmpeg.exe".to_owned(),
                 url: ff_url.clone(),
-                sha256: hex::encode(Sha256::digest(&ff)),
+                sha256: hex::encode(digest(&SHA256, &ff).as_ref()),
                 size_bytes: u64::try_from(ff.len()).unwrap(),
                 license: "GPL-3.0-or-later".to_owned(),
             },

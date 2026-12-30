@@ -447,14 +447,10 @@ pub fn cookie_header_to_netscape(
             ));
         };
         let (clean_name, clean_val) = (name.trim(), val.trim());
-        if clean_name.is_empty()
-            || clean_name.contains('\t')
-            || clean_val.contains('\t')
-            || clean_name.chars().any(char::is_whitespace)
-        {
+        if clean_name.is_empty() || clean_name.chars().any(char::is_whitespace) {
             return Err(sec_err(
                 trace_id,
-                "Rejected malformed cookie entry containing tab, whitespace, or empty name",
+                "Rejected malformed cookie entry containing whitespace or empty name",
             ));
         }
         let line = Zeroizing::new(format!(

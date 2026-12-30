@@ -11,6 +11,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-utils = []
+
 [dependencies]
 aes = { workspace = true }
 async-trait = { workspace = true }
@@ -21,7 +25,6 @@ quick-xml = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "fs", "io-util", "process"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -42,3 +45,63 @@ vortex-net = { workspace = true, features = ["test-utils"] }
 vortex-platform = { workspace = true }
 vortex-storage = { workspace = true }
 vortex-test-lab = { workspace = true }
+
+[[test]]
+name = "ephemeral_cookies_security"
+required-features = ["test-utils"]
+
+[[test]]
+name = "ffmpeg_sandbox_hardening"
+required-features = ["test-utils"]
+
+[[test]]
+name = "first_class_supervision"
+required-features = ["test-utils"]
+
+[[test]]
+name = "hls_credential_and_key_security"
+required-features = ["test-utils"]
+
+[[test]]
+name = "hls_dash_pipeline"
+required-features = ["test-utils"]
+
+[[test]]
+name = "inspection_cache_and_direct_ext"
+required-features = ["test-utils"]
+
+[[test]]
+name = "manifest_validation"
+required-features = ["test-utils"]
+
+[[test]]
+name = "muxer_and_streaming_contracts"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t05_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t06_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t07_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t08_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "track_transfer_security"
+required-features = ["test-utils"]
+
+[[test]]
+name = "youtube_hybrid_pipeline"
+required-features = ["test-utils"]
+
+[[test]]
+name = "ytdlp_sandbox_and_ssrf"
+required-features = ["test-utils"]

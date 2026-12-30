@@ -274,25 +274,8 @@ fn ensure_single_dir(dir: &Path, trace_id: TraceId) -> AppResult<()> {
 }
 
 /// Opens an existing regular file ONCE with `FILE_FLAG_OPEN_REPARSE_POINT` (`O_NOFOLLOW` on Unix),
-/// verifies handle metadata and (when provided) OS handle-to-anchor containment (`C3-028`).
-///
-/// # Errors
-/// - `VTX-SEC-001` (`SecPolicyViolation`): lexical violation, reparse point, non-regular file, or escape.
-/// - `VTX-DISK-*`: underlying OS open failure (`NotFound` mapped cleanly by caller when optional).
-pub fn open_verified_regular_file(
-    anchor_root: &Path,
-    target_path: &Path,
-    platform: Option<&Arc<dyn PlatformIntegration>>,
-    trace_id: TraceId,
-) -> AppResult<File> {
-    validate_lexical_and_ancestors(anchor_root, target_path, true, trace_id)?;
-    let file = open_no_reparse_read(target_path)
-        .map_err(|err| map_io_error(&err, target_path, trace_id))?;
-    verify_open_regular_handle(&file, anchor_root, platform, trace_id)?;
-    Ok(file)
-}
-
-/// Like [`open_verified_regular_file`], returning `Ok(None)` strictly when `target_path` does not exist.
+/// verifies handle metadata and (when provided) OS handle-to-anchor containment (`C3-028`),
+/// returning `Ok(None)` strictly when `target_path` does not exist.
 pub(crate) fn open_verified_regular_file_if_exists(
     anchor_root: &Path,
     target_path: &Path,

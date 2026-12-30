@@ -36,7 +36,9 @@ use vortex_observability::{
     FlightEvent, FlightRecorder, ObservabilityConfig, build_subscriber,
     contains_residual_unredacted_secret,
 };
-use vortex_platform::{DiagnosticBundleBuilder, WindowsPlatform, assert_entry_zero_leakage};
+use vortex_platform::{
+    DiagnosticBundleBuilder, DiagnosticsDeps, WindowsPlatform, assert_entry_zero_leakage,
+};
 use vortex_storage::{ConfigManager, SqliteDatabase, SqliteDownloadRepository};
 
 fn write_large_jsonl_with_tail_secrets(path: &Path, total_bytes_target: usize, tail_secret: &str) {
@@ -147,18 +149,18 @@ async fn diagnostic_export_scrubs_escaped_paths_verifies_prefilter_blocks_unc_an
         fields,
     });
 
-    let diag = DiagnosticBundleBuilder::new(
-        cfg.clone(),
-        dl_repo,
-        Arc::new(db),
-        sink_factory.space_ledger(),
+    let diag = DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: cfg.clone(),
+        download_repo: dl_repo,
+        db_health: Arc::new(db),
+        space_ledger: sink_factory.space_ledger(),
         platform,
-        recorder,
-        None,
-        log_dir.clone(),
-        Arc::new(AtomicBool::new(true)),
-        clock.clone(),
-    );
+        flight_recorder: recorder,
+        observability: None,
+        log_dir: log_dir.clone(),
+        pipe_active_flag: Arc::new(AtomicBool::new(true)),
+        clock: clock.clone(),
+    });
 
     // 0. `check_health` MUST NOT silently create missing `default_download_dir` (`C3-076`)
     assert!(!dl_dir.exists());
@@ -322,18 +324,18 @@ async fn w3_t11_debug_mode_auto_revert_clears_check_health_debug_mode_active() {
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let platform = Arc::new(WindowsPlatform::new(dir.path().join("manifests")));
 
-    let diag = DiagnosticBundleBuilder::new(
-        cfg,
-        dl_repo,
-        Arc::new(db),
-        sink_factory.space_ledger(),
+    let diag = DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: cfg,
+        download_repo: dl_repo,
+        db_health: Arc::new(db),
+        space_ledger: sink_factory.space_ledger(),
         platform,
-        obs.flight_recorder().clone(),
-        Some(Arc::clone(&obs)),
+        flight_recorder: obs.flight_recorder().clone(),
+        observability: Some(Arc::clone(&obs)),
         log_dir,
-        Arc::new(AtomicBool::new(true)),
+        pipe_active_flag: Arc::new(AtomicBool::new(true)),
         clock,
-    );
+    });
 
     // Enable debug mode through DiagnosticsPort, then shorten timer to 60ms on ObservabilityHandle
     assert!(diag.set_debug_mode(true, trace).unwrap());
@@ -414,18 +416,18 @@ async fn c3_076_preview_token_ttl_zero_leakage_guard_and_metrics_snapshot_enforc
     let sink_factory = Arc::new(SparseFileSinkFactory::default());
     let platform = Arc::new(WindowsPlatform::new(dir.path().join("manifests")));
 
-    let diag = DiagnosticBundleBuilder::new(
-        cfg,
-        dl_repo,
-        Arc::new(db),
-        sink_factory.space_ledger(),
+    let diag = DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: cfg,
+        download_repo: dl_repo,
+        db_health: Arc::new(db),
+        space_ledger: sink_factory.space_ledger(),
         platform,
-        obs.flight_recorder().clone(),
-        Some(Arc::clone(&obs)),
-        log_dir.clone(),
-        Arc::new(AtomicBool::new(true)),
-        clock.clone(),
-    );
+        flight_recorder: obs.flight_recorder().clone(),
+        observability: Some(Arc::clone(&obs)),
+        log_dir: log_dir.clone(),
+        pipe_active_flag: Arc::new(AtomicBool::new(true)),
+        clock: clock.clone(),
+    });
 
     // Preview with explicit token, advance clock past 60s TTL -> export_bundle_with_token rejects!
     let (_rep1, expired_token) = diag.preview_bundle_with_token(trace).await.unwrap();

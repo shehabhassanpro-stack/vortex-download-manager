@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
-use sha2::{Digest as _, Sha256};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
@@ -309,7 +309,7 @@ fn generate_ed25519_keypair() -> (Ed25519KeyPair, [u8; ED25519_PUBLIC_KEY_LEN]) 
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(digest(&SHA256, bytes).as_ref())
 }
 
 fn sign_manifest(manifest: &ToolchainManifest, keypair: &Ed25519KeyPair) -> (Vec<u8>, String) {

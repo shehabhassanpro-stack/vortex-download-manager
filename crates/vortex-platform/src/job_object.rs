@@ -194,11 +194,6 @@ mod non_win_impl {
     }
 }
 
-#[cfg(not(windows))]
-pub use non_win_impl::Win32ChildJobGuard;
-#[cfg(windows)]
-pub use win_impl::Win32ChildJobGuard;
-
 /// Assigns child process `pid` to a dedicated RAII kill-on-close Win32 Job Object (`C3-033`).
 ///
 /// # Errors

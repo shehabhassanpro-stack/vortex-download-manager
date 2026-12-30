@@ -126,10 +126,10 @@ fn sync_pipe_client_times_out_cleanly_with_ipc_core_unreachable() {
     assert_eq!(decode_frame(&raw, 1024).unwrap(), ping);
 }
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", feature = "test-utils"))]
 mod common;
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", feature = "test-utils"))]
 mod batch_and_capabilities {
     use std::collections::BTreeMap;
     use std::sync::Arc;

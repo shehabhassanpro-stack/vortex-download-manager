@@ -24,10 +24,9 @@ mod windows_tests {
         create_owner_only_pipe_server, enforce_owner_only_directory_acl,
         inspect_handle_kernel_dacl, inspect_path_kernel_dacl, query_current_user_sid,
         query_free_disk_bytes, read_hkcu_default_sz, read_windows_clipboard_unprotected_text,
-        resolve_system_explorer_exe, sta_worker_thread_id, try_to_wide_nul,
-        validate_and_canonicalize_browser_url, validate_open_file_target,
-        win32_security::run_with_excluded_clipboard_for_test, write_hkcu_default_expand_sz,
-        write_zone_identifier_ads,
+        resolve_system_explorer_exe, run_with_excluded_clipboard_for_test, sta_worker_thread_id,
+        try_to_wide_nul, validate_and_canonicalize_browser_url, validate_open_file_target,
+        write_hkcu_default_expand_sz, write_zone_identifier_ads,
     };
 
     fn create_dir_junction(link: &Path, target: &Path) {

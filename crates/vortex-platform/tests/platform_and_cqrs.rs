@@ -37,10 +37,10 @@ use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
 use vortex_observability::{FlightEvent, FlightRecorder, SecretString, redact_sensitive_text};
 use vortex_platform::{
-    DiagnosticBundleBuilder, GracefulShutdownCoordinator, HkcuTestKeyGuard, OFFICIAL_EXTENSION_ID,
-    SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform, create_owner_only_pipe_server,
-    inspect_path_kernel_dacl, layer_name, query_current_user_sid, run_startup_self_healing,
-    spawn_connectivity_monitor, user_named_pipe_path,
+    DiagnosticBundleBuilder, DiagnosticsDeps, GracefulShutdownCoordinator, HkcuTestKeyGuard,
+    OFFICIAL_EXTENSION_ID, SingleInstanceGuard, SingleInstanceOutcome, WindowsPlatform,
+    create_owner_only_pipe_server, inspect_path_kernel_dacl, layer_name, query_current_user_sid,
+    run_startup_self_healing, spawn_connectivity_monitor, user_named_pipe_path,
 };
 use vortex_storage::{
     ConfigManager, DpapiSecretStore, SqliteCategoryRepository, SqliteDatabase,
@@ -376,18 +376,18 @@ async fn cqrs_use_cases_nucleo_search_handoff_budgets_undo_self_healing_and_zip_
     .unwrap();
 
     let pipe_flag = Arc::new(AtomicBool::new(true));
-    let diag = Arc::new(DiagnosticBundleBuilder::new(
-        cfg.clone(),
-        dl_repo.clone(),
-        Arc::new(db.clone()),
-        sink_factory.space_ledger(),
-        platform.clone(),
-        recorder,
-        None,
+    let diag = Arc::new(DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: cfg.clone(),
+        download_repo: dl_repo.clone(),
+        db_health: Arc::new(db.clone()),
+        space_ledger: sink_factory.space_ledger(),
+        platform: platform.clone(),
+        flight_recorder: recorder,
+        observability: None,
         log_dir,
-        pipe_flag,
-        clock.clone(),
-    ));
+        pipe_active_flag: pipe_flag,
+        clock: clock.clone(),
+    }));
 
     let app = ApplicationService::new(ApplicationDeps {
         byte_source: mock_source.clone(),
@@ -755,18 +755,18 @@ async fn phase_1_5_smart_capture_magic_bytes_burst_guard_and_discard_invariants(
         clock: clock.clone(),
     });
 
-    let diag = Arc::new(DiagnosticBundleBuilder::new(
-        cfg.clone(),
-        dl_repo.clone(),
-        Arc::new(db.clone()),
-        sink_factory.space_ledger(),
-        platform.clone(),
-        FlightRecorder::new(100, None),
-        None,
+    let diag = Arc::new(DiagnosticBundleBuilder::new(DiagnosticsDeps {
+        config_port: cfg.clone(),
+        download_repo: dl_repo.clone(),
+        db_health: Arc::new(db.clone()),
+        space_ledger: sink_factory.space_ledger(),
+        platform: platform.clone(),
+        flight_recorder: FlightRecorder::new(100, None),
+        observability: None,
         log_dir,
-        Arc::new(AtomicBool::new(true)),
-        clock.clone(),
-    ));
+        pipe_active_flag: Arc::new(AtomicBool::new(true)),
+        clock: clock.clone(),
+    }));
 
     let app = ApplicationService::new(ApplicationDeps {
         byte_source: mock_source,

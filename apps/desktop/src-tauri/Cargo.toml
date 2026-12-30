@@ -43,3 +43,6 @@ tauri-specta.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+vortex-ipc = { workspace = true, features = ["server", "test-utils"] }

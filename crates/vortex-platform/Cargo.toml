@@ -1,13 +1,19 @@
 [package]
 name = "vortex-platform"
-description = "OS integration behind traits: Single-Instance, Graceful Shutdown, Sleep, Named Pipe ACL, Native Host Registry, Self-Healing, and Diagnostics"
+description = "OS integration behind traits: Single-Instance, Graceful Shutdown, Sleep, Named Pipe ACL, Native Host Registry, Self-Healing, Clipboard, MotW/AV, and Diagnostics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+test-utils = []
 
 [dependencies]
 vortex-error.workspace = true
@@ -18,7 +24,6 @@ async-trait.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-time.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -55,3 +60,31 @@ vortex-application = { workspace = true, features = ["test-utils"] }
 vortex-storage.workspace = true
 vortex-io.workspace = true
 vortex-engine.workspace = true
+
+[[test]]
+name = "diagnostic_bundle_zero_leakage"
+required-features = ["test-utils"]
+
+[[test]]
+name = "motw_fail_closed_and_ads"
+required-features = ["test-utils"]
+
+[[test]]
+name = "native_host_manifest_tamper"
+required-features = ["test-utils"]
+
+[[test]]
+name = "platform_and_cqrs"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t10_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "r3_t11_remediation_harness"
+required-features = ["test-utils"]
+
+[[test]]
+name = "win32_security_invariants"
+required-features = ["test-utils"]
