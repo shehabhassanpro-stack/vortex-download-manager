@@ -1,9 +1,29 @@
 import { SEGMENT_MAP_BINS } from "@vortex/design-tokens";
 import { isValidApiError } from "@vortex/protocol";
 import { describe, expect, it } from "vitest";
-import { generateDemoSegmentMap, summarizeSegmentBins } from "../segmentMap.js";
+import { generateDemoSegmentMap } from "../segmentMap.js";
 import { normalizeApiError } from "./client.js";
 import { createIpcUnavailableError } from "./errors.js";
+
+function summarizeSegmentBins(bins: Uint8Array): {
+  readonly completed: number;
+  readonly active: number;
+  readonly remaining: number;
+} {
+  let completed = 0;
+  let active = 0;
+  let remaining = 0;
+  for (const val of bins) {
+    if (val === 1) {
+      completed += 1;
+    } else if (val >= 2 && val <= 33) {
+      active += 1;
+    } else {
+      remaining += 1;
+    }
+  }
+  return { completed, active, remaining };
+}
 
 describe("W4-R4-06: hardened normalizeApiError & segmentMap bounds guards", () => {
   it("preserves and redacts Error.message in technicalDetail without leaking tokens or user profile paths", () => {

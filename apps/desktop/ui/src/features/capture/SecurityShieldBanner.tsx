@@ -1,59 +1,10 @@
 /**
- * Smart Capture Security Shield Banner & Compound Extension Utilities (`C4-022`, `C4-023`).
+ * Smart Capture Security Shield Banner (`C4-022`, `C4-023`, `C4-036`).
  */
 
 import { useTranslation } from "react-i18next";
 import { AlertOctagon, AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ContentSecurityAssessment } from "../../bindings/client.js";
-
-const COMPOUND_EXTENSIONS = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"] as const;
-
-/** Extracts file extension (supporting compound `.tar.gz`/`.tar.zst`/`.tar.xz`/`.tar.bz2`) for `UX-M04`. */
-export function extractExtension(name: string): string {
-  const lower = name.toLowerCase();
-  for (const compound of COMPOUND_EXTENSIONS) {
-    if (lower.endsWith(compound) && name.length > compound.length) {
-      return name.slice(name.length - compound.length);
-    }
-  }
-  const lastDot = name.lastIndexOf(".");
-  if (lastDot <= 0 || lastDot === name.length - 1) {
-    return "";
-  }
-  const ext = name.slice(lastDot);
-  return ext.length <= 12 && !ext.includes(" ") ? ext : "";
-}
-
-/**
- * Restores `originalExt` cleanly without duplicating partial compound prefixes or replaced extensions
- * (e.g. `"archive.tar"` + `".tar.gz"` -> `"archive.tar.gz"`, `"report.txt"` + `".pdf"` -> `"report.pdf"`).
- */
-export function replaceExtension(currentName: string, originalExt: string): string {
-  const trimmed = currentName.trim();
-  if (originalExt.length === 0) return trimmed;
-  const lower = trimmed.toLowerCase();
-  const origLower = originalExt.toLowerCase();
-  if (lower.endsWith(origLower)) return trimmed;
-
-  // Strip partial compound prefix (e.g., ".tar" when restoring ".tar.gz")
-  const firstPart = originalExt.slice(0, originalExt.lastIndexOf("."));
-  if (
-    firstPart.length > 1 &&
-    firstPart.startsWith(".") &&
-    lower.endsWith(firstPart.toLowerCase()) &&
-    trimmed.length > firstPart.length
-  ) {
-    return `${trimmed.slice(0, trimmed.length - firstPart.length)}${originalExt}`;
-  }
-
-  // Strip an altered trailing extension (e.g., ".txt" when restoring ".pdf")
-  const currentExt = extractExtension(trimmed);
-  if (currentExt.length > 0 && trimmed.length > currentExt.length) {
-    return `${trimmed.slice(0, trimmed.length - currentExt.length)}${originalExt}`;
-  }
-
-  return `${trimmed.replace(/\.+$/, "")}${originalExt}`;
-}
 
 export function SecurityShieldBanner({
   security,

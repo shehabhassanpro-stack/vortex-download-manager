@@ -1,5 +1,5 @@
 /**
- * Arabic (`ar`, RTL) UI & 29/29 ErrorCode ICU translation dictionary with full 6-form CLDR plurals (`C4-028`).
+ * Arabic (`ar`, RTL) UI & 29/29 ErrorCode ICU translation dictionary with full 6-form CLDR plurals (`C4-028`, `C4-036`).
  */
 
 export const arTranslation = {
@@ -13,7 +13,6 @@ export const arTranslation = {
   },
   nav: {
     main: "التحميلات",
-    add: "إضافة رابط",
     progress: "المفتّش الحي",
     diagnostics: "التشخيص والسجلات",
     settings: "الإعدادات",
@@ -54,8 +53,6 @@ export const arTranslation = {
     searchPlaceholder: "ابحث في الملفات أو الروابط (Ctrl+F)...",
     itemsCount:
       "{count, plural, =0 {لا توجد ملفات} one {ملف واحد} two {ملفان} few {# ملفات} many {# ملفاً} other {# ملف}}",
-    pendingCaptures:
-      "{count, plural, =0 {لا توجد طلبات تحميل تنتظر التأكيد} one {طلب تحميل واحد ينتظر التأكيد} two {طلبا تحميل ينتظران التأكيد} few {# طلبات تحميل تنتظر التأكيد} many {# طلباً للتحميل ينتظر التأكيد} other {# طلب تحميل ينتظر التأكيد}}",
     selectedCount:
       "{count, plural, =0 {لا توجد عناصر محددة} one {عنصر واحد محدد} two {عنصران محددان} few {# عناصر محددة} many {# عنصراً محدداً} other {# عنصر محدد}}",
     undoDeleted: "تم نقل «{name}» إلى سلة الاسترجاع المؤقتة (6 ثوانٍ)",
@@ -90,7 +87,6 @@ export const arTranslation = {
     openMainApp: "فتح النافذة الرئيسية",
     warmStreamBadge: "التدفق الدافئ جاهز (0ms تأخير)",
     rangeSupported: "استكمال متعدد الاتصالات (206)",
-    singleStream: "اتصال متتابع واحد",
     freeSpace: "المساحة المتاحة: {free}",
     lowDiskWarn: "تحذير: حجم الملف أكبر من المساحة الحرة المتاحة على هذا القرص!",
     advancedToggle: "خيارات متقدمة (التحقق من البصمة واستبدال الملفات)",
@@ -125,7 +121,6 @@ export const arTranslation = {
       "تنبيه: يبدو أنك حذفت أو غيّرت الامتداد الأصلي ({ext})، وقد لا يفتح الملف بشكل صحيح.",
     restoreExt: "استعادة {ext}",
     jumpToExisting: "عرض التحميل الموجود",
-    crossOriginNote: "تم التحويل من نطاق مختلف عن الصفحة التي نقرت عليها.",
     execOpenConfirmTitle: "تأكيد فتح ملف تنفيذي",
     execOpenConfirmBody:
       "أنت على وشك تشغيل الملف «{name}». سيخضع الملف لفحص Windows SmartScreen تلقائياً. هل تريد المتابعة؟",
@@ -159,19 +154,14 @@ export const arTranslation = {
     postAction_none: "بلا إجراء",
   },
   addDialog: {
-    title: "تحميل جديد",
     urlLabel: "رابط الملف (HTTP / HTTPS / FTP / FTPS)",
     urlPlaceholder: "https://example.com/archive.zip / ftp://mirror.example.org/file.iso",
     nameLabel: "اسم الملف المحفوظ",
     dirLabel: "مجلد الحفظ",
     hashLabel: "البصمة المتوقعة (اختياري — رمز hex مباشر أو sha256:/blake3: أو سطر .sha256)",
     hashPlaceholder: "الصق SHA-256 / SHA-1 / MD5 أو blake3:... أو سطر .sha256",
-    probingWarm: "تم فتح التدفق المسبق (0ms إهدار عند البدء)",
-    rangeSupported: "يدعم الاستكمال متعدد الاتصالات",
     duplicateWarn: "هذا الملف موجود مسبقاً في قائمتك ({name}).",
     overwriteToggle: "استبدال الملف الموجود بدلاً من الترقيم التلقائي",
-    addPaused: "لاحقاً (أضف كمتوقف)",
-    startNow: "ابدأ التحميل",
   },
   progress: {
     title: "المفتّش الحي وخريطة الأجزاء (512 خانة)",
@@ -188,7 +178,6 @@ export const arTranslation = {
     segmentBarLabel: "خريطة أجزاء الملف المكونة من 512 خانة",
     speedChartLabel: "مخطط السرعة خلال آخر 60 ثانية",
     closeInspector: "إغلاق المفتّش",
-    selectRowHint: "اختر أي تحميل لعرض خريطة الأجزاء والسرعة المباشرة",
     integrityTitle: "التحقق من سلامة الملف (البصمة)",
     integrityVerified: "تم التحقق ({algo})",
     integrityExpected: "البصمة المتوقعة ({algo})",

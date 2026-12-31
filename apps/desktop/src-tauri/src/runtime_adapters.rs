@@ -15,13 +15,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vortex_application::{
-    AppConfig, AppEvent, AppResult, ByteSource, ByteStream, EventBus, FileSinkFactory,
-    MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand, MediaEnginePort,
-    MediaInspectCommand, MediaInspectResultDto, PlatformIntegration, ProbeOutcome,
-    ProtocolRouterByteSource, ResourceRequest, TransportMetrics, VolumeSpaceLedger,
+    AppConfig, AppResult, ByteSource, ByteStream, FileSinkFactory, MediaDownloadDispatchAckDto,
+    MediaDownloadDispatchCommand, MediaEnginePort, MediaInspectCommand, MediaInspectResultDto,
+    PlatformIntegration, ProbeOutcome, ProtocolRouterByteSource, ResourceRequest, TransportMetrics,
 };
 use vortex_domain::{ByteRange, Clock};
 use vortex_error::{ErrorCode, TraceId, VortexError};
@@ -30,7 +28,6 @@ use vortex_media::{
     MediaToolchainConfig, MediaToolchainManager, VortexMediaEngineAdapter,
 };
 use vortex_net::{HttpByteSource, HttpClientConfig};
-use vortex_observability::sanitize_path_for_export;
 use vortex_proto_ftp::{FtpByteSource, FtpClientConfig};
 
 /// Pinned non-zero `32`-byte Ed25519 release public key for signed media toolchain manifests (`C4-002`).
@@ -440,112 +437,12 @@ impl MediaEnginePort for HotReloadMediaEngine {
     }
 }
 
-/// Spawns a live `AppConfig`-subscribing disk space watchdog re-anchoring immediately when
-/// `default_download_dir` or `min_free_disk_bytes` changes (`C4-005`).
-pub fn spawn_config_aware_disk_space_monitor(
-    ledger: Arc<dyn VolumeSpaceLedger>,
-    mut config_rx: watch::Receiver<Arc<AppConfig>>,
-    poll_interval: Duration,
-    event_bus: Arc<dyn EventBus>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                changed = config_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let cfg = Arc::clone(&config_rx.borrow_and_update());
-                    check_disk_once(&ledger, &cfg.default_download_dir, cfg.min_free_disk_bytes.get(), &event_bus).await;
-                }
-                _ = ticker.tick() => {
-                    let cfg = Arc::clone(&config_rx.borrow());
-                    check_disk_once(&ledger, &cfg.default_download_dir, cfg.min_free_disk_bytes.get(), &event_bus).await;
-                }
-            }
-        }
-    })
-}
-
-async fn check_disk_once(
-    ledger: &Arc<dyn VolumeSpaceLedger>,
-    monitored_dir: &Path,
-    min_free_bytes: u64,
-    event_bus: &Arc<dyn EventBus>,
-) {
-    let check_ledger = Arc::clone(ledger);
-    let check_dir = monitored_dir.to_path_buf();
-    let free_res = tokio::task::spawn_blocking(move || {
-        check_ledger.available_bytes(&check_dir, TraceId::new())
-    })
-    .await;
-    if let Ok(Ok(free)) = free_res
-        && free < min_free_bytes
-    {
-        tracing::warn!(
-            error_code = %ErrorCode::DiskInsufficientSpace,
-            dir = %sanitize_path_for_export(&monitored_dir.display().to_string(), None),
-            free_bytes = free,
-            "Live disk monitor detected free space below safety threshold"
-        );
-        event_bus.publish(AppEvent::LowDiskSpace {
-            target_dir: monitored_dir.to_path_buf(),
-            free_bytes: free,
-        });
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::Mutex;
-
-    use vortex_application::SpaceReservationId;
     use vortex_media::is_all_zero_public_key;
 
     use super::*;
-
-    struct FakeLedger {
-        probed_dirs: Mutex<Vec<PathBuf>>,
-    }
-
-    impl VolumeSpaceLedger for FakeLedger {
-        fn reserve(
-            &self,
-            _target_dir: &Path,
-            _bytes: u64,
-            _min_free_reserve: u64,
-            _trace_id: TraceId,
-        ) -> AppResult<SpaceReservationId> {
-            Ok(SpaceReservationId(1))
-        }
-
-        fn record_written(&self, _reservation: SpaceReservationId, _delta_bytes: u64) {}
-
-        fn release(&self, _reservation: SpaceReservationId) {}
-
-        fn check_file_size_supported(
-            &self,
-            _target_dir: &Path,
-            _file_size_bytes: u64,
-            _trace_id: TraceId,
-        ) -> AppResult<()> {
-            Ok(())
-        }
-
-        fn available_bytes(&self, target_dir: &Path, _trace_id: TraceId) -> AppResult<u64> {
-            self.probed_dirs
-                .lock()
-                .unwrap()
-                .push(target_dir.to_path_buf());
-            Ok(1024) // Below 64 MiB reserve -> triggers LowDiskSpace
-        }
-    }
 
     #[test]
     fn bootstrap_pins_non_zero_ed25519_key_applies_sync_pre_creation_dacl_and_strips_release_env_overrides()
@@ -614,49 +511,5 @@ mod tests {
         .unwrap_err();
         assert_eq!(fail_err.code(), ErrorCode::SecPolicyViolation);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn config_aware_disk_monitor_reanchors_immediately_on_default_download_dir_update() {
-        let initial_cfg = AppConfig::default();
-        let (tx, rx) = watch::channel(Arc::new(initial_cfg.clone()));
-        let bus = Arc::new(vortex_engine::BroadcastEventBus::default());
-        let mut sub = bus.subscribe_dual_plane();
-        let ledger = Arc::new(FakeLedger {
-            probed_dirs: Mutex::new(Vec::new()),
-        });
-        let cancel = CancellationToken::new();
-
-        let handle = spawn_config_aware_disk_space_monitor(
-            ledger.clone(),
-            rx,
-            Duration::from_secs(60),
-            bus,
-            cancel.clone(),
-        );
-
-        let new_dir = PathBuf::from(r"D:\VortexHotReloadTest");
-        let mut updated = initial_cfg;
-        updated.default_download_dir = new_dir.clone();
-        tx.send(Arc::new(updated)).unwrap();
-
-        let mut saw_new_dir = false;
-        for _ in 0..4 {
-            if let Ok(vortex_engine::EventRecvOutcome::Event(AppEvent::LowDiskSpace {
-                target_dir,
-                ..
-            })) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await
-                && target_dir == new_dir
-            {
-                saw_new_dir = true;
-                break;
-            }
-        }
-        assert!(
-            saw_new_dir,
-            "disk space monitor must re-anchor immediately to updated default_download_dir"
-        );
-        cancel.cancel();
-        handle.await.unwrap();
     }
 }

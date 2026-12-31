@@ -1,4 +1,4 @@
-//! Vortex Desktop Composition Root & Tauri 2 Shell (`vortex.exe` — `P1-T30`, `R4-T01`).
+//! Vortex Desktop Composition Root & Tauri 2 Shell (`vortex.exe` — `P1-T30`, `R4-T01`, `R5-T10`).
 //!
 //! Enforces:
 //! - `#![forbid(unsafe_code)]` across the entire desktop host crate (`R4-T01`)
@@ -17,37 +17,27 @@ mod command_helpers;
 mod commands;
 mod event_types;
 mod events;
-mod link_refresh_commands;
-mod queue_commands;
 mod runtime_adapters;
-mod system_commands;
+mod single_instance;
+mod tray;
 mod webview_policy;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimalloc::MiMalloc;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
-use vortex_application::ApplicationService;
 use vortex_error::TraceId;
-use vortex_ipc::{PROTOCOL_VERSION, SyncPipeClient, proto};
 use vortex_observability::ObservabilityHandle;
-use vortex_platform::{
-    GracefulShutdownCoordinator, SingleInstanceGuard, SingleInstanceOutcome,
-    query_current_user_validated_sid, user_named_pipe_path, verify_connected_pipe_owner_sid,
-};
+use vortex_platform::{GracefulShutdownCoordinator, SingleInstanceGuard, SingleInstanceOutcome};
 
-use crate::bootstrap::{BootstrappedCore, boot_vortex_core, resolve_data_dir, wired_layers};
+use crate::bootstrap::{BootstrappedCore, boot_vortex_core, resolve_data_dir};
 use crate::command_helpers::PendingOpenUrlBuffer;
 use crate::commands::{CoreState, build_specta_builder};
-use crate::events::{
-    TauriDesktopEventSink, TrayMenuHandles, native_chrome_strings, run_desktop_event_loop,
-};
-use crate::runtime_adapters::resolve_runtime_env_overrides;
+use crate::events::{TauriDesktopEventSink, run_desktop_event_loop};
+use crate::single_instance::{forward_to_existing_instance_and_exit, resolve_instance_sid};
+use crate::tray::{build_system_tray, wire_os_and_platform_exit_hooks};
 use crate::webview_policy::{WebViewDataDir, open_or_focus_main_window};
 
 #[global_allocator]
@@ -82,9 +72,12 @@ impl ExitCleanupGuard {
     /// Runs idempotent 6-stage shutdown, tears down OS shutdown window, flushes logs, and releases
     /// [`SingleInstanceGuard`] synchronously before process exit (`C4-004`).
     pub fn cleanup_before_process_exit(&self) {
-        let _ = self
+        if let Err(err) = self
             .rt_handle
-            .block_on(self.shutdown.execute(TraceId::new()));
+            .block_on(self.shutdown.execute(TraceId::new()))
+        {
+            tracing::warn!(error_code = %err.code(), "ExitCleanupGuard shutdown reported errors");
+        }
         if let Some(wnd) = self.shutdown.take_shutdown_window() {
             wnd.shutdown_and_join();
         }
@@ -97,80 +90,31 @@ impl ExitCleanupGuard {
             obs.flush();
             drop(obs);
         }
-        let _ = self
-            .single_instance
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        drop(
+            self.single_instance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
     }
 }
 
-fn forward_to_existing_instance_and_exit(sid: &str, cli_url: Option<String>) {
-    let tid = TraceId::new();
-    let pipe = user_named_pipe_path(sid);
-    let Ok(mut client) = SyncPipeClient::connect_verified_with_timeout(
-        &pipe,
-        Duration::from_millis(500),
-        tid,
-        |raw_pipe| verify_connected_pipe_owner_sid(raw_pipe, tid),
-    ) else {
-        return;
-    };
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
-    let hello = proto::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        message_id: TraceId::new().to_string(),
-        reply_to: String::new(),
-        trace_id: tid.to_string(),
-        timestamp_ms: now_ms,
-        body: Some(proto::envelope::Body::Hello(proto::HelloRequest {
-            client_kind: "desktop".to_owned(),
-            client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            min_supported_v: PROTOCOL_VERSION,
-            max_supported_v: PROTOCOL_VERSION,
-            capabilities: vec!["bring-to-front".to_owned()],
-        })),
-    };
-    if client.send_envelope(&hello).is_err()
-        || !matches!(
-            client.recv_envelope(),
-            Ok(Some(proto::Envelope {
-                body: Some(proto::envelope::Body::HelloAck(_)),
-                ..
-            }))
-        )
-    {
-        return;
-    }
-    let env = proto::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        message_id: TraceId::new().to_string(),
-        reply_to: String::new(),
-        trace_id: tid.to_string(),
-        timestamp_ms: now_ms,
-        body: Some(proto::envelope::Body::BringToFront(proto::BringToFront {
-            open_url: cli_url,
-        })),
-    };
-    let _ = client.send_envelope(&env);
-    let _ = client.recv_envelope();
-}
-
+#[derive(Debug, PartialEq, Eq)]
 struct CliFlags {
     background_only: bool,
     headless_core: bool,
     cli_open_url: Option<String>,
 }
 
-fn parse_cli_flags() -> CliFlags {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let background_only = args.iter().any(|a| a == "--background");
-    let headless_core = args.iter().any(|a| a == "--headless-core");
-    let cli_open_url = args
+fn parse_cli_flags_from<I, S>(args: I) -> CliFlags
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let background_only = collected.iter().any(|a| a == "--background");
+    let headless_core = collected.iter().any(|a| a == "--headless-core");
+    let cli_open_url = collected
         .iter()
         .find(|a| a.starts_with("http://") || a.starts_with("https://"))
         .cloned();
@@ -181,118 +125,18 @@ fn parse_cli_flags() -> CliFlags {
     }
 }
 
-fn resolve_instance_sid(trace_id: TraceId) -> Option<String> {
-    if let Some(override_sid) = resolve_runtime_env_overrides().pipe_sid_override {
-        return Some(override_sid);
-    }
-    query_current_user_validated_sid(trace_id)
-        .ok()
-        .map(|s| s.as_str().to_owned())
-}
-
-fn build_system_tray(
-    handle: &AppHandle,
-    lang: &str,
-    app_service: Arc<ApplicationService>,
-    shutdown: Arc<GracefulShutdownCoordinator>,
-    quit_flag: Arc<AtomicBool>,
-) -> tauri::Result<(TrayIcon, TrayMenuHandles)> {
-    let chrome = native_chrome_strings(lang);
-    let open_item = MenuItem::with_id(handle, "open", chrome.tray_open, true, None::<&str>)?;
-    let pause_item = MenuItem::with_id(
-        handle,
-        "pause_all",
-        chrome.tray_pause_all,
-        true,
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(handle, "quit", chrome.tray_quit, true, None::<&str>)?;
-    let tray_menu = Menu::with_items(handle, &[&open_item, &pause_item, &quit_item])?;
-
-    let mut tray_builder = TrayIconBuilder::new()
-        .menu(&tray_menu)
-        .tooltip(chrome.tray_idle_tooltip)
-        .on_menu_event(move |app_h, ev| match ev.id.as_ref() {
-            "open" => open_or_focus_main_window(app_h),
-            "pause_all" => {
-                let svc = Arc::clone(&app_service);
-                tauri::async_runtime::spawn(async move {
-                    let _ = svc.pause_all(TraceId::new()).await;
-                });
-            }
-            "quit" => {
-                quit_flag.store(true, Ordering::SeqCst);
-                let sc = Arc::clone(&shutdown);
-                let h = app_h.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = sc.execute(TraceId::new()).await;
-                    h.exit(0);
-                });
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, ev| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                open_or_focus_main_window(tray.app_handle());
-            }
-        });
-
-    if let Some(default_icon) = handle.default_window_icon().cloned() {
-        tray_builder = tray_builder.icon(default_icon);
-    }
-    let tray_icon = tray_builder.build(handle)?;
-    Ok((
-        tray_icon,
-        TrayMenuHandles {
-            open: open_item,
-            pause_all: pause_item,
-            quit: quit_item,
-        },
-    ))
-}
-
-fn wire_os_and_platform_exit_hooks(
-    handle: &AppHandle,
-    core: &BootstrappedCore,
-    quit_flag: &Arc<AtomicBool>,
-) {
-    // Wire Stage-6 Post-WAL hook so OS `WM_ENDSESSION` / `Ctrl+C` cleanly exits the Tauri loop (`C4-004`).
-    let exit_handle = handle.clone();
-    let exit_flag = Arc::clone(quit_flag);
-    core.shutdown.register_post_wal_hook(Arc::new(move || {
-        exit_flag.store(true, Ordering::SeqCst);
-        exit_handle.exit(0);
-    }));
-
-    // Wire `PlatformIntegration::request_app_exit` (`R3-T11` / `PostCompleteAction::ExitVortex`).
-    let platform_exit_handle = handle.clone();
-    let platform_exit_flag = Arc::clone(quit_flag);
-    let platform_shutdown = Arc::clone(&core.shutdown);
-    core.platform.register_app_exit_hook(Arc::new(move |tid| {
-        platform_exit_flag.store(true, Ordering::SeqCst);
-        let sc = Arc::clone(&platform_shutdown);
-        let h = platform_exit_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = sc.execute(tid).await;
-            h.exit(0);
-        });
-        Ok(())
-    }));
-}
-
 fn run_headless_core(
     rt: &tokio::runtime::Runtime,
     core: BootstrappedCore,
     single_instance: SingleInstanceGuard,
 ) -> ExitCode {
     rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = core.shutdown.execute(TraceId::new()).await;
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "Failed waiting for Ctrl+C in headless core mode");
+        }
+        if let Err(err) = core.shutdown.execute(TraceId::new()).await {
+            tracing::warn!(error_code = %err.code(), "Headless core shutdown reported errors");
+        }
     });
     if let Some(wnd) = core.shutdown.take_shutdown_window() {
         wnd.shutdown_and_join();
@@ -314,7 +158,9 @@ fn handle_main_window_event(
             let state = window.state::<CoreState>();
             if state.app.current_config().warm_instant_webview {
                 api.prevent_close();
-                let _ = window.hide();
+                if let Err(err) = window.hide() {
+                    tracing::debug!(error = %err, "Failed hiding warm main window to tray");
+                }
             }
         }
         WindowEvent::Destroyed if window.label() == "main" => {
@@ -322,6 +168,47 @@ fn handle_main_window_event(
         }
         _ => {}
     }
+}
+
+fn setup_desktop_runtime(
+    handle: &AppHandle,
+    core: &BootstrappedCore,
+    setup_pending: PendingOpenUrlBuffer,
+    rt_setup: &tokio::runtime::Handle,
+    user_quit_requested: Arc<AtomicBool>,
+    background_only: bool,
+) -> tauri::Result<()> {
+    let initial_cfg = core.app.current_config();
+    let (tray_icon, tray_items) = build_system_tray(
+        handle,
+        &initial_cfg.language,
+        Arc::clone(&core.app),
+        Arc::clone(&core.shutdown),
+        Arc::clone(&user_quit_requested),
+    )?;
+    wire_os_and_platform_exit_hooks(handle, core, &user_quit_requested);
+
+    let sink = Arc::new(TauriDesktopEventSink::new(
+        handle.clone(),
+        tray_icon,
+        tray_items,
+        Arc::clone(&core.app),
+        Arc::clone(&core.shutdown),
+        user_quit_requested,
+    ));
+    let fwd_join = rt_setup.spawn(run_desktop_event_loop(
+        core.event_bus.subscribe_dual_plane(),
+        sink,
+        setup_pending,
+        initial_cfg,
+        core.shutdown.token(),
+    ));
+    core.shutdown.register_background_task(fwd_join);
+
+    if !background_only {
+        open_or_focus_main_window(handle);
+    }
+    Ok(())
 }
 
 fn run_tauri_shell(
@@ -332,8 +219,10 @@ fn run_tauri_shell(
 ) -> ExitCode {
     tauri::async_runtime::set(rt_handle.clone());
     let pending_urls = PendingOpenUrlBuffer::new();
-    if let Some(url) = flags.cli_open_url.as_deref() {
-        let _ = pending_urls.enqueue_url_if_valid(url);
+    if let Some(url) = flags.cli_open_url.as_deref()
+        && !pending_urls.enqueue_url_if_valid(url)
+    {
+        tracing::warn!("Rejected invalid CLI startup URL argument");
     }
     let background_only = flags.background_only;
     let user_quit_requested = Arc::new(AtomicBool::new(false));
@@ -393,50 +282,8 @@ fn run_tauri_shell(
     ExitCode::SUCCESS
 }
 
-fn setup_desktop_runtime(
-    handle: &AppHandle,
-    core: &BootstrappedCore,
-    setup_pending: PendingOpenUrlBuffer,
-    rt_setup: &tokio::runtime::Handle,
-    user_quit_requested: Arc<AtomicBool>,
-    background_only: bool,
-) -> tauri::Result<()> {
-    let initial_cfg = core.app.current_config();
-    let (tray_icon, tray_items) = build_system_tray(
-        handle,
-        &initial_cfg.language,
-        Arc::clone(&core.app),
-        Arc::clone(&core.shutdown),
-        Arc::clone(&user_quit_requested),
-    )?;
-    wire_os_and_platform_exit_hooks(handle, core, &user_quit_requested);
-
-    let sink = Arc::new(TauriDesktopEventSink::new(
-        handle.clone(),
-        tray_icon,
-        tray_items,
-        Arc::clone(&core.app),
-        Arc::clone(&core.shutdown),
-        user_quit_requested,
-    ));
-    let fwd_join = rt_setup.spawn(run_desktop_event_loop(
-        core.event_bus.subscribe_dual_plane(),
-        sink,
-        setup_pending,
-        initial_cfg,
-        core.shutdown.token(),
-    ));
-    core.shutdown.register_background_task(fwd_join);
-
-    if !background_only {
-        open_or_focus_main_window(handle);
-    }
-    Ok(())
-}
-
 fn main() -> ExitCode {
-    let _ = wired_layers();
-    let flags = parse_cli_flags();
+    let flags = parse_cli_flags_from(std::env::args().skip(1));
     let boot_trace = TraceId::new();
 
     // Fail closed if OS token SID query fails (zero synthetic fallback SID — `C4-002`).
@@ -474,6 +321,28 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_cli_flags_handles_background_headless_and_http_urls() {
+        let flags = parse_cli_flags_from([
+            "--background",
+            "file:///C:/Windows/win.ini",
+            "https://cdn.example/release.iso",
+        ]);
+        assert_eq!(
+            flags,
+            CliFlags {
+                background_only: true,
+                headless_core: false,
+                cli_open_url: Some("https://cdn.example/release.iso".to_owned()),
+            }
+        );
+
+        let headless = parse_cli_flags_from(["--headless-core"]);
+        assert!(headless.headless_core);
+        assert!(!headless.background_only);
+        assert!(headless.cli_open_url.is_none());
+    }
 
     #[test]
     fn w4_t02_exit_cleanup_guard_drains_shutdown_and_releases_single_instance_mutex_immediately() {

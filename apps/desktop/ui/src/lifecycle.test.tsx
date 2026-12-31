@@ -5,7 +5,9 @@ import { App } from "./App.js";
 import { createDomHarness } from "./__tests__/domHarness.js";
 import { vortexApi, type DownloadSummaryDto } from "./bindings/client.js";
 import { resetDevMockState } from "./bindings/devMock.js";
-import { useDownloadsStore } from "./features/downloads/store.js";
+import { useCaptureStore } from "./features/capture/index.js";
+import { useDownloadsStore } from "./features/downloads/index.js";
+import { useSettingsStore } from "./features/settings/index.js";
 import { ensureI18n } from "./shared/i18n/index.js";
 
 function makeRow(id: string, fileName: string, stateSlug = "completed"): DownloadSummaryDto {
@@ -41,10 +43,11 @@ describe("React 19 Lifecycle Hygiene, Cold-Boot Handshake & Sequenced Refresh (C
       activeStateFilter: null,
       activeCategoryFilter: null,
       searchQuery: "",
-      stagedQueue: [],
       inspectorOpen: false,
       degradedMode: false,
     });
+    useCaptureStore.setState({ stagedQueue: [] });
+    useSettingsStore.setState({ settings: null, freeDiskBytes: null });
     await ensureI18n().changeLanguage("en");
   });
 

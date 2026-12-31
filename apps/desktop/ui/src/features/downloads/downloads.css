@@ -1,0 +1,182 @@
+/* Downloads Feature Slice: Virtualized Table Rows & Crafted Empty State (`C4-017`). */
+
+.vtx-table-viewport {
+  flex: 1;
+  block-size: 100%;
+  min-block-size: 240px;
+  overflow-y: auto;
+  position: relative;
+}
+
+.vtx-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) 92px minmax(140px, 1.1fr) 118px 146px;
+  align-items: center;
+  gap: var(--vtx-space-3);
+  padding-inline: var(--vtx-space-4);
+  border-block-end: 1px solid var(--vtx-border-subtle);
+  cursor: pointer;
+  transition: background-color var(--vtx-duration-micro) var(--vtx-ease-standard);
+}
+
+.vtx-row:hover {
+  background: var(--vtx-bg-elevated);
+}
+
+.vtx-row-selected {
+  background: var(--vtx-brand-subtle);
+}
+
+.vtx-row-file {
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-3);
+  min-inline-size: 0;
+}
+
+.vtx-row-filename {
+  font-weight: 600;
+  color: var(--vtx-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vtx-row-meta {
+  font-size: 11px;
+  color: var(--vtx-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vtx-row-size {
+  font-size: 12px;
+  color: var(--vtx-text-secondary);
+}
+
+.vtx-row-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vtx-row-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--vtx-text-muted);
+}
+
+.vtx-progress-track {
+  inline-size: 100%;
+  block-size: 6px;
+  border-radius: var(--vtx-radius-pill);
+  background: var(--vtx-border-subtle);
+  overflow: hidden;
+}
+
+.vtx-progress-fill {
+  block-size: 100%;
+  border-radius: var(--vtx-radius-pill);
+  transition: inline-size var(--vtx-duration-ui) var(--vtx-ease-standard);
+}
+
+.vtx-progress-glow {
+  box-shadow: 0 0 10px var(--vtx-brand-primary);
+}
+
+.vtx-row-telemetry {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+
+.vtx-row-speed {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vtx-row-eta {
+  font-size: 11px;
+  color: var(--vtx-text-muted);
+}
+
+.vtx-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  opacity: 0.78;
+  transition: opacity var(--vtx-duration-micro) var(--vtx-ease-standard);
+}
+
+.vtx-row:hover .vtx-row-actions,
+.vtx-row:focus-within .vtx-row-actions,
+.vtx-row-selected .vtx-row-actions {
+  opacity: 1;
+}
+
+/* Crafted Empty State Illustration */
+
+.vtx-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--vtx-space-4);
+  padding: var(--vtx-space-8);
+  text-align: center;
+}
+
+.vtx-empty-orbital {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 124px;
+  block-size: 124px;
+}
+
+.vtx-empty-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px dashed var(--vtx-border-strong);
+}
+
+.vtx-empty-ring-outer {
+  inset: 0;
+  opacity: 0.55;
+}
+
+.vtx-empty-ring-inner {
+  inset: 16px;
+  border-color: var(--vtx-brand-primary);
+  opacity: 0.4;
+}
+
+.vtx-empty-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.vtx-empty-subtitle {
+  margin: 0;
+  max-inline-size: 460px;
+  color: var(--vtx-text-secondary);
+}
+
+.vtx-empty-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-block: 6px;
+  padding-inline: 12px;
+  border-radius: var(--vtx-radius-pill);
+  background: var(--vtx-tint-success);
+  color: var(--vtx-status-success);
+  font-size: 12px;
+  font-weight: 500;
+}

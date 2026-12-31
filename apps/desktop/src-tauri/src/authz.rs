@@ -2,8 +2,6 @@
 //! sanitization + rate limiting, diagnostic `.zip` destination validation, and `TH-23` backend
 //! completed-executable launch gate (`C4-006`, `BP01 §2.7`).
 
-#![allow(clippy::result_large_err)]
-
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Mutex, OnceLock};
@@ -43,6 +41,17 @@ pub enum CallerWindow {
     Confirm,
 }
 
+/// Boxed IPC command result keeping `Err` at 8 bytes (`0` `clippy::result_large_err` waivers).
+pub type CmdResult<T> = Result<T, Box<ApiError>>;
+
+pub(crate) fn box_api_err(err: ApiError) -> Box<ApiError> {
+    Box::new(err)
+}
+
+pub(crate) fn map_vortex_err(err: vortex_error::VortexError) -> Box<ApiError> {
+    Box::new(err.into_api_error())
+}
+
 /// Verifies `label` against `required` (`WindowAuthorizationGuard`, fail-closed `VTX-SEC-001`).
 ///
 /// # Errors
@@ -51,21 +60,24 @@ pub fn authorize_window_label(
     label: &str,
     required: WindowRole,
     trace_id: TraceId,
-) -> Result<CallerWindow, ApiError> {
+) -> CmdResult<CallerWindow> {
     let caller = match label {
         "main" => CallerWindow::Main,
         "confirm" => CallerWindow::Confirm,
         _ => {
-            return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                .with_technical_detail("Rejected IPC invocation from unauthorized window label"));
+            return Err(box_api_err(
+                ApiError::new(ErrorCode::SecPolicyViolation, trace_id).with_technical_detail(
+                    "Rejected IPC invocation from unauthorized window label",
+                ),
+            ));
         }
     };
     if required == WindowRole::MainOnly && caller != CallerWindow::Main {
-        return Err(
+        return Err(box_api_err(
             ApiError::new(ErrorCode::SecPolicyViolation, trace_id).with_technical_detail(
                 "Privileged command denied to compact confirmation window (TB4)",
             ),
-        );
+        ));
     }
     Ok(caller)
 }
@@ -78,7 +90,7 @@ pub fn authorize_window(
     window: &tauri::WebviewWindow,
     required: WindowRole,
     trace_id: TraceId,
-) -> Result<CallerWindow, ApiError> {
+) -> CmdResult<CallerWindow> {
     authorize_window_label(window.label(), required, trace_id)
 }
 
@@ -102,7 +114,7 @@ impl FrontendLogLimiter {
         let minute_ago = now.checked_sub(Duration::from_secs(60));
         while let Some(&oldest) = self.timestamps.front() {
             if minute_ago.is_some_and(|cutoff| oldest < cutoff) {
-                let _ = self.timestamps.pop_front();
+                self.timestamps.pop_front();
             } else {
                 break;
             }
@@ -126,7 +138,7 @@ impl FrontendLogLimiter {
 }
 
 /// Global process-wide rate limiter for `cmd_log_frontend_error`.
-pub fn check_global_frontend_log_rate_limit(trace_id: TraceId) -> Result<(), ApiError> {
+pub fn check_global_frontend_log_rate_limit(trace_id: TraceId) -> CmdResult<()> {
     static LIMITER: OnceLock<Mutex<FrontendLogLimiter>> = OnceLock::new();
     let limiter = LIMITER.get_or_init(|| Mutex::new(FrontendLogLimiter::new()));
     let allowed = limiter
@@ -134,8 +146,10 @@ pub fn check_global_frontend_log_rate_limit(trace_id: TraceId) -> Result<(), Api
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .allow_at(Instant::now());
     if !allowed {
-        return Err(ApiError::new(ErrorCode::IpcRateLimited, trace_id)
-            .with_technical_detail("Frontend error logging rate limit exceeded"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::IpcRateLimited, trace_id)
+                .with_technical_detail("Frontend error logging rate limit exceeded"),
+        ));
     }
     Ok(())
 }
@@ -172,17 +186,19 @@ pub fn validate_open_downloaded_file_policy(
     file_name: &str,
     confirm_high_risk: bool,
     trace_id: TraceId,
-) -> Result<(), ApiError> {
+) -> CmdResult<()> {
     if state_slug != "completed" {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Cannot open a download that is not in Completed state"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Cannot open a download that is not in Completed state"),
+        ));
     }
     if is_high_risk_executable_extension(file_name) && !confirm_high_risk {
-        return Err(
+        return Err(box_api_err(
             ApiError::new(ErrorCode::SecPolicyViolation, trace_id).with_technical_detail(
                 "High-risk executable launch requires explicit user confirmation (TH-23)",
             ),
-        );
+        ));
     }
     Ok(())
 }
@@ -196,29 +212,37 @@ pub fn validate_diagnostic_export_path(
     dest: &Path,
     data_dir: &Path,
     trace_id: TraceId,
-) -> Result<PathBuf, ApiError> {
+) -> CmdResult<PathBuf> {
     let raw = dest.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Diagnostic export path cannot be empty or contain NUL"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Diagnostic export path cannot be empty or contain NUL"),
+        ));
     }
     if !dest.is_absolute() || raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Diagnostic export path must be a local absolute path"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Diagnostic export path must be a local absolute path"),
+        ));
     }
     for comp in dest.components() {
         match comp {
             Component::ParentDir => {
-                return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                    .with_technical_detail("Diagnostic export path must not contain traversal"));
+                return Err(box_api_err(
+                    ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                        .with_technical_detail("Diagnostic export path must not contain traversal"),
+                ));
             }
             Component::Prefix(p) => match p.kind() {
                 Prefix::UNC(_, _)
                 | Prefix::VerbatimUNC(_, _)
                 | Prefix::DeviceNS(_)
                 | Prefix::Verbatim(_) => {
-                    return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                        .with_technical_detail("Diagnostic export blocks UNC/device paths"));
+                    return Err(box_api_err(
+                        ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                            .with_technical_detail("Diagnostic export blocks UNC/device paths"),
+                    ));
                 }
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
             },
@@ -230,18 +254,24 @@ pub fn validate_diagnostic_export_path(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if !has_zip_ext {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Diagnostic export destination must have a .zip extension"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Diagnostic export destination must have a .zip extension"),
+        ));
     }
     if path_is_inside_dir(dest, data_dir) {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Diagnostic export cannot write inside Vortex data_dir"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Diagnostic export cannot write inside Vortex data_dir"),
+        ));
     }
     if let Ok(meta) = std::fs::symlink_metadata(dest)
         && meta.file_type().is_symlink()
     {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Diagnostic export refuses symlink target"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Diagnostic export refuses symlink target"),
+        ));
     }
     Ok(dest.to_path_buf())
 }

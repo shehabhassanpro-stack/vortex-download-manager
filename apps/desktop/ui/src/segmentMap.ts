@@ -34,24 +34,3 @@ export function generateDemoSegmentMap(workerCount = 8): Uint8Array {
 
   return bins;
 }
-
-/** Counts completed, active, and remaining bins for summary display and tests. */
-export function summarizeSegmentBins(bins: Uint8Array): {
-  readonly completed: number;
-  readonly active: number;
-  readonly remaining: number;
-} {
-  let completed = 0;
-  let active = 0;
-  let remaining = 0;
-  for (const val of bins) {
-    if (val === 1) {
-      completed += 1;
-    } else if (val >= 2 && val <= 33) {
-      active += 1;
-    } else {
-      remaining += 1;
-    }
-  }
-  return { completed, active, remaining };
-}

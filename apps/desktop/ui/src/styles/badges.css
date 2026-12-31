@@ -1,0 +1,95 @@
+/* Semantic Pills, File-Type Badges, Inline Status Indicators & Keycap Hints (`C4-017`). */
+
+.vtx-file-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--vtx-radius-card);
+  flex-shrink: 0;
+}
+
+.vtx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-block: 2px;
+  padding-inline: 8px;
+  border-radius: var(--vtx-radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--vtx-bg-elevated);
+  color: var(--vtx-text-secondary);
+}
+
+.vtx-pill-cyan {
+  background: var(--vtx-tint-program);
+  color: var(--vtx-brand-cyan);
+}
+
+.vtx-pill-success {
+  background: var(--vtx-tint-success);
+  color: var(--vtx-status-success);
+}
+
+.vtx-pill-warning {
+  background: var(--vtx-tint-warning);
+  color: var(--vtx-status-warning);
+}
+
+.vtx-pill-danger {
+  color: var(--vtx-status-danger);
+  border: 1px solid var(--vtx-status-danger);
+  background: var(--vtx-tint-danger);
+}
+
+.vtx-inline-warn {
+  padding: var(--vtx-space-2) var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  background: var(--vtx-tint-warning);
+  border: 1px solid var(--vtx-status-warning);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vtx-inline-warn-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vtx-status-warning);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.vtx-inline-error {
+  padding: var(--vtx-space-2) var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  background: var(--vtx-tint-danger);
+  color: var(--vtx-status-danger);
+  font-size: 12px;
+}
+
+.vtx-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vtx-status-success);
+  font-size: 12px;
+}
+
+.vtx-pulse-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: var(--vtx-status-success);
+  box-shadow: 0 0 8px var(--vtx-status-success);
+}
+
+.vtx-kbd-hint {
+  padding-block: 1px;
+  padding-inline: 6px;
+  border-radius: 4px;
+  background: var(--vtx-bg-elevated);
+  border: 1px solid var(--vtx-border-subtle);
+  font-size: 10px;
+}

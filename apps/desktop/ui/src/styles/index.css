@@ -1,0 +1,14 @@
+/* Feature-Sliced Vanilla CSS Entrypoint (`C4-017`, `100%` CSS Logical Properties). */
+
+@import "@vortex/design-tokens/tokens.css";
+@import "../shared/ui/shared-ui.css";
+@import "./base.css";
+@import "./layout.css";
+@import "./controls.css";
+@import "./badges.css";
+@import "./overlays.css";
+@import "../features/downloads/downloads.css";
+@import "../features/capture/capture.css";
+@import "../features/progress/progress.css";
+@import "../features/settings/settings.css";
+@import "../features/diagnostics/diagnostics.css";

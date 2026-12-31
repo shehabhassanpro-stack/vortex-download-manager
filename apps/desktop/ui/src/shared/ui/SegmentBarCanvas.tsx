@@ -1,5 +1,5 @@
 /**
- * 60 FPS `<canvas>` renderer for the 512-bin segment map (`Design-System.md` §4.2, `C4-020`).
+ * 60 FPS `<canvas>` renderer for the 512-bin segment map (`Design-System.md` §4.2, `C4-020`, `C4-026`).
  *
  * - Coalesces redraws through `ResizeObserver` + DPR `matchMedia` + `requestAnimationFrame`.
  * - Resizes backing store ONLY when `(targetW, targetH)` change (`0` 10 Hz GPU buffer reallocs).

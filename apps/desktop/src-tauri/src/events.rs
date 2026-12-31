@@ -143,27 +143,40 @@ impl DesktopEventSink for TauriDesktopEventSink {
     }
 
     fn set_tray_tooltip(&self, tooltip: String) {
-        let _ = self.tray_icon.set_tooltip(Some(tooltip));
+        if let Err(err) = self.tray_icon.set_tooltip(Some(tooltip)) {
+            tracing::debug!(error = %err, "Failed updating tray tooltip");
+        }
     }
 
     fn update_tray_language(&self, lang: &str) {
         let c = native_chrome_strings(lang);
-        let _ = self.tray_items.open.set_text(c.tray_open);
-        let _ = self.tray_items.pause_all.set_text(c.tray_pause_all);
-        let _ = self.tray_items.quit.set_text(c.tray_quit);
-        if let Some(confirm_win) = self.app_handle.get_webview_window("confirm") {
-            let _ = confirm_win.set_title(c.confirm_window_title);
+        if let Err(err) = self.tray_items.open.set_text(c.tray_open) {
+            tracing::debug!(error = %err, "Failed updating tray open menu label");
+        }
+        if let Err(err) = self.tray_items.pause_all.set_text(c.tray_pause_all) {
+            tracing::debug!(error = %err, "Failed updating tray pause_all menu label");
+        }
+        if let Err(err) = self.tray_items.quit.set_text(c.tray_quit) {
+            tracing::debug!(error = %err, "Failed updating tray quit menu label");
+        }
+        if let Some(confirm_win) = self.app_handle.get_webview_window("confirm")
+            && let Err(err) = confirm_win.set_title(c.confirm_window_title)
+        {
+            tracing::debug!(error = %err, "Failed updating confirm window title");
         }
     }
 
     fn show_toast(&self, title: String, body: String) {
-        let _ = self
+        if let Err(err) = self
             .app_handle
             .notification()
             .builder()
             .title(title)
             .body(body)
-            .show();
+            .show()
+        {
+            tracing::debug!(error = %err, "Failed presenting completion toast notification");
+        }
     }
 
     fn resolve_download_filename(
@@ -188,7 +201,9 @@ impl DesktopEventSink for TauriDesktopEventSink {
     fn trigger_graceful_exit(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             self.user_quit_requested.store(true, Ordering::SeqCst);
-            let _ = self.shutdown.execute(TraceId::new()).await;
+            if let Err(err) = self.shutdown.execute(TraceId::new()).await {
+                tracing::warn!(error_code = %err.code(), "Graceful exit hook reported shutdown error");
+            }
             self.app_handle.exit(0);
         })
     }

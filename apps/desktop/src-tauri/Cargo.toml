@@ -34,9 +34,7 @@ vortex-platform.workspace = true
 
 mimalloc.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 specta.workspace = true
-specta-typescript.workspace = true
 tauri.workspace = true
 tauri-plugin-notification.workspace = true
 tauri-specta.workspace = true
@@ -45,4 +43,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+specta-typescript.workspace = true
 vortex-ipc = { workspace = true, features = ["server", "test-utils"] }

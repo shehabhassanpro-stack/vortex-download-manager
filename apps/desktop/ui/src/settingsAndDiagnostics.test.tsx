@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDomHarness, setInputValue } from "./__tests__/domHarness.js";
 import { vortexApi, type AppConfigDto } from "./bindings/client.js";
 import { resetDevMockState } from "./bindings/devMock.js";
-import { DiagnosticsPanel } from "./features/diagnostics/DiagnosticsPanel.js";
-import { SettingsModal } from "./features/settings/SettingsModal.js";
+import { DiagnosticsPanel } from "./features/diagnostics/index.js";
+import { SettingsModal } from "./features/settings/index.js";
 import { ensureI18n } from "./shared/i18n/index.js";
 
 const SAMPLE_CONFIG: AppConfigDto = {
@@ -158,9 +158,12 @@ describe("SettingsModal Rollback/Controls & DiagnosticsPanel Localization/Pollin
         settingsHarness.container.querySelector('[data-testid="setting-allow-private-net"]'),
       ).not.toBeNull();
 
-      // Host input normalizes URL "https://ads.test/p" -> "ads.test"
-      const hostInput = settingsHarness.container.querySelector<HTMLInputElement>("#vtx-add-host");
+      // Host input normalizes URL "https://ads.test/p" -> "ads.test" and uses dynamic useId() (C4-027)
+      const hostInput = settingsHarness.container.querySelector<HTMLInputElement>(
+        '[data-testid="input-add-host"]',
+      );
       expect(hostInput).not.toBeNull();
+      expect(hostInput?.id).not.toBe("vtx-add-host");
       if (hostInput !== null) {
         await setInputValue(settingsHarness.dom, hostInput, "https://ads.test/p");
       }

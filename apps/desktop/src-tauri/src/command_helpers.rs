@@ -1,8 +1,6 @@
 //! Strict Tauri command input validation, single-flight modal folder picker guard, and cold-boot
 //! `PendingOpenUrlBuffer` (`C4-004`, `C4-007`, `BP02 §2.7.2`, `BP04 §2.2.4`).
 
-#![allow(clippy::result_large_err)]
-
 use std::collections::VecDeque;
 use std::path::{Component, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +10,8 @@ use vortex_application::ClipboardUrlDetectedDto;
 use vortex_domain::{CanonicalUrl, CategoryId, DownloadId, QueueId};
 use vortex_error::{ApiError, ErrorCode, TraceId};
 
+use crate::authz::{CmdResult, box_api_err};
+
 /// Maximum queued cold-boot URLs buffered before `WebView2` mounts (`C4-004`).
 pub const MAX_PENDING_OPEN_URLS: usize = 64;
 
@@ -20,10 +20,12 @@ pub const MAX_PENDING_OPEN_URLS: usize = 64;
 ///
 /// # Errors
 /// Returns `ErrorCode::SecPolicyViolation` carrying the caller's exact `trace_id`.
-pub fn parse_download_id(raw: &str, trace_id: TraceId) -> Result<DownloadId, ApiError> {
+pub fn parse_download_id(raw: &str, trace_id: TraceId) -> CmdResult<DownloadId> {
     DownloadId::parse(raw).map_err(|_| {
-        ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Invalid DownloadId UUID format")
+        box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Invalid DownloadId UUID format"),
+        )
     })
 }
 
@@ -31,10 +33,12 @@ pub fn parse_download_id(raw: &str, trace_id: TraceId) -> Result<DownloadId, Api
 ///
 /// # Errors
 /// Returns `ErrorCode::SecPolicyViolation` carrying `trace_id`.
-pub fn parse_queue_id(raw: &str, trace_id: TraceId) -> Result<QueueId, ApiError> {
+pub fn parse_queue_id(raw: &str, trace_id: TraceId) -> CmdResult<QueueId> {
     QueueId::new(raw).map_err(|_| {
-        ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Invalid QueueId format")
+        box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Invalid QueueId format"),
+        )
     })
 }
 
@@ -45,44 +49,51 @@ pub fn parse_queue_id(raw: &str, trace_id: TraceId) -> Result<QueueId, ApiError>
 pub fn parse_optional_category_id(
     raw: Option<&str>,
     trace_id: TraceId,
-) -> Result<Option<CategoryId>, ApiError> {
+) -> CmdResult<Option<CategoryId>> {
     match raw {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
         Some(s) => CategoryId::new(s).map(Some).map_err(|_| {
-            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                .with_technical_detail("Invalid category_id slug")
+            box_api_err(
+                ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                    .with_technical_detail("Invalid category_id slug"),
+            )
         }),
     }
 }
 
-fn validate_local_absolute_dir(
-    raw: &str,
-    label: &str,
-    trace_id: TraceId,
-) -> Result<PathBuf, ApiError> {
+fn validate_local_absolute_dir(raw: &str, label: &str, trace_id: TraceId) -> CmdResult<PathBuf> {
     if raw.contains('\0') || raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail(format!("{label} must be a local non-UNC path without NUL")));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail(format!("{label} must be a local non-UNC path without NUL")),
+        ));
     }
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail(format!("{label} must be an absolute local directory path")));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail(format!("{label} must be an absolute local directory path")),
+        ));
     }
     for comp in path.components() {
         match comp {
             Component::ParentDir => {
-                return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                    .with_technical_detail(format!("{label} must not contain parent traversal")));
+                return Err(box_api_err(
+                    ApiError::new(ErrorCode::SecPolicyViolation, trace_id).with_technical_detail(
+                        format!("{label} must not contain parent traversal"),
+                    ),
+                ));
             }
             Component::Prefix(p) => match p.kind() {
                 Prefix::UNC(_, _)
                 | Prefix::VerbatimUNC(_, _)
                 | Prefix::DeviceNS(_)
                 | Prefix::Verbatim(_) => {
-                    return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-                        .with_technical_detail(format!("{label} blocks UNC and device paths")));
+                    return Err(box_api_err(
+                        ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                            .with_technical_detail(format!("{label} blocks UNC and device paths")),
+                    ));
                 }
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
             },
@@ -99,7 +110,7 @@ fn validate_local_absolute_dir(
 pub fn validate_optional_save_dir(
     raw: Option<String>,
     trace_id: TraceId,
-) -> Result<Option<PathBuf>, ApiError> {
+) -> CmdResult<Option<PathBuf>> {
     match raw {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
@@ -111,11 +122,13 @@ pub fn validate_optional_save_dir(
 ///
 /// # Errors
 /// Returns `ErrorCode::SecPolicyViolation` for empty, relative, UNC, or traversal paths.
-pub fn validate_free_disk_dir(raw: &str, trace_id: TraceId) -> Result<PathBuf, ApiError> {
+pub fn validate_free_disk_dir(raw: &str, trace_id: TraceId) -> CmdResult<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Directory path cannot be empty"));
+        return Err(box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Directory path cannot be empty"),
+        ));
     }
     validate_local_absolute_dir(trimmed, "dir", trace_id)
 }
@@ -124,10 +137,12 @@ pub fn validate_free_disk_dir(raw: &str, trace_id: TraceId) -> Result<PathBuf, A
 ///
 /// # Errors
 /// Returns `ErrorCode::SecPolicyViolation` if the OS path contains invalid UTF-8 / unpaired surrogates.
-pub fn strict_path_to_utf8(path: PathBuf, trace_id: TraceId) -> Result<String, ApiError> {
+pub fn strict_path_to_utf8(path: PathBuf, trace_id: TraceId) -> CmdResult<String> {
     path.into_os_string().into_string().map_err(|_| {
-        ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
-            .with_technical_detail("Selected folder path is not valid UTF-8")
+        box_api_err(
+            ApiError::new(ErrorCode::SecPolicyViolation, trace_id)
+                .with_technical_detail("Selected folder path is not valid UTF-8"),
+        )
     })
 }
 
@@ -199,7 +214,7 @@ impl PendingOpenUrlBuffer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.urls.len() >= MAX_PENDING_OPEN_URLS {
-            let _ = st.urls.pop_front();
+            st.urls.pop_front();
         }
         st.urls.push_back(sanitized);
         true
@@ -217,7 +232,7 @@ impl PendingOpenUrlBuffer {
             return Some(sanitized);
         }
         if st.urls.len() >= MAX_PENDING_OPEN_URLS {
-            let _ = st.urls.pop_front();
+            st.urls.pop_front();
         }
         st.urls.push_back(sanitized);
         None

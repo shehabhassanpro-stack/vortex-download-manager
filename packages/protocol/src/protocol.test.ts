@@ -7,9 +7,7 @@ import {
   MAX_BATCH_LINKS,
   MAX_COOKIES_BYTES,
   MAX_ENVELOPE_ID_BYTES,
-  MAX_HEADER_COUNT,
   MAX_HEADER_NAME_BYTES,
-  MAX_HEADER_VALUE_BYTES,
   MAX_MEDIA_FORMAT_ID_BYTES,
   MAX_SAFE_JS_UINT,
   MAX_SUBTITLE_LANG_BYTES,
@@ -41,6 +39,7 @@ import {
   type ProtocolMessageType,
   type Recoverability,
 } from "./index.js";
+import { MAX_HEADER_COUNT, MAX_HEADER_VALUE_BYTES } from "./taxonomy.js";
 
 type AssertExact<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;

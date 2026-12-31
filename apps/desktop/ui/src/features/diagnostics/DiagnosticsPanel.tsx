@@ -1,10 +1,8 @@
 /**
- * Diagnostics & Live Logs Modal (`P1-T34`, `C4-025` / `W4-R4-14`).
+ * Diagnostics & Live Logs Modal (`P1-T34`, `C4-025`, `C4-026`).
  *
  * - 100% localized EN/AR labels (zero hardcoded English strings).
  * - Live `2s` `getRecentLogs` polling (paused on hover/scroll-up, cleaned up on unmount) + `[Refresh]`.
- * - Colors Core/SQLite green ONLY when `health.core_ok && health.db_ok`, and surfaces
- *   `health.quarantined_records` explicitly.
  * - Uses `pickFolder` before `exportDiagnosticBundle` with LTR-isolated output path.
  * - Inline `role="region"` bundle preview (zero nested `role="dialog"`), focus trap & Escape.
  * - Strictly zero JSX `style={{...}}` attributes (`style-src 'self'` CSP compliance).
@@ -12,20 +10,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AlertTriangle,
-  Cable,
-  CheckCircle2,
-  Database,
-  Globe,
-  HardDrive,
-  PackageCheck,
-  RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-  Wrench,
-  X,
-} from "lucide-react";
+import { CheckCircle2, PackageCheck, RefreshCw, ShieldCheck, Wrench, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
@@ -33,8 +18,9 @@ import {
   type HealthStatusDto,
   type LogEntryDto,
 } from "../../bindings/client.js";
-import { formatBytes } from "../../shared/lib/format.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
+import { BundlePreviewRegion } from "./BundlePreviewRegion.js";
+import { HealthGrid } from "./HealthGrid.js";
 
 const LOG_POLL_INTERVAL_MS = 2_000;
 
@@ -120,7 +106,6 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
     }
   }, [autoPreview, handlePreviewBundle, reloadDiagnostics]);
 
-  // Live 2s log polling while open (paused on hover or scroll-up)
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (pausePollRef.current) return;
@@ -201,8 +186,6 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
     }
   };
 
-  const coreHealthy = health !== null && health.core_ok && health.db_ok;
-
   const panelBody = (
     <section
       ref={panelRef}
@@ -243,87 +226,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
       </header>
 
       <div className="vtx-diagnostics-body">
-        {health !== null && (
-          <div className="vtx-health-grid">
-            <div className="vtx-health-card">
-              <div className="vtx-health-label">
-                <Database size={14} aria-hidden="true" /> {t("diagnostics.coreSqliteLabel")}
-              </div>
-              <strong
-                data-testid="diag-core-status"
-                className={`vtx-health-value ${coreHealthy ? "vtx-status-text-success" : "vtx-status-text-danger"}`}
-              >
-                {coreHealthy ? (
-                  <>
-                    <CheckCircle2 size={15} aria-hidden="true" /> {t("diagnostics.healthyWal")}
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle size={15} aria-hidden="true" /> {t("diagnostics.degradedStatus")}
-                  </>
-                )}
-              </strong>
-            </div>
-
-            <div className="vtx-health-card">
-              <div className="vtx-health-label">
-                <Cable size={14} aria-hidden="true" /> {t("diagnostics.pipeLabel")}
-              </div>
-              <strong
-                className={`vtx-health-value ${health.pipe_ok ? "vtx-status-text-success" : "vtx-status-text-warning"}`}
-              >
-                {health.pipe_ok ? (
-                  <>
-                    <CheckCircle2 size={15} aria-hidden="true" /> {t("diagnostics.pipeActive")}
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle size={15} aria-hidden="true" /> {t("diagnostics.pipeOffline")}
-                  </>
-                )}
-              </strong>
-            </div>
-
-            <div className="vtx-health-card">
-              <div className="vtx-health-label">
-                <HardDrive size={14} aria-hidden="true" /> {t("diagnostics.freeDiskLabel")}
-              </div>
-              <strong className="vtx-health-value vtx-tabular">
-                {formatBytes(health.free_disk_bytes)}
-              </strong>
-            </div>
-
-            <div className="vtx-health-card">
-              <div className="vtx-health-label">
-                <ShieldAlert size={14} aria-hidden="true" /> {t("diagnostics.quarantinedLabel")}
-              </div>
-              <strong
-                data-testid="diag-quarantined-records"
-                className={`vtx-health-value vtx-tabular ${health.quarantined_records > 0 ? "vtx-status-text-warning" : "vtx-status-text-success"}`}
-              >
-                {health.quarantined_records > 0
-                  ? t("diagnostics.quarantinedCount", { count: health.quarantined_records })
-                  : t("diagnostics.quarantinedNone")}
-              </strong>
-            </div>
-
-            <div className="vtx-health-card">
-              <div className="vtx-health-label">
-                <Globe size={14} aria-hidden="true" /> {t("diagnostics.browsersLabel")}
-              </div>
-              <div className="vtx-browser-badges">
-                {health.browsers.map((b) => (
-                  <span
-                    key={b.browser}
-                    className={`vtx-pill ${b.registered ? "vtx-pill-success" : "vtx-pill-warning"}`}
-                  >
-                    {b.browser}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
+        {health !== null && <HealthGrid health={health} />}
 
         <div className="vtx-diag-actions">
           <button
@@ -375,48 +278,13 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
           </div>
         )}
 
-        {/* Inline preview region — NEVER nested role="dialog" (`C4-025`) */}
         {bundlePreview !== null && (
-          <section
-            role="region"
-            aria-label={t("diagnostics.previewTitle")}
-            className="vtx-bundle-preview"
-          >
-            <strong>
-              {t("diagnostics.previewTitle")} (
-              <span className="vtx-tabular">{formatBytes(bundlePreview.total_zip_bytes)}</span>)
-            </strong>
-            <div className="vtx-status-inline">
-              <ShieldCheck size={14} aria-hidden="true" />
-              <span>{t("diagnostics.zeroLeakNote")}</span>
-            </div>
-            {bundlePreview.files.map((f) => (
-              <div key={f.name} className="vtx-bundle-file">
-                <div>
-                  <code className="vtx-ltr-isolate" dir="ltr">
-                    {f.name}
-                  </code>{" "}
-                  · <span className="vtx-tabular">{formatBytes(f.size_bytes)}</span>
-                </div>
-                <pre className="vtx-ltr-isolate vtx-bundle-excerpt" dir="ltr">
-                  {f.preview_excerpt}
-                </pre>
-              </div>
-            ))}
-            <div className="vtx-confirm-footer-end">
-              <button type="button" className="vtx-btn" onClick={() => setBundlePreview(null)}>
-                {t("diagnostics.closePreview")}
-              </button>
-              <button
-                type="button"
-                className="vtx-btn vtx-btn-primary"
-                disabled={busy}
-                onClick={() => void handleConfirmExport()}
-              >
-                {t("diagnostics.confirmExport")}
-              </button>
-            </div>
-          </section>
+          <BundlePreviewRegion
+            preview={bundlePreview}
+            busy={busy}
+            onClose={() => setBundlePreview(null)}
+            onConfirmExport={() => void handleConfirmExport()}
+          />
         )}
 
         <div

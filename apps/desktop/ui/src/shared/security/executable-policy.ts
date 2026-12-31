@@ -252,6 +252,59 @@ export function hasDeceptiveDoubleExtension(fileName: string): boolean {
   return false;
 }
 
+const COMPOUND_DISPLAY_EXTENSIONS = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"] as const;
+
+/**
+ * Extracts a leading-dot display extension for filename stem selection & `UX-M04` restore guards,
+ * supporting compound archive extensions (`.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`) and
+ * delegating single-extension resolution to [`extractFileExtension`].
+ */
+export function extractCompoundDisplayExtension(name: string): string {
+  const lower = name.toLowerCase();
+  for (const compound of COMPOUND_DISPLAY_EXTENSIONS) {
+    if (lower.endsWith(compound) && name.length > compound.length) {
+      return name.slice(name.length - compound.length);
+    }
+  }
+  const simple = extractFileExtension(name);
+  if (simple.length === 0 || simple.length > 11 || simple.includes(" ")) {
+    return "";
+  }
+  const dotExt = `.${simple}`;
+  return lower.endsWith(dotExt) && name.length > dotExt.length
+    ? name.slice(name.length - dotExt.length)
+    : dotExt;
+}
+
+/**
+ * Restores `originalExt` cleanly without duplicating partial compound prefixes or replaced extensions
+ * (e.g. `"archive.tar"` + `".tar.gz"` -> `"archive.tar.gz"`, `"report.txt"` + `".pdf"` -> `"report.pdf"`).
+ */
+export function replaceDisplayExtension(currentName: string, originalExt: string): string {
+  const trimmed = currentName.trim();
+  if (originalExt.length === 0) return trimmed;
+  const lower = trimmed.toLowerCase();
+  const origLower = originalExt.toLowerCase();
+  if (lower.endsWith(origLower)) return trimmed;
+
+  const firstPart = originalExt.slice(0, originalExt.lastIndexOf("."));
+  if (
+    firstPart.length > 1 &&
+    firstPart.startsWith(".") &&
+    lower.endsWith(firstPart.toLowerCase()) &&
+    trimmed.length > firstPart.length
+  ) {
+    return `${trimmed.slice(0, trimmed.length - firstPart.length)}${originalExt}`;
+  }
+
+  const currentExt = extractCompoundDisplayExtension(trimmed);
+  if (currentExt.length > 0 && trimmed.length > currentExt.length) {
+    return `${trimmed.slice(0, trimmed.length - currentExt.length)}${originalExt}`;
+  }
+
+  return `${trimmed.replace(/\.+$/, "")}${originalExt}`;
+}
+
 /** Produces a complete `TH-23` launch-risk assessment for UI confirmation dialogs. */
 export function assessExecutableLaunch(fileName: string): ExecutableLaunchAssessment {
   const extension = extractFileExtension(fileName);

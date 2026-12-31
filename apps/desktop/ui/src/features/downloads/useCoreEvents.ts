@@ -15,6 +15,8 @@ import {
   type ClipboardUrlDetectedDto,
   type PostActionCountdownDto,
 } from "../../bindings/client.js";
+import { useCaptureStore } from "../capture/index.js";
+import { useSettingsStore } from "../settings/index.js";
 import { useDownloadsStore } from "./store.js";
 
 /** Attaches a Tauri event listener safely under React 19 `<StrictMode>` double-mount. */
@@ -65,18 +67,20 @@ export function useCoreEvents(options: CoreEventsOptions): void {
     const cleanups: Array<() => void> = [];
 
     const store = useDownloadsStore.getState();
+    const captureStore = useCaptureStore.getState();
+    const settingsStore = useSettingsStore.getState();
 
-    void store.refreshStagedQueue().then((queue) => {
+    void captureStore.refreshStagedQueue().then((queue) => {
       if (!disposed) {
         callbacksRef.current.onConfirmStagedLoaded?.(queue.length);
       }
     });
-    void store.loadSettings();
+    void settingsStore.loadSettings();
 
     subscribeSafe(
       vortexApi.onStagedDownloadsChanged,
       () => {
-        void useDownloadsStore.getState().refreshStagedQueue();
+        void useCaptureStore.getState().refreshStagedQueue();
       },
       cleanups,
       isDisposed,
@@ -90,7 +94,7 @@ export function useCoreEvents(options: CoreEventsOptions): void {
         if (TRANSFER_URL_RE.test(trimmed)) {
           callbacksRef.current.onIncomingUrl(trimmed);
         } else if (trimmed.startsWith("vortex://staged/")) {
-          void useDownloadsStore.getState().refreshStagedQueue();
+          void useCaptureStore.getState().refreshStagedQueue();
         } else if (trimmed.length > 0) {
           void useDownloadsStore.getState().refresh();
         }
@@ -124,7 +128,7 @@ export function useCoreEvents(options: CoreEventsOptions): void {
         vortexApi.onStateResyncRequired,
         () => {
           void useDownloadsStore.getState().refresh();
-          void useDownloadsStore.getState().refreshStagedQueue();
+          void useCaptureStore.getState().refreshStagedQueue();
         },
         cleanups,
         isDisposed,

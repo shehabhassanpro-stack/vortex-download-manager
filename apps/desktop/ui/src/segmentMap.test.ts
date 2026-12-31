@@ -1,6 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { SEGMENT_MAP_BINS } from "@vortex/design-tokens";
-import { generateDemoSegmentMap, summarizeSegmentBins } from "./segmentMap.js";
+import { generateDemoSegmentMap } from "./segmentMap.js";
+
+function summarizeSegmentBins(bins: Uint8Array): {
+  readonly completed: number;
+  readonly active: number;
+  readonly remaining: number;
+} {
+  let completed = 0;
+  let active = 0;
+  let remaining = 0;
+  for (const val of bins) {
+    if (val === 1) {
+      completed += 1;
+    } else if (val >= 2 && val <= 33) {
+      active += 1;
+    } else {
+      remaining += 1;
+    }
+  }
+  return { completed, active, remaining };
+}
 
 describe("512-bin Canvas segment map state", () => {
   it("produces exactly 512 bins with active worker heads in range 2..33", () => {

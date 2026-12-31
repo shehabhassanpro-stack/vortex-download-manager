@@ -3,7 +3,7 @@
  *
  * - Previews theme/language locally and rolls back cleanly on Cancel / Escape if unsaved.
  * - Supports `"system"` + `"dark"` + `"light"` themes and all `9` previously missing `AppConfig`
- *   fields via modular `SettingsTabs.tsx`.
+ *   fields via modular `GeneralSettingsTab`, `PerformanceSettingsTab`, and `CaptureSettingsTab`.
  * - Validates/normalizes excluded hostnames, implements WAI-ARIA `tablist`/`tab`/`tabpanel`,
  *   traps keyboard focus, and uses zero JSX `style={{...}}` attributes.
  */
@@ -18,7 +18,9 @@ import {
   type ThemePreference,
 } from "../../bindings/client.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
-import { CaptureSettingsTab, GeneralSettingsTab, PerformanceSettingsTab } from "./SettingsTabs.js";
+import { CaptureSettingsTab } from "./CaptureSettingsTab.js";
+import { GeneralSettingsTab } from "./GeneralSettingsTab.js";
+import { PerformanceSettingsTab } from "./PerformanceSettingsTab.js";
 import { normalizeAndValidateHost } from "./settingsValidation.js";
 
 interface SettingsModalProps {

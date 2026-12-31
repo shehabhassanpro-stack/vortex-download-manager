@@ -3,18 +3,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  DARK_PALETTE,
-  DOWNLOAD_ROW_HEIGHT_PX,
-  LIGHT_PALETTE,
-  RADIUS_PX,
   alphaBlendRgb,
   contrastRatio,
   contrastRatioRgb,
   parseCssColor,
   relativeLuminance,
   type RgbColor,
-  type ThemePalette,
-} from "./index.js";
+} from "./contrast.js";
+import { DARK_PALETTE, DOWNLOAD_ROW_HEIGHT_PX, LIGHT_PALETTE, type ThemePalette } from "./index.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const tokensCssPath = path.resolve(currentDir, "../tokens.css");
@@ -148,7 +144,6 @@ describe("@vortex/design-tokens WCAG 2.2 AA & Anti-Halation invariants (C4-033 /
     // 1. Unified row height & radius tokens matching tokens.css 1:1
     expect(DOWNLOAD_ROW_HEIGHT_PX).toBe(56);
     expect(requireToken(light, "--vtx-row-height")).toBe("56px");
-    expect(RADIUS_PX).toEqual({ control: 8, card: 10, modal: 14, pill: 9999 });
     expect(requireToken(light, "--vtx-radius-control")).toBe("8px");
     expect(requireToken(light, "--vtx-radius-card")).toBe("10px");
     expect(requireToken(light, "--vtx-radius-modal")).toBe("14px");

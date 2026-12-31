@@ -13,7 +13,7 @@ import { FileTypeBadge } from "./FileTypeBadge.js";
 import { SpeedChartCanvas } from "./SpeedChartCanvas.js";
 import { SpeedSparkline } from "./SpeedSparkline.js";
 import { VortexLogo } from "./VortexLogo.js";
-import { VtxErrorCard } from "./VtxErrorCard.js";
+import { DegradedModeBanner, VtxErrorCard } from "./VtxErrorCard.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const uiRoot = path.resolve(currentDir, "../../..");
@@ -25,7 +25,22 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
   });
 
   it("dark danger button, focus-visible outlines, 24px chip targets, logical CSS and pre-paint hydration pass WCAG 2.2 AA (C4-016 / W4-R4-08)", () => {
-    const stylesCss = fs.readFileSync(path.resolve(uiRoot, "src/styles.css"), "utf8");
+    const modularCssFiles = [
+      "src/styles/index.css",
+      "src/styles/base.css",
+      "src/styles/layout.css",
+      "src/styles/controls.css",
+      "src/styles/badges.css",
+      "src/styles/overlays.css",
+      "src/features/downloads/downloads.css",
+      "src/features/capture/capture.css",
+      "src/features/progress/progress.css",
+      "src/features/settings/settings.css",
+      "src/features/diagnostics/diagnostics.css",
+    ];
+    const stylesCss = modularCssFiles
+      .map((rel) => fs.readFileSync(path.resolve(uiRoot, rel), "utf8"))
+      .join("\n");
     const sharedUiCss = fs.readFileSync(
       path.resolve(uiRoot, "src/shared/ui/shared-ui.css"),
       "utf8",
@@ -44,7 +59,21 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
     expect(stylesCss).toContain(".vtx-chip-remove:focus-visible");
     expect(stylesCss).toContain(".vtx-input:focus-visible");
     expect(stylesCss).toContain(".vtx-search-input:focus-visible");
+    for (const rel of modularCssFiles) {
+      const content = fs.readFileSync(path.resolve(uiRoot, rel), "utf8");
+      expect(checkCssText(content, `apps/desktop/ui/${rel}`)).toEqual([]);
+    }
     expect(checkCssText(sharedUiCss, "apps/desktop/ui/src/shared/ui/shared-ui.css")).toEqual([]);
+
+    // 2b. C4-017 token hygiene: DEBUG/TRACE log badges, valid .vtx-pill-danger border, --vtx-font-mono & radii tokens
+    expect(stylesCss).toContain(".vtx-log-level-debug");
+    expect(stylesCss).toContain(".vtx-log-level-trace");
+    const pillDangerRule = /\.vtx-pill-danger\s*\{[^}]*\}/.exec(stylesCss)?.[0] ?? "";
+    expect(pillDangerRule).toContain("border: 1px solid var(--vtx-status-danger)");
+    expect(pillDangerRule).toContain("var(--vtx-tint-danger)");
+    const digestCodeRule = /\.vtx-digest-code\s*\{[^}]*\}/.exec(stylesCss)?.[0] ?? "";
+    expect(digestCodeRule).toContain("var(--vtx-font-mono)");
+    expect(digestCodeRule).not.toContain("ui-monospace");
 
     // 3. .vtx-chip-remove meets WCAG 2.2 SC 2.5.8 (>= 24x24px)
     const chipRemoveRule = /\.vtx-chip-remove\s*\{[^}]*\}/.exec(stylesCss)?.[0] ?? "";
@@ -221,6 +250,26 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
       for (const node of ltrNodes) {
         expect(node.getAttribute("dir")).toBe("ltr");
       }
+
+      // Direct mounted coverage for DegradedModeBanner (C4-036)
+      const onRetry = vi.fn();
+      await act(async () => {
+        root.render(createElement(DegradedModeBanner, { visible: false, onRetry }));
+      });
+      expect(container.querySelector(".vtx-degraded-banner")).toBeNull();
+
+      await act(async () => {
+        root.render(createElement(DegradedModeBanner, { visible: true, onRetry }));
+      });
+      const degradedBanner = container.querySelector('[role="status"]');
+      expect(degradedBanner).not.toBeNull();
+      expect(degradedBanner?.getAttribute("aria-live")).toBe("polite");
+      const retryBannerBtn = degradedBanner?.querySelector<HTMLButtonElement>("button");
+      expect(retryBannerBtn).not.toBeNull();
+      await act(async () => {
+        retryBannerBtn?.click();
+      });
+      expect(onRetry).toHaveBeenCalledTimes(1);
 
       await act(async () => {
         root.unmount();

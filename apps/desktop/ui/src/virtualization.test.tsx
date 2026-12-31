@@ -8,10 +8,41 @@ import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDomHarness, runMountedAxe } from "./__tests__/domHarness.js";
-import { VirtualizedDownloadsTable } from "./features/downloads/VirtualizedDownloadsTable.js";
-import { useDownloadsStore } from "./features/downloads/store.js";
+import type { DownloadSummaryDto } from "./bindings/client.js";
+import { VirtualizedDownloadsTable, useDownloadsStore } from "./features/downloads/index.js";
 import { ensureI18n } from "./shared/i18n/index.js";
 import { VtxErrorCard } from "./shared/ui/VtxErrorCard.js";
+
+function makeVirtualizationRows(count: number): DownloadSummaryDto[] {
+  const categories = ["video", "compressed", "programs", "documents", "audio", "images"];
+  const states = ["completed", "paused", "downloading", "queued"];
+  const now = Date.now();
+  return Array.from({ length: count }, (_, idx) => {
+    const cat = categories[idx % categories.length] ?? "other";
+    const st = states[idx % states.length] ?? "completed";
+    const total = 10_485_760 + (idx % 64) * 1_048_576;
+    const done = st === "completed" ? total : Math.floor(total * 0.45);
+    return {
+      id: `0192f3a4-0000-7000-8000-${String(idx + 1).padStart(12, "0")}`,
+      file_name: `vortex-dataset-${String(idx + 1).padStart(5, "0")}.${cat === "video" ? "mp4" : "zip"}`,
+      save_dir: "D:/Downloads",
+      display_url: `https://mirror.example.org/files/dataset-${idx + 1}.zip`,
+      total_size: total,
+      downloaded_bytes: done,
+      state_slug: st,
+      speed_bps: st === "downloading" ? 4_194_304 : 0,
+      eta_secs: st === "downloading" ? 12 : null,
+      active_workers: st === "downloading" ? 4 : 0,
+      supports_range: true,
+      category_id: cat,
+      queue_id: "main",
+      priority: "normal",
+      created_at_ms: now - idx * 1000,
+      completed_at_ms: st === "completed" ? now - idx * 500 : null,
+      error: null,
+    };
+  });
+}
 
 describe("10,000-Row Mounted Virtualization & ICU Arabic Localization (C4-032 / W4-R4-19)", () => {
   afterEach(async () => {
@@ -28,7 +59,13 @@ describe("10,000-Row Mounted Virtualization & ICU Arabic Localization (C4-032 / 
 
   it("mounted TanStack Virtual scrolls 10000 rows and CSS-loaded axe-core wcag22aa audits populated table", async () => {
     await ensureI18n().changeLanguage("en");
-    useDownloadsStore.getState().seedVirtualizationRows(10_000);
+    expect("seedVirtualizationRows" in useDownloadsStore.getState()).toBe(false);
+    const seeded = makeVirtualizationRows(10_000);
+    useDownloadsStore.setState({
+      items: seeded,
+      allItems: seeded,
+      selectedId: seeded[0]?.id ?? null,
+    });
     const tenThousand = useDownloadsStore.getState().items;
     expect(tenThousand.length).toBe(10_000);
     expect(DOWNLOAD_ROW_HEIGHT_PX).toBe(56);

@@ -1,5 +1,5 @@
 /**
- * Dockable Live Inspector Drawer (`512-Bin` Segment Map + `60s` Speed Chart — `C1-004`, `C4-024`).
+ * Dockable Live Inspector Drawer (`512-Bin` Segment Map + `60s` Speed Chart — `C1-004`, `C4-024`, `C4-026`).
  *
  * - Subscribes directly to leaf `10 Hz` telemetry (`useDownloadRowTelemetry` / `useDownloadSpeedHistory`).
  * - Clears stale `details` immediately when switching rows (zero cross-row checksum flash).
@@ -11,17 +11,7 @@
 import type { SuggestedAction } from "@vortex/protocol";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  CheckCircle2,
-  ExternalLink,
-  FolderOpen,
-  KeyRound,
-  Pause,
-  Play,
-  ShieldAlert,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { CheckCircle2, ExternalLink, FolderOpen, KeyRound, Pause, Play, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
@@ -29,13 +19,13 @@ import {
   type DownloadDetailsDto,
   type DownloadSummaryDto,
 } from "../../bindings/client.js";
-import { SegmentBarCanvas } from "../../SegmentBarCanvas.js";
-import { formatBytes, formatBytesDual, formatEta, formatSpeed } from "../../shared/lib/format.js";
+import { formatBytes, formatBytesDual } from "../../shared/lib/format.js";
 import { isExecutableFilename } from "../../shared/security/executable-policy.js";
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
-import { SpeedChartCanvas } from "../../shared/ui/SpeedChartCanvas.js";
 import { VtxErrorCard } from "../../shared/ui/VtxErrorCard.js";
 import { useDownloadRowTelemetry, useDownloadSpeedHistory } from "../downloads/index.js";
+import { InspectorIntegrityPanel } from "./InspectorIntegrityPanel.js";
+import { InspectorMetricsGrid } from "./InspectorMetricsGrid.js";
 import { LinkRefreshPanel } from "./LinkRefreshPanel.js";
 import { dispatchSuggestedAction } from "./suggestedActions.js";
 
@@ -95,7 +85,6 @@ export function LiveInspectorDrawer({
   const [actionStatus, setActionStatus] = useState("");
   const [actionError, setActionError] = useState("");
 
-  // Immediately clear stale details & per-item UI state when switching rows (`C4-024`)
   useEffect(() => {
     setDetails(null);
     setHashInput("");
@@ -145,22 +134,18 @@ export function LiveInspectorDrawer({
     if (details !== null && details.bins.length === 512) {
       return Uint8Array.from(details.bins);
     }
-    if (effectiveStateSlug === "completed") {
-      return FULL_512_BINS;
-    }
-    return EMPTY_512_BINS;
+    return effectiveStateSlug === "completed" ? FULL_512_BINS : EMPTY_512_BINS;
   }, [details, effectiveBins, effectiveStateSlug]);
 
-  const chartSamples = useMemo(() => {
-    if (effectiveSpeedHistory !== undefined && effectiveSpeedHistory.length >= 2) {
-      return effectiveSpeedHistory;
-    }
-    return [0, effectiveSpeedBps];
-  }, [effectiveSpeedBps, effectiveSpeedHistory]);
+  const chartSamples = useMemo(
+    () =>
+      effectiveSpeedHistory !== undefined && effectiveSpeedHistory.length >= 2
+        ? effectiveSpeedHistory
+        : [0, effectiveSpeedBps],
+    [effectiveSpeedBps, effectiveSpeedHistory],
+  );
 
-  if (item === null) {
-    return null;
-  }
+  if (item === null) return null;
 
   const isCompleted = effectiveStateSlug === "completed";
   const isDownloading = effectiveStateSlug === "downloading";
@@ -293,170 +278,32 @@ export function LiveInspectorDrawer({
         </div>
       </header>
 
-      <div className="vtx-inspector-grid">
-        <div className="vtx-inspector-visuals">
-          <SegmentBarCanvas
-            bins={binsArray}
-            theme={theme}
-            ariaLabel={t("progress.segmentBarLabel")}
-          />
-          <SpeedChartCanvas
-            samplesBps={chartSamples}
-            theme={theme}
-            ariaLabel={t("progress.speedChartLabel")}
-          />
-        </div>
-
-        <div className="vtx-inspector-metrics">
-          <div className="vtx-metric-tile">
-            <span className="vtx-metric-label">{t("progress.speed")}</span>
-            <strong className="vtx-tabular vtx-status-text-cyan">
-              {formatSpeed(effectiveSpeedBps)}
-            </strong>
-          </div>
-          <div className="vtx-metric-tile">
-            <span className="vtx-metric-label">{t("progress.eta")}</span>
-            <strong className="vtx-tabular">{formatEta(effectiveEtaSecs)}</strong>
-          </div>
-          <div className="vtx-metric-tile">
-            <span className="vtx-metric-label">{t("progress.workers")}</span>
-            <strong className="vtx-tabular">
-              {effectiveWorkers}
-              {effectiveConcurrencyMode !== undefined && (
-                <span
-                  className={
-                    effectiveConcurrencyMode === "capped"
-                      ? "vtx-worker-mode vtx-worker-mode-capped"
-                      : "vtx-worker-mode"
-                  }
-                >
-                  (
-                  {effectiveConcurrencyMode === "capped"
-                    ? t("progress.modeCapped")
-                    : effectiveConcurrencyMode === "auto"
-                      ? t("progress.modeAuto")
-                      : t("progress.modeFixed")}
-                  )
-                </span>
-              )}
-            </strong>
-          </div>
-          <div className="vtx-metric-tile">
-            <span className="vtx-metric-label">
-              {effectiveProtocol !== undefined ? t("progress.protocol") : t("progress.resumeCap")}
-            </span>
-            <strong
-              className={`vtx-ltr-isolate ${effectiveProtocol === "HTTP/2" ? "vtx-status-text-cyan" : "vtx-status-text-success"}`}
-              dir="ltr"
-            >
-              {effectiveProtocol !== undefined
-                ? effectiveProtocol
-                : item.supports_range
-                  ? t("progress.supported")
-                  : t("progress.singleStream")}
-            </strong>
-          </div>
-        </div>
-      </div>
+      <InspectorMetricsGrid
+        binsArray={binsArray}
+        chartSamples={chartSamples}
+        theme={theme}
+        speedBps={effectiveSpeedBps}
+        etaSecs={effectiveEtaSecs}
+        workers={effectiveWorkers}
+        {...(effectiveConcurrencyMode !== undefined
+          ? { concurrencyMode: effectiveConcurrencyMode }
+          : {})}
+        {...(effectiveProtocol !== undefined ? { protocol: effectiveProtocol } : {})}
+        supportsRange={item.supports_range}
+      />
 
       {showIntegrityPanel && (
-        <div className="vtx-inspector-integrity" data-testid="inspector-integrity-panel">
-          <div className="vtx-inspector-integrity-head">
-            <span className="vtx-metric-label">{t("progress.integrityTitle")}</span>
-            {verifyResult !== null ? (
-              <span
-                role={verifyResult.matched ? "status" : "alert"}
-                className={`vtx-pill ${verifyResult.matched ? "vtx-pill-success" : "vtx-pill-danger"}`}
-              >
-                {verifyResult.matched ? (
-                  <ShieldCheck size={12} aria-hidden="true" />
-                ) : (
-                  <ShieldAlert size={12} aria-hidden="true" />
-                )}
-                <span>
-                  {t(
-                    verifyResult.matched
-                      ? "progress.integrityVerified"
-                      : "progress.integrityMismatch",
-                    { algo: verifyResult.algorithm.toUpperCase() },
-                  )}
-                </span>
-              </span>
-            ) : storedChecksum !== null ? (
-              <span
-                role="status"
-                className={`vtx-pill ${storedVerified ? "vtx-pill-success" : "vtx-pill-cyan"}`}
-              >
-                <ShieldCheck size={12} aria-hidden="true" />
-                <span>
-                  {t(storedVerified ? "progress.integrityVerified" : "progress.integrityExpected", {
-                    algo: storedChecksum.algorithm.toUpperCase(),
-                  })}
-                </span>
-              </span>
-            ) : null}
-          </div>
-
-          {verifyResult !== null ? (
-            <div className="vtx-integrity-digests vtx-ltr-isolate" dir="ltr">
-              <div className="vtx-digest-row">
-                <span className="vtx-metric-label">{t("progress.integrityComputedLabel")}:</span>
-                <code className="vtx-digest-code">
-                  {verifyResult.algorithm}:{verifyResult.actual_hex}
-                </code>
-              </div>
-              {!verifyResult.matched && (
-                <div className="vtx-digest-row">
-                  <span className="vtx-metric-label">{t("progress.integrityExpectedLabel")}:</span>
-                  <code className="vtx-digest-code">
-                    {verifyResult.algorithm}:{verifyResult.expected_hex}
-                  </code>
-                </div>
-              )}
-            </div>
-          ) : storedChecksum !== null ? (
-            <code className="vtx-digest-code vtx-ltr-isolate" dir="ltr">
-              {storedChecksum.algorithm}:{storedChecksum.hex_digest}
-            </code>
-          ) : null}
-
-          {isCompleted && (
-            <form
-              className="vtx-input-group"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                void handleVerifyChecksum();
-              }}
-            >
-              <input
-                type="text"
-                className="vtx-input vtx-ltr-isolate"
-                dir="ltr"
-                aria-label={t("progress.integrityTitle")}
-                placeholder={t("progress.integrityInputPlaceholder")}
-                value={hashInput}
-                onChange={(e) => setHashInput(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="vtx-btn"
-                disabled={verifying || hashInput.trim().length === 0}
-                data-testid="btn-verify-checksum"
-              >
-                <ShieldCheck size={14} aria-hidden="true" />
-                <span>
-                  {verifying ? t("progress.integrityVerifying") : t("progress.integrityVerifyBtn")}
-                </span>
-              </button>
-            </form>
-          )}
-
-          {verifyError.length > 0 && (
-            <div role="alert" className="vtx-inline-error">
-              {verifyError}
-            </div>
-          )}
-        </div>
+        <InspectorIntegrityPanel
+          isCompleted={isCompleted}
+          storedChecksum={storedChecksum}
+          storedVerified={storedVerified}
+          verifyResult={verifyResult}
+          hashInput={hashInput}
+          verifying={verifying}
+          verifyError={verifyError}
+          onHashInputChange={setHashInput}
+          onVerify={() => void handleVerifyChecksum()}
+        />
       )}
 
       {showLinkRefreshPanel && (

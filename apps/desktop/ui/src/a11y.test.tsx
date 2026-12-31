@@ -19,11 +19,10 @@ import {
   type StagedDownloadDto,
 } from "./bindings/client.js";
 import { resetDevMockState } from "./bindings/devMock.js";
-import { SmartConfirmModal } from "./features/capture/SmartConfirmModal.js";
-import { DiagnosticsPanel } from "./features/diagnostics/DiagnosticsPanel.js";
-import { VirtualizedDownloadsTable } from "./features/downloads/VirtualizedDownloadsTable.js";
-import { useDownloadsStore } from "./features/downloads/store.js";
-import { SettingsModal } from "./features/settings/SettingsModal.js";
+import { SmartConfirmModal, useCaptureStore } from "./features/capture/index.js";
+import { DiagnosticsPanel } from "./features/diagnostics/index.js";
+import { VirtualizedDownloadsTable, useDownloadsStore } from "./features/downloads/index.js";
+import { SettingsModal, useSettingsStore } from "./features/settings/index.js";
 import { ensureI18n } from "./shared/i18n/index.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -137,10 +136,11 @@ describe("Mounted WCAG 2.2 AA (axe-core), WAI-ARIA role=grid & RTL CSS Guards (C
       activeStateFilter: null,
       activeCategoryFilter: null,
       searchQuery: "",
-      stagedQueue: [],
       inspectorOpen: false,
       degradedMode: false,
     });
+    useCaptureStore.setState({ stagedQueue: [] });
+    useSettingsStore.setState({ settings: null, freeDiskBytes: null });
     await ensureI18n().changeLanguage("en");
   });
 
@@ -349,7 +349,17 @@ describe("Mounted WCAG 2.2 AA (axe-core), WAI-ARIA role=grid & RTL CSS Guards (C
 
   it("enforces zero physical left/right declarations across all CSS files and pill-styles.ts (fail if missing)", () => {
     const cssFiles = [
-      path.resolve(currentDir, "styles.css"),
+      path.resolve(currentDir, "styles/index.css"),
+      path.resolve(currentDir, "styles/base.css"),
+      path.resolve(currentDir, "styles/layout.css"),
+      path.resolve(currentDir, "styles/controls.css"),
+      path.resolve(currentDir, "styles/badges.css"),
+      path.resolve(currentDir, "styles/overlays.css"),
+      path.resolve(currentDir, "features/downloads/downloads.css"),
+      path.resolve(currentDir, "features/capture/capture.css"),
+      path.resolve(currentDir, "features/progress/progress.css"),
+      path.resolve(currentDir, "features/settings/settings.css"),
+      path.resolve(currentDir, "features/diagnostics/diagnostics.css"),
       path.resolve(currentDir, "shared/ui/shared-ui.css"),
       path.resolve(repoRoot, "packages/design-tokens/tokens.css"),
       path.resolve(repoRoot, "extension/src/entrypoints/popup/style.css"),

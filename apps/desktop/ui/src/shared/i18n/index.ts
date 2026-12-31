@@ -11,18 +11,16 @@
 import i18next, { type I18nFormatModule, type i18n as I18nInstance } from "i18next";
 import ICU from "i18next-icu";
 import { initReactI18next } from "react-i18next";
-import { arTranslation } from "./ar.js";
-import { enTranslation } from "./en.js";
+import { arTranslation } from "./locales/ar.js";
+import { enTranslation } from "./locales/en.js";
 
-export { arTranslation, enTranslation };
-
-export const resources = {
+const resources = {
   ar: { translation: arTranslation },
   en: { translation: enTranslation },
 } as const;
 
 /** Default `"_"` sentinels for optional ICU `{param, select, _ {} other {...}}` error templates. */
-export const OPTIONAL_ERROR_ICU_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
+const OPTIONAL_ERROR_ICU_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
   drive: "_",
   needed: "_",
   file: "_",

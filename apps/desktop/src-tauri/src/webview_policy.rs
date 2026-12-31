@@ -46,22 +46,38 @@ const WEBVIEW2_INIT_SCRIPT_DEBUG: &str = r"(function(){
   }, { capture: true });
 })();";
 
+/// Hardening mode for `WebView2` browser features (`C4-001`, zero `struct_excessive_bools` waivers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureGate {
+    /// Feature explicitly disabled for security hardening.
+    Disabled,
+    /// Feature enabled (used strictly for `DevTools` in debug builds).
+    Enabled,
+}
+
+impl FeatureGate {
+    /// Converts this gate to a boolean for Tauri builder APIs.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Declarative `WebView2` security policy applied uniformly to `"main"` and `"confirm"` windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct WebViewSecurityProfile {
     /// Disable general form autofill (`ICoreWebView2Settings4::IsGeneralAutofillEnabled = FALSE`).
-    pub general_autofill_enabled: bool,
+    pub general_autofill: FeatureGate,
     /// Disable native Win32 drag-drop interception so `WebView2` cannot load dropped local files.
-    pub drag_drop_handler_disabled: bool,
-    /// Enable `DevTools` strictly in debug builds (`false` in release).
-    pub devtools_enabled: bool,
+    pub native_drag_drop: FeatureGate,
+    /// Enable `DevTools` strictly in debug builds (`Disabled` in release).
+    pub devtools: FeatureGate,
     /// Disable browser zoom hotkeys (`Ctrl+/-/0`, pinch zoom).
-    pub zoom_hotkeys_enabled: bool,
+    pub zoom_hotkeys: FeatureGate,
     /// Disable `WebView2` browser extensions.
-    pub browser_extensions_enabled: bool,
+    pub browser_extensions: FeatureGate,
     /// Deny all `window.open()` / `target="_blank"` popup navigations.
-    pub deny_new_windows: bool,
+    pub new_windows: FeatureGate,
     /// Hardened Chromium browser arguments.
     pub browser_args: &'static str,
     /// Initialization script blocking default context menus & browser accelerators.
@@ -72,12 +88,16 @@ pub struct WebViewSecurityProfile {
 #[must_use]
 pub const fn webview_security_profile(debug_mode: bool) -> WebViewSecurityProfile {
     WebViewSecurityProfile {
-        general_autofill_enabled: false,
-        drag_drop_handler_disabled: true,
-        devtools_enabled: debug_mode,
-        zoom_hotkeys_enabled: false,
-        browser_extensions_enabled: false,
-        deny_new_windows: true,
+        general_autofill: FeatureGate::Disabled,
+        native_drag_drop: FeatureGate::Disabled,
+        devtools: if debug_mode {
+            FeatureGate::Enabled
+        } else {
+            FeatureGate::Disabled
+        },
+        zoom_hotkeys: FeatureGate::Disabled,
+        browser_extensions: FeatureGate::Disabled,
+        new_windows: FeatureGate::Disabled,
         browser_args: WEBVIEW2_HARDENED_BROWSER_ARGS,
         init_script: if debug_mode {
             WEBVIEW2_INIT_SCRIPT_DEBUG
@@ -143,11 +163,11 @@ fn apply_hardening<'a>(
             );
             NewWindowResponse::Deny
         })
-        .general_autofill_enabled(profile.general_autofill_enabled)
+        .general_autofill_enabled(profile.general_autofill.is_enabled())
         .disable_drag_drop_handler()
-        .devtools(profile.devtools_enabled)
-        .zoom_hotkeys_enabled(profile.zoom_hotkeys_enabled)
-        .browser_extensions_enabled(profile.browser_extensions_enabled)
+        .devtools(profile.devtools.is_enabled())
+        .zoom_hotkeys_enabled(profile.zoom_hotkeys.is_enabled())
+        .browser_extensions_enabled(profile.browser_extensions.is_enabled())
         .initialization_script(profile.init_script);
 
     if let Some(dir) = webview_data_dir {
@@ -160,12 +180,22 @@ fn apply_hardening<'a>(
     builder
 }
 
+fn focus_existing_window(window: &tauri::WebviewWindow, label: &str) {
+    if let Err(err) = window.show() {
+        tracing::debug!(window = label, error = %err, "Failed showing existing WebView window");
+    }
+    if let Err(err) = window.unminimize() {
+        tracing::debug!(window = label, error = %err, "Failed unminimizing existing WebView window");
+    }
+    if let Err(err) = window.set_focus() {
+        tracing::debug!(window = label, error = %err, "Failed focusing existing WebView window");
+    }
+}
+
 /// Opens or focuses the primary `"main"` workspace window with full `WebView2` hardening (`C4-001`).
 pub fn open_or_focus_main_window(app_handle: &AppHandle) {
     if let Some(existing) = app_handle.get_webview_window("main") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
+        focus_existing_window(&existing, "main");
         return;
     }
 
@@ -181,8 +211,15 @@ pub fn open_or_focus_main_window(app_handle: &AppHandle) {
             .center()
             .effects(effects);
 
-    if let Ok(win) = apply_hardening(builder, data_dir.as_deref()).build() {
-        let _ = win.set_focus();
+    match apply_hardening(builder, data_dir.as_deref()).build() {
+        Ok(win) => {
+            if let Err(err) = win.set_focus() {
+                tracing::debug!(window = "main", error = %err, "Failed focusing new main window");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(window = "main", error = %err, "Failed creating main WebView window");
+        }
     }
 }
 
@@ -190,17 +227,15 @@ pub fn open_or_focus_main_window(app_handle: &AppHandle) {
 /// Vortex is idling in the System Tray, or focuses `"main"` if already open (`P1.5-T04`, `C4-005`).
 pub fn open_or_focus_confirm_window(app_handle: &AppHandle, confirm_title: &str) {
     if let Some(main_win) = app_handle.get_webview_window("main") {
-        let _ = main_win.show();
-        let _ = main_win.unminimize();
-        let _ = main_win.set_focus();
+        focus_existing_window(&main_win, "main");
         return;
     }
 
     if let Some(existing) = app_handle.get_webview_window("confirm") {
-        let _ = existing.set_title(confirm_title);
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
+        if let Err(err) = existing.set_title(confirm_title) {
+            tracing::debug!(window = "confirm", error = %err, "Failed updating confirm window title");
+        }
+        focus_existing_window(&existing, "confirm");
         return;
     }
 
@@ -219,8 +254,15 @@ pub fn open_or_focus_confirm_window(app_handle: &AppHandle, confirm_title: &str)
     .center()
     .effects(effects);
 
-    if let Ok(win) = apply_hardening(builder, data_dir.as_deref()).build() {
-        let _ = win.set_focus();
+    match apply_hardening(builder, data_dir.as_deref()).build() {
+        Ok(win) => {
+            if let Err(err) = win.set_focus() {
+                tracing::debug!(window = "confirm", error = %err, "Failed focusing new confirm window");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(window = "confirm", error = %err, "Failed creating confirm WebView window");
+        }
     }
 }
 
@@ -273,12 +315,12 @@ mod tests {
         }
 
         let release = webview_security_profile(false);
-        assert!(!release.general_autofill_enabled);
-        assert!(release.drag_drop_handler_disabled);
-        assert!(!release.devtools_enabled);
-        assert!(!release.zoom_hotkeys_enabled);
-        assert!(!release.browser_extensions_enabled);
-        assert!(release.deny_new_windows);
+        assert_eq!(release.general_autofill, FeatureGate::Disabled);
+        assert_eq!(release.native_drag_drop, FeatureGate::Disabled);
+        assert_eq!(release.devtools, FeatureGate::Disabled);
+        assert_eq!(release.zoom_hotkeys, FeatureGate::Disabled);
+        assert_eq!(release.browser_extensions, FeatureGate::Disabled);
+        assert_eq!(release.new_windows, FeatureGate::Disabled);
         assert!(release.browser_args.contains("PasswordManagerOnboarding"));
         assert!(release.init_script.contains("contextmenu"));
         assert!(release.init_script.contains("f12"));

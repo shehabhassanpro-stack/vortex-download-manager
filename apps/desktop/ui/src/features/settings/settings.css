@@ -1,0 +1,81 @@
+/* Settings Feature Slice: Two-Column Tab Layout, Radio Cards & Excluded-Host Chips (`C4-017`). */
+
+.vtx-settings-layout {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  min-block-size: 320px;
+}
+
+.vtx-settings-rail {
+  padding: var(--vtx-space-3);
+  border-inline-end: 1px solid var(--vtx-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vtx-settings-content {
+  padding: var(--vtx-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-4);
+}
+
+.vtx-segmented {
+  display: flex;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-radio-group {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  border: 1px solid var(--vtx-border-subtle);
+  background: var(--vtx-bg-elevated);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.vtx-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block-start: 6px;
+}
+
+.vtx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-block: 3px;
+  padding-inline: 10px;
+  border-radius: var(--vtx-radius-pill);
+  background: var(--vtx-bg-elevated);
+  border: 1px solid var(--vtx-border-strong);
+  font-size: 12px;
+}
+
+.vtx-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  border-radius: var(--vtx-radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--vtx-text-muted);
+  cursor: pointer;
+  padding: 0;
+}

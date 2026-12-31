@@ -6,12 +6,15 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureI18n } from "../i18n/index.js";
-import { extractFileExtension, isExecutableFilename } from "../ui/FileTypeBadge.js";
 import { ExecutableLaunchDialog } from "./ExecutableLaunchDialog.js";
 import {
   HIGH_RISK_EXECUTABLE_EXTENSIONS,
   assessExecutableLaunch,
+  extractCompoundDisplayExtension,
+  extractFileExtension,
   hasDeceptiveDoubleExtension,
+  isExecutableFilename,
+  replaceDisplayExtension,
 } from "./executable-policy.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -76,6 +79,16 @@ describe("56-extension TH-23 executable launch policy & dialog (C4-018 / BP01 §
     expect(assessed.extension).toBe("exe");
     expect(assessed.hasDoubleExtension).toBe(true);
     expect(assessed.hasBidiSpoof).toBe(true);
+
+    // Canonical compound display extension & restore helpers (C4-036 deduplication)
+    expect(extractCompoundDisplayExtension("archive.tar.gz")).toBe(".tar.gz");
+    expect(extractCompoundDisplayExtension("backup.TAR.ZST")).toBe(".TAR.ZST");
+    expect(extractCompoundDisplayExtension("setup.exe")).toBe(".exe");
+    expect(extractCompoundDisplayExtension("README")).toBe("");
+    expect(replaceDisplayExtension("archive", ".tar.gz")).toBe("archive.tar.gz");
+    expect(replaceDisplayExtension("archive.tar", ".tar.gz")).toBe("archive.tar.gz");
+    expect(replaceDisplayExtension("archive.txt", ".tar.gz")).toBe("archive.tar.gz");
+    expect(replaceDisplayExtension("archive.tar.gz", ".tar.gz")).toBe("archive.tar.gz");
   });
 
   it("ExecutableLaunchDialog traps focus, auto-focuses Cancel, promotes Reveal in Folder, blocks background shortcuts, and passes confirmExecutable=true", async () => {

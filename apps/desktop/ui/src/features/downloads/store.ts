@@ -14,11 +14,9 @@ import { create } from "zustand";
 import {
   normalizeApiError,
   vortexApi,
-  type AppConfigDto,
   type DownloadFilterDto,
   type DownloadSummaryDto,
   type ProgressSnapshotDto,
-  type StagedDownloadDto,
 } from "../../bindings/client.js";
 
 const UNDO_TTL_MS = 6_000;
@@ -68,16 +66,9 @@ interface DownloadsState {
   readonly globalSpeedHistory: readonly number[];
   readonly globalActiveBps: number;
   readonly globalActiveCount: number;
-  readonly stagedQueue: readonly StagedDownloadDto[];
-  readonly settings: AppConfigDto | null;
-  readonly freeDiskBytes: number | null;
   readonly inspectorOpen: boolean;
 
   refresh: () => Promise<void>;
-  refreshStagedQueue: () => Promise<readonly StagedDownloadDto[]>;
-  loadSettings: () => Promise<void>;
-  saveSettings: (next: AppConfigDto) => Promise<AppConfigDto>;
-  refreshFreeDisk: (dir?: string) => Promise<void>;
   setFilters: (patch: FilterPatch) => Promise<void>;
   setSearchQuery: (q: string) => Promise<void>;
   setStateFilter: (stateSlug: string | null) => Promise<void>;
@@ -97,10 +88,6 @@ interface DownloadsState {
   resumeUndoTimers: () => void;
   dismissActionError: () => void;
   reportActionError: (err: unknown) => void;
-  discardStaged: (stagedId: string) => Promise<void>;
-  discardAllStaged: () => Promise<void>;
-  blockHostAndDiscard: (stagedId: string, host: string) => Promise<void>;
-  seedVirtualizationRows: (count: number) => void;
 }
 
 let refreshSeq = 0;
@@ -192,9 +179,6 @@ export const useDownloadsStore = create<DownloadsState>((set, get) => {
     globalSpeedHistory: [0, 0, 0, 0, 0, 0, 0, 0],
     globalActiveBps: 0,
     globalActiveCount: 0,
-    stagedQueue: [],
-    settings: null,
-    freeDiskBytes: null,
     inspectorOpen: false,
 
     async refresh(): Promise<void> {
@@ -260,44 +244,6 @@ export const useDownloadsStore = create<DownloadsState>((set, get) => {
         if (seq === refreshSeq) {
           set({ degradedMode: true });
         }
-      }
-    },
-
-    async refreshStagedQueue(): Promise<readonly StagedDownloadDto[]> {
-      try {
-        const queue = await vortexApi.listStagedDownloads();
-        set({ stagedQueue: queue });
-        return queue;
-      } catch {
-        return get().stagedQueue;
-      }
-    },
-
-    async loadSettings(): Promise<void> {
-      try {
-        const cfg = await vortexApi.getSettings();
-        set({ settings: cfg });
-        await get().refreshFreeDisk(cfg.default_download_dir);
-      } catch {
-        // Offline boot
-      }
-    },
-
-    async saveSettings(next: AppConfigDto): Promise<AppConfigDto> {
-      const saved = await vortexApi.updateSettings(next);
-      set({ settings: saved });
-      await get().refreshFreeDisk(saved.default_download_dir);
-      return saved;
-    },
-
-    async refreshFreeDisk(dir?: string): Promise<void> {
-      const target = dir ?? get().settings?.default_download_dir;
-      if (target === undefined || target.length === 0) return;
-      try {
-        const bytes = await vortexApi.getFreeDiskBytes(target);
-        set({ freeDiskBytes: bytes });
-      } catch {
-        // Non-fatal
       }
     },
 
@@ -545,53 +491,6 @@ export const useDownloadsStore = create<DownloadsState>((set, get) => {
 
     reportActionError(err: unknown): void {
       set({ lastActionError: normalizeApiError(err) });
-    },
-
-    async discardStaged(stagedId: string): Promise<void> {
-      await runAction(async () => {
-        await vortexApi.discardStagedDownload(stagedId);
-        set((prev) => ({
-          stagedQueue: prev.stagedQueue.filter((s) => s.staged_id !== stagedId),
-        }));
-      });
-    },
-
-    async discardAllStaged(): Promise<void> {
-      await runAction(async () => {
-        await vortexApi.discardAllStagedDownloads();
-        set({ stagedQueue: [] });
-      });
-    },
-
-    async blockHostAndDiscard(stagedId: string, host: string): Promise<void> {
-      await runAction(async () => {
-        const updatedCfg = await vortexApi.blockCaptureHost(stagedId, host);
-        set({ settings: updatedCfg });
-        await get().refreshStagedQueue();
-      });
-    },
-
-    seedVirtualizationRows(count: number): void {
-      const generated: DownloadSummaryDto[] = Array.from({ length: count }, (_, idx) => ({
-        id: `0192f3a4-0000-7000-8000-${String(idx).padStart(12, "0")}`,
-        file_name: `dataset-shard-${String(idx + 1).padStart(5, "0")}.tar.zst`,
-        save_dir: "D:/Downloads/Compressed",
-        display_url: `https://mirror.example.org/shards/shard-${idx + 1}.tar.zst`,
-        total_size: 104_857_600,
-        downloaded_bytes: (idx % 100) * 1_048_576,
-        state_slug: idx % 7 === 0 ? "downloading" : "completed",
-        speed_bps: idx % 7 === 0 ? 18_874_368 : 0,
-        eta_secs: idx % 7 === 0 ? 4 : null,
-        active_workers: idx % 7 === 0 ? 8 : 0,
-        supports_range: true,
-        category_id: "compressed",
-        queue_id: "main",
-        priority: "normal",
-        created_at_ms: 1_764_000_000_000 + idx,
-        completed_at_ms: idx % 7 === 0 ? null : 1_764_000_050_000,
-        error: null,
-      }));
-      set({ items: generated, allItems: generated, selectedId: generated[0]?.id ?? null });
     },
   };
 });

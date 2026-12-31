@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { ensureI18n } from "./shared/i18n/index.js";
-import "./styles.css";
+import "./styles/index.css";
 
 ensureI18n();
 

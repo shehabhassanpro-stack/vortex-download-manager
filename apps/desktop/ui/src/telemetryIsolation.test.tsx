@@ -2,12 +2,14 @@
 import { act, createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
-import { SegmentBarCanvas } from "./SegmentBarCanvas.js";
 import { createDomHarness } from "./__tests__/domHarness.js";
 import { vortexApi, type DownloadSummaryDto, type ProgressSnapshotDto } from "./bindings/client.js";
 import { resetDevMockState } from "./bindings/devMock.js";
-import { useDownloadsStore } from "./features/downloads/store.js";
+import { useCaptureStore } from "./features/capture/index.js";
+import { useDownloadsStore } from "./features/downloads/index.js";
+import { useSettingsStore } from "./features/settings/index.js";
 import { ensureI18n } from "./shared/i18n/index.js";
+import { SegmentBarCanvas } from "./shared/ui/SegmentBarCanvas.js";
 
 const ACTIVE_ROW: DownloadSummaryDto = {
   id: "0192f3a4-0000-7000-8000-000000000201",
@@ -54,10 +56,11 @@ describe("10Hz Zustand Telemetry Isolation, Shortcuts & RTL SegmentBarCanvas (C4
       activeStateFilter: null,
       activeCategoryFilter: null,
       searchQuery: "",
-      stagedQueue: [],
       inspectorOpen: false,
       degradedMode: false,
     });
+    useCaptureStore.setState({ stagedQueue: [] });
+    useSettingsStore.setState({ settings: null, freeDiskBytes: null });
     await ensureI18n().changeLanguage("en");
   });
 

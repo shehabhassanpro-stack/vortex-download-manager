@@ -9,8 +9,6 @@
 import { Cpu, FileArchive, FileBox, FileText, Film, Image as ImageIcon, Music } from "lucide-react";
 import { extractFileExtension, isExecutableFilename } from "../security/executable-policy.js";
 
-export { extractFileExtension, isExecutableFilename };
-
 const VIDEO_EXTS = new Set(["mp4", "mkv", "webm", "avi", "mov"]);
 const AUDIO_EXTS = new Set(["mp3", "flac", "wav", "m4a", "opus"]);
 const ARCHIVE_EXTS = new Set(["zip", "rar", "7z", "tar", "gz", "bz2", "zst", "xz", "iso", "img"]);

@@ -193,52 +193,65 @@ fn tauri_capabilities_isolate_confirm_window_and_csp_enforces_strict_directives_
     }
 }
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn src_tauri_enforces_forbid_unsafe_and_zero_legacy_antipatterns() {
     let src_dir = manifest_dir().join("src");
     let main_src = std::fs::read_to_string(src_dir.join("main.rs")).unwrap();
-    let bootstrap_src = std::fs::read_to_string(src_dir.join("bootstrap.rs")).unwrap();
 
     assert!(
         main_src.contains("#![forbid(unsafe_code)]"),
         "apps/desktop/src-tauri/src/main.rs must declare #![forbid(unsafe_code)] (R4-T01)"
     );
-    assert!(
-        !main_src.contains("S-1-5-21-LOCAL"),
-        "main.rs must not contain synthetic S-1-5-21-LOCAL fallback SID (C4-002)"
-    );
-    assert!(
-        !main_src.contains("while let Ok(ev) = rx.recv().await"),
-        "main.rs must not break the EventBus loop on RecvError::Lagged (C4-003)"
-    );
-    assert!(
-        !bootstrap_src.contains("[0_u8; ED25519_PUBLIC_KEY_LEN]"),
-        "bootstrap.rs must not embed placeholder all-zero Ed25519 public key (C4-002)"
-    );
-    assert!(
-        !bootstrap_src.contains("Arc::new(|| true)"),
-        "bootstrap.rs must not stub connectivity monitor with Arc::new(|| true) (C4-005)"
-    );
 
-    // Every #[tauri::command] across src-tauri MUST enforce WindowAuthorizationGuard (`C4-006`).
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
+    rs_files.sort();
+    assert!(rs_files.len() >= 10);
+
     let mut total_commands = 0_usize;
     let mut total_authz_calls = 0_usize;
-    for file in [
-        "commands.rs",
-        "system_commands.rs",
-        "queue_commands.rs",
-        "link_refresh_commands.rs",
-    ] {
-        let src = std::fs::read_to_string(src_dir.join(file)).unwrap();
+    for path in &rs_files {
+        let src = std::fs::read_to_string(path).unwrap();
         let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let rel = path.strip_prefix(&src_dir).unwrap().display();
+        assert!(
+            !prod.contains("S-1-5-21-LOCAL"),
+            "{rel} must not contain synthetic S-1-5-21-LOCAL fallback SID (C4-002)"
+        );
+        assert!(
+            !prod.contains("while let Ok(ev) = rx.recv().await"),
+            "{rel} must not break the EventBus loop on RecvError::Lagged (C4-003)"
+        );
+        assert!(
+            !prod.contains("[0_u8; ED25519_PUBLIC_KEY_LEN]"),
+            "{rel} must not embed placeholder all-zero Ed25519 public key (C4-002)"
+        );
+        assert!(
+            !prod.contains("Arc::new(|| true)"),
+            "{rel} must not stub connectivity monitor with Arc::new(|| true) (C4-005)"
+        );
+
         let cmds = prod.matches("#[tauri::command]").count();
         let guards = prod.matches("authorize_window(").count();
-        assert_eq!(
-            cmds, guards,
-            "{file} has {cmds} #[tauri::command] handlers but {guards} authorize_window(...) guards"
-        );
-        total_commands += cmds;
-        total_authz_calls += guards;
+        if cmds > 0 {
+            assert_eq!(
+                cmds, guards,
+                "{rel} has {cmds} #[tauri::command] handlers but {guards} authorize_window(...) guards"
+            );
+            total_commands += cmds;
+            total_authz_calls += guards;
+        }
     }
     assert_eq!(total_commands, 46, "expected 44 core + 2 Wave-4 commands");
     assert_eq!(total_authz_calls, 46);

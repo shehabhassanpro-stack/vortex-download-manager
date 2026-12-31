@@ -1,5 +1,5 @@
 /**
- * English (`en`, LTR default) UI & 29/29 ErrorCode ICU translation dictionary (`C4-028`).
+ * English (`en`, LTR default) UI & 29/29 ErrorCode ICU translation dictionary (`C4-028`, `C4-036`).
  */
 
 export const enTranslation = {
@@ -13,7 +13,6 @@ export const enTranslation = {
   },
   nav: {
     main: "Downloads",
-    add: "New URL",
     progress: "Live Inspector",
     diagnostics: "Diagnostics",
     settings: "Settings",
@@ -53,8 +52,6 @@ export const enTranslation = {
     inspect: "Inspect Segments",
     searchPlaceholder: "Search files or URLs (Ctrl+F)...",
     itemsCount: "{count, plural, =0 {No files} one {1 file} other {# files}}",
-    pendingCaptures:
-      "{count, plural, =0 {No captures awaiting confirmation} one {1 capture awaiting confirmation} other {# captures awaiting confirmation}}",
     selectedCount: "{count, plural, =0 {None selected} one {1 selected} other {# selected}}",
     undoDeleted: "Moved “{name}” to temporary trash (6s)",
     undoAction: "Undo Delete",
@@ -87,7 +84,6 @@ export const enTranslation = {
     openMainApp: "Open Main Window",
     warmStreamBadge: "Warm stream ready (0ms start)",
     rangeSupported: "Multi-connection Range (206)",
-    singleStream: "Sequential stream",
     freeSpace: "Free space: {free}",
     lowDiskWarn: "Warning: file size exceeds available free space on this volume!",
     advancedToggle: "Advanced (Expected Checksum & Overwrite)",
@@ -122,7 +118,6 @@ export const enTranslation = {
       "Warning: Original extension ({ext}) was removed or altered; the file may not open properly.",
     restoreExt: "Restore {ext}",
     jumpToExisting: "Show Existing Download",
-    crossOriginNote: "Redirected to a different host than the page you clicked on.",
     execOpenConfirmTitle: "Confirm Running Executable",
     execOpenConfirmBody:
       "You are about to launch “{name}”. Windows SmartScreen will inspect its Mark-of-the-Web automatically. Continue?",
@@ -158,19 +153,14 @@ export const enTranslation = {
     postAction_none: "No Action",
   },
   addDialog: {
-    title: "New Download",
     urlLabel: "File URL (HTTP / HTTPS / FTP / FTPS)",
     urlPlaceholder: "https://example.com/archive.zip or ftp://mirror.example.org/file.iso",
     nameLabel: "Save As Filename",
     dirLabel: "Save Directory",
     hashLabel: "Expected Checksum (optional — bare hex, prefixed, or .sha256 line)",
     hashPlaceholder: "Paste SHA-256 / SHA-1 / MD5, blake3:..., or .sha256 line",
-    probingWarm: "Warm pre-stream active (0ms start waste)",
-    rangeSupported: "Multi-connection Range supported",
     duplicateWarn: "This file already exists in your list ({name}).",
     overwriteToggle: "Overwrite existing file instead of auto-numbering",
-    addPaused: "Add Paused",
-    startNow: "Start Download",
   },
   progress: {
     title: "Live Inspector & 512-Bin Segment Map",
@@ -187,7 +177,6 @@ export const enTranslation = {
     segmentBarLabel: "512-bin file segment map",
     speedChartLabel: "Last 60 seconds transfer speed chart",
     closeInspector: "Close Inspector",
-    selectRowHint: "Select a download to inspect live segments and speed",
     integrityTitle: "Integrity Verification",
     integrityVerified: "Verified ({algo})",
     integrityExpected: "Expected ({algo})",

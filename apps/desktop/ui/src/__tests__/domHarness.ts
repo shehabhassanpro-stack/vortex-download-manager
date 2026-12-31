@@ -21,27 +21,42 @@ const repoRoot = path.resolve(uiRoot, "../../..");
 
 let cachedCssSources: {
   readonly tokens: string;
-  readonly shared: string;
-  readonly styles: string;
+  readonly bundle: string;
 } | null = null;
+
+function resolveCssImportsRecursive(entryPath: string, seen = new Set<string>()): string {
+  const abs = path.resolve(entryPath);
+  if (seen.has(abs)) return "";
+  seen.add(abs);
+  const raw = fs.readFileSync(abs, "utf8");
+  const dir = path.dirname(abs);
+  const parts: string[] = [];
+  const importRe = /@import\s+["']([^"']+)["']\s*;/g;
+  let match: RegExpExecArray | null;
+  while ((match = importRe.exec(raw)) !== null) {
+    const spec = match[1];
+    if (spec === undefined || !spec.startsWith(".")) continue;
+    parts.push(resolveCssImportsRecursive(path.resolve(dir, spec), seen));
+  }
+  parts.push(raw.replace(/@import[^;]+;/g, ""));
+  return parts.join("\n");
+}
 
 function loadCssSources(): {
   readonly tokens: string;
-  readonly shared: string;
-  readonly styles: string;
+  readonly bundle: string;
 } {
   if (cachedCssSources === null) {
     cachedCssSources = {
       tokens: fs.readFileSync(path.resolve(repoRoot, "packages/design-tokens/tokens.css"), "utf8"),
-      shared: fs.readFileSync(path.resolve(uiRoot, "src/shared/ui/shared-ui.css"), "utf8"),
-      styles: fs.readFileSync(path.resolve(uiRoot, "src/styles.css"), "utf8"),
+      bundle: resolveCssImportsRecursive(path.resolve(uiRoot, "src/styles/index.css")),
     };
   }
   return cachedCssSources;
 }
 
 function buildResolvedStylesheet(theme: "dark" | "light"): string {
-  const { tokens, shared, styles } = loadCssSources();
+  const { tokens, bundle } = loadCssSources();
   const tokenMap = new Map<string, string>();
 
   const extractVars = (block: string): void => {
@@ -63,7 +78,7 @@ function buildResolvedStylesheet(theme: "dark" | "light"): string {
     if (darkMatch?.[1] !== undefined) extractVars(darkMatch[1]);
   }
 
-  return `${tokens}\n${shared}\n${styles}`
+  return `${tokens}\n${bundle}`
     .replace(/@import[^;]+;/g, "")
     .replace(/@supports[\s\S]*?\}\s*\}/g, "")
     .replace(

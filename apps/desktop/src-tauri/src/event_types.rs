@@ -177,7 +177,8 @@ impl DesktopTypedEvent {
         }
     }
 
-    /// JSON payload matching the `vortex://...` channel contract.
+    /// JSON payload matching the `vortex://...` channel contract (unit test verification).
+    #[cfg(test)]
     #[must_use]
     pub fn legacy_json_payload(&self) -> serde_json::Value {
         match self {
@@ -201,48 +202,47 @@ impl DesktopTypedEvent {
     /// Emits both the typed `tauri-specta` event and canonical `vortex://` event strictly via `emit_to`.
     pub fn emit_to_tauri(&self, app: &AppHandle, target: EventTargetWindow) {
         let label = target.as_label();
-        match self {
-            Self::ProgressBatch(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::DomainChanged(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::StagedChanged(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::OpenUrl(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
+        let channel = self.channel_name();
+        let (typed_res, legacy_res) = match self {
+            Self::ProgressBatch(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0)),
+            Self::DomainChanged(ev) => (
+                ev.emit_to(app, label),
+                app.emit_to(label, channel, &ev.download_id),
+            ),
+            Self::StagedChanged(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0)),
+            Self::OpenUrl(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, &ev.url)),
             Self::PostActionCountdown(ev) => {
-                let _ = ev.emit_to(app, label);
+                (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0))
             }
-            Self::PostActionCancelled(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::MeteredNetworkChanged(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
+            Self::PostActionCancelled(ev) => (
+                ev.emit_to(app, label),
+                app.emit_to(label, channel, &ev.queue_id),
+            ),
+            Self::MeteredNetworkChanged(ev) => (
+                ev.emit_to(app, label),
+                app.emit_to(label, channel, ev.metered),
+            ),
             Self::ClipboardUrlDetected(ev) => {
-                let _ = ev.emit_to(app, label);
+                (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0))
             }
-            Self::StateResyncRequired(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::LowDiskSpace(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::ConnectivityChanged(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::ConfigChanged(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
-            Self::MediaDetected(ev) => {
-                let _ = ev.emit_to(app, label);
-            }
+            Self::StateResyncRequired(ev) => (
+                ev.emit_to(app, label),
+                app.emit_to(label, channel, ev.skipped),
+            ),
+            Self::LowDiskSpace(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, ev)),
+            Self::ConnectivityChanged(ev) => (
+                ev.emit_to(app, label),
+                app.emit_to(label, channel, ev.online),
+            ),
+            Self::ConfigChanged(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0)),
+            Self::MediaDetected(ev) => (ev.emit_to(app, label), app.emit_to(label, channel, &ev.0)),
+        };
+        if let Err(err) = typed_res {
+            tracing::debug!(window = label, channel, error = %err, "Typed Tauri event emit failed");
         }
-        let _ = app.emit_to(label, self.channel_name(), self.legacy_json_payload());
+        if let Err(err) = legacy_res {
+            tracing::debug!(window = label, channel, error = %err, "Legacy Tauri event emit failed");
+        }
     }
 }
 

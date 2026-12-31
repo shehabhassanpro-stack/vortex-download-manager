@@ -1,0 +1,49 @@
+/* Base Reset, Typography & Reduced-Motion Animations (`C4-017`). */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  block-size: 100%;
+  inline-size: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background-color: var(--vtx-bg-canvas);
+  color: var(--vtx-text-primary);
+  font-family: var(--vtx-font-arabic);
+  font-size: 13px;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+}
+
+html[dir="ltr"] body {
+  font-family: var(--vtx-font-latin);
+}
+
+/* Kinetic Turbine Rotation (active downloads only; disabled under prefers-reduced-motion) */
+@keyframes vtx-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vtx-turbine-spin {
+  animation: vtx-spin-slow 5.5s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vtx-turbine-spin {
+    animation: none;
+  }
+}

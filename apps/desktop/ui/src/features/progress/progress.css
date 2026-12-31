@@ -1,0 +1,122 @@
+/* Progress Feature Slice: Dockable Live Inspector Drawer & Integrity Panel (`C4-017`). */
+
+.vtx-inspector-drawer {
+  border-block-start: 1px solid var(--vtx-border-strong);
+  background: var(--vtx-bg-rail);
+  padding: var(--vtx-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-3);
+  flex-shrink: 0;
+}
+
+.vtx-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vtx-space-3);
+}
+
+.vtx-inspector-title-group {
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-2);
+  min-inline-size: 0;
+}
+
+.vtx-inspector-filename {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vtx-inspector-sub {
+  font-size: 11px;
+  color: var(--vtx-text-muted);
+}
+
+.vtx-inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-inspector-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.8fr) minmax(240px, 1fr);
+  gap: var(--vtx-space-4);
+  align-items: center;
+}
+
+.vtx-inspector-visuals {
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-inspector-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--vtx-space-2);
+}
+
+.vtx-metric-tile {
+  padding: var(--vtx-space-2) var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  background: var(--vtx-bg-surface);
+  border: 1px solid var(--vtx-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vtx-metric-label {
+  font-size: 11px;
+  color: var(--vtx-text-muted);
+}
+
+.vtx-inspector-integrity {
+  padding: var(--vtx-space-2) var(--vtx-space-3);
+  border-radius: var(--vtx-radius-control);
+  background: var(--vtx-bg-surface);
+  border: 1px solid var(--vtx-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--vtx-space-2);
+}
+
+.vtx-inspector-integrity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vtx-space-2);
+  flex-wrap: wrap;
+}
+
+.vtx-integrity-digests {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vtx-digest-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--vtx-space-2);
+  flex-wrap: wrap;
+}
+
+.vtx-digest-code {
+  font-family: var(--vtx-font-mono);
+  font-size: 11px;
+  color: var(--vtx-text-secondary);
+  word-break: break-all;
+}
+
+.vtx-canvas-bar {
+  inline-size: 100%;
+  block-size: 14px;
+  border-radius: var(--vtx-radius-card);
+  display: block;
+}

@@ -1,6 +1,8 @@
 import { ERROR_CODES, SUGGESTED_ACTIONS } from "@vortex/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { ensureI18n, resources } from "./index.js";
+import { ensureI18n } from "./index.js";
+import { arTranslation } from "./locales/ar.js";
+import { enTranslation } from "./locales/en.js";
 
 function collectLeafKeys(obj: Record<string, unknown>, prefix = ""): string[] {
   const keys: string[] = [];
@@ -25,10 +27,25 @@ describe("29/29 Bilingual i18n completeness & 6-form Arabic ICU plurals (C4-028 
     expect(ERROR_CODES.length).toBe(29);
     expect(SUGGESTED_ACTIONS.length).toBe(16);
 
-    // Exact 1:1 key parity between en and ar
-    const enKeys = collectLeafKeys(resources.en.translation as unknown as Record<string, unknown>);
-    const arKeys = collectLeafKeys(resources.ar.translation as unknown as Record<string, unknown>);
+    // Exact 1:1 key parity between en and ar (and zero pruned orphan keys from C4-027)
+    const enKeys = collectLeafKeys(enTranslation as unknown as Record<string, unknown>);
+    const arKeys = collectLeafKeys(arTranslation as unknown as Record<string, unknown>);
     expect(arKeys).toEqual(enKeys);
+    for (const orphan of [
+      "nav.add",
+      "toolbar.pendingCaptures",
+      "confirm.singleStream",
+      "confirm.crossOriginNote",
+      "addDialog.title",
+      "addDialog.probingWarm",
+      "addDialog.rangeSupported",
+      "addDialog.addPaused",
+      "addDialog.startNow",
+      "progress.selectRowHint",
+    ]) {
+      expect(enKeys).not.toContain(orphan);
+      expect(arKeys).not.toContain(orphan);
+    }
 
     const sampleParams = {
       drive: "D:",
@@ -76,25 +93,27 @@ describe("29/29 Bilingual i18n completeness & 6-form Arabic ICU plurals (C4-028 
       }
     }
 
-    // 6-form CLDR Arabic ICU plural rules for toolbar.pendingCaptures & confirm.discardAll
+    // 6-form CLDR Arabic ICU plural rules for confirm.discardAll & toolbar.itemsCount
     await i18n.changeLanguage("ar");
-    const pending0 = i18n.t("toolbar.pendingCaptures", { count: 0 });
-    const pending1 = i18n.t("toolbar.pendingCaptures", { count: 1 });
-    const pending2 = i18n.t("toolbar.pendingCaptures", { count: 2 });
-    const pending3 = i18n.t("toolbar.pendingCaptures", { count: 3 });
-    const pending11 = i18n.t("toolbar.pendingCaptures", { count: 11 });
-    const pending100 = i18n.t("toolbar.pendingCaptures", { count: 100 });
-
-    expect(pending0).toContain("لا توجد");
-    expect(pending1).toContain("ينتظر");
-    expect(pending2).toContain("ينتظران");
-    expect(pending3).toContain("3");
-    expect(pending11).toContain("طلباً");
-    expect(pending100).toContain("100");
-    expect(new Set([pending0, pending1, pending2, pending3, pending11, pending100]).size).toBe(6);
-
+    const discard0 = i18n.t("confirm.discardAll", { count: 0 });
+    const discard1 = i18n.t("confirm.discardAll", { count: 1 });
+    const discard2 = i18n.t("confirm.discardAll", { count: 2 });
+    const discard3 = i18n.t("confirm.discardAll", { count: 3 });
     const discard11 = i18n.t("confirm.discardAll", { count: 11 });
+    const discard100 = i18n.t("confirm.discardAll", { count: 100 });
+
+    expect(discard0).toContain("رفض الكل");
+    expect(discard1).toContain("طلب واحد");
+    expect(discard2).toContain("طلبين");
+    expect(discard3).toContain("3");
     expect(discard11).toContain("11");
     expect(discard11).toContain("طلباً");
+    expect(discard100).toContain("100");
+    expect(new Set([discard0, discard1, discard2, discard3, discard11, discard100]).size).toBe(6);
+
+    const itemsForms = [0, 1, 2, 3, 11, 100].map((count) =>
+      i18n.t("toolbar.itemsCount", { count }),
+    );
+    expect(new Set(itemsForms).size).toBe(6);
   });
 });
