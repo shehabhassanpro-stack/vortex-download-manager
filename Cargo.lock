@@ -1132,7 +1132,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5727,7 +5727,7 @@ dependencies = [
  "vortex-platform",
  "vortex-storage",
  "vortex-test-lab",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5739,7 +5739,7 @@ dependencies = [
  "vortex-error",
  "vortex-ipc",
  "vortex-observability",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5838,7 +5838,7 @@ dependencies = [
  "vortex-application",
  "vortex-domain",
  "vortex-error",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5921,7 +5921,7 @@ dependencies = [
  "vortex-error",
  "vortex-observability",
  "vortex-test-lab",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5963,7 +5963,7 @@ dependencies = [
  "vortex-io",
  "vortex-observability",
  "vortex-storage",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -6016,7 +6016,7 @@ dependencies = [
  "vortex-domain",
  "vortex-error",
  "vortex-observability",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
