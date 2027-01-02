@@ -133,7 +133,7 @@ cbc = { version = "0.2", features = ["block-padding", "zeroize"] }
 quick-xml = "0.42"
 
 # Windows Win32 APIs (zero-overhead FFI bindings; per-crate feature opt-ins only)
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
 
 # Tooling & Testing
 toml = "1"
