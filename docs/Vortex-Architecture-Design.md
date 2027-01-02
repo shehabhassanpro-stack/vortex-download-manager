@@ -1,19 +1,19 @@
 # 🌀 Vortex Download Manager — وثيقة التصميم المعماري الشاملة
 
 > **Software Architecture & Technical Design Document (SADD)**
-> الإصدار: `0.8 (Post-Phase 1.8 Verified ✅ Steady Line-Rate & Zero-Stall Architecture)` — التاريخ: نوفمبر 2026
-> الحالة: **`Phase 0` → `Phase 1.8` مكتملة ومحققة بالكامل ✅ (`v0.1.1`) — جاهز لبدء `Phase 2`** — الترخيص الرسمي: **`GPL-3.0-or-later`**.
-> النطاق: محرك التحميل فائق السرعة (Core Engine) + محرك وسائط YouTube/HLS/DASH + تطبيق سطح المكتب (Desktop App) + إضافة المتصفح (Browser Extension) + معالجة الأخطاء والمراقبة ودورة الحياة + أدوات التوزيع والتحديث.
+> الإصدار: `0.9 (Post-Wave-5 Hardened Architecture + Phase 2 Core P2-T03..P2-T15 ✅)` — التاريخ: يناير 2027
+> الحالة: **`Phase 0` → `Phase 1.8` + `Phase 1.9` (`Waves 0–5` Remediation) + `Phase 2 Core (P2-T03..P2-T15)` مكتملة ومحققة ✅ (`v0.1.1`) — المتبقي للإطلاق العام `v1.0`: `Stage PR-1..PR-4` (`P2-T16..P2-T23`)** — الترخيص الرسمي: **`GPL-3.0-or-later`**.
+> النطاق: محرك التحميل فائق السرعة (Core Engine) + محرك وسائط YouTube/HLS/DASH + بروتوكول FTP/FTPS + تطبيق سطح المكتب (Desktop App) + إضافة المتصفح (Chromium & Firefox MV3) + معالجة الأخطاء والمراقبة ودورة الحياة + أدوات التوزيع والتحديث.
 > **الوثائق الهندسية المكملة:**
-> - [Tasks.md](./Tasks.md) — خطة التنفيذ التفصيلية المحدثة (`Phase 0` → `Phase 1` → `Phase 1.5` → `Phase 1.6` → `Phase 1.7` → `Phase 1.8` → `Phase 2..4`)
-> - [Engineering-Standards.md](./Engineering-Standards.md) — دستور الكود ومعايير Rust / TypeScript / بوابة العقود / الأداء / Review
+> - [Tasks.md](./Tasks.md) — خطة التنفيذ التفصيلية المحدثة (`Phase 0` → `Phase 1.9` → `Phase 2..4`)
+> - [Engineering-Standards.md](./Engineering-Standards.md) — دستور الكود ومعايير Rust / TypeScript / بوابة العقود / ميثاق `unsafe` الضيق / الأداء / Review
 > - [Protocol-Spec.md](./Protocol-Spec.md) — مواصفة بروتوكول الاتصال الداخلي v1 (Contract-First + Probe-Before-Commit + Specta Channel C)
 > - [Threat-Model.md](./Threat-Model.md) — نموذج التهديدات الأمني الكامل (`TH-01` → `TH-33`)
 > - [Design-System.md](./Design-System.md) — نظام التصميم المريح للعين (OKLCH + Calm UI) وRTL وWCAG
 > - [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) & [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md) — مواصفاتي `Phase 1.5` المنفذتين ✅
 > - [Host-Resilience-And-Contract-Integrity-Spec.md](./Host-Resilience-And-Contract-Integrity-Spec.md) & [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md) — مواصفاتي `Phase 1.6` المنفذتين ✅
 > - [Ultra-High-Throughput-Engine-Spec.md](./Ultra-High-Throughput-Engine-Spec.md) — مواصفة `Phase 1.7` المنفذة والمحققة ✅ لمحرك السرعة القصوى (`Per-Worker IOCP` + `High-BDP HTTP/2` + `BBR/Gradient2 Auto-Scaling` + `Multi-IP Striping` + `End-Game`)
-> - [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md) — مواصفة `Phase 1.8` (`v0.1.1`) الحالية 🛠️ لاستقرار السرعة القصوى ومنع التذبذب (`Non-Blocking Epoch Checkpointer` + `Double-Buffered Async Write Pipeline` + `12s/25s H2 Prefetch` + `BBRv3 PROBE_CRUISE` + `2.5s SlidingWindowSpeed`)
+> - [Steady-Line-Rate-And-Zero-Stall-Spec.md](./Steady-Line-Rate-And-Zero-Stall-Spec.md) — مواصفة `Phase 1.8` (`v0.1.1`) المنفذة والمحققة ✅ لاستقرار السرعة القصوى ومنع التذبذب (`Non-Blocking Epoch Checkpointer` + `Double-Buffered Async Write Pipeline` + `12s/25s H2 Prefetch` + `BBRv3 PROBE_CRUISE` + `2.5s SlidingWindowSpeed`)
 > - [adr/README.md](./adr/README.md) — سجل القرارات المعمارية الرسمية (`ADR-001` → `ADR-022`)
 
 ---
@@ -218,10 +218,10 @@ flowchart TB
     end
 
     subgraph VortexSystem["Vortex on User Machine"]
-        Bridge["vortex-bridge.exe (Native Messaging Host, tiny Rust binary)"]
-        Core["vortex.exe - Core Engine + Tray (Rust, Tokio)"]
-        UI["Main Window (Tauri WebView2 + React) - created on demand"]
-        CLI["vortex-cli (optional)"]
+        Bridge["vortex-bridge.exe (Native Messaging Host, 718 KB Rust binary)"]
+        Core["vortex-desktop.exe - Core Engine + Tray (Rust, Tokio)"]
+        UI["Main Window (Tauri WebView2 + React 19) - created on demand"]
+        CLI["vortex-cli (Phase 3, optional)"]
         DB[("SQLite DB (WAL)")]
         Files[("Downloaded Files")]
     end
@@ -236,11 +236,11 @@ flowchart TB
 
 | الحاوية (Container) | المسؤولية | التقنية |
 |---|---|---|
-| **vortex.exe (Core)** | المحرك، الجدولة، التخزين، أيقونة Tray، يعمل دائماً في الخلفية | Rust + Tokio + Tauri runtime |
-| **Main Window** | الواجهة الرسومية — **تُنشأ عند الطلب وتُدمَّر عند الإغلاق** لتوفير الذاكرة (WebView يستهلك 50-80MB) | React + TypeScript داخل WebView2 |
-| **vortex-bridge.exe** | وسيط Native Messaging — يشغّله المتصفح، ينقل الرسائل للـ Core، ويشغّل الـ Core إن لم يكن يعمل | Rust (< 1 MB) |
-| **Extension** | التقاط التحميلات والفيديوهات من المتصفح | TypeScript + WXT (MV3) |
-| **vortex-cli** | التحكم من سطر الأوامر والسكربتات | Rust + clap |
+| **vortex-desktop.exe (Core)** | المحرك، الجدولة، التخزين، أيقونة Tray، يعمل دائماً في الخلفية | Rust + Tokio + Tauri 2 runtime |
+| **Main Window** | الواجهة الرسومية — **تُنشأ عند الطلب وتُدمَّر عند الإغلاق** لتوفير الذاكرة (WebView يستهلك 50-80MB) | React 19 + TypeScript داخل WebView2 |
+| **vortex-bridge.exe** | وسيط Native Messaging — يشغّله المتصفح، ينقل الرسائل للـ Core، ويشغّل الـ Core إن لم يكن يعمل | Rust (`701.50 KiB` / `718 KB < 1 MB`) |
+| **Extension** | التقاط التحميلات والفيديوهات من المتصفح (Chromium & Firefox MV3) | TypeScript + WXT (MV3) |
+| **vortex-cli** *(Phase 3)* | التحكم من سطر الأوامر والسكربتات | Rust + `clap` *(Phase 3)* |
 | **SQLite** | الحالة الدائمة: التحميلات، الأجزاء، الإعدادات، السجل | SQLite 3 (WAL) |
 
 > [!NOTE] لماذا عملية Bridge منفصلة؟ لأن المتصفح يشغّل الـ Native Host كعملية فرعية خاصة به ويغلقها عند إغلاقه. لو كان الـ Core هو الـ Host مباشرة، سيموت التحميل بإغلاق المتصفح. الـ Bridge الصغير يحل هذه المشكلة بأناقة — وهو بالضبط ما يفعله IDM عبر `IDMan.exe` و`IEMonitor.exe`.
@@ -347,22 +347,22 @@ pub trait FileSink: Send + Sync {
 
 ```
 crates/
-├── vortex-error         # Unified error taxonomy, stable VTX-* codes, camelCase ApiError & redaction.
-├── vortex-observability # Structured tracing, flight recorder, dynamic reload, redaction, metrics.
-├── vortex-domain        # Pure domain: entities, FSM, policies, canonical TH-26 SSRF IP policy (is_forbidden_ssrf_ip), HTTP(S)/FTP(S) URL sanitization, Checksum user/manifest parsers, lease reclamation, Magic-Byte/RTLO/LNK security, Clock port.
-├── vortex-application   # Use cases, ports (traits), ProtocolRouterByteSource (HTTP/HTTPS + FTP/FTPS scheme dispatcher), staged pull queue, burst quarantine, on-demand checksum verification, scheduler, event bus, config.
-├── vortex-engine        # Actors, modular worker/ subsystem (mod, session, scaling, checkpoint, io_pipeline, range_loop), HierarchicalRateLimiter (rate_limiter.rs), SmartHostProfileCache, BBRv3/Gradient2 Auto-Scaler, End-Game Hedging.
-├── vortex-net           # HTTP/1.1 + High-BDP HTTP/2 (hyper, rustls+ring), RFC 9530 Repr-Digest/Digest/Content-MD5 (digest.rs), Multi-IP Striping, VerifiedIpConnector (TH-26/27).
+├── vortex-error         # Single-source 29-code VTX-* registry (define_error_codes!), validated private-field camelCase ApiError (<= 2,048 B L0-scrubbed technicalDetail), SafeJsUint, TraceId (UUIDv7).
+├── vortex-observability # Structured tracing, < 2 MiB FlightRecorder, dynamic reload, zero-leak redaction engine, SizeRotatingFile & async sink_worker, cache-line-padded LocalMetrics.
+├── vortex-domain        # Pure domain (#![forbid(unsafe_code)]): Download (312 B boxed), FSM, RangeSet, BBRv3, Queue/Schedule, ClipboardUrlClassifier, canonical TH-26 SSRF IP policy, HTTP(S)/FTP(S) URL sanitization, 56-ext TH-23 & Magic-Byte/RTLO/LNK security, Clock port.
+├── vortex-application   # ISP hexagonal ports, boxed AppEvent (48 B), CQRS-lite use cases (use_cases/*), ProtocolRouterByteSource, LinkRefreshCoordinator, ClipboardMonitor, staged pull queue, burst quarantine, AppConfig.
+├── vortex-engine        # Actors, modular worker/ & supervisor/ & scheduler/ subsystems, HierarchicalRateLimiter, SmartHostProfileCache, BBRv3/Gradient2 Auto-Scaler, End-Game Hedging, AbortOnDrop CheckpointCoordinator.
+├── vortex-net           # HTTP/1.1 + High-BDP HTTP/2 (hyper, adaptive_window(false) on 16/64 MiB windows, rustls+ring), RFC 9530 Repr-Digest/Digest/Content-MD5 (digest.rs), Multi-IP Striping, TransportPool (TH-26 SSRF/anti-DNS-rebinding) & HyperBodyStream/BufferedProbeStream (TH-27).
 ├── vortex-proto-ftp     # Passive FTP & Explicit/Implicit FTPS ByteSource (#![forbid(unsafe_code)], RFC 959/2428/3659/4217 over tokio + tokio-rustls + rustls-platform-verifier, TH-26 control + PASV Anti-FTP-Bounce guard, zero extra crates).
-├── vortex-media         # Completed (P2-T07 ✅ + P2-T08a/b ✅, #![forbid(unsafe_code)]): On-demand signed MediaToolchainManager (manifest/toolchain), YouTube & Sites 3-stage hybrid pipeline (models/catalog/cookies/ytdlp/muxer/track_transfer/orchestrator: 9 MiB max_chunk_lease_bytes cap, 2x + 256 MiB disk guard, RAII EphemeralCookieFile, atomic FFmpeg -c copy / MP3 muxer), and native HLS .m3u8 & DASH .mpd streaming engine (hls/hls_crypto/dash/dash_xml/dash_segments/stream_catalog/segment_fetcher/streaming: AES-128-CBC in-memory Zeroizing<[u8;16]>, VTX-SEC-002 DRM guard, bounded 1..=8 parallel segment fetcher).
-├── vortex-storage       # SQLite WAL repositories, versioned migrations, origin-pinned DPAPI secrets, atomic config.
-├── vortex-io            # Sparse disk writer, IntegrityVerifier (integrity.rs: safe 4MiB BLAKE3 rayon + 2MiB SHA-256/SHA-1/MD5), Per-Worker 2-4MiB Coalescing + Overlapped IOCP, anti-TOCTOU guard, FAT32, MotW/AV.
-├── vortex-ipc           # Local IPC (Protobuf), Owner-SID Named Pipe, connection cap & 100 msg/s token-bucket limiter.
-├── vortex-platform      # OS integration (Single-Instance, Shutdown, Win32 COM folder picker/Explorer reveal, NTFS ACLs).
+├── vortex-media         # Completed (P2-T07 ✅ + P2-T08a/b ✅ + Wave 3/5 hardened, #![forbid(unsafe_code)]): On-demand Ed25519+SHA-256 MediaToolchainManager (toolchain/*), YouTube & Sites 3-stage hybrid pipeline (models/catalog/cookies/ytdlp/muxer/track_transfer/orchestrator: 9 MiB cap, dynamic 2x disk guard, RAII EphemeralCookieFile, sandboxed FFmpeg -c copy / libmp3lame / libopus muxer), and native HLS .m3u8 & multi-period DASH .mpd streaming engine (AES-128-CBC Zeroizing<[u8;16]>, VTX-SEC-002 DRM guard).
+├── vortex-storage       # SQLite WAL repositories (repos/*), versioned v1->v2 migrations, origin-pinned Win32 DPAPI secrets (secrets.rs), atomic config.
+├── vortex-io            # Sparse disk writer (sink.rs), dedicated Win32 IocpDispatcher (iocp.rs), 4KiB-aligned AlignedSlabPool (slab.rs), IntegrityVerifier (integrity.rs: #![forbid(unsafe_code)], 4MiB BLAKE3 rayon + SHA-256/SHA-1/MD5), anti-TOCTOU guard, FAT32.
+├── vortex-ipc           # Local IPC (Protobuf v3, client/server feature split), Owner-SID Named Pipe + Unix 0600 UDS, non-generic JsonObj codecs (json_bridge/*), connection cap & 100 msg/s token-bucket limiter.
+├── vortex-platform      # OS integration: modular win32/* (SID/DACLs, STA COM shell, unified 4-browser Native Host registry, power/metered network), hidden top-level WS_POPUP shutdown_window.rs/lifecycle.rs, clipboard/*, motw/*, diagnostics/*.
 └── vortex-plugin-host   # (Phase 3) WASM plugin runtime (wasmtime), capability-based sandbox.
 ```
 
-الأداة `cargo-deny` + قواعد مخصصة في CI (`tools/arch-check`) **تمنع** أي Crate من الاعتماد على طبقة أعلى منه (Architecture Fitness Functions).
+الأداة `cargo-deny` + قواعد مخصصة في CI (`tools/arch-check` — token-lexed, `0`-entry `GOD_FILE_ALLOWLIST`, `<= 650` Prod LOC hard cap) **تمنع** أي Crate من الاعتماد على طبقة أعلى منه (Architecture Fitness Functions).
 
 ### 6.4 شجرة الاعتماديات وترتيب البناء الصارم (Strict 5-Level Topological Crate DAG)
 
@@ -375,10 +375,10 @@ flowchart BT
     L1B["Level 1: vortex-domain (pure Rust, zero I/O)"]
     L2["Level 2: vortex-application (Ports/Traits & Use Cases)"]
     L3E["Level 3: vortex-engine (Actors & Math)"]
-    L3I["Level 3 Adapters: vortex-storage · vortex-io · vortex-net · vortex-platform · vortex-media · vortex-proto-ftp · vortex-plugin-host"]
+    L3I["Level 3 Adapters: vortex-storage · vortex-io · vortex-net · vortex-platform · vortex-media · vortex-proto-ftp · vortex-plugin-host (Phase 3)"]
     L3P["Level 3 Transport: vortex-ipc (feature 'client' for thin binaries, 'server' for Core)"]
-    L4B["Level 4 Thin Apps: vortex-bridge (<1MB) · vortex-cli"]
-    L4D["Level 4 Composition Root: apps/desktop/src-tauri (vortex.exe)"]
+    L4B["Level 4 Thin Apps: vortex-bridge (718 KB < 1 MB) · vortex-cli (Phase 3)"]
+    L4D["Level 4 Composition Root: apps/desktop/src-tauri (vortex-desktop.exe)"]
 
     L0 --> L1A & L1B & L3P
     L1A --> L2 & L3P
@@ -760,7 +760,7 @@ flowchart TB
 | **Scheduler Actor** | يملك الطوابير ويقرر متى يبدأ كل تحميل. |
 | **Download Actor** | يملك حالة تحميل واحد بالكامل (المصدر الوحيد للحقيقة — Single Writer Principle) ويدير الـ Workers. |
 | **Worker** | مهمة async خفيفة تقرأ من الشبكة بـ `256–512 KiB` Read Buffer، تجمّع `2 MiB` متجاورة محلياً في شريحة `4 KiB`-aligned مستقلة وتطلق الكتابة عبر **أنبوب مزدوج المخازن غير متزامن (`depth = 2`)** دون انتظار القرص، مع مسح حي لـ `WSAIoctl` كل `500ms` وتحديث `AtomicU64` بدون أقفال. |
-| **File Writer / Overlapped IOCP Sink** | ينفّذ كتابات موضعية متوازية (`FILE_FLAG_OVERLAPPED` غير متداخلة) مع **تثبيت خلفي غير حاجب باللقطة الزمنية (`flush_durable_concurrent` عبر `RwLock::read()` كل `10s` أو `128 MiB`)** وحاجز تفريغ حصري عند `Pause`/`Shutdown`/`Finalize` (`ADR-008` + `ADR-022`). |
+| **File Writer / Overlapped IOCP Sink** | ينفّذ كتابات موضعية متوازية عبر **`IocpDispatcher`** و**`AlignedSlabPool`** (`FILE_FLAG_OVERLAPPED` غير متداخلة) مع **تثبيت خلفي غير حاجب باللقطة الزمنية (`AbortOnDrop` `CheckpointCoordinator` عبر `flush_durable_concurrent` و`RwLock::read()` عند `128 MiB` متسخة بعد `4s` أو انقضاء `checkpoint_interval_secs` الافتراضي `20s`, `5..=120s`)** وحاجز تفريغ حصري عند `Pause`/`Shutdown`/`Cancel`/`Finalize` (`ADR-008` + `ADR-022`). |
 | **Persistence Actor** | الكاتب الوحيد لـ SQLite (SQLite يدعم كاتباً واحداً — نحترم ذلك بدلاً من محاربته). |
 
 ### 10.2 قواعد صارمة
@@ -792,7 +792,7 @@ flowchart TB
 ### 11.2 تفاصيل الشبكة الدقيقة والتسريع الفائق
 
 - **Connection Pooling + TLS 1.3 Session Resumption + `ALPN: ["h2", "http/1.1"]`:** مشاركة مخزن الجلسات الدافئة (`rustls::client::Resumption::in_memory_sessions(256)`) وتفاوض `h2` / `http/1.1` بين `probe_and_stream` وجميع العمال، بحيث تفتح الاتصالات الإضافية بمصافحة `1-RTT` سريعة بدون بصمة `ALPN: None` المشبوهة.
-- **حارس `VerifiedIpConnector` و`BoundedByteStream` وفصل حد الترويسات (`TH-26`, `TH-27`, `ADR-021`):** فحص كل عنوان IP محلول قبل كل `TcpStream::connect` لمنع `DNS Rebinding` و`SSRF` المباشر، وسقف **`≤ 64 KiB` / `≤ 100` ترويسة** مطبّق على الترويسات فقط (مع `max_header_list_size(64 KiB)` في H2) مع **مخزن قراءة بيانات `256–512 KiB`** لضمان سرعة تدفق قصوى، وقطع أي تدفق يتجاوز طول العقد المطلوب.
+- **حارس `TransportPool` و`HyperBodyStream`/`BufferedProbeStream` وفصل حد الترويسات (`TH-26`, `TH-27`, `ADR-021`):** فحص كل عنوان IP محلول قبل كل `TcpStream::connect` لمنع `DNS Rebinding` و`SSRF` المباشر، وسقف **`<= 64 KiB` / `<= 100` ترويسة** مطبّق على الترويسات والـ Chunked Trailers (مع `max_header_list_size(64 KiB)` و**`.adaptive_window(false)`** للحفاظ على نوافذ H2 `16/64 MiB`) مع **مخزن قراءة بيانات `512 KiB`** لضمان سرعة تدفق قصوى، وقطع أي تدفق يتجاوز طول العقد المطلوب.
 - **DNS + Multi-IP CDN Striping:** `hickory-resolver` مع ذاكرة مؤقتة (LRU + احترام TTL) وتوزيع العمال بالتناوب (**Round-Robin Striping**) عبر كافة عناوين Edge IPs الصالحة مع عزل مؤقت (`60s`) لأي IP بطيء، ودعم اختياري لـ **DNS over HTTPS (DoH)** لاحقاً.
 - **Happy Eyeballs v2 (RFC 8305):** سباق متوازٍ بين IPv6 وIPv4 بفارق 250ms واختيار المسار الأسرع.
 - **البروكسي:** HTTP / HTTPS / SOCKS5، + اكتشاف تلقائي لإعدادات بروكسي النظام وملفات PAC.
@@ -808,7 +808,7 @@ flowchart TB
 | الخادم يرد `200` بدل `206` على طلب Range | اكتشاف فوري، إلغاء الـ Worker، والرجوع لاتصال واحد. |
 | **Weak ETag (`W/"..."`) في `If-Range` يبطل الاستكمال (RFC 9110)** | عدم إرسال Weak ETag أبداً في `If-Range`؛ استخدام `Last-Modified` القوي أو التحقق اليدوي من الرؤوس (انظر §8.6). |
 | **بصمة TLS (JA3/JA4) مع Cloudflare أو توكن أحادي الاستخدام يرد `403`** | آلية **Probe-Before-Commit + Auto-Fallback** تعيد التحميل للمتصفح بسلاسة عبر استدعاء `suggest()` على نفس الاتصال المفتوح (بدون `pause()`) ودون ضياع الملف (انظر §8.2 و§13.3). |
-| **حظر الخادم لتعدد الاتصالات (`Pixeldrain` / `MediaFire` يرد `403`/`429` على الاتصال #2..#8)** | **التدرج البطيء الموزون (`1→2→4→N`) + الخفض السلس غير القاتل (`Non-Fatal Concurrency Step-Down`):** استرداد عقد الاتصال المرفوض فقط وحفظ سقف النطاق في `HostCapabilityCache` وإكمال التحميل `100%` بالاتصالات السليمة، مع مصنّف أجسام أخطاء محدود (`≤ 1 KiB`) يميز الحصة/CAPTCHA (`VTX-RES-006`) وانحراف الساعة (`VTX-AUTH-002`)! |
+| **حظر الخادم لتعدد الاتصالات (`Pixeldrain` / `MediaFire` يرد `403`/`429` على الاتصال #2..#8)** | **الإطلاق الذكي (`W1 → W2 probe → parallel burst 3..N` للمضيف الجديد، أو توازي كامل في `t = 0ms` للمضيف المثبت في `SmartHostProfileCache`) + الخفض السلس غير القاتل (`Non-Fatal Concurrency Step-Down`) + `BBRv3 PROBE_CRUISE`:** استرداد عقد الاتصال المرفوض فقط وحفظ سقف النطاق في `SmartHostProfileCache` (مع `Half-Open Probe` بعد `5 min`) وإكمال التحميل `100%` بالاتصالات السليمة، مع مصنّف أجسام أخطاء محدود (`<= 1 KiB`) يميز الحصة/CAPTCHA (`VTX-RES-006`) وانحراف الساعة (`VTX-AUTH-002`)! |
 | `Content-Range` لا يطابق المطلوب | رفض الاستجابة وعدم كتابة بايت واحد منها. |
 | تحويلات (Redirects) مختلفة لكل اتصال (CDN مختلف) | تثبيت الرابط النهائي بعد الاستكشاف، مع السماح بإعادة الحل عند الفشل، وحجب التحويل لـ IPs داخلية (SSRF). |
 | روابط موقّعة تنتهي خلال دقائق | Link Refresh مع التحقق من البادئة 64 KiB (§8.7). |
@@ -844,18 +844,18 @@ IDM يحمّل كل جزء في ملف مؤقت منفصل ثم **يجمّعها
 | المستوى | ما يحمي منه | كيف يعمل وتكلفته |
 |---|---|---|
 | **المستوى 1: ضد تعطل البرنامج أو `kill -9`** | انهيار العملية أو إغلاقها قسراً بينما نظام التشغيل يعمل | بمجرد عودة `WriteFile`، تكون البايتات محفوظة في **OS Kernel Page Cache** الذي يعيش في نواة النظام حتى لو قُتلت العملية! |
-| **المستوى 2: ضد انقطاع الكهرباء أو الشاشة الزرقاء (BSOD)** | فقدان ذاكرة النظام بالكامل | **تثبيت خلفي غير حاجب باللقطة الزمنية (`Epoch-Snapshot Background Checkpointer`):** يُطلق في مهمة خلفية منفردة الطيران عند `10s` أو `128 MiB` متسخة (بفاصل أدنى `4s`) عبر `flush_durable_concurrent` (**قفل قراءة مشترك `RwLock::read()`** لا يعطّل `write_at`!) **وإلزامياً وبشكل حصري متزامن** عند `Pause`، و`Graceful Shutdown` (`WM_QUERYENDSESSION`)، والاكتمال `100%`. |
+| **المستوى 2: ضد انقطاع الكهرباء أو الشاشة الزرقاء (BSOD)** | فقدان ذاكرة النظام بالكامل | **تثبيت خلفي غير حاجب باللقطة الزمنية (`AbortOnDrop` `CheckpointCoordinator`):** يُطلق في مهمة خلفية منفردة الطيران عند **`128 MiB` متسخة (بفاصل أدنى `4s`)** أو انقضاء **`checkpoint_interval_secs`** (الافتراضي `20s`، قابل للضبط `5..=120s` دون قيد `10s` اصطناعي وفق `C2-035`) عبر `flush_durable_concurrent` (**قفل قراءة مشترك `RwLock::read()`** لا يعطّل `write_at`!) مع تسييج زمني أحادي (`S_bg <= S_final`) **وإلزامياً وبشكل حصري متزامن** عند `Pause`، و`Graceful Shutdown` (`WM_QUERYENDSESSION`)، و`Cancel`، والاكتمال `100%`. |
 
 ```text
-NON-BLOCKING EPOCH-SNAPSHOT CHECKPOINT (detached background task — 0ms actor/worker stall):
+NON-BLOCKING EPOCH-SNAPSHOT CHECKPOINT (AbortOnDrop background task — 0ms actor/worker stall):
   0. Actor (t = T0): clone S_cand = completed_ranges   // mathematically ONLY ranges whose WriteFile returned Ok < T0
   1. BG Task: FlushFileBuffers(file) under RwLock::read()  // concurrent overlapped WriteFile proceeds unhindered!
-  2. BG Task: atomic write .vortex.meta(S_cand)
-  3. BG Task → Persistence: BEGIN; UPDATE segments = S_cand; COMMIT; (SQLite WAL)
-  (Pause / Shutdown / Complete: await any in-flight BG Task, drain workers, then run exclusive Flush Barrier!)
+  2. BG Task: atomic write .vortex.meta(S_cand, epoch)
+  3. BG Task → Persistence: BEGIN; UPDATE segments = S_cand; COMMIT; (SQLite WAL, monotonic epoch guard)
+  (Pause / Shutdown / Cancel / Complete: await or abort in-flight BG Task, drain workers, then run exclusive Flush Barrier!)
 ```
 
-- **لماذا التثبيت الخلفي بإيقاع `10s / 128 MiB` (`min 4s`) أفضل من `20s` الحاجب؟** يزيل تماماً توقف `200ms–1.5s` الذي كان يحدث عند تفريغ `420 MiB` بقفل حصري، ويبقي الصفحات المتسخة صغيرة (`≤ 160 MiB`) فلا يضرب كاش SLC للقرص، ويقلّص أسوأ إعادة تحميل بعد انقطاع الكهرباء إلى `≤ 10s`، مع بقاء **استحالة تلف الملف `100%`** لأن اللقطة `S_cand` لا تُسجَّل في SQLite أو `.vortex.meta` أبداً قبل عودة `FlushFileBuffers`!
+- **لماذا التثبيت الخلفي بإيقاع `128 MiB (min 4s) / checkpoint_interval_secs (default 20s, 5..=120s)` أفضل من التثبيت الحاجب القديم؟** يزيل تماماً توقف `200ms–1.5s` الذي كان يحدث عند تفريغ `420 MiB` بقفل حصري، ويبقي الصفحات المتسخة محدودة (`<= 128 MiB` على الخطوط السريعة) فلا يضرب كاش SLC للقرص، ويحترم إعداد المستخدم `checkpoint_interval_secs` بأمانة، مع بقاء **استحالة تلف الملف `100%`** لأن اللقطة `S_cand` لا تُسجَّل في SQLite أو `.vortex.meta` أبداً قبل عودة `FlushFileBuffers`!
 - عند الاستئناف: نطبّق خوارزمية `If-Range` المتوافقة مع RFC 9110 (§8.6) للتحقق من عدم تغيّر الملف على الخادم.
 - **ملف جانبي احتياطي** (`.vortex.meta`) بجوار الملف المؤقت يُحدَّث ذرياً في كل Checkpoint — يسمح بالاستكمال حتى لو فُقدت قاعدة البيانات أو نُقل الملف لجهاز آخر.
 
@@ -1086,7 +1086,7 @@ sequenceDiagram
         U->>UI: Start Download (Enter)
         C->>S: open N-1 workers (adaptive bounded chunk leases)
         S-->>C: parallel byte streams
-        C->>C: sparse positional write, 20s durable checkpoint, verify
+        C->>C: sparse positional IOCP write, non-blocking epoch checkpoint (128 MiB/4s or cfg interval), pre-rename verify
         C->>U: Toast notification: Completed (Open / Open folder)
     else 403/410 WAF JA4 Lock or Single-Use Token OR Core Timeout
         C-->>BR: HandoffAck (fallback_to_browser = true)
@@ -1276,35 +1276,35 @@ flowchart LR
 |---|---|---|---|
 | **لغة المحرك** | **Rust (Edition 2024)** | C++, Go, C# | أداء C++ مع **أمان ذاكرة مضمون** وقت الترجمة. Microsoft تعيد كتابة أجزاء من Windows بـ Rust، وGoogle تستخدمه في Android وChrome. Go: الـ GC يسبب توقفات واستهلاك ذاكرة أعلى. C#: Runtime أثقل. |
 | **Async Runtime** | **Tokio** | async-std, smol | المعيار الفعلي في Rust، ناضج، يستخدمه AWS وDiscord وCloudflare. |
-| **HTTP** | **hyper 1.x** (`http1` + High-BDP `http2`) + `hyper-util` | reqwest (فقط) | تحكم كامل في نوافذ التدفق (`16/64 MiB` لـ H2 و`256–512 KiB` Read Buf لـ H1.1) واتصالات Keep-Alive المتعددة و`RST_STREAM`. |
+| **HTTP** | **hyper 1.x** (`http1` + High-BDP `http2` بـ `.adaptive_window(false)`) + `hyper-util` | reqwest (فقط) | تحكم كامل في نوافذ التدفق (`16/64 MiB` لـ H2 مع تعطيل `adaptive_window` لمنع طمسها، و`512 KiB` Read Buf لـ H1.1) واتصالات Keep-Alive المتعددة و`RST_STREAM`. |
 | **TLS** | **rustls** (`ring` crypto provider + `rustls-platform-verifier` + `ALPN: ["h2", "http/1.1"]`) | OpenSSL | آمن ذاكرياً 100%، أسرع في الـ Handshake مع تذاكر جلسات TLS 1.3، يستخدم مخزن شهادات النظام، ولا يعتمد على DLL خارجية. |
 | **HTTP/3** | **quinn** + **h3** *(Phase 3)* | — | تنفيذ QUIC الأنضج في Rust. |
-| **DNS** | **hickory-resolver** + `VerifiedIpConnector` | resolver النظام وحده | Cache، Happy Eyeballs v2، فحص SSRF/DNS-Rebinding على مستوى المقبس، وDoH لاحقاً. |
+| **DNS** | **hickory-resolver** + **`TransportPool`** (`crates/vortex-net/src/connector/`) | resolver النظام وحده | Cache، Happy Eyeballs v2، فحص `TH-26` SSRF/DNS-Rebinding على مستوى المقبس، وDoH لاحقاً `(Phase 3)`. |
 | **قاعدة البيانات** | **SQLite** عبر **rusqlite** (`WAL` + ترحيلات SQL مدمجة مرقّمة في `vortex-storage`) | sled, RocksDB, JSON files | موثوقية مثبتة، نسخ احتياطي آلي قبل الترحيل، وفحص `PRAGMA quick_check` مع صفر اعتماديات ترحيل خارجية زائدة. |
-| **التسلسل (Serialization)** | **serde** + **prost** (Protobuf) | — | المعيار في Rust. |
-| **الـ Logging** | **tracing** + `tracing-subscriber` + `tracing-appender` | log, env_logger | Logs منظمة (Structured) مع Spans لتتبع كل تحميل. |
-| **الأخطاء** | **thiserror** (مكتبات) + **anyhow** (تطبيقات) | — | أخطاء مكتوبة الأنواع في الطبقات الداخلية. |
-| **الهاشات** | **blake3**, **sha2**, **md-5** | — | سرعة + توافق. |
-| **الإطار المكتبي** | **Tauri 2** | Electron, WinUI 3, Qt, Flutter | **Electron:** 150MB+ RAM و100MB حجم. **WinUI 3:** Windows فقط وتطويره أبطأ. **Qt:** C++ وتعقيد ترخيص. **Flutter Desktop:** أقل نضجاً في تكامل النظام. **Tauri:** مثبّت NSIS فعلي **`5.82 MiB`** وMSI **`8.32 MiB`** (`< 15 MB`)، ذاكرة قليلة، Rust أصلي، أمان (Capabilities + `on_navigation` lock). |
-| **إطار الواجهة** | **React 19 + TypeScript (strict)** | Svelte, Vue, SolidJS | أكبر منظومة مكتبات وأدوات، توظيف أسهل للمساهمين، وأداء ممتاز مع حزمة مدمجة **`155.16 kB`** مضغوطة (`< 200 KB`). |
-| **أداة البناء** | **Vite** | Webpack | سرعة تطوير فائقة (HMR). |
-| **التنسيق والأيقونات** | **Zero-Runtime OKLCH Design Tokens (`packages/design-tokens`) + CSS Logical Properties + `lucide-react`** | CSS-in-JS أو مكتبات UI متضخمة | صفر تكلفة وقت تشغيل، دعم عربي RTL أصيل 100%، شعار `VortexLogo` شعاعي، وحجم حزمة فائق الصغر (`< 200 KB`). |
-| **مكونات الواجهة** | **مكونات Vortex الأصلية المتوافقة مع WCAG 2.2 AA (`axe-core` verified)** | MUI, مكتبات ثقيلة تفرض شكلاً عاماً | تحكم بصري وهندسي كامل (`Edge-to-Edge Mica`, `SmartConfirmModal`, `LiveInspectorDrawer`) بصفر مخالفات وصول. |
+| **التسلسل (Serialization)** | **serde** + **prost** (Protobuf v3) + **`JsonObj`** codecs في `vortex-ipc` | — | المعيار في Rust، مع إلغاء تضخم المونومورفيك لإبقاء `vortex-bridge.exe` عند `718 KB`. |
+| **الـ Logging** | **tracing** + `tracing-subscriber` + **`SizeRotatingFile`** (`rotation/`) و**`sink_worker/`** المخصصان | log, env_logger | Logs منظمة (JSONL)، تدوير آمن ضد الأعطال (`10 MiB × 5`)، `< 2 MiB` `FlightRecorder`، وتصفير أسرار كامل بدون اعتماديات تدوير خارجية. |
+| **الأخطاء** | **thiserror** + عقد `VortexError` / `ApiError` الموحّد (`vortex-error`) في كل الحزم والتطبيقات | أخطاء نصية غير مصنفة | أخطاء مكتوبة الأنواع مع `29` كود `VTX-*` ثابت و`16` إجراء مقترح عبر كل الطبقات والتطبيقات. |
+| **الهاشات** | **blake3**, **sha2**, **sha1**, **md-5** (`ring` للتحقق داخل `vortex-media`) | — | سرعة SIMD/Rayon + توافق كامل مع `Repr-Digest` و`SHA256SUMS` و`.b3sum`. |
+| **الإطار المكتبي** | **Tauri 2** | Electron, WinUI 3, Qt, Flutter | **Electron:** 150MB+ RAM و100MB حجم. **WinUI 3:** Windows فقط وتطويره أبطأ. **Qt:** C++ وتعقيد ترخيص. **Flutter Desktop:** أقل نضجاً في تكامل النظام. **Tauri 2:** مثبّت NSIS فعلي **`7.71 MiB`** ومثبّت WiX MSI (No-UAC وقت الترجمة `ALLUSERS=2`/`MSIINSTALLPERUSER=1`) **`11.01 MiB`** (`< 15 MiB` CI gate)، ذاكرة قليلة، Rust أصلي، وأمان (`Capabilities` + قفل `on_navigation` الدقيق). |
+| **إطار الواجهة** | **React 19 + TypeScript (strict)** | Svelte, Vue | أكبر منظومة مكتبات وأدوات، توظيف أسهل للمساهمين، وأداء ممتاز مع حزمة إنتاجية مدمجة **`176.06 KiB`** مضغوطة (`< 200 KiB` CI gate). |
+| **أداة البناء** | **Vite 7** | Webpack | سرعة تطوير فائقة (HMR) وإصدار موحد عبر الواجهة والإضافة. |
+| **التنسيق والأيقونات** | **Zero-Runtime OKLCH Design Tokens (`packages/design-tokens`) + Vanilla CSS Logical Properties + `lucide-react`** | Tailwind, CSS-in-JS أو مكتبات UI متضخمة | صفر تكلفة وقت تشغيل، دعم عربي RTL أصيل 100% مفروض بـ ESLint + `scripts/check-css-logical.mjs`، شعار `VortexLogo` شعاعي، وحجم حزمة `< 200 KiB`. |
+| **مكونات الواجهة** | **مكونات Vortex الأصلية المتوافقة مع WCAG 2.2 AA (`axe-core` verified)** | MUI, مكتبات ثقيلة تفرض شكلاً عاماً | تحكم بصري وهندسي كامل (`Edge-to-Edge Mica`, `SmartConfirmModal`, `LiveInspectorDrawer`, `ClipboardBanner`, `LinkRefreshPanel`) بصفر مخالفات وصول. |
 | **إدارة الحالة** | **Zustand** (حالة العميل) + اشتراكات أحداث Tauri وطابور السحب المتماثل | Redux | بسيط، أداء ممتاز، Selectors دقيقة تمنع إعادة الرسم غير الضرورية. |
 | **القوائم الطويلة** | **TanStack Virtual** | — | Virtualization بـ 60 FPS ثابتة لـ 10,000+ عنصر. |
 | **الحركة** | **GPU-Accelerated CSS Transitions (`transform` / `opacity`)** | مكتبات JS ثقيلة للحركة | سلاسة 60 FPS بدون حمل على الخيط الرئيسي مع احترام `prefers-reduced-motion`. |
 | **الرسوم البيانية** | **HTML5 `<canvas>` مخصص بدقة `devicePixelRatio`** (`512-bin` + `SpeedSparkline`) | Chart.js | أخف وأسرع بمراحل للرسوم اللحظية في شريط الأجزاء وكبسولة السرعة. |
-| **أنواع مشتركة Rust→TS** | **specta / tauri-specta** (`#[specta(type = f64)]` في `specta-typescript 0.0.15` + بوابة فحص CI) | كتابة يدوية | يستحيل انحراف العقد بين Rust وTypeScript (`generated.ts` مولّد آلياً ومفحوص في CI). |
-| **الإضافة** | **WXT** + TypeScript + Preact/React (للـ Popup) | Plasmo, يدوي | يدعم MV3 لكل المتصفحات من كود واحد، HMR للإضافات. |
-| **CLI** | **clap** | — | المعيار. |
-| **الوسائط** | محللات Rust أصلية لـ HLS/DASH (`vortex-media`: `quick-xml` + `aes`/`cbc` مع `zeroize`) + **`yt-dlp`** & **`FFmpeg-min`** (Managed On-Demand Sidecars وفق `ADR-020`) | مكتبات `m3u8-rs`/`dash-mpd` الثقيلة أو بناء FFmpeg مدمج في المثبّت | صفر تضخم HTTP/OpenSSL + تنزيل أدوات الوسائط عند الطلب بتحقق مزدوج (`Ed25519` + `SHA-256`) وبناء GPLv3 مصغّر بدون `non-free` للحفاظ على حجم المثبّت `< 15 MB`. |
-| **التورنت** | **librqbit** | libtorrent (C++) | Rust أصلي، حديث. |
-| **الإضافات (Plugins)** | **wasmtime** (WebAssembly Component Model) | Lua, DLLs | Sandbox حقيقي، أمان، لغات متعددة. |
-| **التثبيت** | **WiX v4 (MSI)** + **NSIS** | Inno Setup | MSI للشركات (Group Policy)، NSIS للمستخدم العادي. |
-| **التحديث التلقائي** | **tauri-plugin-updater** (توقيع Ed25519) | Squirrel | تحديثات موقّعة، تحديثات تفاضلية لاحقاً. |
-| **بيانات الاعتماد** | **keyring** crate | — | Windows Credential Manager / macOS Keychain / Linux Secret Service. |
+| **أنواع مشتركة Rust→TS** | **specta / tauri-specta** (`SafeJsUint` `0..=2^53-1` + `AssertExact` + بوابة فحص CI) | كتابة يدوية | يستحيل انحراف العقد بين Rust وTypeScript (`generated.ts` مولّد آلياً ومفحوص في CI). |
+| **الإضافة** | **WXT** + TypeScript (Vanilla DOM خالص بدون إطارات واجهة ثقيلة؛ هدفا `chrome-mv3` `194.27 KiB` و`firefox-mv3` `196.15 KiB`) | Plasmo, يدوي | يدعم Chromium MV3 وFirefox MV3 من كود واحد مع إزالة `firefox-capture.ts` بـ Tree-Shaking في بناء Chrome وبقاء الحزمتين `< 200 KiB`. |
+| **CLI** | **clap** *(Phase 3)* | — | المعيار لأداة `apps/cli` (`vortex-cli`) المخططة في Phase 3. |
+| **الوسائط** | محللات Rust أصلية لـ HLS/DASH (`vortex-media`: `quick-xml` + `aes`/`cbc` مع `zeroize`) + **`yt-dlp`** & **`FFmpeg-min`** (Managed On-Demand Sidecars وفق `ADR-020` و`tools/ffmpeg-min-build/`) | مكتبات `m3u8-rs`/`dash-mpd` الثقيلة أو بناء FFmpeg مدمج في المثبّت | صفر تضخم HTTP/OpenSSL + تنزيل أدوات الوسائط عند الطلب بتحقق مزدوج (`Ed25519` بمفتاح حقيقي مثبت + `SHA-256`) وبناء GPLv3 مصغّر قابل لإعادة الإنتاج بدون `non-free` للحفاظ على حجم المثبّت `< 15 MiB`. |
+| **التورنت** | **librqbit** *(Phase 4)* | libtorrent (C++) | Rust أصلي، حديث — مخطط للمرحلة 4 (`v2.0`). |
+| **الإضافات (Plugins)** | **wasmtime** (WebAssembly Component Model) *(Phase 3)* | Lua, DLLs | Sandbox حقيقي، أمان، لغات متعددة — مخطط للمرحلة 3 (`v1.x`). |
+| **التثبيت** | **WiX (`installer/windows/main.wxs` No-UAC MSI)** + **NSIS** | Inno Setup | MSI للشركات وPer-User No-UAC وقت الترجمة (قابل للتوقيع دون تعديل لاحق)، وNSIS للمستخدم العادي. |
+| **التحديث التلقائي** | **tauri-plugin-updater** (توقيع Ed25519) *(Stage PR-4 / P2-T22)* | Squirrel | تحديثات موقّعة مع قنوات `Nightly`/`Beta`/`Stable` في `Stage PR-4`. |
+| **بيانات الاعتماد** | **Win32 DPAPI مباشر (`windows-sys` في `vortex-storage/src/secrets.rs`، مربوط بالأصل `TH-28`)**؛ Keychain / Secret Service *(Phase 4)* | تخزين نصي أو أغلفة غير محكمة | صفر اعتماديات خارجية مكررة، تصفير ذاكرة فوري (`Zeroizing`)، وعزل أصل صارم. |
 | **مخصّص الذاكرة (Global Allocator)** | **`mimalloc`** (من Microsoft Research) | مخصص النظام الافتراضي | تسريع 15–30% في التخصيص متوازي الخيوط وتقليل تشظي الذاكرة في المسار الساخن. |
-| **مقابس الشبكة والبحث النصي** | **`socket2`** + **`nucleo-matcher`** + **`aho-corasick`** | خوارزميات غير مسرّعة بـ SIMD | ضبط `TCP_NODELAY` الدقيق، وبحث ضبابي ونصي بتسريع SIMD وبصفر تخصيص ذاكرة. |
+| **مقابس الشبكة والبحث النصي** | **`socket2`** + **`nucleo-matcher`** (Rust SIMD) + **`aho-corasick.ts`** (TypeScript typed-array DFA في الإضافة) | خوارزميات غير مسرّعة أو بطيئة | ضبط `TCP_NODELAY` الدقيق، بحث ضبابي SIMD في الـ Core، ومسح خطي `O(n + matches)` في إضافة المتصفح. |
 | **أداة المهام** | **just** + **pnpm workspaces** + **cargo workspaces** (`lto="thin"`, `panic="unwind"`) | Make, npm | بناء سريع مع الحفاظ على `panic="unwind"` لضمان عمل عزل الـ Actors (`JoinError::is_panic`). |
 
 ### 16.2 متطلبات التشغيل
@@ -1366,7 +1366,7 @@ flowchart LR
 | ظهور نافذة "إضافة تحميل" | **< 80ms (Warm)** / **< 450ms (Cold WebView2)** | حزمة خفيفة جداً، مع خيار "الوضع الفوري" الاختياري لإبقاء WebView دافئاً للأجهزة ذات الذاكرة الكبيرة. |
 | فتح النافذة الرئيسية | < 400ms | Code Splitting، حجم JS < 250KB مضغوط. |
 | ذاكرة Idle (النافذة مغلقة وWebView2 مدمَّر) | < 45MB نموذجياً (سقف < 60MB) | تدمير WebView عند الإغلاق، Core بـ Rust (~15–25MB). |
-| معالج أثناء 1 Gbps | < 5% | Zero-copy `Bytes`، `FSCTL_SET_SPARSE`، كتابات مجمّعة بمحاذاة `4 KiB`، Checkpoint كل 20s، وSIMD للهاشات. |
+| معالج أثناء 1 Gbps | < 5% | Zero-copy `Bytes` (`AlignedSlabPool`)، `FSCTL_SET_SPARSE` + `IocpDispatcher`، كتابات مجمّعة `2 MiB` بمحاذاة `4 KiB`، تثبيت خلفي غير حاجب (`128 MiB/4s` أو `checkpoint_interval_secs` الافتراضي `20s`)، وSIMD للهاشات. |
 | ذاكرة لكل تحميل نشط | < 8MB | قنوات محدودة، Slab Pool ثابت السعة. |
 | أقصى سرعة مدعومة | ≥ 10 Gbps | اختبارات Benchmark على Loopback وشبكات 10GbE مع الحفاظ على Windows TCP Auto-Tuning. |
 | تحديثات الواجهة | ≤ 10Hz | Throttling + Delta Updates + العناصر الظاهرة فقط + Canvas. |
@@ -1436,63 +1436,73 @@ flowchart TB
 
 ```
 vortex/
-├── crates/                        # Rust core libraries (see §6.3)
-│   ├── vortex-error/
-│   ├── vortex-observability/
-│   ├── vortex-domain/
-│   ├── vortex-application/
-│   ├── vortex-engine/             # actors.rs, host_capability.rs, supervisor.rs, worker/{mod,session,scaling,checkpoint,io_pipeline,range_loop,tests}.rs
-│   ├── vortex-net/
-│   ├── vortex-proto-ftp/
-│   ├── vortex-media/
-│   ├── vortex-storage/
-│   ├── vortex-io/
-│   ├── vortex-ipc/
-│   ├── vortex-platform/
-│   └── vortex-plugin-host/
+├── crates/                        # 12 core Rust libraries (see §6.3; every non-generated file <= 650 Prod LOC)
+│   ├── vortex-error/              # api_error.rs, codes.rs, safe_int.rs, sanitize/*, trace_id.rs
+│   ├── vortex-observability/      # flight_recorder/*, redaction/*, rotation/*, sink_worker/*, logging.rs, metrics.rs, panic_hook.rs
+│   ├── vortex-domain/             # concurrency/*, download/*, queue/*, range_set/*, sanitization/*, security/*, segmentation/*, value_objects/*, clipboard.rs, clock.rs
+│   ├── vortex-application/        # clipboard_monitor/*, dto/*, link_refresh/*, ports/*, use_cases/*, config.rs, router.rs
+│   ├── vortex-engine/             # actors/*, host_capability/*, rate_limiter/*, scheduler/*, supervisor/*, supervisor_scheduler/*, worker/*
+│   ├── vortex-net/                # client/*, connector/*, headers/*, digest.rs, error_classify.rs, metrics.rs, probe_pump.rs, streams.rs
+│   ├── vortex-proto-ftp/          # client/*, pool/*, protocol/*, ssrf/*, handshake.rs, tls_session.rs, transport.rs
+│   ├── vortex-media/              # catalog/*, dash/*, hls/*, manifest/*, muxer/*, orchestrator/*, port_adapter/*, segment_fetcher/*, stream_catalog/*, toolchain/*, track_transfer/*, ytdlp/*
+│   ├── vortex-storage/            # repos/*, config_manager.rs, db*.rs, secrets.rs, sidecar_recovery.rs
+│   ├── vortex-io/                 # iocp.rs, iocp_ops.rs, slab.rs, sink.rs, sink_factory.rs, integrity.rs, fs_guard*.rs, space*.rs
+│   ├── vortex-ipc/                # json_bridge/*, server/*, validation/*, client.rs, framing.rs, link_refresh_rpc.rs, media_rpc.rs, rate_limit.rs
+│   ├── vortex-platform/           # win32/*, clipboard/*, diagnostics/*, motw/*, lifecycle.rs, shutdown_window.rs, self_healing.rs, windows_os.rs
+│   └── vortex-plugin-host/        # (Phase 3) WASM plugin host (wasmtime)
 ├── apps/
-│   ├── desktop/                   # Tauri 2 desktop app
-│   │   ├── src-tauri/             # Rust: composition root, Specta commands, Mica windows (main + confirm), tray
-│   │   └── ui/                    # React 19 + TS strict front-end (155.16 kB gzipped < 200 KB)
+│   ├── desktop/                   # Tauri 2 desktop app (`vortex-desktop.exe`)
+│   │   ├── src-tauri/             # Composition root: bootstrap/*, commands/*, authz.rs, events.rs, single_instance.rs, tray.rs, webview_policy.rs
+│   │   └── ui/                    # React 19 + TS strict front-end (`176.06 KiB` gzipped < `200 KiB`)
 │   │       └── src/
-│   │           ├── bindings/      # auto-generated Specta types (generated.ts) + normalized IPC client
-│   │           ├── features/      # capture/, downloads/, progress/, settings/, diagnostics/ (FSD)
-│   │           ├── shared/        # i18n/ (AR RTL ICU & EN), lib/, state/ (Zustand), ui/ (VortexLogo, VtxErrorCard)
-│   │           └── styles.css     # Pure OKLCH tokens + 100% CSS Logical Properties
-│   ├── bridge/                    # Native Messaging host (vortex-bridge.exe 882.50 KiB < 1 MB, FILE_FLAG_OVERLAPPED)
-│   └── cli/                       # (Phase 3) vortex-cli
-├── assets/                        # Master Kinetic Vortex SVG mark (vortex-logo.svg)
-├── scripts/                       # Deterministic multi-resolution icon generator & E2E/installer verification scripts
-├── extension/                     # WXT browser extension (MV3, Brave primary, 70.6 kB)
-│   ├── public/icon/               # High-DPI generated extension icons (16..128px)
-│   └── src/                       # Live-Stream Hold capture, Radix Trie, CHIPS cookies, popup & options
-├── proto/                         # Protobuf v3 schemas — single source of truth for IPC
-├── packages/                      # Shared TS packages (@vortex/protocol, @vortex/design-tokens)
+│   │           ├── bindings/      # auto-generated Specta types (`generated.ts`), `client.ts`, `errors.ts`, `events.ts`, DEV-only `devMock.ts`
+│   │           ├── features/      # capture/, downloads/, progress/, settings/, diagnostics/ (FSD barrels `index.ts` + feature `.css`)
+│   │           ├── shared/        # i18n/ (`locales/{en,ar}.ts`), lib/, security/, ui/ (`VortexLogo`, `VtxErrorCard`, `SegmentBarCanvas`, `shared-ui.css`)
+│   │           └── styles/        # Modular OKLCH + 100% CSS Logical Properties (`index.css`, `base.css`, `layout.css`, `controls.css`, `badges.css`, `overlays.css`)
+│   ├── bridge/                    # Native Messaging host (`vortex-bridge.exe` `701.50 KiB` / `718 KB < 1 MB`, `win32_pipe.rs`)
+│   └── cli/                       # (Phase 3) `vortex-cli`
+├── assets/                        # Master Kinetic Vortex SVG mark (`vortex-logo.svg`)
+├── scripts/                       # `check-css-logical.mjs`, `stage-bridge.ps1`, `verify-installers.ps1` (+ `check-docs-truth.ps1` in `R5-T14`)
+├── extension/                     # Dual-target WXT MV3 extension (`chrome-mv3` `194.27 KiB`, `firefox-mv3` `196.15 KiB` < `200 KiB`)
+│   ├── public/icon/               # High-DPI extension icons (16..128px)
+│   └── src/                       # entrypoints/{background,content,popup,options}, lib/{background-router/*,live-handoff/*,video-pill/*,firefox-capture,aho-corasick,batch-grabber,link-refresh-*}.ts
+├── proto/                         # Protobuf v3 schemas (`vortex_ipc.proto`) — single source of truth for IPC
+├── packages/                      # Shared TS packages (`@vortex/protocol`, `@vortex/design-tokens`)
+├── tests/
+│   └── e2e/                       # Real browser + bridge + desktop E2E suite (`brave-and-desktop.e2e.ts`)
 ├── tools/
-│   ├── test-lab/                  # Adversarial HTTP/1.1-H2/Range/WAF/Concurrency-Cap/Throughput Test Lab server
-│   ├── bench/                     # Criterion & MVP/Throughput budget benchmark harness
-│   ├── arch-check/                # Automated architecture fitness checker (5-level DAG + unsafe comments)
-│   └── ffmpeg-min-build/          # (Phase 2) Reproducible GPLv3-only minimal FFmpeg build recipe
-├── installer/                     # WiX v4 (per-user MSI) + NSIS scripts, native-host manifests
+│   ├── test-lab/                  # Modular hostile HTTP/1.1 + HTTP/2 server (100% self-tested)
+│   ├── bench/                     # Criterion hot-path suites & `mvp_budgets` CI gate
+│   ├── arch-check/                # Token-lexed architecture, CI SHA-pin, narrow `unsafe` & `<= 650` Prod LOC gate
+│   └── ffmpeg-min-build/          # Reproducible GPLv3-only minimal FFmpeg recipe + `verify-gpl-compliance.ps1` (`P2-T07` / `Wave 3` ✅)
+├── installer/                     # `installer/windows/{main.wxs,native-hosts.wxs,nsis-hooks.nsh,com.vortex.bridge.json,com.vortex.bridge.firefox.json}`
 ├── docs/
-│   ├── adr/                                               # Architecture Decision Records (ADR-001..0022 + README.md)
-│   ├── Creative-UI-And-Brand-Overhaul-Spec.md             # Phase 1.5 brand, SVG mark & edge-to-edge workspace spec
-│   ├── Cybersecurity-Layers-And-Misuse-Prevention-Spec.md # Phase 1.6 5-layer security (TH-26..33) & misuse guards (UX-M01..12)
+│   ├── adr/                                               # Architecture Decision Records (`ADR-001`..`0022` + `README.md`)
+│   ├── audit/                                             # Read-only forensic audit archive (`00`..`05`)
+│   ├── remediation/                                       # Phase 1.9 root-cause remediation blueprints (`00`..`05`)
+│   ├── Creative-UI-And-Brand-Overhaul-Spec.md             # Brand, SVG mark & workspace spec
+│   ├── Cybersecurity-Layers-And-Misuse-Prevention-Spec.md # 5-layer security (`TH-26..33`) & misuse guards (`UX-M01..12`)
 │   ├── Design-System.md                                   # UI/UX, OKLCH tokens, RTL & WCAG 2.2 AA spec
 │   ├── Engineering-Standards.md                           # Rust / TS / Tokio / MV3 / Specta Gate / Licensing rules
-│   ├── HANDOFF.md                                         # Compact shift handoff ledger, invariants & next-shift blueprint
-│   ├── Host-Resilience-And-Contract-Integrity-Spec.md     # Phase 1.6 slow-start, non-fatal step-down & contract gate spec
+│   ├── HANDOFF.md                                         # Compact shift handoff ledger & active invariants
+│   ├── Host-Resilience-And-Contract-Integrity-Spec.md     # Slow-start, non-fatal step-down & contract gate spec
 │   ├── Protocol-Spec.md                                   # IPC, Native Messaging & Tauri Channel C v1 spec
-│   ├── Smart-Capture-And-Anti-Abuse-Spec.md               # Phase 1.5 confirmation flow, 512B sniffer & burst shield spec
-│   ├── Steady-Line-Rate-And-Zero-Stall-Spec.md            # Phase 1.8 steady line-rate, non-blocking checkpoint & BBRv3 cruise spec
+│   ├── Smart-Capture-And-Anti-Abuse-Spec.md               # Confirmation flow, 512B sniffer & burst shield spec
+│   ├── Steady-Line-Rate-And-Zero-Stall-Spec.md            # Steady line-rate, non-blocking checkpoint & BBRv3 cruise spec
 │   ├── Tasks.md                                           # Master topological execution plan & exit gates
-│   ├── Threat-Model.md                                    # Microsoft SDL STRIDE threat matrix (TH-01..TH-33)
-│   ├── Ultra-High-Throughput-Engine-Spec.md               # Phase 1.7 Per-Worker IOCP, High-BDP H2, BBR/Gradient2 & End-Game spec
+│   ├── Threat-Model.md                                    # Microsoft SDL STRIDE threat matrix (`TH-01`..`TH-33`)
+│   ├── Ultra-High-Throughput-Engine-Spec.md               # Per-Worker IOCP, High-BDP H2, BBR/Gradient2 & End-Game spec
 │   └── Vortex-Architecture-Design.md                      # Master Architecture Document (SADD)
-├── .github/workflows/             # CI/CD
-├── Cargo.toml                     # cargo workspace
+├── .github/workflows/             # SHA-pinned (`32/32`) CI, Security & Bench workflows + Dependabot/templates
+├── Cargo.toml                     # Cargo workspace (`17` members, Edition 2024, MSRV `1.100`)
+├── rust-toolchain.toml            # Exact pinned Rust `1.100.0`
+├── deny.toml                      # Hardened GPLv3 license & advisory policy
+├── package.json                   # Root pnpm workspace scripts & `engines` (`Node 24..26`, `pnpm@12.23.0`)
 ├── pnpm-workspace.yaml
-├── justfile                       # task runner
+├── eslint.config.mjs              # Flat config: FSD barriers, `invoke` ban & RTL AST linter
+├── tsconfig.base.json             # Strict ES2023 base TypeScript config
+├── justfile                       # Unified PowerShell 5.1 task runner
+├── CHANGELOG.md
 ├── LICENSE
 ├── SECURITY.md
 ├── CONTRIBUTING.md
@@ -1509,7 +1519,7 @@ vortex/
 | **ADRs** | كل قرار معماري مهم يُوثق (المشكلة، الخيارات، القرار، العواقب). |
 | **Code Review** | قائمة مراجعة: صحة، اختبارات، أمان، أداء، وضوح، توثيق. |
 | **Feature-Sliced Design** للواجهة | تنظيم كود React حسب الميزات وليس حسب النوع. |
-| **Composition Root** | ربط كل الـ Ports بالـ Adapters في مكان واحد فقط (`apps/desktop/src-tauri/src/bootstrap.rs` المستدعى من `main.rs`، وكذلك في `apps/cli` و`apps/bridge`) — Dependency Injection يدوي واضح بدون سحر. |
+| **Composition Root** | ربط كل الـ Ports بالـ Adapters في مكان واحد فقط (`apps/desktop/src-tauri/src/bootstrap/` المستدعى من `main.rs`، وكذلك في `apps/bridge/src/main.rs` ولاحقاً `apps/cli (Phase 3)`) — Dependency Injection يدوي واضح بدون سحر. |
 | **Documentation as Code** | التوثيق في المستودع، `rustdoc` للـ APIs، Storybook لمكونات الواجهة. |
 
 ### 20.3 الترخيص المعتمد
@@ -1592,12 +1602,12 @@ flowchart LR
 
 | الطبقة / المكوّن | التنفيذ | المسار والصيغة |
 |---|---|---|
-| **Core & Bridge** | `tracing` + `tracing-subscriber` + `tracing-appender::non_blocking` | `%LOCALAPPDATA%\Vortex\logs\core.jsonl` و`bridge.jsonl` (صيغة **JSONL** منظمة في الإنتاج، وصيغة ملونة مقروءة في التطوير). |
-| **Desktop UI (React)** | Logger خفيف يرسل أخطاء الواجهة و`ErrorBoundary` للـ Core عبر أمر Tauri `log_frontend_event` | تُكتب في `ui.jsonl` بنفس `trace_id`. |
+| **Core & Bridge** | `tracing` + `tracing-subscriber` + **`SizeRotatingFile`** (`crates/vortex-observability/src/rotation/`) + كاتب غير حاجب **`sink_worker/`** | `%LOCALAPPDATA%\Vortex\logs\core.jsonl` و`bridge.jsonl` (صيغة **JSONL** منظمة في الإنتاج، وصيغة ملونة مقروءة في التطوير). |
+| **Desktop UI (React)** | Logger خفيف يرسل أخطاء الواجهة و`ErrorBoundary` للـ Core عبر أمر Tauri **`cmd_log_frontend_error`** (محدود المعدل ومنظف في `apps/desktop/src-tauri/src/commands/diagnostics.rs`) | تُسجّل في `core.jsonl` مع `frontend_component` وبنفس `trace_id`. |
 | **Browser Extension** | Ring-buffer محلي في `chrome.storage.session` (آخر 500 حدث) يُصدَّر عند الطلب أو يُمرَّر عند الخطأ | يُدمج داخل حزمة التشخيص. |
 
 **قواعد صارمة للـ Logging:**
-1. **عدم حجب الـ Async Runtime:** الكتابة للقرص دائماً **غير حاجبة (Non-Blocking)** عبر قناة مخصصة (`tracing_appender::non_blocking`)؛ إذا امتلأت القناة عند طوفان أخطاء، نُسقط سجلات `DEBUG/TRACE` ونحتفظ بـ `ERROR/WARN` مع تسجيل عداد `dropped_log_events` — **الـ Logging لا يُبطئ التحميل أبداً**.
+1. **عدم حجب الـ Async Runtime:** الكتابة للقرص دائماً **غير حاجبة (Non-Blocking)** عبر قناة محدودة وكاتب `sink_worker/` مخصص (`crates/vortex-observability/src/sink_worker/`); إذا امتلأت القناة عند طوفان أخطاء، نُسقط سجلات `DEBUG/TRACE` ونحتفظ بـ `ERROR/WARN` مع تسجيل عداد `dropped_log_events` — **الـ Logging لا يُبطئ التحميل أبداً**.
 2. **التحكم في الضوضاء (Hot-Path Hygiene):** ممنوع كتابة Log لكل Packet أو لكل `write_at` على مستوى `INFO` أو `DEBUG`؛ المسار الساخن يستخدم Counters ومجاميع دورية (مثلاً كل 5 ثوانٍ).
 3. **سياسة المستويات (Log Level Contract):**
    - `ERROR`: فشل يمنع إتمام عملية للمستخدم أو خطأ برمجي غير متوقع (يحمل دائماً `error_code` و`trace_id`).
@@ -1656,21 +1666,21 @@ flowchart LR
     API -->|"map code to i18n key + actions"| UI["UI / Extension: User-friendly Arabic/English message + Action Buttons + Technical Details"]
 ```
 
-عقد الخطأ الموحّد العابر للحدود (`ApiError` — مُسلسل بصيغة `camelCase` قياسية ومولّد آلياً عبر `tauri-specta` مع `#[specta(type = f64)]` في `specta-typescript 0.0.15` وبوابة فحص انحراف في CI):
+عقد الخطأ الموحّد العابر للحدود (`ApiError` في `crates/vortex-error/src/api_error.rs` — حقول خاصة مُتحقَّق منها عند البناء وعند `Deserialize` بصيغة `camelCase` صارمة مع `deny_unknown_fields`، ومولّد آلياً عبر `tauri-specta` باستخدام `SafeJsUint` وبوابة فحص انحراف في CI، وموحّد 100% بين القناة A `Native Messaging` والقناة C `Tauri IPC`):
 
 ```rust
-#[derive(Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
-    pub code: ErrorCode,                 // e.g. "VTX-DISK-001"
-    pub category: ErrorCategory,         // Network | Resource | Auth | Disk | Integrity | Database | Ipc | Security | Internal
-    pub recoverability: String,          // "Transient" | "UserActionRequired" | "Permanent" | "SelfHealed" | "IsolatedBug"
-    pub retry_after_ms: Option<u64>,     // populated when recoverability == "Transient"
-    pub user_message_key: String,        // i18n key e.g. "errors.disk.full"
-    pub message_params: BTreeMap<String, String>, // e.g. { "drive": "D:", "needed": "4.2 GB" }
-    pub suggested_actions: Vec<SuggestedAction>,  // e.g. [ChangeFolder, Retry, RefreshLink, CopyDiag]
-    pub technical_detail: String,        // sanitized (NO secrets), shown only in expandable "Details"
-    pub trace_id: TraceId,               // correlates directly to logs across all processes
+    code: ErrorCode,                                // one of 29 canonical VTX-* codes
+    category: ErrorCategory,                        // strictly validated == code.category()
+    recoverability: Recoverability,                 // internally-tagged: { kind: "Transient", retryAfterMs?: SafeJsUint } | { kind: "UserActionRequired" | "Permanent" | "SelfHealed" | "IsolatedBug" }
+    user_message_key: Cow<'static, str>,            // canonical i18n key e.g. "errors.VTX-DISK-001"
+    message_params: BTreeMap<String, String>,       // <= 16 L0-scrubbed params (<= 512 B UTF-8 each)
+    suggested_actions: Cow<'static, [SuggestedAction]>, // <= 8 actions e.g. [ChangeFolder, Retry, RefreshLink, CopyDiagnostics]
+    technical_detail: String,                       // L0-scrubbed (NO secrets), <= 2,048 B UTF-8
+    trace_id: TraceId,                              // strictly non-nil UUIDv7 correlating all 4 processes
 }
 ```
 
@@ -1713,7 +1723,7 @@ pub struct ApiError {
 
 ### 24.1 ضمان النسخة الواحدة (Single-Instance Lock)
 
-- عند تشغيل `vortex.exe`، يحاول أخذ **OS Named Mutex** (`Local\VortexDownloadManager_SingleInstance_<user-SID>` على Windows، و`flock` lockfile على Linux/macOS).
+- عند تشغيل `vortex-desktop.exe`، يحاول أخذ **OS Named Mutex** (`Local\VortexDownloadManager_SingleInstance_<user-SID>` على Windows، و`flock` lockfile على Linux/macOS).
 - إذا كانت هناك نسخة تعمل بالفعل: تُرسل النسخة الجديدة وسائط التشغيل (مثل رابط مُمرر من سطر الأوامر) عبر الـ Named Pipe إلى النسخة القائمة، ترفع النافذة الرئيسية للأمام، وتغلق فوراً بكود 0.
 
 ### 24.2 تسلسل التشغيل والتعافي الذاتي (Startup & Self-Healing Sequence)
@@ -1736,7 +1746,7 @@ flowchart TD
 يلتقط Vortex إشارات الإيقاف من المستخدم (قائمة Tray → خروج) ومن نظام التشغيل (**`WM_QUERYENDSESSION` / `WM_ENDSESSION`** عند إغلاق Windows أو إعادة تشغيله، و`SIGTERM`/`SIGINT` على Linux/macOS):
 
 1. إرسال إشارة إلغاء عبر `CancellationToken` الجذري (بميزانية زمنية صارمة **≤ 5 ثوانٍ** لتجنب إجبار Windows على قتل العملية).
-2. كل `DownloadActor` نشط يوقف استقبال بيانات جديدة، يفرّغ مخازن الكتابة في `FileWriterActor`، ينفّذ `FlushFileBuffers`، ويحفظ آخر `SegmentMap` في SQLite.
+2. كل `DownloadActor` نشط يوقف استقبال بيانات جديدة، يفرّغ كتابات الـ `IocpDispatcher` / `SparseFileSink` الطائرة وينتظر حاجز `CheckpointCoordinator` الحصري (`FlushFileBuffers`)، ويحفظ آخر `SegmentMap` في SQLite.
 3. تحرير قفل منع السكون (`SetThreadExecutionState`).
 4. إغلاق خادم الـ Named Pipe بلطف.
 5. تنفيذ `PRAGMA wal_checkpoint(TRUNCATE)` لدمج ملف WAL داخل قاعدة البيانات بنظافة.
@@ -1825,20 +1835,22 @@ flowchart LR
     P15 --> P16["Phase 1.6 - Host Resilience & 5-Layer Security ✅"]
     P16 --> P17["Phase 1.7 - Ultra-High-Throughput Engine ✅"]
     P17 --> P18["Phase 1.8 - Steady Line-Rate & Zero-Stall I/O ✅"]
-    P18 --> P2["Phase 2 - v1.0 Public"]
+    P18 --> P19["Phase 1.9 - Forensic Audit Remediation (Waves 0-5) ✅"]
+    P19 --> P2["Phase 2 - v1.0 Public (T03-T15 ✅; PR-1..PR-4 Remaining)"]
     P2 --> P3["Phase 3 - v1.x Power"]
     P3 --> P4["Phase 4 - v2.0 Platform"]
 ```
 
 | المرحلة | المخرجات الرئيسية | معيار الإنجاز (Definition of Done) |
 |---|---|---|
-| **Phase 0: الأساسات ✅** | Monorepo، `vortex-error` و`vortex-observability` (Logs + Flight Recorder + Redaction + Error Taxonomy)، CI/CD، ADRs، Design System، Vortex Test Lab، اختبارات المعمارية (DAG + Zero-Panic) | CI أخضر؛ اختبارات عدم تسرب الأسرار وTest Lab تعمل؛ الـ 20 ADR والـ Design Tokens معتمدة. |
-| **Phase 1: MVP ✅** | محرك HTTP/HTTPS متعدد الاتصالات بالعقود المحدودة التكيّفية (Keep-Alive كامل)، الكتابة المتناثرة `FSCTL_SET_SPARSE` + الاستكمال الآمن (20s Checkpoint) + التعافي الذاتي والإيقاف اللطيف، SQLite + Config الذري، إضافة Brave/Chrome/Edge (`onDeterminingFilename` + CHIPS + Probe-Before-Commit Auto-Fallback) + Bridge (`< 1 MB`)، مُثبّت Windows (`< 15 MB`) | تحميل ملف 10GB بأقصى سرعة وبدون Zero-Fill ولا تجميع، قتل العملية 100 مرة والاستكمال ينتج Hash صحيحاً؛ التقاط من Brave (حتى مع Cloudflare) يعمل بصفر تحميلات ضائعة. |
+| **Phase 0: الأساسات ✅** | Monorepo، `vortex-error` و`vortex-observability` (Logs + Flight Recorder + Redaction + Error Taxonomy)، CI/CD، ADRs، Design System، Vortex Test Lab، اختبارات المعمارية (DAG + Zero-Panic) | CI أخضر؛ اختبارات عدم تسرب الأسرار وTest Lab تعمل؛ سجل الـ `22` ADR (`ADR-001..020` التأسيسية ثم `ADR-021`/`022`) والـ Design Tokens معتمدة. |
+| **Phase 1: MVP ✅** | محرك HTTP/HTTPS متعدد الاتصالات بالعقود المحدودة التكيّفية (Keep-Alive كامل)، الكتابة المتناثرة `FSCTL_SET_SPARSE` + الاستكمال الآمن + التعافي الذاتي والإيقاف اللطيف، SQLite + Config الذري، إضافة Brave/Chrome/Edge (`onDeterminingFilename` + CHIPS + Probe-Before-Commit Auto-Fallback) + Bridge (`< 1 MB`)، مُثبّت Windows (`< 15 MiB`) | تحميل ملف 10GB بأقصى سرعة وبدون Zero-Fill ولا تجميع، قتل العملية 100 مرة والاستكمال ينتج Hash صحيحاً؛ التقاط من Brave (حتى مع Cloudflare) يعمل بصفر تحميلات ضائعة. |
 | **Phase 1.5: التأكيد الذكي والهوية الإبداعية ✅** | تأكيد الالتقاط الذكي (`autoStart: false`)، فاحص أول `512` بايت بدون فقد، حارس عواصف الإعلانات وقفل `350ms`، نافذة الـ Tray المدمجة (`580×520`)، شعار Vortex الشعاعي وحزمة الأيقونات، مساحة العمل `Edge-to-Edge Mica` | صفر تحميلات صامتة غير مرغوبة، حجب صفحات الـ HTML والملفات التنفيذية المتنكرة، وصفر مخالفات `axe-core` مع E2E كامل على Brave. |
-| **Phase 1.6: مرونة الخوادم والأمن المتعمق ✅** | التدرج البطيء الموزون، الخفض غير القاتل للتوازي على الخوادم المقيدة (`Pixeldrain` `403` Step-Down + `HostCapabilityCache`)، بوابة عقود `tauri-specta` في CI (`generated.ts`)، الطبقات الأمنية الخمس (`TH-26..TH-33`)، ومنع أخطاء الاستخدام (`UX-M01..M12`) | `111/111` اختبار Rust، `22/22` اختبار TS، `5/5` Brave E2E (شاملاً `Pixeldrain 8 MiB` `100% SHA-256`)، تغطية `≥ 90%` (`error/domain/engine`)، وأحجام `Bridge 882.50 KiB` / `UI 155.16 kB` / `NSIS 5.82 MiB` / `MSI 8.32 MiB`. |
-| **Phase 1.7: محرك السرعة القصوى ونزع اختناقات I/O والشبكة ✅** | `Per-Worker 2 MiB Coalescing` + `Concurrent Overlapped IOCP` + `32 MiB Byte-Weighted Backpressure`، فصل حد ترويسات `TH-27` ورفع Read Buf لـ `512 KiB`، `HTTP/2` عالي الـ BDP (`16/64 MiB` + `Multi-Connection H2`)، `Multi-IP Striping`، إزالة `NetConnectionLost` من Step-Down + `SmartHostProfileCache`، `BBR/Gradient2 Auto-Scaler (1..32)`، `Lock-Free Hot Path`، و`End-Game Hedging` | `≤ 64` استدعاء `WriteFile` لـ `64 MiB` (`≥ 1.5 MiB/write`)، كفاءة `≥ 95%` على `test-lab`، تغطية `error 100%` / `domain 92.69%` / `engine 90.40%` / 6-core `77.63%`، `5/5` Brave E2E (`Pixeldrain 8 MiB` في `2.30s`)، وأحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.03 MiB` / `MSI 8.62 MiB`. |
-| **Phase 1.8: استقرار السرعة القصوى ومنع التذبذب (`v0.1.1`) ✅** | تثبيت خلفي غير حاجب (`Epoch-Snapshot` + `RwLock::read()` + إيقاع `10s / 128 MiB`)، أنبوب كتابة مزدوج غير متزامن (`depth = 2`)، عقود طويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 + استباق `85%` بفجوة `0.0 ms`)، `BBRv3 PROBE_CRUISE` بالتراجع عند الإشباع + مسح `WSAIoctl` حي كل `500ms` و`RttEwma` + عزل Edge IP البطيء، وعدّاد `2.5s SlidingWindowSpeed` | خط سرعة أفقي ثابت بمعامل تباين `CV < 8%` (`p10/p50 ≥ 0.88`)، `0.0 ms` توقف أثناء `FlushFileBuffers`، `6/6` `steady_line_rate` + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets`، تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%`، وأحجام `Bridge 882.50 KiB` / `UI 155.67 kB` / `NSIS 6.07 MiB` / `MSI 8.67 MiB`. |
-| **Phase 2: v1.0** | **محرك YouTube والفيديو المتكامل (زر الفيديو العائم + 4K/1080p60/MP3 + الترجمات وقوائم التشغيل + `yt-dlp` و`FFmpeg` المُدارين تلقائياً)**، HLS/DASH، FTP، الطوابير والجدولة، محدد السرعة الهرمي، `BLAKE3`/SHA-NI، Link Refresh (بفحص 64KiB)، Firefox، مراقبة الحافظة الآمنة، التحديث التلقائي، الإعدادات الكاملة، Onboarding، توقيع الكود، Fuzzing + Crash Minidumps | Beta مع 100+ مستخدم، تحميل YouTube 4K يعمل بسلاسة وسرعة فائقة، Crash-free ≥ 99.9%، تقييم سهولة استخدام (SUS) ≥ 80. |
+| **Phase 1.6: مرونة الخوادم والأمن المتعمق ✅** | التدرج البطيء الموزون، الخفض غير القاتل للتوازي على الخوادم المقيدة (`Pixeldrain` `403` Step-Down)، بوابة عقود `tauri-specta` في CI (`generated.ts`)، الطبقات الأمنية الخمس (`TH-26..TH-33`)، ومنع أخطاء الاستخدام (`UX-M01..M12`) | `111/111` اختبار Rust تاريخياً، `5/5` Brave E2E (`Pixeldrain 8 MiB` `100% SHA-256`)، بوابة عقود `generated.ts`، والطبقات الأمنية الخمس فعالة. |
+| **Phase 1.7: محرك السرعة القصوى ونزع اختناقات I/O والشبكة ✅** | `Per-Worker 2 MiB Coalescing` + `Concurrent Overlapped IOCP` + `32 MiB Byte-Weighted Backpressure`، فصل حد ترويسات `TH-27` ورفع Read Buf لـ `512 KiB`، `HTTP/2` عالي الـ BDP (`16/64 MiB` + `Multi-Connection H2`)، `Multi-IP Striping`، `SmartHostProfileCache`، `BBR/Gradient2 Auto-Scaler (1..32)`، `Lock-Free Hot Path`، و`End-Game Hedging` | `<= 64` استدعاء `WriteFile` لـ `64 MiB` (`>= 1.5 MiB/write`)، كفاءة `>= 95%` على `test-lab`، وتوسع تلقائي تكيّفي مع حماية `Pixeldrain`. |
+| **Phase 1.8: استقرار السرعة القصوى ومنع التذبذب (`v0.1.1`) ✅** | تثبيت خلفي غير حاجب (`Epoch-Snapshot` + `RwLock::read()`)، أنبوب كتابة مزدوج غير متزامن (`depth = 2`)، عقود طويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 + استباق `85%` بفجوة `0.0 ms`)، `BBRv3 PROBE_CRUISE` + مسح `WSAIoctl` حي كل `500ms` و`RttEwma` + عزل Edge IP البطيء، عدّاد `2.5s SlidingWindowSpeed`، عزل Panic العمال الفرعيين (`VTX-BUG-001`)، واللغة الافتراضية `"en"` LTR | خط سرعة أفقي ثابت بمعامل تباين `CV < 8%` (`p10/p50 >= 0.88`)، `0.0 ms` توقف أثناء `FlushFileBuffers`، واجتياز كامل اختبارات `steady_line_rate` و`throughput_and_bbr` و`mvp_budgets`. |
+| **Phase 1.9: المعالجة الجذرية للتدقيق الجنائي (`Waves 0–5` · `339` عيباً) 🛠️/✅** | تحصين سلسلة التوريد و`deny.toml` وتثبيت Rust `1.100.0` و`32/32` SHA-pinned CI، توحيد `vortex-error` (`29` كوداً + `SafeJsUint`)، Win32 `IocpDispatcher` + `AlignedSlabPool` + `AbortOnDrop` `CheckpointCoordinator`، تعطيل `.adaptive_window(true)` على H2 `16/64 MiB`، نافذة `WS_POPUP` للإغلاق الآمن، قفل `WebView2` الدقيق، مثبّت WiX No-UAC وقت الترجمة (`ALLUSERS=2`/`MSIINSTALLPERUSER=1`) وربط المتصفحات الأربعة، تفكيك كل الملفات الضخمة (`0`-entry `<= 650` Prod LOC)، تقليص `vortex-bridge.exe` إلى `718 KB` (`JsonObj`) و`Download` إلى `312 B` و`AppEvent` إلى `48 B`، ومزامنة التوثيق الكاملة | بوابات `Waves 0–5` خضراء (`vortex-arch-check` بـ `0` استثناء، `14`-crate coverage، `verify-gpl-compliance.ps1`، `verify-installers.ps1`، وبوابة `check-docs-truth.ps1` في `R5-T14`). |
+| **Phase 2: v1.0 (`P2-T03..P2-T15` ✅ · المتبقي `Stage PR-1..PR-4`)** | **المنجز (`12` مهمة ✅):** `HierarchicalRateLimiter`، `IntegrityVerifier` (`BLAKE3`/`SHA-256`/`Repr-Digest`)، `vortex-proto-ftp` (FTP/FTPS)، `MediaToolchainManager` + `tools/ffmpeg-min-build/`، `vortex-media` (YouTube/HLS/DASH + `AES-128`)، مكتشف الوسائط وربط `media.*`، الكبسولة العائمة المعزولة `Closed Shadow DOM`، `Batch Grabber` (`Aho-Corasick`)، **Firefox MV3**، `MultiQueueScheduler`، `Link Refresh` (`64 KiB`)، و`Clipboard Monitor`. **المتبقي (`Stage PR-1..PR-4`):** `P2-T16` البروكسي والمصادقة الكاملة ← `Stage PR-2` (`P2-T17` + تجديد الواجهة Charcoal/Copper) ← `Stage PR-3` (`P2-T18` WCAG 2.2 AA & Visual Regression) ← `Stage PR-4` (`P2-T19..P2-T23`: Fuzzing، Chaos/Mutants، Crash Minidumps، التحديث الموقّع `tauri-plugin-updater`، Azure Trusted Signing، SLSA L3 وSBOM) | Beta مع 100+ مستخدم، تحميل YouTube 4K يعمل بسلاسة وسرعة فائقة، Crash-free >= 99.9%، تقييم سهولة استخدام (SUS) >= 80، وحجم المثبّت `< 15 MiB`. |
 | **Phase 3: v1.x** | HTTP/3، SFTP، Metalink، CLI والـ API المحلي، نظام Plugins (WASM)، فك الضغط التلقائي الآمن، الإحصاءات، Portable، نافذة إضافة أصلية فورية (اختيارية) | — |
 | **Phase 4: v2.0** | BitTorrent، macOS وLinux، Site Grabber، وضع LEDBAT، io_uring/IoRing، مزامنة إعدادات اختيارية مشفرة بين الأجهزة | — |
 
@@ -1874,11 +1886,11 @@ flowchart LR
 | ADR-005 | فصل **Core / UI / Bridge** في عمليات مستقلة وتدمير WebView عند الإغلاق | ✅ Accepted |
 | ADR-006 | **Native Messaging + Named Pipes** وعدم فتح أي منفذ TCP محلي | ✅ Accepted |
 | ADR-007 | **الكتابة الموضعية المتناثرة (`FSCTL_SET_SPARSE`)** مع `VolumeSpaceManager` وبديل exFAT بدلاً من التجميع أو Zero-Fill | ✅ Accepted |
-| ADR-008 | **SQLite WAL** + متانة ثنائية المستوى (OS Page Cache + Durable Checkpoint كل **20s** وعند Pause/Shutdown/Complete) | ✅ Accepted |
-| ADR-009 | **التقسيم الهجين بالعقود التكيّفية (Keep-Alive) + Work Stealing + End-Game + BBR/Gradient2 Concurrency** | ✅ Accepted |
+| ADR-008 | **SQLite WAL** + متانة ثنائية المستوى (OS Page Cache + `AbortOnDrop` Epoch-Snapshot Checkpoint عند `128 MiB/4s` أو `checkpoint_interval_secs` الافتراضي `20s`, `5..=120s` + حاجز حصري عند Pause/Shutdown/Cancel/Complete — مُوسّع بـ `ADR-022`) | ✅ Accepted & Extended |
+| ADR-009 | **التقسيم الهجين بالعقود التكيّفية (Keep-Alive) + Work Stealing + End-Game + BBR/Gradient2 Concurrency** | ✅ Accepted & Extended |
 | ADR-010 | **Protobuf v3** لبروتوكول IPC الداخلي مع قواعد تطور صارمة | ✅ Accepted |
 | ADR-011 | **عدم دعم كسر DRM** نهائياً | ✅ Accepted |
-| ADR-012 | **WASM (wasmtime)** لنظام الإضافات | ✅ Accepted |
+| ADR-012 | **WASM (`wasmtime`)** لنظام الإضافات *(Phase 3)* | 🗓️ Proposed (Phase 3) |
 | ADR-013 | ترخيص **`GPL-3.0-or-later`** (مع توزيع macOS مباشر عبر Notarized DMG و`MPL-2.0` لغلاف الإضافة عند الحاجة) | ✅ Accepted |
 | ADR-014 | **صفر Telemetry** افتراضياً | ✅ Accepted |
 | ADR-015 | **تصنيف الأخطاء الموحّد (`VTX-*`) وسياسة Zero-Panic** (`deny(unwrap_used/expect_used/panic)`) + React Error Boundaries | ✅ Accepted |
@@ -1931,63 +1943,68 @@ flowchart LR
 | Client → Core | `health.checkReq` / `Resp` | فحص صحة Core وSQLite والـ Named Pipe والمساحة الحرة. |
 | Instance → Core | `bringToFront` | رفع النافذة وتمرير رابط عند تشغيل نسخة ثانية (Single-Instance). |
 | كلاهما | `ping` / `pong` | فحص الاتصال الحي كل 30 ثانية. |
-| كلاهما | `error` | خطأ منظم (`ApiError`): `{ code, category, recoverability, retryAfterMs, userMessageKey, messageParams, suggestedActions, technicalDetail, traceId }`. |
+| كلاهما | `error` | خطأ منظم (`ApiError` موحّد بين Channel A وChannel C): `{ code, category, recoverability, userMessageKey, messageParams, suggestedActions, technicalDetail, traceId }` حيث `recoverability` كائن مميّز (`{ kind: "Transient", retryAfterMs? } \| { kind: "UserActionRequired" \| "Permanent" \| "SelfHealed" \| "IsolatedBug" }`). |
 
-### 30.2 ملحق ب: الإعدادات الافتراضية المقترحة
+### 30.2 ملحق ب: الإعدادات الافتراضية الفعلية (`AppConfig::default()` — `crates/vortex-application/src/config.rs`)
 
-| الإعداد | القيمة الافتراضية |
-|---|---|
-| عدد الاتصالات لكل تحميل | تكيّفي مضاد للـ Bufferbloat (`BBR/Gradient2`: يبدأ بـ `8` للمضيفين السريعين ويتوسع ديناميكياً حتى `32` عند الحاجة، أو يُقفل تلقائياً على `1..2` للخوادم المقيدة مثل `Pixeldrain`) |
-| التحميلات المتزامنة في الطابور الرئيسي | 3 |
-| حجم نافذة الطلب (Chunk Lease) | تكيّفي واعٍ بالبروتوكول `2–64 MiB` (`~12s` في HTTP/1.1 مع إزاحة طور حتمية $\phi(w)$ وKeep-Alive كامل، و`~25s` في HTTP/2 مع استباق تيار عند `85%`) |
-| دورة التثبيت الفيزيائي للقرص (Durable Checkpoint) | تثبيت خلفي غير حاجب (`Epoch-Snapshot` عبر `RwLock::read()`) كل **`10s` أو `128 MiB` متسخة** (`min 4s`) + تثبيت حصري متزامن إلزامي عند `Pause` و`Shutdown` والاكتمال |
-| Timeout للاتصال الخامل | 30 ثانية |
-| عدد إعادة المحاولات | 10 (مع Decorrelated Full-Jitter Backoff حتى 5 دقائق) |
-| حد الإيقاف التلقائي لانخفاض المساحة | 256 MB حرة على القرص (+ حجز منطقي للـ Sparse Files) |
-| أصغر ملف يلتقطه المتصفح | 1 MB (قابل للتعديل) |
-| سلوك الإضافة عند قفل Cloudflare JA4 أو تعذر Core | إكمال تلقائي في المتصفح عبر `suggest()` على نفس الاتصال المفتوح (بدون `pause()`) بصفر تحميلات ضائعة |
-| مجلد التحميل | `%USERPROFILE%\Downloads\<التصنيف>` |
-| الامتدادات الملتقطة | `zip rar 7z iso exe msi apk dmg mp4 mkv avi mov mp3 flac pdf ...` |
-| مراقبة الحافظة | مفعّلة (مع إشعار غير مزعج واحترام مديري كلمات المرور) |
-| مستوى السجلات (Log Level) | `INFO` على القرص + `DEBUG` في Flight Recorder بالذاكرة |
-| الثيم | حسب النظام |
-| UI Language (Bilingual) | English (`"en"` LTR) by default, with live Settings/Toolbar switcher to Arabic (`"ar"` RTL) |
-| التحقق من التحديثات | يومياً |
-| Telemetry | **معطّل** |
+| الحقل / الإعداد | القيمة الافتراضية | النطاق / الملاحظات |
+|---|---|---|
+| `schema_version` | `1` | يجب تطابقها مع `CURRENT_CONFIG_SCHEMA_VERSION` وإلا `VTX-DB-001` |
+| `max_connections_per_download` | `8` | `1..=32` (يتوسع ديناميكياً حتى `32` عند تفعيل `auto_scale_connections`، أو يُقفل تلقائياً على `1..2` للخوادم المقيدة) |
+| `auto_scale_connections` | `true` | تفعيل التوسع التكيّفي `BBRv3 PROBE_CRUISE / Gradient2` |
+| `enable_http2` | `true` | تفعيل `HTTP/2` عالي الـ BDP (`16/64 MiB`, `.adaptive_window(false)`) مع رجوع تلقائي لـ `HTTP/1.1` |
+| `max_concurrent_downloads` | `3` | `1..=16` (الطابور الرئيسي) |
+| `checkpoint_interval_secs` | **`20`** | `5..=120` ثانية (تُحترم بأمانة دون قيد `10s` اصطناعي وفق `C2-035`، مع تفريغ خلفي مبكر عبر `RwLock::read()` عند `128 MiB` متسخة بعد `min 4s` وحاجز حصري عند `Pause`/`Shutdown`/`Cancel`/`Finalize`) |
+| `idle_timeout_secs` | `30` | `5..=300` ثانية (مراقب التوقف Stall Watchdog) |
+| `max_retries` | `10` | `0..=50` (مع Decorrelated Full-Jitter Backoff) |
+| `min_free_disk_bytes` | `256 MiB` | `>= 64 MiB` (حد الإيقاف التلقائي + الحجز المنطقي للـ Sparse Files) |
+| `default_download_dir` | **`%USERPROFILE%\Downloads`** | مسار مطلق غير UNC وخالٍ من `..` (وبديل `%LOCALAPPDATA%\Vortex\Downloads` عند غياب `USERPROFILE`/`HOME`) |
+| `auto_start_handoff` | `false` | التأكيد الذكي إلزامي افتراضياً؛ يُمنع البدء الصامت للملفات التنفيذية/المشبوهة مطلقاً |
+| `warm_instant_webview` | `false` | تدمير `WebView2` عند الإغلاق للـ Tray لإبقاء Idle `< 60 MiB` |
+| `prevent_sleep_while_active` | `true` | استدعاء `SetThreadExecutionState` أثناء وجود تحميلات نشطة |
+| `clipboard_monitor_enabled` | `true` | مراقب الحافظة الآمن (`ADR-019`: بوابة 3 صيغ لمديري كلمات المرور + `blake3::keyed_hash`) |
+| `theme` | `system` | `system` \| `light` \| `dark` (OKLCH) |
+| `language` | **`"en"`** | `"en"` (LTR افتراضي) \| `"ar"` (RTL مع تبديل حي ومزامنة للإضافة) |
+| `global_speed_limit_bps` | `None` (غير محدود) | `None` أو `>= 1` بايت/ثانية (`Some(0)` مرفوض بـ `VTX-SEC-001`) |
+| `allow_private_network` | `false` | حظر SSRF للشبكات الخاصة وLoopback افتراضياً (`TH-26`) |
+| `pause_on_metered_network` | `false` | إيقاف تلقائي على اتصالات Windows المقاسة (`INetworkCostManager`) واستئناف عند التحرر |
+| `capture_rules` | `enabled: true`, `min_file_size_bytes: 1 MiB` (`1..=10 GiB`), `30` امتداداً، `12` نوع MIME، `excluded_hosts: ["localhost", "127.0.0.1"]`, `capture_in_incognito: false` | تُدفع للإضافة حياً عبر `hello.ack` و`settings.changed` |
+| `feature_flags` | `enable_http3: false`, `enable_ledbat: false`, `enable_wasm_plugins: false`, `enable_youtube_hybrid: true` | أعلام تشغيل محلية (Kill Switches) |
+| التحديث التلقائي وTelemetry | **لا يوجد محدث تلقائي في `v0.x`** (`Stage PR-4 / P2-T22`) · **Telemetry معطّل دائماً (`ADR-014`)** | صفر اتصالات خلفية غير مطلوبة في `v0.1.1` |
 
-### 30.3 ملحق ج: سجل أكواد الأخطاء المبدئي (Error Code Registry)
+### 30.3 ملحق ج: سجل أكواد الأخطاء المعتمد (`29` كوداً — مطابق `1:1` مع `crates/vortex-error/src/codes.rs`)
 
-| الكود | القابلية للاستعادة (`Recoverability`) | المعنى | الإجراء المقترح للمستخدم |
+| الكود | القابلية للاستعادة (`Recoverability`) | المعنى | الإجراءات الافتراضية (`SuggestedAction`) |
 |---|---|---|---|
-| `VTX-NET-001` | `Transient` | فشل حل DNS | إعادة محاولة تلقائية / فحص الإنترنت |
-| `VTX-NET-002` | `Transient` | انقطاع الاتصال / Timeout | إعادة محاولة تلقائية بـ Backoff |
-| `VTX-NET-003` | `Permanent` | خطأ شهادة TLS (غير موثوقة أو منتهية) | تحذير أمني واضح (لا تجاوز صامت) |
-| `VTX-NET-004` | `Transient` | الخادم يطلب التهدئة (`429 Too Many Requests`) | احترام `Retry-After` وخفض الاتصالات |
-| `VTX-NET-005` | `Transient` / `Permanent` | استجابة بروتوكولية مشوهة (`MalformedResponse`: ترويسة `Content-Length` أو `Content-Range` غير صالحة) | رفض الاستجابة المشوهة أو التحول لتدفق غير محدد الحجم |
-| `VTX-RES-001` | `Permanent` | المورد غير موجود (`404 Not Found`) | فحص الرابط |
-| `VTX-RES-002` | `UserActionRequired` | انتهت صلاحية الرابط (`403` / `410`) | زر **[تحديث الرابط]** (أو Fallback تلقائي في أول Probe) |
-| `VTX-RES-003` | `UserActionRequired` | تغيّر الملف على الخادم أثناء الاستكمال (Validator mismatch) | زر **[إعادة التحميل من البداية]** |
-| `VTX-RES-004` | `SelfHealed` | الخادم لا يدعم Range (رد `200` بدل `206`) | انتقال تلقائي لاتصال واحد مع تنبيه |
-| `VTX-RES-005` | `SelfHealed` | الخادم يقيّد عدد الاتصالات المتزامنة (`403`/`429` على عمال إضافيين) | خفض التوازي تلقائياً واسترداد العقد وإكمال التحميل بلا انقطاع |
-| `VTX-RES-006` | `UserActionRequired` | الموقع يطلب تحقق `CAPTCHA` أو استُنفدت حصة التحميل المجانية | زر **[فتح صفحة المصدر في المتصفح]** (بلا تجاوز آلي للـ CAPTCHA) |
-| `VTX-AUTH-001` | `UserActionRequired` | مطلوب تسجيل دخول (`401`) أو مصادقة بروكسي (`407`) | نافذة إدخال بيانات الاعتماد |
-| `VTX-AUTH-002` | `UserActionRequired` | انحراف ساعة نظام Windows أبطل صلاحية الرابط الموقّع (`Clock Skew`) | تنبيه المستخدم لضبط ساعة الجهاز ثم **[إعادة المحاولة]** |
-| `VTX-DISK-001` | `UserActionRequired` | المساحة غير كافية على القرص (`ENOSPC` / حد 256MB) | تفريغ مساحة أو **[اختيار مجلد آخر]** |
-| `VTX-DISK-002` | `UserActionRequired` | لا توجد صلاحية كتابة في المجلد (`EACCES`) | **[اختيار مجلد آخر]** |
-| `VTX-DISK-003` | `Transient` | الملف مقفل من برنامج آخر أو مضاد فيروسات (`ERROR_SHARING_VIOLATION`) | 5 محاولات سريعة بـ Jitter ثم إبلاغ المستخدم |
-| `VTX-DISK-004` | `UserActionRequired` | القرص الخارجي غير متصل | إعادة توصيل القرص ثم استئناف |
-| `VTX-DISK-005` | `UserActionRequired` | حجم الملف (`> 4 GiB`) يتجاوز سقف نظام ملفات `FAT32` | فحص مسبق قبل البدء + **[اختيار قرص NTFS / exFAT]** |
-| `VTX-DISK-006` | `SelfHealed` / `UserActionRequired` | الملف المؤقت `.vortex` حُذف خارجياً قبل الاستئناف | منع فجوات الأصفار وإعادة التحميل بأمان من البداية |
-| `VTX-INTG-001` | `Permanent` | عدم تطابق بصمة الملف (Hash Mismatch) | **[إعادة التحميل]** أو فحص المصدر |
-| `VTX-DB-001` | `SelfHealed` | تلف قاعدة البيانات أو فشل الترحيل (أو قاعدة أحدث من البرنامج) | استعادة تلقائية من النسخة الاحتياطية / `.vortex.meta` (أو طلب تحديث البرنامج) |
-| `VTX-IPC-001` | `Transient` | تعذر الاتصال بـ Vortex Core من الإضافة | تشغيل تلقائي أو Fallback للمتصفح عبر `suggest()` |
-| `VTX-IPC-002` | `UserActionRequired` | عدم توافق إصدار الإضافة مع البرنامج | **[تحديث Vortex]** |
-| `VTX-IPC-003` | `Permanent` | إطار IPC بطول غير صالح (`0` أو يتجاوز حد `4 MiB` / `1 MiB`) | إغلاق الاتصال وتسجيل `WARN` (حماية DoS) |
-| `VTX-IPC-004` | `Transient` | تجاوز معدل رسائل IPC المسموح (`> 100` رسالة/ثانية لكل عميل) | تأخير/رفض مؤقت لحماية استقرار الـ Core |
-| `VTX-SEC-001` | `Permanent` | محاولة Path Traversal أو `Symlink/Junction TOCTOU` أو `SSRF / DNS Rebinding` أو `RTLO` | حجب فوري وتسجيل `WARN` |
-| `VTX-SEC-002` | `Permanent` | اكتشاف حماية DRM غير مدعومة | توضيح السبب للمستخدم |
-| `VTX-SEC-003` | `Permanent` | حجر أو حذف الملف بواسطة مضاد الفيروسات (`Windows Defender`) | توضيح السبب الدقيق بدلاً من التباس صلاحيات المجلد |
-| `VTX-BUG-001` | `IsolatedBug` | خطأ داخلي غير متوقع (Panic معزول داخل Actor عن باقي التحميلات) | **[تصدير حزمة التشخيص]** |
+| `VTX-NET-001` | `Transient` | فشل حل DNS | `Retry`, `CheckConnection` |
+| `VTX-NET-002` | `Transient` | انقطاع الاتصال / Timeout | `Retry` |
+| `VTX-NET-003` | `Permanent` | خطأ شهادة TLS (غير موثوقة أو منتهية — لا تجاوز صامت) | `CopyDiagnostics` |
+| `VTX-NET-004` | `Transient` | الخادم يطلب التهدئة (`429 Too Many Requests`) | `Retry` |
+| `VTX-NET-005` | `Transient` | استجابة بروتوكولية مشوهة (`MalformedResponse`: ترويسة `Content-Length` أو `Content-Range` غير صالحة) | `Retry` |
+| `VTX-RES-001` | `Permanent` | المورد غير موجود (`404 Not Found`) | `InspectUrl` |
+| `VTX-RES-002` | `UserActionRequired` | انتهت صلاحية الرابط (`403` / `410`) | `RefreshLink`, `OpenReferrerInBrowser` |
+| `VTX-RES-003` | `UserActionRequired` | تغيّر الملف على الخادم أثناء الاستكمال (Validator mismatch) | `RestartFromBeginning` |
+| `VTX-RES-004` | `SelfHealed` | الخادم لا يدعم Range (رد `200` بدل `206` — انتقال تلقائي لاتصال واحد) | *(تلقائي — `[]`)* |
+| `VTX-RES-005` | `SelfHealed` | الخادم يقيّد عدد الاتصالات المتزامنة (`403`/`429` على عمال إضافيين — خفض تلقائي سلس) | *(تلقائي — `[]`)* |
+| `VTX-RES-006` | `UserActionRequired` | الموقع يطلب تحقق `CAPTCHA` أو استُنفدت حصة التحميل المجانية (`ADR-011`) | `OpenReferrerInBrowser`, `Retry` |
+| `VTX-AUTH-001` | `UserActionRequired` | مطلوب تسجيل دخول (`401`) أو مصادقة بروكسي (`407`) | `EnterCredentials` |
+| `VTX-AUTH-002` | `UserActionRequired` | انحراف ساعة نظام Windows أبطل صلاحية الرابط الموقّع (`Clock Skew`) | `SyncSystemClock`, `Retry` |
+| `VTX-DISK-001` | `UserActionRequired` | المساحة غير كافية على القرص (`ENOSPC` / حد `256 MiB`) | `ChangeFolder`, `FreeDiskSpace`, `Retry` |
+| `VTX-DISK-002` | `UserActionRequired` | لا توجد صلاحية كتابة في المجلد (`EACCES`) | `ChangeFolder` |
+| `VTX-DISK-003` | `Transient` | الملف مقفل مؤقتاً من مضاد الفيروسات أو برنامج آخر (`ERROR_SHARING_VIOLATION`) | `Retry` |
+| `VTX-DISK-004` | `UserActionRequired` | القرص الخارجي غير متصل أثناء النقل | `ReconnectDrive`, `Retry` |
+| `VTX-DISK-005` | `UserActionRequired` | حجم الملف (`> 4 GiB - 1`) يتجاوز سقف نظام ملفات `FAT32` | `ChangeFolder` |
+| `VTX-DISK-006` | `UserActionRequired` | الملف المؤقت `.vortex` حُذف خارجياً قبل الاستئناف (`UX-M03`) | `RestartFromBeginning`, `ChangeFolder` |
+| `VTX-INTG-001` | `Permanent` | عدم تطابق بصمة الملف أو حجمه النهائي (Hash Mismatch) | `RestartFromBeginning` |
+| `VTX-DB-001` | `UserActionRequired` | تلف SQLite أو فشل الترحيل أو قاعدة أحدث من إصدار التطبيق | `UpdateVortex`, `ExportDiagnostics` |
+| `VTX-IPC-001` | `Transient` | تعذر وصول الإضافة أو العميل إلى Vortex Core | `RepairBrowserBridge`, `Retry` |
+| `VTX-IPC-002` | `UserActionRequired` | عدم توافق إصدار بروتوكول IPC بين العميل والـ Core | `UpdateVortex` |
+| `VTX-IPC-003` | `Permanent` | إطار IPC بطول غير صالح (`0` أو يتجاوز `MAX_FRAME_BYTES`) | `ExportDiagnostics`, `CopyDiagnostics` |
+| `VTX-IPC-004` | `Transient` | تجاوز معدل رسائل IPC المسموح (`> 100 msg/s`) | `Retry` |
+| `VTX-SEC-001` | `Permanent` | مخالفة سياسة أمنية (Path Traversal، `Symlink/Junction TOCTOU`، `UNC`، `SSRF`، حدود الترويسات/الروابط) | `CopyDiagnostics` |
+| `VTX-SEC-002` | `Permanent` | اكتشاف حماية DRM غير مدعومة (`ADR-011`) | `CopyDiagnostics` |
+| `VTX-SEC-003` | `Permanent` | حجر أو حذف الملف بواسطة مضاد الفيروسات / Windows Defender (`UX-M06`) | `OpenWindowsSecurity`, `CopyDiagnostics` |
+| `VTX-BUG-001` | `IsolatedBug` | خطأ داخلي غير متوقع أو Panic معزول داخل Actor عن باقي التحميلات | `ExportDiagnostics`, `CopyDiagnostics` |
 
 ### 30.4 ملحق د: مصفوفة توافق الإصدارات (Version Compatibility Matrix)
 
@@ -2026,8 +2043,8 @@ flowchart LR
 
 ## ✅ الحالة التنفيذية والخطوات التالية
 
-1. **ما تم إنجازه والتحقق منه بالكامل (`Phase 0` → `Phase 1.8` ✅ — جاهز لإصدار `v0.1.1`):** جميع الأساسات الهندسية، النطاق النقي، محرك الـ Actors، الكتابة المتناثرة `FSCTL_SET_SPARSE` و`Per-Worker 2 MiB Coalescing` + `Concurrent Overlapped IOCP`، التثبيت الخلفي غير الحاجب (`RwLock::read()` + إيقاع `10s / 128 MiB`)، أنبوب الكتابة المزدوج (`depth = 2`)، العقود الطويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 + استباق `85%`)، `BBRv3 PROBE_CRUISE` مع مسح `WSAIoctl` حي كل `500ms` و`RttEwma` وعزل الـ Edge IP البطيء، عدّاد `2.5s SlidingWindowSpeed`، الوسيط الرشيق `vortex-bridge.exe` (`882.50 KiB`)، إضافة Brave (`70.6 kB`)، مساحة العمل المكتبية (`155.67 kB` gzip، `NSIS 6.07 MiB` / `MSI 8.67 MiB`)، حماية `Pixeldrain`، بوابة عقود `tauri-specta` الآلية (`generated.ts`)، والطبقات الأمنية الخمس (`TH-26..TH-33`) كلها مكتملة ومُتحقَّق منها (`6/6` `steady_line_rate` + `5/5` `throughput_and_bbr` + `3/3` `mvp_budgets` + `22/22` TS + تغطية `error 100%` / `domain 92.55%` / `engine 90.05%` / 6-core `79.02%`).
-2. **المرحلة التالية المباشرة (`Phase 2 — v1.0`):** محرك YouTube والفيديو الهجين (`4K/60fps` + ترجمات + `MP3`)، محدد السرعة الهرمي، `BLAKE3`/SHA-NI، FTP، الطوابير والجدولة، Link Refresh، دعم Firefox، وتوقيع الإصدار العام.
+1. **ما تم إنجازه والتحقق منه بالكامل (`Phase 0` → `Phase 1.8` + `Phase 1.9 Waves 0–5` + `Phase 2 Core P2-T03..P2-T15` ✅ — `v0.1.1` Hardened):** جميع الأساسات الهندسية (`17` عضواً في Cargo Workspace = `14` production crates/binaries + `3` tools، و`4` حزم TypeScript، بـ Rust `1.100.0` المثبّتة)، النطاق النقي (`Download` `312 B`، `AppEvent` `48 B`)، محرك الـ Actors مع `HierarchicalRateLimiter` و`MultiQueueScheduler` و`LinkRefreshCoordinator` و`ClipboardMonitor`، طبقة القرص `IocpDispatcher` + `AlignedSlabPool` + `IntegrityVerifier` (`BLAKE3`/SHA-NI/`Repr-Digest`)، التثبيت الخلفي غير الحاجب (`AbortOnDrop` `CheckpointCoordinator` عبر `RwLock::read()` عند `128 MiB/4s` أو `checkpoint_interval_secs` الافتراضي `20s`)، أنبوب الكتابة المزدوج (`depth = 2`)، العقود الطويلة مُزاحة الطور (`12s` H1.1 / `25s` H2 بـ `.adaptive_window(false)` واستباق `85%`)، `BBRv3 PROBE_CRUISE` و`60s` `WindowedMinFilter`، بروتوكول `vortex-proto-ftp` (FTP/FTPS)، محرك `vortex-media` (YouTube/HLS/DASH + `AES-128` + `MediaToolchainManager` الموقّع + وصفة `tools/ffmpeg-min-build/` المتوافقة مع GPLv3)، الوسيط الرشيق `vortex-bridge.exe` (`701.50 KiB` / `718 KB < 760 KB` عبر `JsonObj` codecs)، الإضافتان `chrome-mv3` (`194.27 KiB`) و`firefox-mv3` (`196.15 KiB`) مع الكبسولة العائمة المعزولة `Closed Shadow DOM` و`Aho-Corasick`، الواجهة المكتبية ثنائية اللغة (`176.06 KiB` gzip `< 200 KiB`)، مثبّتا Windows بلا UAC (`NSIS` `7.71 MiB` و`WiX MSI` وقت الترجمة `11.01 MiB < 15 MiB` مع ربط المتصفحات الأربعة `HKCU`)، وبوابة `vortex-arch-check` (`0`-entry `GOD_FILE_ALLOWLIST`, `<= 650` Prod LOC).
+2. **المتبقي لإطلاق `v1.0` العام (`Stage PR-1..PR-4` بعد إغلاق بوابة `Wave 5`):** `Stage PR-1` (`P2-T16` البروكسي والمصادقة الكاملة) ← `Stage PR-2` (تجديد الواجهة Charcoal/Copper + `P2-T17` شاشات YouTube/Batch/Settings/Onboarding) ← `Stage PR-3` (`P2-T18` تدقيق WCAG 2.2 AA وVisual Regression) ← `Stage PR-4` (`P2-T19..P2-T23`: Fuzzing، Chaos/Mutants، Crash Minidumps الاختيارية، التحديث الموقّع `tauri-plugin-updater`، توقيع Azure Trusted Signing، SLSA L3 وCycloneDX SBOM).
 
 > **"اجعله يعمل، ثم اجعله صحيحاً، ثم اجعله سريعاً"** — Kent Beck
 > وفي Vortex: نصممه **آمناً، مرصوداً (Observable)، صحيحاً، وسريعاً من اليوم الأول**، لأن الموثوقية والسرعة هما المنتج نفسه.
