@@ -19,8 +19,8 @@ import {
   type MouseEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Plus, ShieldCheck } from "lucide-react";
 import type { DownloadSummaryDto } from "../../bindings/client.js";
+import { IconPlus, IconShieldCheck } from "../../shared/ui/icons.js";
 import { VortexLogo } from "../../shared/ui/VortexLogo.js";
 import { DownloadGridRow } from "./DownloadGridRow.js";
 
@@ -212,12 +212,12 @@ export function VirtualizedDownloadsTable({
         <p className="vtx-empty-subtitle">{t("empty.subtitle")}</p>
         {onAddFirstUrl !== undefined && (
           <button type="button" className="vtx-btn vtx-btn-primary" onClick={onAddFirstUrl}>
-            <Plus size={16} aria-hidden="true" />
+            <IconPlus size={16} />
             <span>{t("empty.ctaAdd")}</span>
           </button>
         )}
         <div className="vtx-empty-pill">
-          <ShieldCheck size={14} aria-hidden="true" />
+          <IconShieldCheck size={14} />
           <span>{t("empty.braveHint")}</span>
         </div>
       </div>

@@ -11,7 +11,6 @@
 import type { SuggestedAction } from "@vortex/protocol";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, ExternalLink, FolderOpen, KeyRound, Pause, Play, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
@@ -22,6 +21,15 @@ import {
 import { formatBytes, formatBytesDual } from "../../shared/lib/format.js";
 import { isExecutableFilename } from "../../shared/security/executable-policy.js";
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
+import {
+  IconCheckCircle,
+  IconClose,
+  IconExternalLink,
+  IconFolderOpen,
+  IconKey,
+  IconPause,
+  IconPlay,
+} from "../../shared/ui/icons.js";
 import { VtxErrorCard } from "../../shared/ui/VtxErrorCard.js";
 import { useDownloadRowTelemetry, useDownloadSpeedHistory } from "../downloads/index.js";
 import { InspectorIntegrityPanel } from "./InspectorIntegrityPanel.js";
@@ -227,11 +235,7 @@ export function LiveInspectorDrawer({
         <div className="vtx-inspector-actions">
           {!isCompleted ? (
             <button type="button" className="vtx-btn" onClick={() => onTogglePauseResume(item)}>
-              {isDownloading ? (
-                <Pause size={14} aria-hidden="true" />
-              ) : (
-                <Play size={14} aria-hidden="true" />
-              )}
+              {isDownloading ? <IconPause size={14} /> : <IconPlay size={14} />}
               <span>{isDownloading ? t("toolbar.pause") : t("toolbar.resume")}</span>
             </button>
           ) : isExecCompleted ? (
@@ -241,11 +245,11 @@ export function LiveInspectorDrawer({
                 className="vtx-btn vtx-btn-primary"
                 onClick={() => onRevealInFolder(item.id)}
               >
-                <FolderOpen size={14} aria-hidden="true" />
+                <IconFolderOpen size={14} />
                 <span>{t("toolbar.openFolder")}</span>
               </button>
               <button type="button" className="vtx-btn" onClick={() => onOpenFile(item)}>
-                <ExternalLink size={14} aria-hidden="true" />
+                <IconExternalLink size={14} />
                 <span>{t("toolbar.openFile")}</span>
               </button>
             </>
@@ -255,14 +259,14 @@ export function LiveInspectorDrawer({
               className="vtx-btn vtx-btn-primary"
               onClick={() => onOpenFile(item)}
             >
-              <ExternalLink size={14} aria-hidden="true" />
+              <IconExternalLink size={14} />
               <span>{t("toolbar.openFile")}</span>
             </button>
           )}
 
           {!isExecCompleted && (
             <button type="button" className="vtx-btn" onClick={() => onRevealInFolder(item.id)}>
-              <FolderOpen size={14} aria-hidden="true" />
+              <IconFolderOpen size={14} />
               <span>{t("toolbar.openFolder")}</span>
             </button>
           )}
@@ -273,7 +277,7 @@ export function LiveInspectorDrawer({
             aria-label={t("progress.closeInspector")}
             onClick={onClose}
           >
-            <X size={16} aria-hidden="true" />
+            <IconClose size={16} />
           </button>
         </div>
       </header>
@@ -324,7 +328,7 @@ export function LiveInspectorDrawer({
           }}
         >
           <span className="vtx-inline-gap-sm vtx-field-label">
-            <KeyRound size={14} aria-hidden="true" />
+            <IconKey size={14} />
             <span>{t("progress.credentialsTitle")}</span>
           </span>
           <div className="vtx-input-group">
@@ -354,7 +358,7 @@ export function LiveInspectorDrawer({
 
       {actionStatus.length > 0 && (
         <div role="status" className="vtx-status-inline">
-          <CheckCircle2 size={14} aria-hidden="true" />
+          <IconCheckCircle size={14} />
           <span>{actionStatus}</span>
         </div>
       )}

@@ -3,9 +3,9 @@
  */
 
 import { useTranslation } from "react-i18next";
-import { ShieldCheck } from "lucide-react";
 import type { DiagnosticBundleReportDto } from "../../bindings/client.js";
 import { formatBytes } from "../../shared/lib/format.js";
+import { IconShieldCheck } from "../../shared/ui/icons.js";
 
 export interface BundlePreviewRegionProps {
   readonly preview: DiagnosticBundleReportDto;
@@ -33,7 +33,7 @@ export function BundlePreviewRegion({
         <span className="vtx-tabular">{formatBytes(preview.total_zip_bytes)}</span>)
       </strong>
       <div className="vtx-status-inline">
-        <ShieldCheck size={14} aria-hidden="true" />
+        <IconShieldCheck size={14} />
         <span>{t("diagnostics.zeroLeakNote")}</span>
       </div>
       {preview.files.map((f) => (

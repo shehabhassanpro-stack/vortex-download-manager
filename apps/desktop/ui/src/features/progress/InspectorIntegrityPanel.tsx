@@ -3,8 +3,8 @@
  */
 
 import { useTranslation } from "react-i18next";
-import { ShieldAlert, ShieldCheck } from "lucide-react";
 import type { Checksum, ChecksumVerificationDto } from "../../bindings/client.js";
+import { IconShieldAlert, IconShieldCheck } from "../../shared/ui/icons.js";
 
 export interface InspectorIntegrityPanelProps {
   readonly isCompleted: boolean;
@@ -40,11 +40,7 @@ export function InspectorIntegrityPanel({
             role={verifyResult.matched ? "status" : "alert"}
             className={`vtx-pill ${verifyResult.matched ? "vtx-pill-success" : "vtx-pill-danger"}`}
           >
-            {verifyResult.matched ? (
-              <ShieldCheck size={12} aria-hidden="true" />
-            ) : (
-              <ShieldAlert size={12} aria-hidden="true" />
-            )}
+            {verifyResult.matched ? <IconShieldCheck size={12} /> : <IconShieldAlert size={12} />}
             <span>
               {t(
                 verifyResult.matched ? "progress.integrityVerified" : "progress.integrityMismatch",
@@ -57,7 +53,7 @@ export function InspectorIntegrityPanel({
             role="status"
             className={`vtx-pill ${storedVerified ? "vtx-pill-success" : "vtx-pill-cyan"}`}
           >
-            <ShieldCheck size={12} aria-hidden="true" />
+            <IconShieldCheck size={12} />
             <span>
               {t(storedVerified ? "progress.integrityVerified" : "progress.integrityExpected", {
                 algo: storedChecksum.algorithm.toUpperCase(),
@@ -113,7 +109,7 @@ export function InspectorIntegrityPanel({
             disabled={verifying || hashInput.trim().length === 0}
             data-testid="btn-verify-checksum"
           >
-            <ShieldCheck size={14} aria-hidden="true" />
+            <IconShieldCheck size={14} />
             <span>
               {verifying ? t("progress.integrityVerifying") : t("progress.integrityVerifyBtn")}
             </span>

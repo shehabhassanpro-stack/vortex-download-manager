@@ -17,7 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::rpc::IpcConnectionContext;
 use super::{
-    CORE_CAPABILITIES_INTERNAL, make_error_reply, make_reply, proto_capture_rules_from_config,
+    CORE_CAPABILITIES_INTERNAL, ConnectedClientGuard, IpcServerState, make_error_reply, make_reply,
+    proto_capture_rules_from_config,
 };
 use crate::framing::{
     MAX_PIPE_FRAME_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, encode_frame,
@@ -38,6 +39,7 @@ pub(crate) struct HandshakeCtx<'a> {
     pub(crate) global_budget: &'a Arc<GlobalPipeFloodBudget>,
     pub(crate) app: &'a Arc<ApplicationService>,
     pub(crate) event_bus: &'a Arc<dyn EventBus>,
+    pub(crate) server_state: &'a Arc<IpcServerState>,
     pub(crate) cancel: &'a CancellationToken,
 }
 
@@ -108,7 +110,7 @@ pub(crate) async fn run_hello_handshake<R, W>(
     writer: &mut W,
     limiter: &mut IpcRateLimiter,
     ctx: &HandshakeCtx<'_>,
-) -> Option<IpcConnectionContext>
+) -> Option<(IpcConnectionContext, ConnectedClientGuard)>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -164,7 +166,7 @@ where
         return None;
     };
 
-    negotiate_hello_reply(writer, &req_msg_id, trace_id, hello, ctx.app, ctx.event_bus).await
+    negotiate_hello_reply(writer, &req_msg_id, trace_id, hello, ctx).await
 }
 
 async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
@@ -172,9 +174,8 @@ async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
     req_msg_id: &str,
     trace_id: TraceId,
     hello: proto::HelloRequest,
-    app: &Arc<ApplicationService>,
-    event_bus: &Arc<dyn EventBus>,
-) -> Option<IpcConnectionContext> {
+    ctx: &HandshakeCtx<'_>,
+) -> Option<(IpcConnectionContext, ConnectedClientGuard)> {
     if let Err(err) = validate_hello_request(&hello, trace_id) {
         write_best_effort_error(writer, req_msg_id, err.as_api_error()).await;
         return None;
@@ -196,7 +197,7 @@ async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
 
     let caps = negotiate_capabilities(&hello.capabilities, CORE_CAPABILITIES_INTERNAL);
     let cap_set: BTreeSet<String> = caps.iter().cloned().collect();
-    let cfg = app.current_config();
+    let cfg = ctx.app.current_config();
     let ack = make_reply(
         req_msg_id,
         trace_id,
@@ -212,12 +213,18 @@ async fn negotiate_hello_reply<W: AsyncWrite + Unpin>(
         return None;
     }
 
-    Some(IpcConnectionContext {
-        negotiated_version: negotiated,
-        negotiated_caps: Arc::new(cap_set),
-        app: Arc::clone(app),
-        event_bus: Arc::clone(event_bus),
-    })
+    let client_guard = ctx
+        .server_state
+        .register_authenticated_client(&hello.client_kind);
+    Some((
+        IpcConnectionContext {
+            negotiated_version: negotiated,
+            negotiated_caps: Arc::new(cap_set),
+            app: Arc::clone(ctx.app),
+            event_bus: Arc::clone(ctx.event_bus),
+        },
+        client_guard,
+    ))
 }
 
 pub(crate) async fn write_async_frame_timeout<W: AsyncWrite + Unpin>(
@@ -281,5 +288,22 @@ mod tests {
             Some(ping)
         );
         assert_eq!(next_decoded_envelope(&mut framed_ok).await.unwrap(), None);
+    }
+
+    #[test]
+    fn connected_client_guard_never_leaks_on_drop_or_unwind() {
+        let state = Arc::new(IpcServerState::new());
+        assert_eq!(state.ipc_client_snapshot(), (0, None));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.register_authenticated_client("extension-chrome");
+            assert_eq!(
+                state.ipc_client_snapshot(),
+                (1, Some("extension-chrome".to_owned()))
+            );
+            panic!("simulated task unwind");
+        }));
+        assert!(res.is_err());
+        assert_eq!(state.ipc_client_snapshot(), (0, None));
     }
 }

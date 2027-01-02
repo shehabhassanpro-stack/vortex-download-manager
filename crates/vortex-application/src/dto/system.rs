@@ -130,6 +130,31 @@ pub struct UpsertQueueCommand {
     pub post_action: PostCompleteAction,
 }
 
+/// Fixed process-wide `AlignedSlabPool` / `EngineWriteBudget` ceiling (`32 MiB` — `ADR-021`, `UI-03`).
+pub const SLAB_POOL_BUDGET_BYTES: u64 = 33_554_432;
+
+/// Lightweight cached runtime overview for Workspace Status Bar, Storage Gauge & Diagnostics (`UI-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct RuntimeOverviewDto {
+    /// Canonical semantic release version (`env!("CARGO_PKG_VERSION")`, e.g. `"1.0.0"`).
+    pub app_version: String,
+    /// Normalized volume root for `default_download_dir` (e.g. `"C:\\"`).
+    pub volume_root: String,
+    /// Available free bytes to caller on `default_download_dir` volume (`5s` TTL cached).
+    pub volume_free_bytes: Option<SafeJsUint>,
+    /// Total capacity bytes on `default_download_dir` volume (`5s` TTL cached).
+    pub volume_total_bytes: Option<SafeJsUint>,
+    /// Number of currently authenticated Named Pipe IPC clients (`0..=16`).
+    pub connected_ipc_clients: u32,
+    /// Most recent authenticated extension `client_kind` (`"extension-brave"`, `"extension-firefox"`, etc.).
+    pub active_extension_kind: Option<String>,
+    /// Byte size of adjacent/staged `vortex-bridge.exe`, if present on disk.
+    pub bridge_binary_bytes: Option<SafeJsUint>,
+    /// Fixed process-wide `AlignedSlabPool` / `EngineWriteBudget` ceiling (`33,554,432` B = `32 MiB`).
+    pub slab_pool_budget_bytes: SafeJsUint,
+}
+
 /// Live state of an active 30-second cancellable post-completion countdown (`P2-T13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -174,5 +199,20 @@ mod tests {
         let dec_cd: PostActionCountdownDto =
             serde_json::from_str(&serde_json::to_string(&countdown).unwrap()).unwrap();
         assert_eq!(dec_cd, countdown);
+
+        let overview = RuntimeOverviewDto {
+            app_version: "1.0.0".to_owned(),
+            volume_root: r"C:\".to_owned(),
+            volume_free_bytes: Some(SafeJsUint::saturating_new(1_200_000_000_000)),
+            volume_total_bytes: Some(SafeJsUint::saturating_new(2_000_000_000_000)),
+            connected_ipc_clients: 1,
+            active_extension_kind: Some("extension-brave".to_owned()),
+            bridge_binary_bytes: Some(SafeJsUint::from(718_336_u32)),
+            slab_pool_budget_bytes: SafeJsUint::saturating_new(SLAB_POOL_BUDGET_BYTES),
+        };
+        let dec_ov: RuntimeOverviewDto =
+            serde_json::from_str(&serde_json::to_string(&overview).unwrap()).unwrap();
+        assert_eq!(dec_ov, overview);
+        assert_eq!(dec_ov.slab_pool_budget_bytes.get(), 33_554_432);
     }
 }

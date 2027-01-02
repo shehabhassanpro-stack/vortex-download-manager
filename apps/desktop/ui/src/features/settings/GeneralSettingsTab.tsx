@@ -4,8 +4,8 @@
 
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { FolderOpen } from "lucide-react";
 import type { AppConfigDto, ThemePreference } from "../../bindings/client.js";
+import { IconFolderOpen } from "../../shared/ui/icons.js";
 
 type UpdateDraft = (updater: (prev: AppConfigDto) => AppConfigDto) => void;
 
@@ -43,7 +43,7 @@ export function GeneralSettingsTab({
             }
           />
           <button type="button" className="vtx-btn" onClick={onPickDefaultDir}>
-            <FolderOpen size={15} aria-hidden="true" />
+            <IconFolderOpen size={15} />
             <span>{t("confirm.browse")}</span>
           </button>
         </div>

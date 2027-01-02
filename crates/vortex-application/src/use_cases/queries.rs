@@ -2,18 +2,18 @@
 //! projection (`HashMap<DownloadId, ProgressSnapshotDto>`), and diagnostics (`C1-082`, `C1-085`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex as SyncMutex, PoisonError};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use vortex_domain::{CategorizationPolicy, CategoryId, DownloadId};
-use vortex_error::{ErrorCode, TraceId, VortexError};
+use vortex_error::{ErrorCode, SafeJsUint, TraceId, VortexError};
 
 use crate::AppResult;
 use crate::dto::{
     DiagnosticBundleReportDto, DownloadDetailsDto, DownloadSummaryDto, DuplicateMatchDto,
-    HealthStatusDto, LogEntryDto, ProgressSnapshotDto,
+    HealthStatusDto, LogEntryDto, ProgressSnapshotDto, RuntimeOverviewDto, SLAB_POOL_BUDGET_BYTES,
 };
 use crate::ports::DownloadListFilter;
 use crate::use_cases::{
@@ -265,6 +265,55 @@ impl ApplicationService {
         self.diagnostics.set_debug_mode(enabled, trace_id)
     }
 
+    /// Queries `(free_bytes, total_bytes)` for the volume hosting `target_dir` offloaded to
+    /// `spawn_blocking` so OS disk calls never block Tokio or UI threads (`UI-03`).
+    pub async fn volume_space_stats_for_dir(
+        &self,
+        target_dir: &Path,
+        trace_id: TraceId,
+    ) -> Option<(u64, u64)> {
+        let platform = Arc::clone(&self.platform);
+        let dir = target_dir.to_path_buf();
+        run_blocking_io(trace_id, move || Ok(platform.volume_space_stats(&dir)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Builds a read-only [`RuntimeOverviewDto`] combining cached volume stats, live IPC client
+    /// telemetry, adjacent `vortex-bridge.exe` size, and the fixed `32 MiB` slab budget (`UI-03`).
+    pub async fn get_runtime_overview(
+        &self,
+        app_version: String,
+        connected_ipc_clients: u32,
+        active_extension_kind: Option<String>,
+        bridge_binary_bytes: Option<u64>,
+        trace_id: TraceId,
+    ) -> RuntimeOverviewDto {
+        let default_dir = self.config_port.current().default_download_dir.clone();
+        let volume_root = normalize_volume_root(&default_dir);
+        let (volume_free_bytes, volume_total_bytes) = match self
+            .volume_space_stats_for_dir(&default_dir, trace_id)
+            .await
+        {
+            Some((free, total)) => (
+                Some(SafeJsUint::saturating_new(free)),
+                Some(SafeJsUint::saturating_new(total)),
+            ),
+            None => (None, None),
+        };
+        RuntimeOverviewDto {
+            app_version,
+            volume_root,
+            volume_free_bytes,
+            volume_total_bytes,
+            connected_ipc_clients,
+            active_extension_kind,
+            bridge_binary_bytes: bridge_binary_bytes.map(SafeJsUint::saturating_new),
+            slab_pool_budget_bytes: SafeJsUint::saturating_new(SLAB_POOL_BUDGET_BYTES),
+        }
+    }
+
     pub(crate) async fn resolve_category_dir(
         &self,
         category_id: &CategoryId,
@@ -323,4 +372,49 @@ fn matches_filter(dto: &DownloadSummaryDto, filter: Option<&DownloadFilterDto>) 
         return false;
     }
     true
+}
+
+/// Normalizes a local directory path to its volume root string (e.g., `"C:\\"` or `"/"`).
+#[must_use]
+pub(crate) fn normalize_volume_root(path: &Path) -> String {
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    let upper = letter.to_ascii_uppercase() as char;
+                    return format!("{upper}:\\");
+                }
+                _ => {}
+            }
+        }
+    }
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if let [drive, b':', ..] = stripped.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        let upper = drive.to_ascii_uppercase() as char;
+        return format!("{upper}:\\");
+    }
+    if path.has_root() {
+        return "/".to_owned();
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_volume_root_canonicalizes_windows_and_unix_roots() {
+        assert_eq!(
+            normalize_volume_root(Path::new(r"c:\Users\Alice\Downloads")),
+            r"C:\"
+        );
+        assert_eq!(normalize_volume_root(Path::new("d:/Media")), r"D:\");
+        assert_eq!(normalize_volume_root(Path::new(r"\\?\e:\Archive")), r"E:\");
+        assert_eq!(normalize_volume_root(Path::new("/tmp/downloads")), "/");
+        assert_eq!(normalize_volume_root(Path::new("relative/dir")), "");
+    }
 }

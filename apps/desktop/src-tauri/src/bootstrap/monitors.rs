@@ -16,7 +16,7 @@ use vortex_application::{
 use vortex_domain::SystemClock;
 use vortex_error::{ErrorCode, TraceId};
 use vortex_io::SparseFileSinkFactory;
-use vortex_ipc::{PipeServerInstanceFactory, spawn_ipc_server};
+use vortex_ipc::{IpcServerState, PipeServerInstanceFactory, spawn_ipc_server_with_state};
 use vortex_observability::{ObservabilityHandle, sanitize_path_for_export};
 use vortex_platform::{
     GracefulShutdownCoordinator, ValidatedSid, WindowsPlatform, create_owner_only_pipe_server,
@@ -49,6 +49,7 @@ pub(super) struct MonitorSpawnDeps<'a> {
     pub(super) bus_dyn: &'a Arc<dyn EventBus>,
     pub(super) clock: &'a Arc<SystemClock>,
     pub(super) pipe_active: Arc<AtomicBool>,
+    pub(super) ipc_state: Arc<IpcServerState>,
     pub(super) pipe_sid_override: Option<&'a str>,
     pub(super) dev_allow_private: bool,
     pub(super) boot_trace: TraceId,
@@ -148,11 +149,12 @@ pub(super) fn spawn_supervised_monitors_and_ipc(deps: MonitorSpawnDeps<'_>) -> A
         pipe_name: pipe_path.clone(),
         user_sid: real_os_sid.as_str().to_owned(),
     });
-    let ipc_join = spawn_ipc_server(
+    let ipc_join = spawn_ipc_server_with_state(
         pipe_factory,
         Arc::clone(deps.app),
         Arc::clone(deps.bus_dyn),
         deps.pipe_active,
+        deps.ipc_state,
         root_cancel.child_token(),
         deps.boot_trace,
     )?;

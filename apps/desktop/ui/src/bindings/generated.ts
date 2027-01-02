@@ -22,6 +22,7 @@ export const commands = {
 	cmdCheckDuplicate: (url: string, fileName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DuplicateMatchDto | null>("cmd_check_duplicate", { url, fileName }, options),
 	cmdGetSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig>("cmd_get_settings", undefined, options),
 	cmdUpdateSettings: (newConfig: AppConfig, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig>("cmd_update_settings", { newConfig }, options),
+	cmdGetRuntimeOverview: (options?: InvokeOptions) => __TAURI_INVOKE<RuntimeOverviewDto>("cmd_get_runtime_overview", undefined, options),
 	cmdGetHealthStatus: (options?: InvokeOptions) => __TAURI_INVOKE<HealthStatusDto>("cmd_get_health_status", undefined, options),
 	cmdPreviewDiagnosticBundle: (options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticBundleReportDto>("cmd_preview_diagnostic_bundle", undefined, options),
 	cmdExportDiagnosticBundle: (destZipPath: string | null, previewToken: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticBundleReportDto>("cmd_export_diagnostic_bundle", { destZipPath, previewToken }, options),
@@ -54,6 +55,8 @@ export const commands = {
 	cmdBeginLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<LinkRefreshSessionDto>("cmd_begin_link_refresh", { downloadId }, options),
 	cmdApplyManualLinkRefresh: (downloadId: string, newUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_apply_manual_link_refresh", { downloadId, newUrl }, options),
 	cmdCancelLinkRefresh: (downloadId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cmd_cancel_link_refresh", { downloadId }, options),
+	cmdInspectMediaUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<MediaInspectResultDto>("cmd_inspect_media_url", { url }, options),
+	cmdStartMediaDownload: (req: DesktopMediaDownloadReqDto, options?: InvokeOptions) => __TAURI_INVOKE<DownloadSummaryDto>("cmd_start_media_download", { req }, options),
 };
 
 /** Events */
@@ -335,6 +338,24 @@ export type ContentSecurityAssessment = {
 	cross_origin_redirected: boolean,
 };
 
+/**  Typed input DTO for `cmd_start_media_download` (`tauri-specta`, `UI-03`, `UI-05`). */
+export type DesktopMediaDownloadReqDto = {
+	/**  Target `http://` or `https://` media webpage, HLS `.m3u8`, DASH `.mpd`, or direct stream URL. */
+	url: string,
+	/**  Selected stream profile identifier from `MediaInspectResultDto.options` (e.g. `"best"`, `"137+140"`, `"audio-mp3"`). */
+	format_id: string,
+	/**  Requested subtitle language tags (e.g. `["en", "ar"]`). */
+	subtitle_langs: string[],
+	/**  Optional explicit local save directory (defaults to `Video/` or `Music/` when `None`). */
+	save_dir: string | null,
+	/**  Optional sanitized display title (defaults to URL/resolved title when `None`). */
+	title: string | null,
+	/**  Optional media pipeline classification hint from `MediaInspectResultDto.resolved_kind`. */
+	media_kind: MediaSourceKind | null,
+	/**  Whether dispatching as a multi-item playlist download. */
+	is_playlist: boolean,
+};
+
 /**  Preview manifest returned before or upon generating a sanitized `.zip` diagnostic bundle. */
 export type DiagnosticBundleReportDto = {
 	/**  Output `.zip` path (if written) or suggested filename. */
@@ -575,6 +596,52 @@ export type MediaDetectedNoticeDto = {
 	tab_id: number | null,
 };
 
+/**  Full inspection catalog returned to the Extension / UI (`media.inspectResp`). */
+export type MediaInspectResultDto = {
+	/**  Originating page URL. */
+	page_url: string,
+	/**  Inspected media/manifest URL. */
+	media_url: string,
+	/**  Sanitized display title. */
+	title: string,
+	/**  Total duration in seconds, if known. */
+	duration_secs: number | null,
+	/**  Channel or uploader name, if known. */
+	uploader: string | null,
+	/**  Validated `http`/`https` thumbnail URL, if available. */
+	thumbnail_url: string | null,
+	/**  `true` when inspected target is a multi-entry playlist. */
+	is_playlist: boolean,
+	/**  Number of playlist items when `is_playlist == true` (`0` otherwise). */
+	playlist_count: number,
+	/**  Optional playlist title when `is_playlist == true`. */
+	playlist_title: string | null,
+	/**  Resolved playlist entries when `is_playlist == true` (empty for single videos). */
+	playlist_entries: MediaPlaylistEntryDto[],
+	/**  Ranked selectable video and audio quality profiles. */
+	options: MediaStreamOptionDto[],
+	/**  Available text subtitle tracks (`en` and `ar` prioritized). */
+	subtitles: MediaSubtitleOptionDto[],
+	/**  Resolved media pipeline classification. */
+	resolved_kind: MediaSourceKind,
+};
+
+/**  Single playlist item surfaced during playlist inspection (`BP03 §3.2.1` / `C1-073`). */
+export type MediaPlaylistEntryDto = {
+	/**  1-based position in the playlist. */
+	index: number,
+	/**  Stable upstream video/entry identifier. */
+	entry_id: string,
+	/**  Sanitized display title. */
+	title: string,
+	/**  Entry duration in seconds, if known. */
+	duration_secs: number | null,
+	/**  Redacted URL safe for UI display (`RedactedUrl`). */
+	display_url: string,
+	/**  Optional validated `http`/`https` thumbnail URL. */
+	thumbnail_url: string | null,
+};
+
 /**  Classification of a detected or resolved media stream/page source. */
 export type MediaSourceKind = 
 /**  Native `HLS` playlist (`.m3u8`). */
@@ -587,6 +654,34 @@ export type MediaSourceKind =
 "playlist" | 
 /**  Direct progressive `video/*` or `audio/*` HTTP(S) stream. */
 "direct";
+
+/**  Selectable quality profile returned by [`MediaEnginePort::inspect_media`]. */
+export type MediaStreamOptionDto = {
+	/**  Stable profile identifier passed back in `media.download` (`format_id`). */
+	format_id: string,
+	/**  Human-readable quality label (e.g., `"2160p60 4K"`, `"1080p60"`, `"Audio MP3"`). */
+	label: string,
+	/**  Target output container extension (e.g., `"mp4"`, `"mkv"`, `"mp3"`, `"m4a"`). */
+	container: string,
+	/**  Exact or estimated output byte size, if known. */
+	approx_size_bytes: number | null,
+	/**  `true` for audio-only profiles (`MP3` / `M4A` / `Opus`). */
+	audio_only: boolean,
+	/**  Vertical video resolution in pixels, if applicable. */
+	height: number | null,
+	/**  Rounded video frame rate in fps, if applicable. */
+	fps: number | null,
+};
+
+/**  Selectable subtitle track returned by [`MediaEnginePort::inspect_media`]. */
+export type MediaSubtitleOptionDto = {
+	/**  Normalized `BCP-47`/`ISO` language tag (e.g., `"en"`, `"ar"`, `"und"`). */
+	language: string,
+	/**  Display name for the subtitle track. */
+	label: string,
+	/**  `true` when sourced from automatic captions rather than manual subtitles. */
+	is_auto_generated: boolean,
+};
 
 /**  Typed OS metered-network transition (`vortex://metered-network-changed`). */
 export type MeteredNetworkChangedEvent = {
@@ -750,6 +845,26 @@ export type RiskLevel =
 "caution" | 
 /**  High-confidence deception/malware masquerade (`Enter` shortcut locked!). */
 "danger";
+
+/**  Lightweight cached runtime overview for Workspace Status Bar, Storage Gauge & Diagnostics (`UI-03`). */
+export type RuntimeOverviewDto = {
+	/**  Canonical semantic release version (`env!("CARGO_PKG_VERSION")`, e.g. `"1.0.0"`). */
+	app_version: string,
+	/**  Normalized volume root for `default_download_dir` (e.g. `"C:\\"`). */
+	volume_root: string,
+	/**  Available free bytes to caller on `default_download_dir` volume (`5s` TTL cached). */
+	volume_free_bytes: number | null,
+	/**  Total capacity bytes on `default_download_dir` volume (`5s` TTL cached). */
+	volume_total_bytes: number | null,
+	/**  Number of currently authenticated Named Pipe IPC clients (`0..=16`). */
+	connected_ipc_clients: number,
+	/**  Most recent authenticated extension `client_kind` (`"extension-brave"`, `"extension-firefox"`, etc.). */
+	active_extension_kind: string | null,
+	/**  Byte size of adjacent/staged `vortex-bridge.exe`, if present on disk. */
+	bridge_binary_bytes: number | null,
+	/**  Fixed process-wide `AlignedSlabPool` / `EngineWriteBudget` ceiling (`33,554,432` B = `32 MiB`). */
+	slab_pool_budget_bytes: number,
+};
 
 /**  Specific structured warning flags surfaced in localized Arabic/English UI banners. */
 export type SecurityWarningKind = 

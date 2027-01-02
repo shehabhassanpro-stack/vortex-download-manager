@@ -253,6 +253,9 @@ fn src_tauri_enforces_forbid_unsafe_and_zero_legacy_antipatterns() {
             total_authz_calls += guards;
         }
     }
-    assert_eq!(total_commands, 46, "expected 44 core + 2 Wave-4 commands");
-    assert_eq!(total_authz_calls, 46);
+    assert_eq!(
+        total_commands, 49,
+        "expected 44 core + 2 Wave-4 + 3 UI-03 commands"
+    );
+    assert_eq!(total_authz_calls, 49);
 }

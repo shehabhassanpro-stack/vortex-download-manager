@@ -5,10 +5,12 @@
 //! [`crate::motw`], `TH-29` handle guards to [`crate::handle_guard`], and kill-on-close Job
 //! Objects to [`crate::job_object`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -23,6 +25,7 @@ use vortex_observability::SecretString;
 use crate::motw::apply_motw_and_av;
 use crate::win32::acl::enforce_owner_only_directory_acl;
 use crate::win32::file_dialog::pick_folder_com_sta;
+use crate::win32::path::{normalize_volume_root, query_volume_space_stats};
 use crate::win32::power_com::is_nlm_connectivity_online;
 use crate::win32::power_mta::{MTA_METERED_POLL_INTERVAL, MtaNetworkCostWorker};
 use crate::win32::power_privilege::{request_windows_shutdown, request_windows_sleep};
@@ -38,6 +41,58 @@ use crate::win32::sleep::PowerExecutionWorker;
 
 type PowerHookFn = Arc<dyn Fn(TraceId) -> AppResult<()> + Send + Sync>;
 
+/// Cache TTL for per-volume `(free_bytes, total_bytes)` queries (`UI-03`).
+const VOLUME_SPACE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Single cached volume-space sample (`(free_bytes, total_bytes)` + timestamp).
+#[derive(Debug, Clone, Copy)]
+struct CachedVolumeSpace {
+    cached_at: Instant,
+    stats: (u64, u64),
+}
+
+/// Bounded `5s` TTL cache keyed by normalized volume root (`"C:\\"`).
+#[derive(Debug, Default)]
+struct VolumeSpaceCache {
+    entries: Mutex<HashMap<String, CachedVolumeSpace>>,
+}
+
+impl VolumeSpaceCache {
+    fn get_or_query<F>(
+        &self,
+        root_key: &str,
+        now: Instant,
+        ttl: Duration,
+        query: F,
+    ) -> Option<(u64, u64)>
+    where
+        F: FnOnce() -> Option<(u64, u64)>,
+    {
+        {
+            let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&entry) = guard.get(root_key)
+                && now.saturating_duration_since(entry.cached_at) < ttl
+            {
+                return Some(entry.stats);
+            }
+        }
+        // Run OS query without holding the cache mutex.
+        let fresh = query()?;
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= 32 {
+            guard.retain(|_, entry| now.saturating_duration_since(entry.cached_at) < ttl);
+        }
+        guard.insert(
+            root_key.to_owned(),
+            CachedVolumeSpace {
+                cached_at: now,
+                stats: fresh,
+            },
+        );
+        Some(fresh)
+    }
+}
+
 /// Production Windows [`PlatformIntegration`] adapter (`P1-T22`, `R3-T10`, `R3-T11`).
 #[derive(Clone)]
 pub struct WindowsPlatform {
@@ -49,6 +104,7 @@ pub struct WindowsPlatform {
     mta_worker: Arc<OnceLock<MtaNetworkCostWorker>>,
     pre_power_flush_hook: Arc<OnceLock<PowerHookFn>>,
     app_exit_hook: Arc<OnceLock<PowerHookFn>>,
+    volume_space_cache: Arc<VolumeSpaceCache>,
 }
 
 impl fmt::Debug for WindowsPlatform {
@@ -73,6 +129,7 @@ impl WindowsPlatform {
             mta_worker: Arc::new(OnceLock::new()),
             pre_power_flush_hook: Arc::new(OnceLock::new()),
             app_exit_hook: Arc::new(OnceLock::new()),
+            volume_space_cache: Arc::new(VolumeSpaceCache::default()),
         }
     }
 
@@ -301,6 +358,21 @@ impl DesktopShellPort for WindowsPlatform {
         query_free_disk_bytes(target_dir)
     }
 
+    fn volume_space_stats(&self, path: &Path) -> Option<(u64, u64)> {
+        #[cfg(windows)]
+        if crate::win32::path::validate_local_path_lexical(path, TraceId::new()).is_err() {
+            return None;
+        }
+        let root = normalize_volume_root(path);
+        if root.is_empty() {
+            return None;
+        }
+        self.volume_space_cache
+            .get_or_query(&root, Instant::now(), VOLUME_SPACE_CACHE_TTL, || {
+                query_volume_space_stats(path)
+            })
+    }
+
     fn pick_folder(
         &self,
         initial_dir: Option<&Path>,
@@ -407,5 +479,75 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn volume_space_stats_caches_for_five_seconds_per_normalized_root_and_returns_free_and_total() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = VolumeSpaceCache::default();
+        let calls = AtomicUsize::new(0);
+        let t0 = std::time::Instant::now();
+
+        let first = cache.get_or_query("C:\\", t0, VOLUME_SPACE_CACHE_TTL, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            Some((100_000 + n as u64, 500_000))
+        });
+        assert_eq!(first, Some((100_000, 500_000)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Within 5s TTL: must hit cache without re-invoking Win32 query.
+        let cached = cache.get_or_query(
+            "C:\\",
+            t0 + std::time::Duration::from_secs(4),
+            VOLUME_SPACE_CACHE_TTL,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((999, 999))
+            },
+        );
+        assert_eq!(cached, Some((100_000, 500_000)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Different volume root caches independently.
+        let d_drive = cache.get_or_query(
+            "D:\\",
+            t0 + std::time::Duration::from_secs(4),
+            VOLUME_SPACE_CACHE_TTL,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((200_000, 1_000_000))
+            },
+        );
+        assert_eq!(d_drive, Some((200_000, 1_000_000)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // At/past 5s TTL: must refresh.
+        let refreshed = cache.get_or_query(
+            "C:\\",
+            t0 + std::time::Duration::from_secs(5),
+            VOLUME_SPACE_CACHE_TTL,
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                Some((100_000 + n as u64, 500_000))
+            },
+        );
+        assert_eq!(refreshed, Some((100_002, 500_000)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Live WindowsPlatform integration check (free <= total, total > 0; rejects UNC/relative).
+        let platform = WindowsPlatform::new(std::env::temp_dir());
+        assert_eq!(
+            platform.volume_space_stats(Path::new(r"\\evil\share")),
+            None
+        );
+        assert_eq!(platform.volume_space_stats(Path::new(r"..\relative")), None);
+        #[cfg(windows)]
+        {
+            let live = platform.volume_space_stats(&std::env::temp_dir());
+            let (free, total) = live.expect("temp_dir volume stats must succeed on Windows");
+            assert!(total > 0);
+            assert!(free <= total);
+        }
     }
 }

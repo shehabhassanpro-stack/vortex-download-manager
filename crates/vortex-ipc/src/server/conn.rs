@@ -16,7 +16,7 @@ use super::handshake::{
     write_async_frame_timeout,
 };
 use super::rpc::{IpcConnectionContext, dispatch_rpc_envelope, rpc_kind_label};
-use super::{make_error_reply, proto_capture_rules_from_config, unix_now_ms};
+use super::{IpcServerState, make_error_reply, proto_capture_rules_from_config, unix_now_ms};
 use crate::framing::PROTOCOL_VERSION;
 use crate::link_refresh_rpc::build_link_refresh_begin_push;
 use crate::proto;
@@ -47,7 +47,15 @@ where
     let budget = Arc::new(GlobalPipeFloodBudget::new(
         tokio::time::Instant::now().into_std(),
     ));
-    serve_ipc_stream_with_budget(stream, app, event_bus, budget, cancel).await
+    serve_ipc_stream_with_budget(
+        stream,
+        app,
+        event_bus,
+        budget,
+        Arc::new(IpcServerState::new()),
+        cancel,
+    )
+    .await
 }
 
 /// Services a single bidirectional framed Protobuf IPC connection sharing `global_budget` (`C3-060`).
@@ -59,6 +67,7 @@ pub(crate) async fn serve_ipc_stream_with_budget<S>(
     app: Arc<ApplicationService>,
     event_bus: Arc<dyn EventBus>,
     global_budget: Arc<GlobalPipeFloodBudget>,
+    server_state: Arc<IpcServerState>,
     cancel: CancellationToken,
 ) -> AppResult<()>
 where
@@ -73,9 +82,11 @@ where
         global_budget: &global_budget,
         app: &app,
         event_bus: &event_bus,
+        server_state: &server_state,
         cancel: &cancel,
     };
-    let Some(ctx) = run_hello_handshake(&mut framed, &mut write_half, &mut limiter, &hs_ctx).await
+    let Some((ctx, _client_guard)) =
+        run_hello_handshake(&mut framed, &mut write_half, &mut limiter, &hs_ctx).await
     else {
         return Ok(());
     };

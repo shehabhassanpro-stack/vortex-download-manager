@@ -4,20 +4,20 @@
 
 import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AlertOctagon,
-  Ban,
-  Clock,
-  Download,
-  ExternalLink,
-  ShieldCheck,
-  Trash2,
-  X,
-  Zap,
-} from "lucide-react";
 import type { Checksum, Priority, QueueDto, StagedDownloadDto } from "../../bindings/client.js";
 import { formatBytesDual } from "../../shared/lib/format.js";
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
+import {
+  IconAlertOctagon,
+  IconBan,
+  IconClock,
+  IconClose,
+  IconDownload,
+  IconExternalLink,
+  IconShieldCheck,
+  IconTrash,
+  IconZap,
+} from "../../shared/ui/icons.js";
 import { VortexLogo } from "../../shared/ui/VortexLogo.js";
 
 export interface ConfirmModalHeaderProps {
@@ -78,7 +78,7 @@ export function ConfirmModalHeader({
           <div className="vtx-confirm-submeta">
             {activeStaged !== null && (
               <span className="vtx-pill vtx-pill-cyan">
-                <Zap size={12} aria-hidden="true" /> {t("confirm.warmStreamBadge")}
+                <IconZap size={12} /> {t("confirm.warmStreamBadge")}
               </span>
             )}
             {effectiveTotalSize !== null && (
@@ -95,7 +95,7 @@ export function ConfirmModalHeader({
                 className="vtx-pill vtx-pill-cyan"
                 title={`${effectiveServerChecksum.algorithm}:${effectiveServerChecksum.hex_digest}`}
               >
-                <ShieldCheck size={12} aria-hidden="true" />{" "}
+                <IconShieldCheck size={12} />{" "}
                 {t("confirm.serverDigestBadge", {
                   algo: effectiveServerChecksum.algorithm.toUpperCase(),
                 })}
@@ -119,7 +119,7 @@ export function ConfirmModalHeader({
             aria-label={t("confirm.openMainApp")}
             onClick={onOpenMainWindow}
           >
-            <ExternalLink size={15} aria-hidden="true" />
+            <IconExternalLink size={15} />
           </button>
         )}
         <button
@@ -129,7 +129,7 @@ export function ConfirmModalHeader({
           aria-label={t("confirm.cancel")}
           onClick={onDiscard}
         >
-          <X size={16} aria-hidden="true" />
+          <IconClose size={16} />
         </button>
       </div>
     </header>
@@ -230,7 +230,7 @@ export function ConfirmModalFooter({
           data-testid="btn-discard-staged"
           onClick={onDiscard}
         >
-          <Trash2 size={14} aria-hidden="true" />
+          <IconTrash size={14} />
           <span>{activeStaged !== null ? t("confirm.discard") : t("confirm.cancel")}</span>
         </button>
 
@@ -241,7 +241,7 @@ export function ConfirmModalFooter({
             disabled={busyAction}
             onClick={onBlockHost}
           >
-            <Ban size={14} aria-hidden="true" />
+            <IconBan size={14} />
             <span>{t("confirm.blockHost", { host: blockableHost })}</span>
           </button>
         )}
@@ -249,7 +249,7 @@ export function ConfirmModalFooter({
 
       <div className="vtx-confirm-footer-end">
         <button type="button" className="vtx-btn" disabled={actionDisabled} onClick={onAddPaused}>
-          <Clock size={14} aria-hidden="true" />
+          <IconClock size={14} />
           <span>{t("confirm.addPaused")}</span>
         </button>
 
@@ -261,7 +261,7 @@ export function ConfirmModalFooter({
             data-testid="btn-confirm-start"
             onClick={onStartDangerAnyway}
           >
-            <AlertOctagon size={14} aria-hidden="true" />
+            <IconAlertOctagon size={14} />
             <span>{graceLocked ? t("confirm.graceLockHint") : t("confirm.startDangerAnyway")}</span>
           </button>
         ) : (
@@ -271,7 +271,7 @@ export function ConfirmModalFooter({
             disabled={actionDisabled}
             data-testid="btn-confirm-start"
           >
-            <Download size={14} aria-hidden="true" />
+            <IconDownload size={14} />
             <span>{graceLocked ? t("confirm.graceLockHint") : t("confirm.startNow")}</span>
           </button>
         )}

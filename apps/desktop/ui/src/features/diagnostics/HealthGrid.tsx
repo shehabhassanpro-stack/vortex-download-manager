@@ -3,17 +3,17 @@
  */
 
 import { useTranslation } from "react-i18next";
-import {
-  AlertTriangle,
-  Cable,
-  CheckCircle2,
-  Database,
-  Globe,
-  HardDrive,
-  ShieldAlert,
-} from "lucide-react";
 import type { HealthStatusDto } from "../../bindings/client.js";
 import { formatBytes } from "../../shared/lib/format.js";
+import {
+  IconAlertTriangle,
+  IconCable,
+  IconCheckCircle,
+  IconDatabase,
+  IconGlobe,
+  IconHardDrive,
+  IconShieldAlert,
+} from "../../shared/ui/icons.js";
 
 export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
   const { t } = useTranslation();
@@ -23,7 +23,7 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
     <div className="vtx-health-grid">
       <div className="vtx-health-card">
         <div className="vtx-health-label">
-          <Database size={14} aria-hidden="true" /> {t("diagnostics.coreSqliteLabel")}
+          <IconDatabase size={14} /> {t("diagnostics.coreSqliteLabel")}
         </div>
         <strong
           data-testid="diag-core-status"
@@ -31,11 +31,11 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
         >
           {coreHealthy ? (
             <>
-              <CheckCircle2 size={15} aria-hidden="true" /> {t("diagnostics.healthyWal")}
+              <IconCheckCircle size={15} /> {t("diagnostics.healthyWal")}
             </>
           ) : (
             <>
-              <AlertTriangle size={15} aria-hidden="true" /> {t("diagnostics.degradedStatus")}
+              <IconAlertTriangle size={15} /> {t("diagnostics.degradedStatus")}
             </>
           )}
         </strong>
@@ -43,18 +43,18 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
 
       <div className="vtx-health-card">
         <div className="vtx-health-label">
-          <Cable size={14} aria-hidden="true" /> {t("diagnostics.pipeLabel")}
+          <IconCable size={14} /> {t("diagnostics.pipeLabel")}
         </div>
         <strong
           className={`vtx-health-value ${health.pipe_ok ? "vtx-status-text-success" : "vtx-status-text-warning"}`}
         >
           {health.pipe_ok ? (
             <>
-              <CheckCircle2 size={15} aria-hidden="true" /> {t("diagnostics.pipeActive")}
+              <IconCheckCircle size={15} /> {t("diagnostics.pipeActive")}
             </>
           ) : (
             <>
-              <AlertTriangle size={15} aria-hidden="true" /> {t("diagnostics.pipeOffline")}
+              <IconAlertTriangle size={15} /> {t("diagnostics.pipeOffline")}
             </>
           )}
         </strong>
@@ -62,7 +62,7 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
 
       <div className="vtx-health-card">
         <div className="vtx-health-label">
-          <HardDrive size={14} aria-hidden="true" /> {t("diagnostics.freeDiskLabel")}
+          <IconHardDrive size={14} /> {t("diagnostics.freeDiskLabel")}
         </div>
         <strong className="vtx-health-value vtx-tabular">
           {formatBytes(health.free_disk_bytes)}
@@ -71,7 +71,7 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
 
       <div className="vtx-health-card">
         <div className="vtx-health-label">
-          <ShieldAlert size={14} aria-hidden="true" /> {t("diagnostics.quarantinedLabel")}
+          <IconShieldAlert size={14} /> {t("diagnostics.quarantinedLabel")}
         </div>
         <strong
           data-testid="diag-quarantined-records"
@@ -85,7 +85,7 @@ export function HealthGrid({ health }: { readonly health: HealthStatusDto }) {
 
       <div className="vtx-health-card">
         <div className="vtx-health-label">
-          <Globe size={14} aria-hidden="true" /> {t("diagnostics.browsersLabel")}
+          <IconGlobe size={14} /> {t("diagnostics.browsersLabel")}
         </div>
         <div className="vtx-browser-badges">
           {health.browsers.map((b) => (

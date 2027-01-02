@@ -13,8 +13,8 @@
 
 import { useEffect, useId, useRef, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { ExternalLink, FolderOpen, ShieldAlert, X } from "lucide-react";
 import { vortexApi, type DownloadSummaryDto } from "../../bindings/client.js";
+import { IconClose, IconExternalLink, IconFolderOpen, IconShieldAlert } from "../ui/icons.js";
 import { assessExecutableLaunch, type ExecutableLaunchAssessment } from "./executable-policy.js";
 
 export type ExecutableLaunchItem = Pick<
@@ -203,9 +203,8 @@ export function ExecutableLaunchDialog({
       >
         <header className="vtx-confirm-header">
           <div className="vtx-confirm-title-group">
-            <ShieldAlert
+            <IconShieldAlert
               size={20}
-              aria-hidden="true"
               className={
                 elevatedDanger
                   ? "vtx-exec-guard-icon vtx-exec-guard-icon-danger"
@@ -222,7 +221,7 @@ export function ExecutableLaunchDialog({
             aria-label={t("confirm.cancel")}
             onClick={onCancel}
           >
-            <X size={16} aria-hidden="true" />
+            <IconClose size={16} />
           </button>
         </header>
 
@@ -249,7 +248,7 @@ export function ExecutableLaunchDialog({
             data-testid="btn-exec-reveal"
             onClick={handleReveal}
           >
-            <FolderOpen size={14} aria-hidden="true" />
+            <IconFolderOpen size={14} />
             <span>{t("confirm.execOpenRevealPrimary")}</span>
           </button>
 
@@ -259,7 +258,7 @@ export function ExecutableLaunchDialog({
             data-testid="btn-exec-launch"
             onClick={handleConfirm}
           >
-            <ExternalLink size={14} aria-hidden="true" />
+            <IconExternalLink size={14} />
             <span>{t("confirm.execOpenProceed")}</span>
           </button>
         </footer>

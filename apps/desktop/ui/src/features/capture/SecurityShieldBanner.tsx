@@ -3,8 +3,14 @@
  */
 
 import { useTranslation } from "react-i18next";
-import { AlertOctagon, AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ContentSecurityAssessment } from "../../bindings/client.js";
+import {
+  IconAlertOctagon,
+  IconAlertTriangle,
+  IconShieldAlert,
+  IconShieldCheck,
+  type IconComponent,
+} from "../../shared/ui/icons.js";
 
 export function SecurityShieldBanner({
   security,
@@ -23,43 +29,43 @@ export function SecurityShieldBanner({
   let toneClass = "vtx-shield-safe";
   let title = t("confirm.safeTitle");
   let desc = t("confirm.safeDesc");
-  let Icon = ShieldCheck;
+  let Icon: IconComponent = IconShieldCheck;
 
   if (isBidi) {
     toneClass = "vtx-shield-danger";
     title = t("confirm.bidiTitle");
     desc = t("confirm.bidiDesc");
-    Icon = AlertOctagon;
+    Icon = IconAlertOctagon;
   } else if (isWeaponized) {
     toneClass = "vtx-shield-danger";
     title = t("confirm.weaponizedTitle", { sig: security.detected_signature ?? "SCRIPT" });
     desc = t("confirm.weaponizedDesc");
-    Icon = AlertOctagon;
+    Icon = IconAlertOctagon;
   } else if (isDanger) {
     toneClass = "vtx-shield-danger";
     title = t("confirm.masqueradeTitle");
     desc = t("confirm.masqueradeDesc", { sig: security.detected_signature ?? "EXE" });
-    Icon = AlertOctagon;
+    Icon = IconAlertOctagon;
   } else if (isHtmlTrap) {
     toneClass = "vtx-shield-caution";
     title = t("confirm.htmlTrapTitle");
     desc = t("confirm.htmlTrapDesc");
-    Icon = AlertTriangle;
+    Icon = IconAlertTriangle;
   } else if (isDiskImage) {
     toneClass = "vtx-shield-caution";
     title = t("confirm.diskImageTitle");
     desc = t("confirm.diskImageDesc");
-    Icon = ShieldAlert;
+    Icon = IconShieldAlert;
   } else if (isExec) {
     toneClass = "vtx-shield-caution";
     title = t("confirm.executableTitle");
     desc = t("confirm.executableDesc");
-    Icon = ShieldAlert;
+    Icon = IconShieldAlert;
   } else if (isVerified) {
     toneClass = "vtx-shield-verified";
     title = t("confirm.verifiedTitle", { sig: security.detected_signature ?? "OK" });
     desc = t("confirm.verifiedDesc");
-    Icon = ShieldCheck;
+    Icon = IconShieldCheck;
   }
 
   return (
@@ -68,7 +74,7 @@ export function SecurityShieldBanner({
       className={`vtx-shield-banner ${toneClass}`}
     >
       <div className="vtx-shield-icon">
-        <Icon size={20} strokeWidth={2} aria-hidden="true" />
+        <Icon size={20} />
       </div>
       <div className="vtx-shield-body">
         <div className="vtx-shield-title">{title}</div>

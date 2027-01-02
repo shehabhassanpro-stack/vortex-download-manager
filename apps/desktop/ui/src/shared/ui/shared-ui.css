@@ -1,442 +1,467 @@
-/* Shared UI Component Styles (`R4-T03` — Zero Inline Styles for Strict `style-src 'self'` CSP,
- * 100% CSS Logical Properties, WCAG 2.2 AA Contrast & Forced-Colors Hygiene).
+/* Shared UI Component Styles (`UI-02`, `R4-T03` — Zero Inline Styles for Strict `style-src 'self'` CSP,
+ * 100% CSS Logical Properties, `@layer controls`/`components`, WCAG 2.2 AA & Forced-Colors Hygiene).
  */
 
-/* Error Boundary (`ErrorBoundaries.tsx`) */
-.vtx-error-boundary {
-  padding: var(--vtx-space-5);
-  border-radius: var(--vtx-radius-card);
-  background: var(--vtx-bg-elevated);
-  border: 1px solid var(--vtx-status-danger);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-3);
-}
+@layer controls {
+  /* Bespoke 1.5px Inline SVG Icon Primitive (`icons.tsx`) */
+  .vtx-icon {
+    display: inline-block;
+    flex-shrink: 0;
+    vertical-align: middle;
+  }
 
-.vtx-error-boundary-title {
-  color: var(--vtx-status-danger);
-  font-weight: 700;
-}
+  /* Semantic Charcoal/Copper File-Type Badge (`FileTypeBadge.tsx`) */
+  .vtx-file-badge-sm {
+    inline-size: 28px;
+    block-size: 28px;
+  }
 
-.vtx-error-boundary-detail {
-  color: var(--vtx-text-secondary);
-  font-size: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-1);
-}
+  .vtx-file-badge-md {
+    inline-size: 36px;
+    block-size: 36px;
+  }
 
-.vtx-error-boundary-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--vtx-space-2);
-}
+  .vtx-file-badge-lg {
+    inline-size: 44px;
+    block-size: 44px;
+  }
 
-/* Degraded Mode Banner (`VtxErrorCard.tsx`) */
-.vtx-degraded-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vtx-space-3);
-  padding-block: var(--vtx-space-2);
-  padding-inline: 14px;
-  border-radius: var(--vtx-radius-card);
-  background: var(--vtx-bg-elevated);
-  border: 1px solid var(--vtx-status-warning);
-}
+  .vtx-file-badge-default {
+    background: var(--vtx-bg-elevated);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-text-secondary);
+  }
 
-.vtx-degraded-banner-text {
-  color: var(--vtx-status-warning);
-  font-weight: 500;
-}
+  .vtx-file-badge-video {
+    background: var(--vtx-tint-video);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-cat-video);
+  }
 
-/* 3-Tier VTX Error Card (`VtxErrorCard.tsx`) */
-.vtx-error-card {
-  padding-block: 10px;
-  padding-inline: var(--vtx-space-3);
-  border-radius: var(--vtx-radius-card);
-  background: var(--vtx-bg-elevated);
-  border: 1px solid var(--vtx-border-strong);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-2);
-}
+  .vtx-file-badge-audio {
+    background: var(--vtx-tint-audio);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-cat-audio);
+  }
 
-.vtx-error-card-danger {
-  border-color: var(--vtx-status-danger);
-}
+  .vtx-file-badge-archive {
+    background: var(--vtx-tint-archive);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-status-warning);
+  }
 
-.vtx-error-card-summary {
-  font-weight: 500;
-  color: var(--vtx-status-warning);
-}
+  .vtx-file-badge-program {
+    background: var(--vtx-tint-program);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-brand-copper);
+  }
 
-.vtx-error-card-danger .vtx-error-card-summary {
-  color: var(--vtx-status-danger);
-}
+  .vtx-file-badge-document {
+    background: var(--vtx-tint-document);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-status-success);
+  }
 
-.vtx-error-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--vtx-space-2);
-  align-items: center;
-}
+  .vtx-file-badge-image {
+    background: var(--vtx-bg-elevated);
+    border: 1px solid var(--vtx-border-subtle);
+    color: var(--vtx-brand-primary);
+  }
 
-.vtx-error-card-details {
-  padding-block: var(--vtx-space-2);
-  padding-inline: 10px;
-  border-radius: var(--vtx-radius-control);
-  background: var(--vtx-bg-canvas);
-  font-size: 12px;
-  color: var(--vtx-text-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-1);
-}
-
-.vtx-error-card-copy-failed {
-  font-size: 11px;
-  color: var(--vtx-status-danger);
-}
-
-/* Semantic File-Type Badge (`FileTypeBadge.tsx`) */
-.vtx-file-badge-sm {
-  inline-size: 28px;
-  block-size: 28px;
-}
-
-.vtx-file-badge-md {
-  inline-size: 36px;
-  block-size: 36px;
-}
-
-.vtx-file-badge-lg {
-  inline-size: 44px;
-  block-size: 44px;
-}
-
-.vtx-file-badge-default {
-  background: var(--vtx-brand-subtle);
-  color: var(--vtx-brand-primary);
-}
-
-.vtx-file-badge-video {
-  background: var(--vtx-tint-video);
-  color: var(--vtx-cat-video);
-}
-
-.vtx-file-badge-audio {
-  background: var(--vtx-tint-audio);
-  color: var(--vtx-cat-audio);
-}
-
-.vtx-file-badge-archive {
-  background: var(--vtx-tint-archive);
-  color: var(--vtx-status-warning);
-}
-
-.vtx-file-badge-program {
-  background: var(--vtx-tint-program);
-  color: var(--vtx-status-active);
-}
-
-.vtx-file-badge-document {
-  background: var(--vtx-tint-document);
-  color: var(--vtx-status-success);
-}
-
-.vtx-file-badge-image {
-  background: var(--vtx-tint-image);
-  color: var(--vtx-brand-primary);
-}
-
-/* Live Speed Chart & Sparkline Canvases (`SpeedChartCanvas.tsx`, `SpeedSparkline.tsx`) */
-.vtx-speed-chart-canvas {
-  display: block;
-  inline-size: 100%;
-  block-size: 72px;
-  border-radius: var(--vtx-radius-control);
-}
-
-.vtx-sparkline-canvas {
-  display: block;
-  flex-shrink: 0;
-}
-
-/* TH-23 Executable Launch Guard Dialog (`ExecutableLaunchDialog.tsx`) */
-.vtx-exec-guard-icon {
-  color: var(--vtx-status-warning);
-  flex-shrink: 0;
-}
-
-.vtx-exec-guard-icon-danger {
-  color: var(--vtx-status-danger);
-}
-
-.vtx-exec-guard-content {
-  padding: var(--vtx-space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-3);
-}
-
-.vtx-exec-guard-copy {
-  margin: 0;
-  color: var(--vtx-text-secondary);
-}
-
-.vtx-exec-guard-meta {
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-2);
-  padding: var(--vtx-space-3);
-  border-radius: var(--vtx-radius-control);
-  background: var(--vtx-bg-canvas);
-  border: 1px solid var(--vtx-border-subtle);
-  font-size: 12px;
-}
-
-.vtx-exec-guard-meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--vtx-space-2);
-}
-
-.vtx-exec-guard-label {
-  color: var(--vtx-text-muted);
-  font-weight: 600;
-}
-
-.vtx-exec-guard-value {
-  color: var(--vtx-text-primary);
-  word-break: break-all;
-}
-
-.vtx-exec-guard-alert {
-  padding-block: var(--vtx-space-2);
-  padding-inline: var(--vtx-space-3);
-  border-radius: var(--vtx-radius-control);
-  background: var(--vtx-tint-danger);
-  border: 1px solid var(--vtx-status-danger);
-  color: var(--vtx-status-danger);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-/* Forced-Colors (Windows High Contrast) Logo Support (`VortexLogo.tsx`) */
-@media (forced-colors: active) {
-  .vtx-logo-svg {
-    forced-color-adjust: auto;
-    border: 1px solid CanvasText;
+  /* High-Performance Canvas 2D Visualizers (`SegmentBarCanvas`, `SpeedChartCanvas`, `SpeedSparkline`) */
+  .vtx-canvas-bar-lanes {
+    display: block;
+    inline-size: 100%;
+    block-size: 72px;
     border-radius: var(--vtx-radius-control);
+  }
+
+  .vtx-speed-chart-canvas {
+    display: block;
+    inline-size: 100%;
+    block-size: 72px;
+    border-radius: var(--vtx-radius-control);
+  }
+
+  .vtx-sparkline-canvas {
+    display: block;
+    flex-shrink: 0;
+  }
+
+  .vtx-icon-btn-primary {
+    background: var(--vtx-cta-bg);
+    color: var(--vtx-cta-fg);
+    border-color: transparent;
+  }
+
+  .vtx-icon-btn-primary:hover {
+    background: var(--vtx-cta-hover);
+    color: var(--vtx-cta-fg);
   }
 }
 
-/* ============================================================================
-   CSP-Safe Feature Layout, Semantic Status & Dialog Utilities (`R4-T04`, `style-src 'self'`)
-   ============================================================================ */
+@layer components {
+  /* Error Boundary (`ErrorBoundaries.tsx`) */
+  .vtx-error-boundary {
+    padding: var(--vtx-space-5);
+    border-radius: var(--vtx-radius-card);
+    background: var(--vtx-bg-elevated);
+    border: 1px solid var(--vtx-status-danger);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-3);
+  }
 
-.vtx-min-w-0 {
-  min-inline-size: 0;
+  .vtx-error-boundary-title {
+    color: var(--vtx-status-danger);
+    font-weight: 700;
+  }
+
+  .vtx-error-boundary-detail {
+    color: var(--vtx-text-secondary);
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-1);
+  }
+
+  .vtx-error-boundary-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--vtx-space-2);
+  }
+
+  /* Degraded Mode Banner (`VtxErrorCard.tsx`) */
+  .vtx-degraded-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vtx-space-3);
+    padding-block: var(--vtx-space-2);
+    padding-inline: 14px;
+    border-radius: var(--vtx-radius-card);
+    background: var(--vtx-bg-elevated);
+    border: 1px solid var(--vtx-status-warning);
+  }
+
+  .vtx-degraded-banner-text {
+    color: var(--vtx-status-warning);
+    font-weight: 500;
+  }
+
+  /* 3-Tier VTX Error Card (`VtxErrorCard.tsx`) */
+  .vtx-error-card {
+    padding-block: 10px;
+    padding-inline: var(--vtx-space-3);
+    border-radius: var(--vtx-radius-card);
+    background: var(--vtx-bg-elevated);
+    border: 1px solid var(--vtx-border-strong);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-error-card-danger {
+    border-color: var(--vtx-status-danger);
+  }
+
+  .vtx-error-card-summary {
+    font-weight: 500;
+    color: var(--vtx-status-warning);
+  }
+
+  .vtx-error-card-danger .vtx-error-card-summary {
+    color: var(--vtx-status-danger);
+  }
+
+  .vtx-error-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vtx-space-2);
+    align-items: center;
+  }
+
+  .vtx-error-card-details {
+    padding-block: var(--vtx-space-2);
+    padding-inline: 10px;
+    border-radius: var(--vtx-radius-control);
+    background: var(--vtx-bg-canvas);
+    font-size: 12px;
+    color: var(--vtx-text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-1);
+  }
+
+  .vtx-error-card-copy-failed {
+    font-size: 11px;
+    color: var(--vtx-status-danger);
+  }
+
+  /* TH-23 Executable Launch Guard Dialog (`ExecutableLaunchDialog.tsx`) */
+  .vtx-exec-guard-icon {
+    color: var(--vtx-status-warning);
+    flex-shrink: 0;
+  }
+
+  .vtx-exec-guard-icon-danger {
+    color: var(--vtx-status-danger);
+  }
+
+  .vtx-exec-guard-content {
+    padding: var(--vtx-space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-3);
+  }
+
+  .vtx-exec-guard-copy {
+    margin: 0;
+    color: var(--vtx-text-secondary);
+  }
+
+  .vtx-exec-guard-meta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-2);
+    padding: var(--vtx-space-3);
+    border-radius: var(--vtx-radius-control);
+    background: var(--vtx-bg-canvas);
+    border: 1px solid var(--vtx-border-subtle);
+    font-size: 12px;
+  }
+
+  .vtx-exec-guard-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-exec-guard-label {
+    color: var(--vtx-text-muted);
+    font-weight: 600;
+  }
+
+  .vtx-exec-guard-value {
+    color: var(--vtx-text-primary);
+    word-break: break-all;
+  }
+
+  .vtx-exec-guard-alert {
+    padding-block: var(--vtx-space-2);
+    padding-inline: var(--vtx-space-3);
+    border-radius: var(--vtx-radius-control);
+    background: var(--vtx-tint-danger);
+    border: 1px solid var(--vtx-status-danger);
+    color: var(--vtx-status-danger);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* CSP-Safe Feature Layout, Semantic Status & Dialog Utilities (`R4-T04`, `style-src 'self'`) */
+  .vtx-min-w-0 {
+    min-inline-size: 0;
+  }
+
+  .vtx-flex-end {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .vtx-flex-wrap-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .vtx-inline-gap-sm {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .vtx-mt-xs {
+    margin-block-start: 6px;
+  }
+
+  .vtx-virtual-track {
+    inline-size: 100%;
+    position: relative;
+  }
+
+  .vtx-row-virtual {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    inline-size: 100%;
+    block-size: var(--vtx-row-height, 56px);
+  }
+
+  .vtx-status-text-success {
+    color: var(--vtx-status-success);
+  }
+
+  .vtx-status-text-warning {
+    color: var(--vtx-status-warning);
+  }
+
+  .vtx-status-text-danger {
+    color: var(--vtx-status-danger);
+  }
+
+  .vtx-status-text-active {
+    color: var(--vtx-status-active);
+  }
+
+  .vtx-status-text-copper,
+  .vtx-status-text-cyan {
+    color: var(--vtx-brand-copper);
+  }
+
+  .vtx-status-text-muted {
+    color: var(--vtx-text-muted);
+  }
+
+  .vtx-progress-fill-success {
+    background: var(--vtx-status-success);
+  }
+
+  .vtx-progress-fill-warning {
+    background: var(--vtx-status-warning);
+  }
+
+  .vtx-progress-fill-danger {
+    background: var(--vtx-status-danger);
+  }
+
+  .vtx-progress-fill-active {
+    background: var(--vtx-brand-accent);
+  }
+
+  .vtx-worker-mode {
+    font-size: 11px;
+    font-weight: 500;
+    margin-inline-start: 6px;
+    color: var(--vtx-brand-copper);
+  }
+
+  .vtx-worker-mode-capped {
+    color: var(--vtx-status-warning);
+  }
+
+  .vtx-saved-notice {
+    color: var(--vtx-status-success);
+    font-size: 12px;
+  }
+
+  .vtx-confirm-grid-2,
+  .vtx-settings-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: var(--vtx-space-3);
+  }
+
+  .vtx-confirm-skeleton {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--vtx-space-3);
+    padding: var(--vtx-space-8);
+    color: var(--vtx-text-secondary);
+  }
+
+  .vtx-undo-stack {
+    position: fixed;
+    inset-block-end: 44px;
+    inset-inline-end: 20px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-undo-stack .vtx-undo-toast {
+    position: static;
+  }
+
+  .vtx-action-error-toast {
+    position: fixed;
+    inset-block-end: 44px;
+    inset-inline-start: 20px;
+    z-index: 45;
+    max-inline-size: 460px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vtx-space-3);
+    padding: 10px 14px;
+    border-radius: var(--vtx-radius-card);
+    background: var(--vtx-surface-modal);
+    border: 1px solid var(--vtx-status-danger);
+    color: var(--vtx-status-danger);
+    box-shadow: var(--vtx-shadow-modal);
+    font-size: 12px;
+  }
+
+  .vtx-post-action-banner {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vtx-space-3);
+    margin-block-start: var(--vtx-space-3);
+    margin-inline: var(--vtx-space-4);
+    padding-block: var(--vtx-space-2);
+    padding-inline: var(--vtx-space-4);
+    border-radius: var(--vtx-radius-card);
+    background: var(--vtx-tint-warning);
+    border: 1px solid var(--vtx-status-warning);
+    color: var(--vtx-status-warning);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .vtx-credentials-box {
+    padding: var(--vtx-space-3);
+    border-radius: var(--vtx-radius-control);
+    background: var(--vtx-bg-surface);
+    border: 1px solid var(--vtx-brand-primary);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-diag-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .vtx-diag-header-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-diag-path-code {
+    color: var(--vtx-text-primary);
+    word-break: break-all;
+  }
 }
 
-.vtx-flex-end {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.vtx-flex-wrap-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
-}
-
-.vtx-inline-gap-sm {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.vtx-mt-xs {
-  margin-block-start: 6px;
-}
-
-.vtx-virtual-track {
-  inline-size: 100%;
-  position: relative;
-}
-
-.vtx-row-virtual {
-  position: absolute;
-  inset-block-start: 0;
-  inset-inline-start: 0;
-  inline-size: 100%;
-  block-size: var(--vtx-row-height, 56px);
-}
-
-.vtx-status-text-success {
-  color: var(--vtx-status-success);
-}
-
-.vtx-status-text-warning {
-  color: var(--vtx-status-warning);
-}
-
-.vtx-status-text-danger {
-  color: var(--vtx-status-danger);
-}
-
-.vtx-status-text-active {
-  color: var(--vtx-status-active);
-}
-
-.vtx-status-text-cyan {
-  color: var(--vtx-brand-cyan);
-}
-
-.vtx-status-text-muted {
-  color: var(--vtx-text-muted);
-}
-
-.vtx-progress-fill-success {
-  background: var(--vtx-status-success);
-}
-
-.vtx-progress-fill-warning {
-  background: var(--vtx-status-warning);
-}
-
-.vtx-progress-fill-danger {
-  background: var(--vtx-status-danger);
-}
-
-.vtx-progress-fill-active {
-  background: var(--vtx-status-active);
-}
-
-.vtx-icon-btn-primary {
-  background: var(--vtx-brand-primary);
-  color: var(--vtx-brand-on-primary);
-  border-color: transparent;
-}
-
-.vtx-icon-btn-primary:hover {
-  background: var(--vtx-brand-hover);
-  color: var(--vtx-brand-on-primary);
-}
-
-.vtx-worker-mode {
-  font-size: 11px;
-  font-weight: 500;
-  margin-inline-start: 6px;
-  color: var(--vtx-brand-cyan);
-}
-
-.vtx-worker-mode-capped {
-  color: var(--vtx-status-warning);
-}
-
-.vtx-saved-notice {
-  color: var(--vtx-status-success);
-  font-size: 12px;
-}
-
-.vtx-confirm-grid-2,
-.vtx-settings-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: var(--vtx-space-3);
-}
-
-.vtx-confirm-skeleton {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vtx-space-3);
-  padding: var(--vtx-space-8);
-  color: var(--vtx-text-secondary);
-}
-
-.vtx-undo-stack {
-  position: fixed;
-  inset-block-end: 44px;
-  inset-inline-end: 20px;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-2);
-}
-
-.vtx-undo-stack .vtx-undo-toast {
-  position: static;
-}
-
-.vtx-action-error-toast {
-  position: fixed;
-  inset-block-end: 44px;
-  inset-inline-start: 20px;
-  z-index: 45;
-  max-inline-size: 460px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vtx-space-3);
-  padding: 10px 14px;
-  border-radius: var(--vtx-radius-card);
-  background: var(--vtx-surface-modal);
-  border: 1px solid var(--vtx-status-danger);
-  color: var(--vtx-status-danger);
-  box-shadow: var(--vtx-shadow-modal);
-  font-size: 12px;
-}
-
-.vtx-post-action-banner {
-  flex-shrink: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vtx-space-3);
-  margin-block-start: var(--vtx-space-3);
-  margin-inline: var(--vtx-space-4);
-  padding-block: var(--vtx-space-2);
-  padding-inline: var(--vtx-space-4);
-  border-radius: var(--vtx-radius-card);
-  background: var(--vtx-tint-warning);
-  border: 1px solid var(--vtx-status-warning);
-  color: var(--vtx-status-warning);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.vtx-credentials-box {
-  padding: var(--vtx-space-3);
-  border-radius: var(--vtx-radius-control);
-  background: var(--vtx-bg-surface);
-  border: 1px solid var(--vtx-brand-primary);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vtx-space-2);
-}
-
-.vtx-diag-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
-}
-
-.vtx-diag-header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--vtx-space-2);
-}
-
-.vtx-diag-path-code {
-  color: var(--vtx-text-primary);
-  word-break: break-all;
+@layer overrides {
+  /* Forced-Colors (Windows High Contrast) Logo Support (`VortexLogo.tsx`) */
+  @media (forced-colors: active) {
+    .vtx-logo-svg {
+      forced-color-adjust: auto;
+      border: 1px solid CanvasText;
+      border-radius: var(--vtx-radius-control);
+    }
+  }
 }

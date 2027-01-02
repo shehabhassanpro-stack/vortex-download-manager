@@ -7,9 +7,10 @@ mod conn;
 mod handshake;
 mod rpc;
 
-use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -91,12 +92,98 @@ pub(crate) fn proto_capture_rules_from_config(cfg: &CaptureRulesConfig) -> proto
     }
 }
 
+/// Shared observable state of live authenticated Named Pipe IPC clients (`UI-03`).
+///
+/// Tracks the active client count (`0..=16`) via an atomic counter paired with an RAII
+/// [`ConnectedClientGuard`] and records the most recent authenticated `client_kind` without
+/// ever holding a lock across `.await`.
+#[derive(Debug, Default)]
+pub struct IpcServerState {
+    connected_clients: AtomicU32,
+    last_client_kind: RwLock<Option<String>>,
+}
+
+impl IpcServerState {
+    /// Creates an empty [`IpcServerState`] with zero connected clients.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            connected_clients: AtomicU32::new(0),
+            last_client_kind: RwLock::new(None),
+        }
+    }
+
+    /// Registers a newly authenticated IPC client session, returning an RAII guard that
+    /// decrements `connected_clients` unconditionally on drop (`UI-03`).
+    #[must_use]
+    pub fn register_authenticated_client(
+        self: &Arc<Self>,
+        client_kind: &str,
+    ) -> ConnectedClientGuard {
+        let mut kind_guard = self
+            .last_client_kind
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let preserve_existing_ext = kind_guard
+            .as_deref()
+            .is_some_and(|k| k.starts_with("extension-"))
+            && !client_kind.starts_with("extension-");
+        if !preserve_existing_ext {
+            *kind_guard = Some(client_kind.to_owned());
+        }
+        self.connected_clients.fetch_add(1, Ordering::AcqRel);
+        drop(kind_guard);
+        ConnectedClientGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// Returns a lock-light snapshot of `(connected_ipc_clients, active_extension_kind)`.
+    #[must_use]
+    pub fn ipc_client_snapshot(&self) -> (u32, Option<String>) {
+        let count = self.connected_clients.load(Ordering::Acquire);
+        if count == 0 {
+            return (0, None);
+        }
+        let kind = self
+            .last_client_kind
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (count, kind)
+    }
+}
+
+/// RAII session guard ensuring `connected_ipc_clients` always decrements cleanly on exit,
+/// error, cancellation, or unwind (`UI-03`).
+#[derive(Debug)]
+pub struct ConnectedClientGuard {
+    state: Arc<IpcServerState>,
+}
+
+impl Drop for ConnectedClientGuard {
+    fn drop(&mut self) {
+        let prev = self.state.connected_clients.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            let mut kind_guard = self
+                .state
+                .last_client_kind
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.state.connected_clients.load(Ordering::Acquire) == 0 {
+                *kind_guard = None;
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 struct AcceptServices {
     client_slots: Arc<Semaphore>,
     app: Arc<ApplicationService>,
     event_bus: Arc<dyn EventBus>,
     global_budget: Arc<GlobalPipeFloodBudget>,
+    server_state: Arc<IpcServerState>,
     shutdown_token: CancellationToken,
 }
 
@@ -117,6 +204,33 @@ pub fn spawn_ipc_server(
     shutdown_token: CancellationToken,
     trace_id: TraceId,
 ) -> AppResult<tokio::task::JoinHandle<()>> {
+    spawn_ipc_server_with_state(
+        pipe_factory,
+        app,
+        event_bus,
+        pipe_active_flag,
+        Arc::new(IpcServerState::new()),
+        shutdown_token,
+        trace_id,
+    )
+}
+
+/// Spawns the multi-client Named Pipe IPC server loop publishing live client telemetry to
+/// `server_state` (`UI-03`).
+///
+/// # Errors
+/// Returns [`vortex_error::VortexError`] immediately if binding the initial
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` pipe fails.
+#[cfg(windows)]
+pub fn spawn_ipc_server_with_state(
+    pipe_factory: Arc<dyn PipeServerInstanceFactory>,
+    app: Arc<ApplicationService>,
+    event_bus: Arc<dyn EventBus>,
+    pipe_active_flag: Arc<AtomicBool>,
+    server_state: Arc<IpcServerState>,
+    shutdown_token: CancellationToken,
+    trace_id: TraceId,
+) -> AppResult<tokio::task::JoinHandle<()>> {
     let initial_server = pipe_factory.create_instance(true, trace_id)?;
     pipe_active_flag.store(true, Ordering::SeqCst);
 
@@ -127,6 +241,7 @@ pub fn spawn_ipc_server(
         global_budget: Arc::new(GlobalPipeFloodBudget::new(
             tokio::time::Instant::now().into_std(),
         )),
+        server_state,
         shutdown_token,
     };
 
@@ -190,6 +305,7 @@ fn dispatch_connected_pipe_client(
     let client_app = Arc::clone(&services.app);
     let client_bus = Arc::clone(&services.event_bus);
     let client_budget = Arc::clone(&services.global_budget);
+    let client_state = Arc::clone(&services.server_state);
     let client_cancel = services.shutdown_token.child_token();
     client_tasks.spawn(async move {
         let _permit = permit;
@@ -198,6 +314,7 @@ fn dispatch_connected_pipe_client(
             client_app,
             client_bus,
             client_budget,
+            client_state,
             client_cancel,
         )
         .await
@@ -306,5 +423,46 @@ mod tests {
         let wire = proto_capture_rules_from_config(&cfg);
         assert_eq!(wire.enabled, cfg.enabled);
         assert_eq!(wire.min_file_size_bytes, cfg.min_file_size_bytes.get());
+    }
+
+    #[test]
+    fn ipc_server_state_tracks_live_clients_and_raii_guard_decrements_on_drop() {
+        let state = Arc::new(IpcServerState::new());
+        assert_eq!(state.ipc_client_snapshot(), (0, None));
+
+        let g1 = state.register_authenticated_client("extension-brave");
+        assert_eq!(
+            state.ipc_client_snapshot(),
+            (1, Some("extension-brave".to_owned()))
+        );
+
+        let g2 = state.register_authenticated_client("extension-firefox");
+        assert_eq!(
+            state.ipc_client_snapshot(),
+            (2, Some("extension-firefox".to_owned()))
+        );
+
+        // Transient non-extension client (e.g. secondary desktop single-instance forward) must not
+        // clobber the active extension kind while an extension remains connected.
+        let g3 = state.register_authenticated_client("desktop");
+        assert_eq!(
+            state.ipc_client_snapshot(),
+            (3, Some("extension-firefox".to_owned()))
+        );
+
+        drop(g3);
+        assert_eq!(
+            state.ipc_client_snapshot(),
+            (2, Some("extension-firefox".to_owned()))
+        );
+
+        drop(g2);
+        assert_eq!(
+            state.ipc_client_snapshot(),
+            (1, Some("extension-firefox".to_owned()))
+        );
+
+        drop(g1);
+        assert_eq!(state.ipc_client_snapshot(), (0, None));
     }
 }

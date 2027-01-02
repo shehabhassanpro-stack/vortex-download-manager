@@ -16,6 +16,7 @@ use vortex_observability::RedactedUrl;
 
 use crate::AppResult;
 use crate::config::validate_download_dir;
+use crate::dto::DownloadSummaryDto;
 use crate::media_port::{
     MediaDetectedNoticeDto, MediaDownloadDispatchAckDto, MediaDownloadDispatchCommand,
     MediaInspectCommand, MediaInspectResultDto,
@@ -99,9 +100,33 @@ impl ApplicationService {
     /// failure, or media engine dispatch errors.
     pub async fn dispatch_media_download(
         &self,
-        mut cmd: MediaDownloadDispatchCommand,
+        cmd: MediaDownloadDispatchCommand,
         trace_id: TraceId,
     ) -> AppResult<MediaDownloadDispatchAckDto> {
+        let (ack, _) = self.dispatch_media_download_inner(cmd, trace_id).await?;
+        Ok(ack)
+    }
+
+    /// Dispatches a media download from the Desktop UI and returns the persisted
+    /// [`DownloadSummaryDto`] for immediate grid projection (`UI-03`).
+    ///
+    /// # Errors
+    /// Returns `VTX-SEC-001` on unsafe URL/path/parameters, `VTX-DISK-*` on directory creation
+    /// failure, or media engine dispatch errors.
+    pub async fn start_media_download(
+        &self,
+        cmd: MediaDownloadDispatchCommand,
+        trace_id: TraceId,
+    ) -> AppResult<DownloadSummaryDto> {
+        let (_, summary) = self.dispatch_media_download_inner(cmd, trace_id).await?;
+        Ok(summary)
+    }
+
+    async fn dispatch_media_download_inner(
+        &self,
+        mut cmd: MediaDownloadDispatchCommand,
+        trace_id: TraceId,
+    ) -> AppResult<(MediaDownloadDispatchAckDto, DownloadSummaryDto)> {
         validate_media_urls_and_origin(
             &cmd.media_url,
             cmd.page_url.as_deref(),
@@ -121,6 +146,7 @@ impl ApplicationService {
         let (download, added_ev) =
             self.build_tracked_media_download(&cmd, category_id, trace_id)?;
         let download_id = download.id();
+        let summary = DownloadSummaryDto::from_domain(&download);
 
         self.download_repo.save(&download, trace_id).await?;
         if let Err(err) = self
@@ -142,7 +168,7 @@ impl ApplicationService {
         match engine.dispatch_media_download(cmd, trace_id).await {
             Ok(ack) => {
                 self.event_bus.publish(AppEvent::Domain(Box::new(added_ev)));
-                Ok(ack)
+                Ok((ack, summary))
             }
             Err(err) => {
                 if let Err(rb_err) = self.download_repo.delete(download_id, trace_id).await {

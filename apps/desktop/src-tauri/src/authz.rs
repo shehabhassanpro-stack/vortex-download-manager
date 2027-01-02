@@ -28,7 +28,7 @@ pub const FRONTEND_LOG_MAX_PER_SECOND: usize = 5;
 pub enum WindowRole {
     /// Restricted strictly to the primary `"main"` workspace window (`34` core + `2` Wave-4 commands).
     MainOnly,
-    /// Permitted from either `"main"` or the compact Tray `"confirm"` popup (`10` staging commands).
+    /// Permitted from either `"main"` or the compact Tray `"confirm"` popup (`10` staging + `3` UI-03 commands).
     MainOrConfirm,
 }
 
@@ -311,6 +311,9 @@ mod tests {
         ("cmd_pick_folder", WindowRole::MainOrConfirm),
         ("cmd_free_disk_bytes", WindowRole::MainOrConfirm),
         ("cmd_get_settings", WindowRole::MainOrConfirm),
+        ("cmd_get_runtime_overview", WindowRole::MainOrConfirm),
+        ("cmd_inspect_media_url", WindowRole::MainOrConfirm),
+        ("cmd_start_media_download", WindowRole::MainOrConfirm),
         ("cmd_log_frontend_error", WindowRole::MainOrConfirm),
         ("cmd_open_main_window", WindowRole::MainOrConfirm),
         ("cmd_prepare_add_download", WindowRole::MainOnly),
@@ -356,7 +359,7 @@ mod tests {
     {
         let tid = TraceId::new();
 
-        // 1. Verify exact 10 MainOrConfirm vs 36 MainOnly policy partition & reject confirm on all MainOnly
+        // 1. Verify exact 13 MainOrConfirm vs 36 MainOnly policy partition & reject confirm on all MainOnly
         let main_only: Vec<&str> = COMMAND_AUTHZ_POLICY
             .iter()
             .filter(|(_, role)| *role == WindowRole::MainOnly)
@@ -367,8 +370,8 @@ mod tests {
             .filter(|(_, role)| *role == WindowRole::MainOrConfirm)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(main_or_confirm.len(), 10);
-        assert!(main_only.len() >= 34);
+        assert_eq!(main_or_confirm.len(), 13);
+        assert_eq!(main_only.len(), 36);
 
         for cmd in &main_only {
             let err = authorize_window_label("confirm", WindowRole::MainOnly, tid).unwrap_err();

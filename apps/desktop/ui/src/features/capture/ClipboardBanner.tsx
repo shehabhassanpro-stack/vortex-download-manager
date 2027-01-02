@@ -7,8 +7,8 @@
  */
 
 import { useTranslation } from "react-i18next";
-import { Clipboard, Film, Plus, X } from "lucide-react";
 import type { ClipboardMediaKind, ClipboardUrlDetectedDto } from "../../bindings/client.js";
+import { IconClipboard, IconClose, IconFileVideo, IconPlus } from "../../shared/ui/icons.js";
 
 export interface ClipboardBannerProps {
   readonly item: ClipboardUrlDetectedDto;
@@ -51,7 +51,7 @@ export function ClipboardBanner({ item, onAddDownload, onDismiss }: ClipboardBan
     >
       <div className="vtx-clipboard-banner-main">
         <span className="vtx-clipboard-banner-icon" aria-hidden="true">
-          {isMedia ? <Film size={16} /> : <Clipboard size={16} />}
+          {isMedia ? <IconFileVideo size={16} /> : <IconClipboard size={16} />}
         </span>
 
         <div className="vtx-clipboard-banner-copy">
@@ -83,7 +83,7 @@ export function ClipboardBanner({ item, onAddDownload, onDismiss }: ClipboardBan
           data-testid="clipboard-add-download"
           onClick={() => onAddDownload(item)}
         >
-          <Plus size={14} aria-hidden="true" />
+          <IconPlus size={14} />
           <span>{t("clipboard.addDownload")}</span>
         </button>
         <button
@@ -92,7 +92,7 @@ export function ClipboardBanner({ item, onAddDownload, onDismiss }: ClipboardBan
           data-testid="clipboard-dismiss"
           onClick={onDismiss}
         >
-          <X size={14} aria-hidden="true" />
+          <IconClose size={14} />
           <span>{t("clipboard.dismiss")}</span>
         </button>
       </div>

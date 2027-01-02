@@ -9,41 +9,41 @@
 >
   <title id="vtx-logo-title">Vortex Download Manager</title>
   <defs>
-    <!-- Deep obsidian squircle tile (anti-halation dark glass — synced 1:1 with VortexLogo.tsx) -->
+    <!-- Warm-charcoal squircle tile (anti-halation dark craft — synced 1:1 with VortexLogo.tsx) -->
     <linearGradient id="vtx-logo-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E2438" />
-      <stop offset="52%" stop-color="#121624" />
-      <stop offset="100%" stop-color="#0B0E18" />
+      <stop offset="0%" stop-color="#262626" />
+      <stop offset="52%" stop-color="#1A1A1A" />
+      <stop offset="100%" stop-color="#121212" />
     </linearGradient>
 
-    <!-- Subtle inner top rim highlight -->
+    <!-- Subtle inner copper rim highlight -->
     <linearGradient id="vtx-logo-rim" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A5B4FC" stop-opacity="0.48" />
-      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.32" />
+      <stop offset="0%" stop-color="#F58D5F" stop-opacity="0.48" />
+      <stop offset="50%" stop-color="#D95B26" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#BF4819" stop-opacity="0.32" />
     </linearGradient>
 
-    <!-- Primary Kinetic Turbine Blade Gradient (Indigo -> Luminous Cyan) -->
+    <!-- Primary Kinetic Turbine Blade Gradient (Deep Copper -> Burnt Orange -> Luminous Apricot) -->
     <linearGradient id="vtx-logo-blade-a" x1="0%" y1="100%" x2="100%" y2="0%" gradientUnits="objectBoundingBox">
-      <stop offset="0%" stop-color="#4338CA" />
-      <stop offset="42%" stop-color="#6366F1" />
-      <stop offset="78%" stop-color="#22D3EE" />
-      <stop offset="100%" stop-color="#CFFAFE" />
+      <stop offset="0%" stop-color="#A83E14" />
+      <stop offset="42%" stop-color="#D95B26" />
+      <stop offset="78%" stop-color="#F07844" />
+      <stop offset="100%" stop-color="#FFD9C7" />
     </linearGradient>
 
-    <!-- Secondary Kinetic Turbine Blade Gradient (Electric Violet -> Indigo -> Cyan) -->
+    <!-- Secondary Kinetic Turbine Blade Gradient (Burnt Orange -> Warm Copper) -->
     <linearGradient id="vtx-logo-blade-b" x1="0%" y1="100%" x2="100%" y2="0%" gradientUnits="objectBoundingBox">
-      <stop offset="0%" stop-color="#4F46E5" />
-      <stop offset="44%" stop-color="#818CF8" />
-      <stop offset="80%" stop-color="#38BDF8" />
-      <stop offset="100%" stop-color="#A5F3FC" />
+      <stop offset="0%" stop-color="#BF4819" />
+      <stop offset="44%" stop-color="#E66832" />
+      <stop offset="80%" stop-color="#F58D5F" />
+      <stop offset="100%" stop-color="#FFE6DA" />
     </linearGradient>
 
     <!-- Core Ring Gradient -->
     <linearGradient id="vtx-logo-core" x1="0%" y1="0%" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
-      <stop offset="0%" stop-color="#CFFAFE" />
-      <stop offset="48%" stop-color="#22D3EE" />
-      <stop offset="100%" stop-color="#6366F1" />
+      <stop offset="0%" stop-color="#FFD9C7" />
+      <stop offset="48%" stop-color="#F07844" />
+      <stop offset="100%" stop-color="#D95B26" />
     </linearGradient>
   </defs>
 
@@ -71,13 +71,13 @@
       fill="url(#vtx-logo-blade-a)"
     />
 
-    <!-- Luminous Energy Core Ring -->
-    <circle cx="0" cy="0" r="54" fill="#0E1320" stroke="url(#vtx-logo-core)" stroke-width="10" />
+    <!-- Warm-Charcoal Core with Copper Energy Ring -->
+    <circle cx="0" cy="0" r="54" fill="#161616" stroke="url(#vtx-logo-core)" stroke-width="10" />
 
     <!-- Crisp Minimalist Downward Acceleration Chevron -->
     <path
       d="M 0 -24 L 0 18 M -18 2 L 0 21 L 18 2"
-      stroke="#E0F2FE"
+      stroke="#F3F3F2"
       stroke-width="12"
       stroke-linecap="round"
       stroke-linejoin="round"

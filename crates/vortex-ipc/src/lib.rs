@@ -45,8 +45,10 @@ pub use json_bridge::{
 pub use rate_limit::IpcRateLimiter;
 #[cfg(all(feature = "server", any(test, feature = "test-utils")))]
 pub use server::{CORE_CAPABILITIES, MAX_CONSECUTIVE_RATE_LIMIT_VIOLATIONS, serve_ipc_stream};
+#[cfg(feature = "server")]
+pub use server::{ConnectedClientGuard, IpcServerState};
 #[cfg(all(feature = "server", windows))]
-pub use server::{PipeServerInstanceFactory, spawn_ipc_server};
+pub use server::{PipeServerInstanceFactory, spawn_ipc_server, spawn_ipc_server_with_state};
 pub use validation::fields::safe_reply_to;
 pub use validation::{ValidatedUuidStr, validate_link_refresh_candidate};
 #[cfg(any(test, feature = "test-utils"))]

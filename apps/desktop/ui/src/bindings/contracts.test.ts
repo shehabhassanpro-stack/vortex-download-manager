@@ -3,7 +3,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { vortexApi, type AssertExact, type DownloadSummaryDto } from "./client.js";
+import {
+  vortexApi,
+  type AssertExact,
+  type DesktopMediaDownloadReqDto,
+  type DownloadSummaryDto,
+  type MediaInspectResultDto,
+  type MediaPlaylistEntryDto,
+  type MediaSourceKind,
+  type MediaStreamOptionDto,
+  type MediaSubtitleOptionDto,
+  type RuntimeOverviewDto,
+} from "./client.js";
 import { resetDevMockState } from "./devMock.js";
 
 const bindingsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -133,7 +144,7 @@ describe("W4-R4-04 & W4-R4-07: tauri-specta contracts, rejection normalization, 
     );
   });
 
-  it("W4-R4-05: generated.ts is non-split, non-nullable on required ints, and exports all 46 commands & 13 typed events", () => {
+  it("W4-R4-05 & UI-03: generated.ts is non-split, non-nullable on required ints, and exports all 49 commands & 13 typed events", () => {
     const generated = fs.readFileSync(path.join(bindingsDir, "generated.ts"), "utf8");
 
     expect(generated).not.toContain("_Serialize");
@@ -145,12 +156,20 @@ describe("W4-R4-04 & W4-R4-07: tauri-specta contracts, rejection normalization, 
     expect(generated).toMatch(/\bidle_timeout_secs:\s*number[,;]/);
     expect(generated).toMatch(/\bmin_free_disk_bytes:\s*number[,;]/);
     expect(generated).toMatch(/\bdetected_at_ms:\s*number[,;]/);
+    expect(generated).toMatch(/\bslab_pool_budget_bytes:\s*number[,;]/);
+    expect(generated).toMatch(/\bconnected_ipc_clients:\s*number[,;]/);
 
     expect(generated).toContain("cmdTakePendingOpenUrls");
     expect(generated).toContain("cmdSetDownloadSpeedLimit");
     expect(generated).toContain("cmdCheckDuplicate");
     expect(generated).toContain("cmdCancelDownload");
     expect(generated).toContain("cmdCancelPostAction");
+    expect(generated).toContain("cmdGetRuntimeOverview");
+    expect(generated).toContain("cmdInspectMediaUrl");
+    expect(generated).toContain("cmdStartMediaDownload");
+    expect(generated).toContain("export type RuntimeOverviewDto");
+    expect(generated).toContain("export type MediaInspectResultDto");
+    expect(generated).toContain("export type DesktopMediaDownloadReqDto");
 
     const requiredEvents = [
       "progressBatchEvent",
@@ -298,5 +317,99 @@ describe("W4-R4-04 & W4-R4-07: tauri-specta contracts, rejection normalization, 
       }
       expect(totalGzipBytes).toBeLessThan(200 * 1024);
     }
+  });
+
+  it("UI-03: AssertExact enforces RuntimeOverviewDto, MediaInspectResultDto & DesktopMediaDownloadReqDto parity and wires vortexApi", async () => {
+    const _assertOverview: AssertExact<
+      RuntimeOverviewDto,
+      {
+        app_version: string;
+        volume_root: string;
+        volume_free_bytes: number | null;
+        volume_total_bytes: number | null;
+        connected_ipc_clients: number;
+        active_extension_kind: string | null;
+        bridge_binary_bytes: number | null;
+        slab_pool_budget_bytes: number;
+      }
+    > = true;
+
+    const _assertMediaInspect: AssertExact<
+      MediaInspectResultDto,
+      {
+        page_url: string;
+        media_url: string;
+        title: string;
+        duration_secs: number | null;
+        uploader: string | null;
+        thumbnail_url: string | null;
+        is_playlist: boolean;
+        playlist_count: number;
+        playlist_title: string | null;
+        playlist_entries: MediaPlaylistEntryDto[];
+        options: MediaStreamOptionDto[];
+        subtitles: MediaSubtitleOptionDto[];
+        resolved_kind: MediaSourceKind;
+      }
+    > = true;
+
+    const _assertMediaReq: AssertExact<
+      DesktopMediaDownloadReqDto,
+      {
+        url: string;
+        format_id: string;
+        subtitle_langs: string[];
+        save_dir: string | null;
+        title: string | null;
+        media_kind: MediaSourceKind | null;
+        is_playlist: boolean;
+      }
+    > = true;
+
+    const _assertGetOverviewRet: AssertExact<
+      ReturnType<typeof vortexApi.getRuntimeOverview>,
+      Promise<RuntimeOverviewDto>
+    > = true;
+    const _assertInspectMediaRet: AssertExact<
+      ReturnType<typeof vortexApi.inspectMediaUrl>,
+      Promise<MediaInspectResultDto>
+    > = true;
+    const _assertStartMediaRet: AssertExact<
+      ReturnType<typeof vortexApi.startMediaDownload>,
+      Promise<DownloadSummaryDto>
+    > = true;
+
+    expect([
+      _assertOverview,
+      _assertMediaInspect,
+      _assertMediaReq,
+      _assertGetOverviewRet,
+      _assertInspectMediaRet,
+      _assertStartMediaRet,
+    ]).toEqual([true, true, true, true, true, true]);
+
+    const overview = await vortexApi.getRuntimeOverview();
+    expect(overview.slab_pool_budget_bytes).toBe(33_554_432);
+    expect(overview.volume_root).toBeTruthy();
+    expect(overview.volume_free_bytes).not.toBeNull();
+    expect(overview.volume_total_bytes).not.toBeNull();
+
+    const inspected = await vortexApi.inspectMediaUrl(
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    );
+    expect(inspected.options.length).toBeGreaterThan(0);
+    expect(inspected.subtitles.length).toBeGreaterThan(0);
+
+    const started = await vortexApi.startMediaDownload({
+      url: inspected.media_url,
+      format_id: inspected.options[0]?.format_id ?? "best",
+      subtitle_langs: ["en"],
+      save_dir: null,
+      title: inspected.title,
+      media_kind: inspected.resolved_kind,
+      is_playlist: false,
+    });
+    expect(started.id).toBeTruthy();
+    expect(started.category_id).toBe("video");
   });
 });

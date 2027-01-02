@@ -244,3 +244,110 @@ export function buildMockPreview(
     server_checksum: null,
   };
 }
+
+export function mockRuntimeOverview(defaultDir: string): G.RuntimeOverviewDto {
+  const match = /^([A-Za-z]):/.exec(defaultDir);
+  const volume_root = match?.[1] ? `${match[1].toUpperCase()}:\\` : "C:\\";
+  return {
+    app_version: "1.0.0",
+    volume_root,
+    volume_free_bytes: 1_231_453_023_109,
+    volume_total_bytes: 2_000_398_934_016,
+    connected_ipc_clients: 1,
+    active_extension_kind: "extension-brave",
+    bridge_binary_bytes: 718_336,
+    slab_pool_budget_bytes: 33_554_432,
+  };
+}
+
+export function mockMediaInspect(url: string): G.MediaInspectResultDto {
+  const lower = url.toLowerCase();
+  const resolved_kind: G.MediaSourceKind = lower.includes(".m3u8")
+    ? "hls"
+    : lower.includes(".mpd")
+      ? "dash"
+      : lower.includes("playlist")
+        ? "playlist"
+        : lower.includes("youtube.com") || lower.includes("youtu.be")
+          ? "youtube"
+          : "direct";
+  const cleanUrl = url.split("?")[0] ?? url;
+  const isBlender = lower.includes("download.blender.org");
+  return {
+    page_url: url,
+    media_url: url,
+    title: isBlender
+      ? "Blender 4.3 Open Movie — Charge (4K 60fps Master)"
+      : "Vortex Engine Deep Dive — Zero-Copy IOCP & BBRv3 (4K60)",
+    duration_secs: 1_122,
+    uploader: isBlender ? "Blender Studio" : "Vortex Systems",
+    thumbnail_url: null,
+    is_playlist: resolved_kind === "playlist",
+    playlist_count: resolved_kind === "playlist" ? 2 : 0,
+    playlist_title: resolved_kind === "playlist" ? "Vortex Architecture Series" : null,
+    playlist_entries:
+      resolved_kind === "playlist"
+        ? [
+            {
+              index: 1,
+              entry_id: "vtx-ep-01",
+              title: "Episode 1 — Overlapped IOCP Write Pipeline",
+              duration_secs: 610,
+              display_url: cleanUrl,
+              thumbnail_url: null,
+            },
+            {
+              index: 2,
+              entry_id: "vtx-ep-02",
+              title: "Episode 2 — Owner-SID Named Pipe Hardening",
+              duration_secs: 512,
+              display_url: cleanUrl,
+              thumbnail_url: null,
+            },
+          ]
+        : [],
+    options: [
+      {
+        format_id: "split-315+140",
+        label: "2160p60 4K",
+        container: "mp4",
+        approx_size_bytes: 1_524_713_390,
+        audio_only: false,
+        height: 2160,
+        fps: 60,
+      },
+      {
+        format_id: "split-299+140",
+        label: "1080p60 HD",
+        container: "mp4",
+        approx_size_bytes: 612_368_384,
+        audio_only: false,
+        height: 1080,
+        fps: 60,
+      },
+      {
+        format_id: "136+140",
+        label: "720p",
+        container: "mp4",
+        approx_size_bytes: 284_164_096,
+        audio_only: false,
+        height: 720,
+        fps: 30,
+      },
+      {
+        format_id: "audio-m4a",
+        label: "Audio Only (M4A)",
+        container: "m4a",
+        approx_size_bytes: 24_117_248,
+        audio_only: true,
+        height: null,
+        fps: null,
+      },
+    ],
+    subtitles: [
+      { language: "en", label: "English (EN)", is_auto_generated: false },
+      { language: "ar", label: "Arabic (AR)", is_auto_generated: false },
+    ],
+    resolved_kind,
+  };
+}

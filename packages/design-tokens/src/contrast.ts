@@ -1,5 +1,5 @@
 /**
- * Internal WCAG 2.2 AA contrast & OKLCH/sRGB color parsing verification helpers (`C4-033`, `C4-037`).
+ * Internal WCAG 2.2 AA contrast & OKLCH/sRGB color parsing verification helpers (`C4-033`, `UI-01`).
  *
  * Kept out of the public `@vortex/design-tokens` runtime barrel so production bundles only import
  * live palette/layout constants while unit tests retain exhaustive token contrast verification.
@@ -8,11 +8,18 @@
 export type RgbColor = readonly [number, number, number];
 export type RgbaColor = readonly [number, number, number, number];
 
+/** WCAG 2.2 SC 1.4.3 minimum contrast ratio for normal text. */
+export const WCAG_AA_TEXT_MIN = 4.5 as const;
+
+/** WCAG 2.2 SC 1.4.11 minimum contrast ratio for non-text UI components and graphical objects. */
+export const WCAG_AA_NON_TEXT_MIN = 3.0 as const;
+
 const HEX6_RE = /^[0-9a-fA-F]{6}$/;
 const RGBA_RE =
   /^rgba?\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)(?:\s*,\s*([+-]?\d*\.?\d+))?\s*\)$/i;
 const OKLCH_RE =
   /^oklch\(\s*([+-]?\d*\.?\d+)(%?)\s+([+-]?\d*\.?\d+)\s+([+-]?\d*\.?\d+)(?:deg)?(?:\s*\/\s*([+-]?\d*\.?\d+)(%?))?\s*\)$/i;
+const CSS_VAR_REF_RE = /^var\(\s*(--vtx-[a-z0-9-]+)\s*\)$/i;
 
 function clampUnit(value: number): number {
   return Math.min(1, Math.max(0, value));
@@ -22,6 +29,28 @@ function linearToSrgbByte(linear: number): number {
   const clamped = clampUnit(linear);
   const srgb = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * clamped ** (1 / 2.4) - 0.055;
   return Math.round(clampUnit(srgb) * 255);
+}
+
+/** Resolves a `--vtx-*` custom property value, following `var(--vtx-*)` alias chains safely. */
+export function resolveTokenValue(
+  vars: Readonly<Record<string, string>>,
+  tokenName: string,
+  visited = new Set<string>(),
+): string {
+  if (visited.has(tokenName)) {
+    throw new Error(`Circular CSS custom property reference involving ${tokenName}`);
+  }
+  const value = vars[tokenName];
+  if (value === undefined) {
+    throw new Error(`Missing required CSS token: ${tokenName}`);
+  }
+  const aliasMatch = CSS_VAR_REF_RE.exec(value.trim());
+  if (aliasMatch?.[1] !== undefined) {
+    const nextVisited = new Set(visited);
+    nextVisited.add(tokenName);
+    return resolveTokenValue(vars, aliasMatch[1], nextVisited);
+  }
+  return value.trim();
 }
 
 /** Parses a strict 6-digit `#RRGGBB` string into `[r, g, b]` bytes. */

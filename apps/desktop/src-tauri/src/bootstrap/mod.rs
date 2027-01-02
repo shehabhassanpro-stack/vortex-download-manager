@@ -21,6 +21,7 @@ use vortex_domain::SystemClock;
 use vortex_engine::{BroadcastEventBus, EngineSupervisor, SupervisorConfig};
 use vortex_error::TraceId;
 use vortex_io::SparseFileSinkFactory;
+use vortex_ipc::IpcServerState;
 use vortex_observability::{
     FlightRecorder, LocalMetrics, ObservabilityConfig, ObservabilityHandle, init_observability,
 };
@@ -41,6 +42,8 @@ pub struct BootstrappedCore {
     pub app: Arc<ApplicationService>,
     /// Live engine supervisor (exposed for per-download speed limit commands).
     pub engine: Arc<EngineSupervisor>,
+    /// Live Named Pipe IPC server state tracking authenticated client count and kind (`UI-03`).
+    pub ipc_state: Arc<IpcServerState>,
     /// Diagnostics builder supporting preview-token-verified exports.
     pub diagnostics: Arc<DiagnosticBundleBuilder>,
     /// Windows OS platform adapter (for `request_app_exit` & pre-power hooks).
@@ -246,6 +249,7 @@ async fn boot_vortex_core_with_sid(
     )
     .await?;
     let bus_dyn: Arc<dyn EventBus> = assembled.event_bus.clone();
+    let ipc_state = Arc::new(IpcServerState::new());
     let pipe_path = spawn_supervised_monitors_and_ipc(MonitorSpawnDeps {
         shutdown: &assembled.shutdown,
         app: &assembled.app,
@@ -255,6 +259,7 @@ async fn boot_vortex_core_with_sid(
         bus_dyn: &bus_dyn,
         clock: &clock,
         pipe_active: Arc::clone(&obs.pipe_active),
+        ipc_state: Arc::clone(&ipc_state),
         pipe_sid_override,
         dev_allow_private,
         boot_trace,
@@ -263,6 +268,7 @@ async fn boot_vortex_core_with_sid(
     Ok(BootstrappedCore {
         app: assembled.app,
         engine: assembled.engine,
+        ipc_state,
         diagnostics: assembled.diagnostics,
         platform,
         event_bus: assembled.event_bus,

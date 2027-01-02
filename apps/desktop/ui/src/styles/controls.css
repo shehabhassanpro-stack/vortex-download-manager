@@ -1,173 +1,208 @@
-/* Shared Buttons, Icon Controls, Inputs, Fields & Focus-Visible Outlines (`C4-016`, `C4-017`). */
+/* Shared Buttons, CTA Primitives, Icon Controls, Inputs & Focus Rings (`UI-01`, `C4-016`). */
 
-.vtx-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding-block: 7px;
-  padding-inline: 12px;
-  border-radius: var(--vtx-radius-control);
-  border: 1px solid var(--vtx-border-strong);
-  background: var(--vtx-bg-elevated);
-  color: var(--vtx-text-primary);
-  font: inherit;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background-color var(--vtx-duration-micro) var(--vtx-ease-standard),
-    border-color var(--vtx-duration-micro) var(--vtx-ease-standard),
-    transform var(--vtx-duration-micro) var(--vtx-ease-standard);
-}
+@layer controls {
+  .vtx-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding-block: 6px;
+    padding-inline: 12px;
+    border-radius: var(--vtx-radius-control);
+    border: 1px solid var(--vtx-border-strong);
+    background: var(--vtx-bg-elevated);
+    color: var(--vtx-text-primary);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color var(--vtx-duration-micro) var(--vtx-ease-standard),
+      border-color var(--vtx-duration-micro) var(--vtx-ease-standard),
+      color var(--vtx-duration-micro) var(--vtx-ease-standard);
+  }
 
-.vtx-btn:hover:not(:disabled) {
-  border-color: var(--vtx-brand-primary);
-}
+  .vtx-btn:hover:not(:disabled) {
+    border-color: var(--vtx-brand-primary);
+  }
 
-.vtx-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  .vtx-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.vtx-btn:focus-visible,
-.vtx-icon-btn:focus-visible,
-.vtx-nav-item:focus-visible,
-.vtx-row:focus-visible,
-.vtx-disclosure-btn:focus-visible,
-.vtx-chip-remove:focus-visible,
-.vtx-input:focus-visible,
-.vtx-search-input:focus-visible {
-  outline: 2px solid var(--vtx-brand-primary);
-  outline-offset: 2px;
-}
+  .vtx-btn:focus-visible,
+  .vtx-icon-btn:focus-visible,
+  .vtx-nav-item:focus-visible,
+  .vtx-disclosure-btn:focus-visible,
+  .vtx-chip-remove:focus-visible,
+  .vtx-input:focus-visible,
+  .vtx-search-input:focus-visible {
+    outline: 2px solid var(--vtx-focus-ring);
+    outline-offset: 2px;
+  }
 
-.vtx-btn-primary {
-  background: var(--vtx-brand-primary);
-  color: var(--vtx-brand-on-primary);
-  border-color: transparent;
-  box-shadow: var(--vtx-glow-brand);
-}
+  .vtx-row:focus-visible {
+    outline: 2px solid var(--vtx-focus-ring);
+    outline-offset: -2px;
+  }
 
-.vtx-btn-primary:hover:not(:disabled) {
-  background: var(--vtx-brand-hover);
-  border-color: transparent;
-}
+  /* Primary Burnt-Orange CTA (`#BF4819` -> `#A83E14` hover in BOTH themes, >= 5.05:1 / 6.24:1) */
+  .vtx-btn-cta,
+  .vtx-btn-primary {
+    background: var(--vtx-cta-bg);
+    color: var(--vtx-cta-fg);
+    border-color: transparent;
+    font-weight: 600;
+  }
 
-.vtx-btn-danger {
-  background: var(--vtx-status-danger);
-  color: var(--vtx-status-on-danger);
-  border-color: transparent;
-}
+  .vtx-btn-cta:hover:not(:disabled),
+  .vtx-btn-primary:hover:not(:disabled) {
+    background: var(--vtx-cta-hover);
+    border-color: transparent;
+  }
 
-.vtx-btn-danger-ghost {
-  border-color: var(--vtx-status-danger);
-  background: var(--vtx-tint-danger);
-  color: var(--vtx-status-danger);
-}
+  /* High-Contrast Neutral CTA for TH-23 Executable `[Save Safely]` (`18.10:1` Light / `16.30:1` Dark) */
+  .vtx-btn-safe-neutral {
+    background: var(--vtx-safe-neutral-bg);
+    color: var(--vtx-safe-neutral-fg);
+    border-color: transparent;
+    font-weight: 600;
+  }
 
-.vtx-btn-ghost {
-  background: transparent;
-  border-color: var(--vtx-border-subtle);
-  color: var(--vtx-text-secondary);
-}
+  .vtx-btn-safe-neutral:hover:not(:disabled) {
+    border-color: var(--vtx-border-strong);
+    opacity: 0.92;
+  }
 
-.vtx-btn-tab-active {
-  background: var(--vtx-brand-subtle);
-  border-color: var(--vtx-brand-primary);
-  color: var(--vtx-brand-primary);
-}
+  .vtx-btn-danger {
+    background: var(--vtx-status-danger);
+    color: var(--vtx-status-on-danger);
+    border-color: transparent;
+    font-weight: 600;
+  }
 
-.vtx-lang-btn {
-  padding-inline: 10px;
-  font-size: 12px;
-  font-weight: 600;
-}
+  .vtx-btn-danger-ghost {
+    border-color: var(--vtx-status-danger);
+    background: var(--vtx-tint-danger);
+    color: var(--vtx-status-danger);
+  }
 
-.vtx-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 32px;
-  block-size: 32px;
-  border-radius: var(--vtx-radius-control);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--vtx-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--vtx-duration-micro) var(--vtx-ease-standard),
-    color var(--vtx-duration-micro) var(--vtx-ease-standard);
-}
+  .vtx-btn-ghost {
+    background: transparent;
+    border-color: var(--vtx-border-subtle);
+    color: var(--vtx-text-secondary);
+  }
 
-.vtx-icon-btn:hover {
-  background: var(--vtx-bg-elevated);
-  color: var(--vtx-text-primary);
-  border-color: var(--vtx-border-subtle);
-}
+  .vtx-btn-ghost:hover:not(:disabled) {
+    background: var(--vtx-bg-elevated);
+    color: var(--vtx-text-primary);
+  }
 
-.vtx-icon-btn-active {
-  background: var(--vtx-brand-subtle);
-  color: var(--vtx-brand-primary);
-}
+  .vtx-btn-tab-active {
+    background: var(--vtx-brand-subtle);
+    border-color: var(--vtx-brand-accent);
+    color: var(--vtx-brand-primary);
+    font-weight: 600;
+  }
 
-.vtx-icon-btn-danger:hover {
-  background: var(--vtx-tint-danger);
-  color: var(--vtx-status-danger);
-}
+  .vtx-lang-btn {
+    padding-inline: 10px;
+    font-size: 12px;
+    font-weight: 600;
+  }
 
-.vtx-input {
-  inline-size: 100%;
-  padding-block: 8px;
-  padding-inline: 11px;
-  border-radius: var(--vtx-radius-control);
-  border: 1px solid var(--vtx-border-strong);
-  background: var(--vtx-bg-elevated);
-  color: var(--vtx-text-primary);
-  font: inherit;
-}
+  .vtx-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: var(--vtx-radius-control);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--vtx-text-secondary);
+    cursor: pointer;
+    transition:
+      background-color var(--vtx-duration-micro) var(--vtx-ease-standard),
+      color var(--vtx-duration-micro) var(--vtx-ease-standard),
+      border-color var(--vtx-duration-micro) var(--vtx-ease-standard);
+  }
 
-.vtx-input:focus {
-  outline: 2px solid transparent;
-  outline-offset: 2px;
-  border-color: var(--vtx-brand-primary);
-}
+  .vtx-icon-btn:hover {
+    background: var(--vtx-bg-elevated);
+    color: var(--vtx-text-primary);
+    border-color: var(--vtx-border-subtle);
+  }
 
-.vtx-input-group {
-  display: flex;
-  gap: var(--vtx-space-2);
-}
+  .vtx-icon-btn-active {
+    background: var(--vtx-brand-subtle);
+    color: var(--vtx-brand-primary);
+  }
 
-.vtx-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
+  .vtx-icon-btn-danger:hover {
+    background: var(--vtx-tint-danger);
+    color: var(--vtx-status-danger);
+  }
 
-.vtx-field-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--vtx-text-secondary);
-}
+  .vtx-input {
+    inline-size: 100%;
+    padding-block: 7px;
+    padding-inline: 11px;
+    border-radius: var(--vtx-radius-control);
+    border: 1px solid var(--vtx-border-strong);
+    background: var(--vtx-bg-elevated);
+    color: var(--vtx-text-primary);
+    font: inherit;
+  }
 
-.vtx-disclosure-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-  border: none;
-  background: transparent;
-  color: var(--vtx-text-secondary);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
+  .vtx-input:focus {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    border-color: var(--vtx-focus-ring);
+  }
 
-.vtx-checkbox-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--vtx-text-primary);
-  cursor: pointer;
+  .vtx-input-group {
+    display: flex;
+    gap: var(--vtx-space-2);
+  }
+
+  .vtx-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .vtx-field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--vtx-text-secondary);
+  }
+
+  .vtx-disclosure-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0;
+    border: none;
+    background: transparent;
+    color: var(--vtx-text-secondary);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .vtx-checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--vtx-text-primary);
+    cursor: pointer;
+  }
+
+  .vtx-checkbox-label input[type="checkbox"],
+  .vtx-radio-card input[type="radio"] {
+    accent-color: var(--vtx-brand-accent);
+  }
 }

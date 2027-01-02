@@ -241,6 +241,7 @@ fn run_tauri_shell(
         app: Arc::clone(&core.app),
         diagnostics: Arc::clone(&core.diagnostics),
         engine: core.engine.clone(),
+        ipc_state: Arc::clone(&core.ipc_state),
         data_dir: core.data_dir.clone(),
     };
     let webview_dir = WebViewDataDir(core.data_dir.join("webview2"));

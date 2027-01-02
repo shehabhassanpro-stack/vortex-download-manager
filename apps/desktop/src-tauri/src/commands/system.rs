@@ -1,10 +1,12 @@
-//! Settings, disk probing, folder picker, OS shell open/reveal, and cold-boot URL drain commands (`C4-004`, `C4-006`, `C4-007`, `C4-014`).
+//! Settings, runtime overview, disk probing, folder picker, OS shell open/reveal, and cold-boot
+//! URL drain commands (`C4-004`, `C4-006`, `C4-007`, `C4-014`, `UI-03`).
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 use tauri_specta::Event as SpectaEvent;
-use vortex_application::AppConfig;
+use vortex_application::{AppConfig, RuntimeOverviewDto};
 use vortex_error::{ApiError, ErrorCode, SafeJsUint, TraceId};
 use vortex_platform::pick_folder_com_sta;
 
@@ -31,6 +33,53 @@ fn extract_owner_hwnd(window: &WebviewWindow) -> Option<isize> {
 #[cfg(not(windows))]
 fn extract_owner_hwnd(_window: &WebviewWindow) -> Option<isize> {
     None
+}
+
+fn probe_bridge_binary_bytes_in_dir(exe_dir: &Path) -> Option<u64> {
+    for candidate in [
+        exe_dir.join("vortex-bridge.exe"),
+        exe_dir.join("resources").join("vortex-bridge.exe"),
+    ] {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.len() > 0
+        {
+            return Some(meta.len());
+        }
+    }
+    None
+}
+
+fn resolve_bridge_binary_bytes() -> Option<u64> {
+    let self_exe = std::env::current_exe().ok()?;
+    let exe_dir = self_exe.parent()?;
+    probe_bridge_binary_bytes_in_dir(exe_dir)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn cmd_get_runtime_overview(
+    window: WebviewWindow,
+    state: State<'_, CoreState>,
+) -> CmdResult<RuntimeOverviewDto> {
+    let tid = TraceId::new();
+    authorize_window(&window, WindowRole::MainOrConfirm, tid)?;
+    let (connected_ipc_clients, active_extension_kind) = state.ipc_state.ipc_client_snapshot();
+    let bridge_binary_bytes = tokio::task::spawn_blocking(resolve_bridge_binary_bytes)
+        .await
+        .ok()
+        .flatten();
+    Ok(state
+        .app
+        .get_runtime_overview(
+            env!("CARGO_PKG_VERSION").to_owned(),
+            connected_ipc_clients,
+            active_extension_kind,
+            bridge_binary_bytes,
+            tid,
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -209,4 +258,26 @@ pub(crate) async fn cmd_take_pending_open_urls(
         }
     }
     Ok(urls)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_binary_probe_reads_non_empty_file_and_ignores_zero_byte_sentinel() {
+        let root = std::env::temp_dir().join(format!("vortex-bridge-probe-{}", TraceId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(probe_bridge_binary_bytes_in_dir(&root), None);
+
+        let bridge = root.join("vortex-bridge.exe");
+        std::fs::write(&bridge, b"").unwrap();
+        assert_eq!(probe_bridge_binary_bytes_in_dir(&root), None);
+
+        std::fs::write(&bridge, b"MZ-bridge-payload").unwrap();
+        assert_eq!(probe_bridge_binary_bytes_in_dir(&root), Some(17));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

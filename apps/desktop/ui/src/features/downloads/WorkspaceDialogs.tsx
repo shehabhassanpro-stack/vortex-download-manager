@@ -10,8 +10,8 @@
 import type { ApiError } from "@vortex/protocol";
 import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, Trash2, Undo2, X } from "lucide-react";
 import type { DownloadSummaryDto, PostActionCountdownDto } from "../../bindings/client.js";
+import { IconAlertTriangle, IconClose, IconTrash, IconUndo } from "../../shared/ui/icons.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
 import type { UndoState } from "./store.js";
 
@@ -54,9 +54,8 @@ export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentD
       >
         <header className="vtx-confirm-header">
           <div className="vtx-confirm-title-group">
-            <AlertTriangle
+            <IconAlertTriangle
               size={20}
-              aria-hidden="true"
               className="vtx-exec-guard-icon vtx-exec-guard-icon-danger"
             />
             <h2 id={headingId} className="vtx-confirm-heading">
@@ -69,7 +68,7 @@ export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentD
             aria-label={t("confirm.cancel")}
             onClick={onCancel}
           >
-            <X size={16} aria-hidden="true" />
+            <IconClose size={16} />
           </button>
         </header>
 
@@ -87,7 +86,7 @@ export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentD
             data-testid="btn-confirm-permanent-delete"
             onClick={onConfirm}
           >
-            <Trash2 size={14} aria-hidden="true" />
+            <IconTrash size={14} />
             <span>{t("confirm.permDeleteConfirm")}</span>
           </button>
         </footer>
@@ -117,7 +116,7 @@ export function PostActionBanner({ countdown, onCancel }: PostActionBannerProps)
       data-testid="post-action-banner"
     >
       <span className="vtx-inline-gap-sm">
-        <AlertTriangle size={15} aria-hidden="true" />
+        <IconAlertTriangle size={15} />
         <span>
           {t("confirm.postActionBody", {
             action: actionLabel,
@@ -169,7 +168,7 @@ export function UndoToastStack({
             className="vtx-btn vtx-btn-primary"
             onClick={() => onUndo(entry.id)}
           >
-            <Undo2 size={14} aria-hidden="true" />
+            <IconUndo size={14} />
             <span>{t("toolbar.undoAction")}</span>
           </button>
         </div>
@@ -207,7 +206,7 @@ export function ActionErrorToast({ error, onDismiss }: ActionErrorToastProps) {
         aria-label={t("confirm.cancel")}
         onClick={onDismiss}
       >
-        <X size={14} aria-hidden="true" />
+        <IconClose size={14} />
       </button>
     </div>
   );

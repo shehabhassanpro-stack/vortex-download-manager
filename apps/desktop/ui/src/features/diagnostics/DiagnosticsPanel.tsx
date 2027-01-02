@@ -10,7 +10,6 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, PackageCheck, RefreshCw, ShieldCheck, Wrench, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
@@ -18,6 +17,14 @@ import {
   type HealthStatusDto,
   type LogEntryDto,
 } from "../../bindings/client.js";
+import {
+  IconCheckCircle,
+  IconClose,
+  IconPackageCheck,
+  IconRefresh,
+  IconShieldCheck,
+  IconWrench,
+} from "../../shared/ui/icons.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
 import { BundlePreviewRegion } from "./BundlePreviewRegion.js";
 import { HealthGrid } from "./HealthGrid.js";
@@ -196,7 +203,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
     >
       <header className="vtx-confirm-header">
         <div className="vtx-confirm-title-group">
-          <ShieldCheck size={18} aria-hidden="true" />
+          <IconShieldCheck size={18} />
           <h2 id={headingId} className="vtx-confirm-heading">
             {t("diagnostics.title")}
           </h2>
@@ -209,7 +216,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
             data-testid="btn-refresh-diagnostics"
             onClick={() => void reloadDiagnostics()}
           >
-            <RefreshCw size={14} aria-hidden="true" />
+            <IconRefresh size={14} />
             <span>{t("diagnostics.refreshBtn")}</span>
           </button>
           {onClose !== undefined && (
@@ -219,7 +226,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
               aria-label={t("diagnostics.close")}
               onClick={onClose}
             >
-              <X size={16} aria-hidden="true" />
+              <IconClose size={16} />
             </button>
           )}
         </div>
@@ -235,7 +242,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
             disabled={busy}
             onClick={() => void handleRepairBridge()}
           >
-            <Wrench size={14} aria-hidden="true" />
+            <IconWrench size={14} />
             <span>{t("diagnostics.repairBridge")}</span>
           </button>
 
@@ -245,7 +252,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
             disabled={busy}
             onClick={() => void handlePreviewBundle()}
           >
-            <PackageCheck size={14} aria-hidden="true" />
+            <IconPackageCheck size={14} />
             <span>{t("diagnostics.exportBundle")}</span>
           </button>
         </div>
@@ -268,7 +275,7 @@ export function DiagnosticsPanel({ autoPreview = false, onClose }: DiagnosticsPa
 
         {exportStatus.length > 0 && (
           <div role="status" className="vtx-status-inline">
-            <CheckCircle2 size={14} aria-hidden="true" />
+            <IconCheckCircle size={14} />
             <span>{exportStatus}</span>
             {exportedPath.length > 0 && (
               <code className="vtx-ltr-isolate vtx-diag-path-code" dir="ltr">

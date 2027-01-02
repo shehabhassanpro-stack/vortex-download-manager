@@ -4,20 +4,20 @@
 
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AlertTriangle,
-  ChevronDown,
-  ChevronUp,
-  ExternalLink,
-  FolderOpen,
-  HardDrive,
-} from "lucide-react";
 import type { DuplicateMatchDto, StagedDownloadDto } from "../../bindings/client.js";
 import { formatBytes } from "../../shared/lib/format.js";
 import {
   extractCompoundDisplayExtension,
   replaceDisplayExtension,
 } from "../../shared/security/executable-policy.js";
+import {
+  IconAlertTriangle,
+  IconChevronDown,
+  IconChevronUp,
+  IconExternalLink,
+  IconFolderOpen,
+  IconHardDrive,
+} from "../../shared/ui/icons.js";
 
 export interface ConfirmPathControlsProps {
   readonly manualMode: boolean;
@@ -101,7 +101,7 @@ export function ConfirmPathControls({
       {effectiveDuplicate !== null && (
         <div role="alert" className="vtx-inline-warn">
           <div className="vtx-inline-warn-head">
-            <AlertTriangle size={15} aria-hidden="true" />
+            <IconAlertTriangle size={15} />
             <span>{t("addDialog.duplicateWarn", { name: effectiveDuplicate.file_name })}</span>
           </div>
           <div className="vtx-flex-wrap-row">
@@ -122,7 +122,7 @@ export function ConfirmPathControls({
                   onDiscardAfterJump();
                 }}
               >
-                <ExternalLink size={13} aria-hidden="true" />
+                <IconExternalLink size={13} />
                 <span>{t("confirm.jumpToExisting")}</span>
               </button>
             )}
@@ -177,13 +177,13 @@ export function ConfirmPathControls({
             required
           />
           <button type="button" className="vtx-btn" onClick={onBrowseFolder}>
-            <FolderOpen size={15} aria-hidden="true" />
+            <IconFolderOpen size={15} />
             <span>{t("confirm.browse")}</span>
           </button>
         </div>
         {freeBytes !== null && (
           <div className={`vtx-disk-hint vtx-tabular ${isLowDisk ? "vtx-disk-hint-danger" : ""}`}>
-            <HardDrive size={13} aria-hidden="true" />
+            <IconHardDrive size={13} />
             <span>
               {isLowDisk
                 ? t("confirm.lowDiskWarn")
@@ -200,11 +200,7 @@ export function ConfirmPathControls({
           onClick={onToggleAdvanced}
           aria-expanded={showAdvanced}
         >
-          {showAdvanced ? (
-            <ChevronUp size={14} aria-hidden="true" />
-          ) : (
-            <ChevronDown size={14} aria-hidden="true" />
-          )}
+          {showAdvanced ? <IconChevronUp size={14} /> : <IconChevronDown size={14} />}
           <span>{t("confirm.advancedToggle")}</span>
         </button>
 

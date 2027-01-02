@@ -46,8 +46,8 @@ pub use dto::{
     ChecksumVerificationDto, ClipboardDetectedKind, ClipboardUrlDetectedDto,
     DiagnosticBundleReportDto, DiagnosticFilePreviewDto, DownloadDetailsDto, DownloadSummaryDto,
     DuplicateMatchDto, HealthStatusDto, LinkRefreshLaunchMode, LinkRefreshSessionDto, LogEntryDto,
-    PostActionCountdownDto, ProgressSnapshotDto, QueueDto, StagedDownloadDto, UpsertQueueCommand,
-    sanitize_speed_bps,
+    PostActionCountdownDto, ProgressSnapshotDto, QueueDto, RuntimeOverviewDto,
+    SLAB_POOL_BUDGET_BYTES, StagedDownloadDto, UpsertQueueCommand, sanitize_speed_bps,
 };
 pub use link_refresh::LinkRefreshCandidateCommand;
 #[cfg(any(test, feature = "test-utils"))]

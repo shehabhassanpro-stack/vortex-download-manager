@@ -10,13 +10,20 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, FolderOpen, Gauge, Shield, SlidersHorizontal, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
   type AppConfigDto,
   type ThemePreference,
 } from "../../bindings/client.js";
+import {
+  IconCheck,
+  IconClose,
+  IconFolderOpen,
+  IconGauge,
+  IconShield,
+  IconSliders,
+} from "../../shared/ui/icons.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
 import { CaptureSettingsTab } from "./CaptureSettingsTab.js";
 import { GeneralSettingsTab } from "./GeneralSettingsTab.js";
@@ -175,7 +182,7 @@ export function SettingsModal({
       >
         <header className="vtx-confirm-header">
           <div className="vtx-confirm-title-group">
-            <SlidersHorizontal size={18} aria-hidden="true" />
+            <IconSliders size={18} />
             <h2 id={headingId} className="vtx-confirm-heading">
               {t("settings.title")}
             </h2>
@@ -186,7 +193,7 @@ export function SettingsModal({
             aria-label={t("settings.close")}
             onClick={handleCancelClose}
           >
-            <X size={16} aria-hidden="true" />
+            <IconClose size={16} />
           </button>
         </header>
 
@@ -199,9 +206,9 @@ export function SettingsModal({
           >
             {(
               [
-                ["general", t("settings.general"), FolderOpen],
-                ["performance", t("settings.performance"), Gauge],
-                ["capture", t("settings.capture"), Shield],
+                ["general", t("settings.general"), IconFolderOpen],
+                ["performance", t("settings.performance"), IconGauge],
+                ["capture", t("settings.capture"), IconShield],
               ] as const
             ).map(([key, label, Icon]) => {
               const selected = tab === key;
@@ -217,7 +224,7 @@ export function SettingsModal({
                   onClick={() => setTab(key)}
                 >
                   <span className="vtx-nav-label">
-                    <Icon size={15} aria-hidden="true" />
+                    <Icon size={15} />
                     <span>{label}</span>
                   </span>
                 </button>
@@ -272,7 +279,7 @@ export function SettingsModal({
           <div role="status" aria-live="polite" className="vtx-saved-notice">
             {savedNotice && (
               <span className="vtx-inline-gap-sm">
-                <Check size={14} aria-hidden="true" /> {t("settings.savedToast")}
+                <IconCheck size={14} /> {t("settings.savedToast")}
               </span>
             )}
           </div>
@@ -286,7 +293,7 @@ export function SettingsModal({
               disabled={saving}
               onClick={() => void handleSubmit()}
             >
-              <Check size={14} aria-hidden="true" />
+              <IconCheck size={14} />
               <span>{t("settings.save")}</span>
             </button>
           </div>

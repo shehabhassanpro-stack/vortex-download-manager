@@ -4,30 +4,30 @@
 
 import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  Activity,
-  AlertTriangle,
-  Archive,
-  CheckCircle2,
-  Cpu,
-  Download,
-  FileText,
-  Film,
-  HardDrive,
-  Image as ImageIcon,
-  Layers,
-  Moon,
-  Music,
-  Pause,
-  PauseCircle,
-  Plus,
-  Search,
-  Settings,
-  ShieldCheck,
-  Sun,
-} from "lucide-react";
 import type { AppConfigDto } from "../../bindings/client.js";
 import { formatBytes } from "../../shared/lib/format.js";
+import {
+  IconAlertTriangle,
+  IconCheckCircle,
+  IconDownload,
+  IconFileArchive,
+  IconFileAudio,
+  IconFileDoc,
+  IconFileImage,
+  IconFileProgram,
+  IconFileVideo,
+  IconHardDrive,
+  IconLayers,
+  IconMoon,
+  IconPause,
+  IconPauseCircle,
+  IconPlus,
+  IconPulse,
+  IconSearch,
+  IconSettings,
+  IconShieldCheck,
+  IconSun,
+} from "../../shared/ui/icons.js";
 import { TopBarBrandTelemetry } from "./TopBarTelemetryPill.js";
 
 export interface WorkspaceHeaderProps {
@@ -71,7 +71,7 @@ export function WorkspaceHeader({
 
       <div className="vtx-command-actions">
         <div className="vtx-search-box">
-          <Search size={15} className="vtx-search-icon" aria-hidden="true" />
+          <IconSearch size={15} className="vtx-search-icon" />
           <input
             ref={searchInputRef}
             type="search"
@@ -89,7 +89,7 @@ export function WorkspaceHeader({
           data-testid="btn-add-url"
           onClick={onOpenManualAdd}
         >
-          <Plus size={15} aria-hidden="true" />
+          <IconPlus size={15} />
           <span>{t("toolbar.addUrl")}</span>
         </button>
 
@@ -100,7 +100,7 @@ export function WorkspaceHeader({
             title={t("toolbar.pauseAll")}
             onClick={onPauseAll}
           >
-            <PauseCircle size={15} aria-hidden="true" />
+            <IconPauseCircle size={15} />
             <span>{t("toolbar.pauseAll")}</span>
           </button>
         )}
@@ -112,7 +112,7 @@ export function WorkspaceHeader({
           aria-label={t("nav.progress")}
           onClick={onToggleInspector}
         >
-          <Activity size={16} aria-hidden="true" />
+          <IconPulse size={16} />
         </button>
 
         <button
@@ -122,7 +122,7 @@ export function WorkspaceHeader({
           aria-label={t("nav.diagnostics")}
           onClick={onToggleDiagnostics}
         >
-          <ShieldCheck size={16} aria-hidden="true" />
+          <IconShieldCheck size={16} />
         </button>
 
         <button
@@ -132,7 +132,7 @@ export function WorkspaceHeader({
           aria-label={t("nav.settings")}
           onClick={onToggleSettings}
         >
-          <Settings size={16} aria-hidden="true" />
+          <IconSettings size={16} />
         </button>
 
         <button
@@ -146,11 +146,7 @@ export function WorkspaceHeader({
           }
           onClick={onToggleTheme}
         >
-          {resolvedTheme === "dark" ? (
-            <Sun size={16} aria-hidden="true" />
-          ) : (
-            <Moon size={16} aria-hidden="true" />
-          )}
+          {resolvedTheme === "dark" ? <IconSun size={16} /> : <IconMoon size={16} />}
         </button>
 
         <button type="button" className="vtx-btn vtx-lang-btn" onClick={onToggleLang}>
@@ -191,14 +187,14 @@ export function WorkspaceSidebar({
 
       {(
         [
-          [null, t("nav.all"), Layers, counts.byState["all"] ?? 0],
-          ["downloading", t("nav.downloading"), Download, counts.byState["downloading"] ?? 0],
-          ["completed", t("nav.completed"), CheckCircle2, counts.byState["completed"] ?? 0],
-          ["paused", t("nav.paused"), Pause, counts.byState["paused"] ?? 0],
+          [null, t("nav.all"), IconLayers, counts.byState["all"] ?? 0],
+          ["downloading", t("nav.downloading"), IconDownload, counts.byState["downloading"] ?? 0],
+          ["completed", t("nav.completed"), IconCheckCircle, counts.byState["completed"] ?? 0],
+          ["paused", t("nav.paused"), IconPause, counts.byState["paused"] ?? 0],
           [
             "needs_attention",
             t("nav.needs_attention"),
-            AlertTriangle,
+            IconAlertTriangle,
             counts.byState["needs_attention"] ?? 0,
           ],
         ] as const
@@ -212,7 +208,7 @@ export function WorkspaceSidebar({
             onClick={() => onSelectState(slug)}
           >
             <span className="vtx-nav-label">
-              <Icon size={15} aria-hidden="true" />
+              <Icon size={15} />
               <span>{label}</span>
             </span>
             <span className="vtx-nav-count vtx-tabular">{count}</span>
@@ -225,12 +221,12 @@ export function WorkspaceSidebar({
 
       {(
         [
-          ["video", t("nav.cat_video"), Film],
-          ["audio", t("nav.cat_audio"), Music],
-          ["compressed", t("nav.cat_compressed"), Archive],
-          ["programs", t("nav.cat_programs"), Cpu],
-          ["documents", t("nav.cat_documents"), FileText],
-          ["images", t("nav.cat_images"), ImageIcon],
+          ["video", t("nav.cat_video"), IconFileVideo],
+          ["audio", t("nav.cat_audio"), IconFileAudio],
+          ["compressed", t("nav.cat_compressed"), IconFileArchive],
+          ["programs", t("nav.cat_programs"), IconFileProgram],
+          ["documents", t("nav.cat_documents"), IconFileDoc],
+          ["images", t("nav.cat_images"), IconFileImage],
         ] as const
       ).map(([catId, label, Icon]) => {
         const active = activeCategoryFilter === catId;
@@ -243,7 +239,7 @@ export function WorkspaceSidebar({
             onClick={() => onSelectCategory(active ? null : catId)}
           >
             <span className="vtx-nav-label">
-              <Icon size={15} aria-hidden="true" />
+              <Icon size={15} />
               <span>{label}</span>
             </span>
             {count > 0 && <span className="vtx-nav-count vtx-tabular">{count}</span>}
@@ -253,7 +249,7 @@ export function WorkspaceSidebar({
 
       <div className="vtx-storage-card">
         <div className="vtx-storage-head">
-          <HardDrive size={14} aria-hidden="true" />
+          <IconHardDrive size={14} />
           <span>{t("nav.storageLabel")}</span>
         </div>
         <strong className="vtx-storage-value vtx-tabular">

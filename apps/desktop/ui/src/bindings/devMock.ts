@@ -17,6 +17,8 @@ import {
   mockBundle,
   mockHealth,
   mockLogs,
+  mockMediaInspect,
+  mockRuntimeOverview,
   mockSecErr,
   verifyMockChecksum,
 } from "./devMockFixtures.js";
@@ -174,6 +176,45 @@ export const devCommands: MockCommands = {
   cmdCheckDuplicate: async (url, fileName) => findDup(url, fileName),
   cmdGetSettings: async () => cfg,
   cmdUpdateSettings: async (next) => ((cfg = next), cfg),
+  cmdGetRuntimeOverview: async () => mockRuntimeOverview(cfg.default_download_dir),
+  cmdInspectMediaUrl: async (url) => {
+    const t = url.trim();
+    if (!/^https?:\/\//i.test(t)) {
+      throw mockSecErr(
+        "Only http:// and https:// media URLs are allowed",
+        "InspectUrl",
+        nextUuid(),
+      );
+    }
+    return mockMediaInspect(t);
+  },
+  cmdStartMediaDownload: async (req) => {
+    const t = req.url.trim();
+    if (!/^https?:\/\//i.test(t) || req.format_id.trim().length === 0) {
+      throw mockSecErr("Invalid media URL or format_id", "InspectUrl", nextUuid());
+    }
+    const isAudio = /audio|mp3|m4a|opus|flac|wav|aac|ogg/i.test(req.format_id);
+    const ext = isAudio ? "m4a" : "mp4";
+    const baseName = req.title?.trim() || "media-download";
+    const fileName = baseName.includes(".") ? baseName : `${baseName}.${ext}`;
+    const created = mkMockRow({
+      id: nextUuid(),
+      file_name: fileName,
+      save_dir: req.save_dir ?? `${cfg.default_download_dir}/${isAudio ? "Music" : "Video"}`,
+      display_url: t.split("?")[0] ?? t,
+      total_size: isAudio ? 24_117_248 : 612_368_384,
+      state_slug: "downloading",
+      speed_bps: 18_874_368,
+      eta_secs: 32,
+      active_workers: 8,
+      category_id: isAudio ? "audio" : "video",
+      queue_id: "main",
+      priority: "normal",
+      created_at_ms: Date.now(),
+    });
+    rows = [created, ...rows];
+    return created;
+  },
   cmdGetHealthStatus: async () => mockHealth(debugOn),
   cmdPreviewDiagnosticBundle: async () => mockBundle(),
   cmdExportDiagnosticBundle: async () => mockBundle(),

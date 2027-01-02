@@ -9,11 +9,19 @@
 
 import { memo, type KeyboardEvent, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Activity, ExternalLink, FolderOpen, Pause, Play, RefreshCw, Trash2 } from "lucide-react";
 import type { DownloadSummaryDto } from "../../bindings/client.js";
 import { formatBytes, formatEta, formatSpeed } from "../../shared/lib/format.js";
 import { isExecutableFilename } from "../../shared/security/executable-policy.js";
 import { FileTypeBadge } from "../../shared/ui/FileTypeBadge.js";
+import {
+  IconExternalLink,
+  IconFolderOpen,
+  IconPause,
+  IconPlay,
+  IconPulse,
+  IconRefresh,
+  IconTrash,
+} from "../../shared/ui/icons.js";
 import { useDownloadRowTelemetry } from "./telemetrySelectors.js";
 
 export interface DownloadGridRowProps {
@@ -178,7 +186,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
               onRefreshLink(item);
             }}
           >
-            <RefreshCw size={14} aria-hidden="true" />
+            <IconRefresh size={14} />
           </button>
         )}
 
@@ -193,11 +201,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
               onTogglePauseResume(item);
             }}
           >
-            {isDownloading ? (
-              <Pause size={14} aria-hidden="true" />
-            ) : (
-              <Play size={14} aria-hidden="true" />
-            )}
+            {isDownloading ? <IconPause size={14} /> : <IconPlay size={14} />}
           </button>
         )}
 
@@ -213,7 +217,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
               onRevealInFolder(item.id);
             }}
           >
-            <FolderOpen size={14} aria-hidden="true" />
+            <IconFolderOpen size={14} />
           </button>
         )}
 
@@ -228,7 +232,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
               onOpenFile(item);
             }}
           >
-            <ExternalLink size={14} aria-hidden="true" />
+            <IconExternalLink size={14} />
           </button>
         )}
 
@@ -243,7 +247,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
               onRevealInFolder(item.id);
             }}
           >
-            <FolderOpen size={14} aria-hidden="true" />
+            <IconFolderOpen size={14} />
           </button>
         )}
 
@@ -257,7 +261,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
             onInspectProgress(item.id);
           }}
         >
-          <Activity size={14} aria-hidden="true" />
+          <IconPulse size={14} />
         </button>
 
         <button
@@ -270,7 +274,7 @@ export const DownloadGridRow = memo(function DownloadGridRow({
             onDelete(item.id);
           }}
         >
-          <Trash2 size={14} aria-hidden="true" />
+          <IconTrash size={14} />
         </button>
       </div>
     </div>

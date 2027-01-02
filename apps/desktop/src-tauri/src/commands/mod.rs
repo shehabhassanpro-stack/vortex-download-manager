@@ -1,6 +1,6 @@
-//! Typed Tauri v2 IPC command modules & `tauri-specta` builder (`P1-T30`, `R4-T01`, `R5-T10`).
+//! Typed Tauri v2 IPC command modules & `tauri-specta` builder (`P1-T30`, `R4-T01`, `R5-T10`, `UI-03`).
 //!
-//! Organized by domain slice (`downloads`, `capture`, `diagnostics`, `system`, `queues`,
+//! Organized by domain slice (`downloads`, `capture`, `diagnostics`, `media`, `system`, `queues`,
 //! `link_refresh`) so every module stays cleanly `<= 260` Prod LOC and enforces
 //! `WindowAuthorizationGuard` (`C4-006`) + single-`TraceId` validation (`C4-007`).
 
@@ -8,6 +8,7 @@ pub(crate) mod capture;
 pub(crate) mod diagnostics;
 pub(crate) mod downloads;
 pub(crate) mod link_refresh;
+pub(crate) mod media;
 pub(crate) mod queues;
 pub(crate) mod system;
 
@@ -15,9 +16,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use vortex_application::{ApplicationService, EngineControlPort};
+use vortex_ipc::IpcServerState;
 use vortex_platform::DiagnosticBundleBuilder;
 
-/// Shared Tauri state holding [`ApplicationService`], diagnostics, engine control, and `data_dir`.
+/// Shared Tauri state holding [`ApplicationService`], diagnostics, engine control, IPC state, and `data_dir`.
 pub struct CoreState {
     /// Primary application use-case facade.
     pub app: Arc<ApplicationService>,
@@ -25,11 +27,13 @@ pub struct CoreState {
     pub diagnostics: Arc<DiagnosticBundleBuilder>,
     /// Live engine supervisor control port for per-download speed caps (`C4-007`).
     pub engine: Arc<dyn EngineControlPort>,
+    /// Live Named Pipe IPC server state tracking authenticated client count and kind (`UI-03`).
+    pub ipc_state: Arc<IpcServerState>,
     /// Hardened Vortex data directory boundary (blocked as diagnostic export target).
     pub data_dir: PathBuf,
 }
 
-/// Builds the [`tauri_specta::Builder`] collecting all `46` typed commands and `13` typed events.
+/// Builds the [`tauri_specta::Builder`] collecting all `49` typed commands and `13` typed events.
 #[must_use]
 pub fn build_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
     tauri_specta::Builder::<tauri::Wry>::new()
@@ -49,6 +53,7 @@ pub fn build_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             downloads::cmd_check_duplicate,
             system::cmd_get_settings,
             system::cmd_update_settings,
+            system::cmd_get_runtime_overview,
             diagnostics::cmd_get_health_status,
             diagnostics::cmd_preview_diagnostic_bundle,
             diagnostics::cmd_export_diagnostic_bundle,
@@ -81,6 +86,8 @@ pub fn build_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             link_refresh::cmd_begin_link_refresh,
             link_refresh::cmd_apply_manual_link_refresh,
             link_refresh::cmd_cancel_link_refresh,
+            media::cmd_inspect_media_url,
+            media::cmd_start_media_download,
         ])
         .events(tauri_specta::collect_events![
             crate::events::ProgressBatchEvent,
@@ -175,7 +182,11 @@ mod tests {
             );
         }
 
-        // W4-R4-05 / C4-010 / C4-011 structural invariants on generated.ts:
+        // W4-R4-05 / C4-010 / C4-011 / UI-03 structural invariants on generated.ts:
+        assert_generated_ts_invariants(&generated);
+    }
+
+    fn assert_generated_ts_invariants(generated: &str) {
         assert!(
             !generated.contains("_Serialize") && !generated.contains("_Deserialize"),
             "generated.ts must not contain Specta _Serialize/_Deserialize split types"
@@ -190,6 +201,8 @@ mod tests {
             "expires_at_ms: number",
             "quarantined_records: number",
             "total_zip_bytes: number",
+            "slab_pool_budget_bytes: number",
+            "connected_ipc_clients: number",
         ] {
             assert!(
                 generated.contains(required_non_null),
@@ -219,6 +232,9 @@ mod tests {
             "cmd_begin_link_refresh",
             "cmd_apply_manual_link_refresh",
             "cmd_cancel_link_refresh",
+            "cmd_get_runtime_overview",
+            "cmd_inspect_media_url",
+            "cmd_start_media_download",
         ] {
             assert!(
                 generated.contains(required_cmd),
@@ -245,8 +261,18 @@ mod tests {
                 "missing typed event `{required_event}` in generated.ts"
             );
         }
-        assert!(generated.contains("export type ClipboardUrlDetectedDto"));
-        assert!(generated.contains("export type ClipboardDetectedKind"));
-        assert!(generated.contains("export type ClipboardMediaKind"));
+        for required_type in [
+            "export type ClipboardUrlDetectedDto",
+            "export type ClipboardDetectedKind",
+            "export type ClipboardMediaKind",
+            "export type RuntimeOverviewDto",
+            "export type MediaInspectResultDto",
+            "export type DesktopMediaDownloadReqDto",
+        ] {
+            assert!(
+                generated.contains(required_type),
+                "missing type `{required_type}` in generated.ts"
+            );
+        }
     }
 }

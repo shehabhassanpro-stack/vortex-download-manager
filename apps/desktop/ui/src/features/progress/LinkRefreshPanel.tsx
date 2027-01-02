@@ -9,13 +9,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, RefreshCw, X } from "lucide-react";
 import {
   normalizeApiError,
   vortexApi,
   type DownloadSummaryDto,
   type LinkRefreshSessionDto,
 } from "../../bindings/client.js";
+import { IconCheckCircle, IconClose, IconRefresh } from "../../shared/ui/icons.js";
 
 interface LinkRefreshPanelProps {
   readonly downloadId: string;
@@ -158,7 +158,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
             data-testid="btn-begin-link-refresh"
             onClick={() => void handleBeginRefresh()}
           >
-            <RefreshCw size={14} aria-hidden="true" />
+            <IconRefresh size={14} />
             <span>{t("linkRefresh.openBrowserBtn")}</span>
           </button>
 
@@ -169,7 +169,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
               data-testid="btn-cancel-link-refresh"
               onClick={() => void handleCancel()}
             >
-              <X size={14} aria-hidden="true" />
+              <IconClose size={14} />
               <span>{t("linkRefresh.cancelBtn")}</span>
             </button>
           )}
@@ -178,7 +178,7 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
 
       {session !== null && (
         <div role="status" className="vtx-pill vtx-pill-cyan" data-testid="link-refresh-armed-hint">
-          <RefreshCw size={12} aria-hidden="true" />
+          <IconRefresh size={12} />
           <span>
             {session.mode === "referrer_opened"
               ? t("linkRefresh.referrerOpenedHint")
@@ -210,14 +210,14 @@ export function LinkRefreshPanel({ downloadId, triggerNonce, onApplied }: LinkRe
           disabled={applying || manualUrl.trim().length === 0}
           data-testid="btn-apply-manual-refresh"
         >
-          <RefreshCw size={14} aria-hidden="true" />
+          <IconRefresh size={14} />
           <span>{applying ? t("linkRefresh.verifyingBtn") : t("linkRefresh.applyBtn")}</span>
         </button>
       </form>
 
       {statusMessage.length > 0 && (
         <div role="status" className="vtx-pill vtx-pill-success">
-          <CheckCircle2 size={12} aria-hidden="true" />
+          <IconCheckCircle size={12} />
           <span>{statusMessage}</span>
         </div>
       )}

@@ -1,7 +1,7 @@
 /**
  * Typed Frontend <-> Tauri 2 Core IPC Facade (`apps/desktop/ui/src/bindings/client.ts`).
  *
- * Routes 100% of all `46` commands through `generated.ts::commands` and all `13` events
+ * Routes 100% of all `49` commands through `generated.ts::commands` and all `13` events
  * through `bindings/events.ts`, normalizing every rejection via `normalizeApiError`.
  * In production builds, `./devMock.js` is dead-code-eliminated to `0 B` and missing
  * Tauri IPC fails closed with a typed `VTX-IPC-001` `ApiError`.
@@ -68,6 +68,7 @@ export type {
   ClipboardUrlDetectedDto,
   ConnectivityChangedEvent,
   ContentSecurityAssessment,
+  DesktopMediaDownloadReqDto,
   DiagnosticBundleReportDto,
   DiagnosticFilePreviewDto,
   DomainChangedEvent,
@@ -80,7 +81,11 @@ export type {
   LogEntryDto,
   LowDiskSpaceEvent,
   MediaDetectedNoticeDto,
+  MediaInspectResultDto,
+  MediaPlaylistEntryDto,
   MediaSourceKind,
+  MediaStreamOptionDto,
+  MediaSubtitleOptionDto,
   MeteredNetworkChangedEvent,
   OpenUrlEvent,
   PostActionCancelledEvent,
@@ -90,6 +95,7 @@ export type {
   QueueDto,
   QueueSchedule,
   RiskLevel,
+  RuntimeOverviewDto,
   SecurityWarningKind,
   StagedChangedEventPayload,
   StagedDownloadDto,
@@ -186,6 +192,10 @@ export const vortexApi = {
   },
   getSettings: () => ipc("cmdGetSettings"),
   updateSettings: (newConfig: AppConfigDto) => ipc("cmdUpdateSettings", newConfig),
+  getRuntimeOverview: () => ipc("cmdGetRuntimeOverview"),
+  inspectMediaUrl: (url: string) => ipc("cmdInspectMediaUrl", url),
+  startMediaDownload: (req: G.DesktopMediaDownloadReqDto): Promise<DownloadSummaryDto> =>
+    ipc("cmdStartMediaDownload", req).then(normalizeSummary),
   getDownloadDetails: (id: string): Promise<DownloadDetailsDto> =>
     ipc("cmdGetDownloadDetails", id).then((d) => ({ ...d, summary: normalizeSummary(d.summary) })),
   verifyDownloadChecksum: (id: string, expectedChecksum: string) =>

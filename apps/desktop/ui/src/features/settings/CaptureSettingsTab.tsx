@@ -4,8 +4,8 @@
 
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { Plus, X } from "lucide-react";
 import type { AppConfigDto } from "../../bindings/client.js";
+import { IconClose, IconPlus } from "../../shared/ui/icons.js";
 import { clampInt } from "./settingsValidation.js";
 
 const KIB = 1024;
@@ -152,7 +152,7 @@ export function CaptureSettingsTab({
             }}
           />
           <button type="button" className="vtx-btn" onClick={onAddHost}>
-            <Plus size={14} aria-hidden="true" />
+            <IconPlus size={14} />
             <span>{t("settings.addHost")}</span>
           </button>
         </div>
@@ -173,7 +173,7 @@ export function CaptureSettingsTab({
                 aria-label={`${t("settings.removeHost")} ${host}`}
                 onClick={() => onRemoveHost(host)}
               >
-                <X size={12} aria-hidden="true" />
+                <IconClose size={12} />
               </button>
             </span>
           ))}

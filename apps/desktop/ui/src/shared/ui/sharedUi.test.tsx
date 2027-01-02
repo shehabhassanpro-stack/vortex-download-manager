@@ -10,6 +10,15 @@ import { checkCssText } from "../../../../../../scripts/check-css-logical.mjs";
 import { ensureI18n } from "../i18n/index.js";
 import { VortexErrorBoundary } from "./ErrorBoundaries.js";
 import { FileTypeBadge } from "./FileTypeBadge.js";
+import { IconCheck, IconExternalLink, IconPlay, IconQueue, IconShieldAlert } from "./icons.js";
+import {
+  MIN_PEAK_BPS,
+  PeakHoldYAxis,
+  computeMonotoneCubicSegments,
+  evaluateCubicBezierY,
+} from "./monotoneCubic.js";
+import { Float32RingBuffer } from "./ringBuffer.js";
+import { SegmentBarCanvas } from "./SegmentBarCanvas.js";
 import { SpeedChartCanvas } from "./SpeedChartCanvas.js";
 import { SpeedSparkline } from "./SpeedSparkline.js";
 import { VortexLogo } from "./VortexLogo.js";
@@ -105,6 +114,8 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
       path.resolve(uiRoot, "src/shared/ui/ErrorBoundaries.tsx"),
       path.resolve(uiRoot, "src/shared/ui/VtxErrorCard.tsx"),
       path.resolve(uiRoot, "src/shared/ui/FileTypeBadge.tsx"),
+      path.resolve(uiRoot, "src/shared/ui/icons.tsx"),
+      path.resolve(uiRoot, "src/shared/ui/SegmentBarCanvas.tsx"),
       path.resolve(uiRoot, "src/shared/ui/SpeedChartCanvas.tsx"),
       path.resolve(uiRoot, "src/shared/ui/SpeedSparkline.tsx"),
       path.resolve(uiRoot, "src/shared/ui/VortexLogo.tsx"),
@@ -294,7 +305,7 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
     );
     expect(badgeHtml).toContain("vtx-file-badge-program");
     expect(badgeHtml).not.toContain("vtx-file-badge-archive");
-    expect(badgeHtml).toContain('stroke-width="1.75"');
+    expect(badgeHtml).toContain('stroke-width="1.5"');
     expect(badgeHtml).not.toContain("style=");
 
     // 2. Video badge uses CSS class (no hardcoded #a78bfa or inline style); bz2 recognized as archive
@@ -341,6 +352,12 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
       beginPath: vi.fn(),
       moveTo: vi.fn((x: number, y: number) => plottedCoords.push([x, y])),
       lineTo: vi.fn((x: number, y: number) => plottedCoords.push([x, y])),
+      bezierCurveTo: vi.fn(
+        (cp1x: number, cp1y: number, cp2x: number, cp2y: number, x: number, y: number) => {
+          plottedCoords.push([cp1x, cp1y], [cp2x, cp2y], [x, y]);
+        },
+      ),
+      arc: vi.fn(),
       closePath: vi.fn(),
       stroke: vi.fn(),
       fill: vi.fn(),
@@ -402,5 +419,279 @@ describe("Shared UI Hardening, CSP, WCAG 2.2 AA & Boot Hydration (C4-016, C4-030
     const logoHtml = renderToStaticMarkup(createElement(VortexLogo, { size: 32 }));
     expect(logoHtml).toContain('aria-hidden="true"');
     expect(logoHtml).toContain("var(--vtx-");
+  });
+
+  it("Float32RingBuffer handles wrap-around, O(1) version bump, NaN/Infinity/negative clamping and max() (UI-02)", () => {
+    const ring = new Float32RingBuffer(4);
+    expect(ring.capacity).toBe(4);
+    expect(ring.length).toBe(0);
+    expect(ring.version).toBe(0);
+    expect(ring.max()).toBe(0);
+    expect(ring.latest()).toBe(0);
+
+    ring.push(Number.NaN);
+    ring.push(Number.POSITIVE_INFINITY);
+    ring.push(-42);
+    ring.push(12_500_000);
+    expect(ring.length).toBe(4);
+    expect(ring.version).toBe(4);
+    expect([ring.at(0), ring.at(1), ring.at(2), ring.at(3)]).toEqual([0, 0, 0, 12_500_000]);
+    expect(ring.max()).toBe(12_500_000);
+    expect(ring.latest()).toBe(12_500_000);
+
+    // Wrap-around overwrites oldest samples in FIFO chronological order
+    ring.push(4_000_000);
+    ring.push(8_000_000);
+    expect(ring.length).toBe(4);
+    expect(ring.version).toBe(6);
+    expect([ring.at(0), ring.at(1), ring.at(2), ring.at(3)]).toEqual([
+      0, 12_500_000, 4_000_000, 8_000_000,
+    ]);
+    expect(ring.latest()).toBe(8_000_000);
+
+    ring.clear();
+    expect(ring.length).toBe(0);
+    expect(ring.version).toBe(7);
+    expect(ring.max()).toBe(0);
+    expect(ring.latest()).toBe(0);
+  });
+
+  it("monotoneCubic guarantees zero negative overshoot on 40 MiB/s -> 0 step drops and PeakHoldYAxis enforces 30-tick hold + 0.94 decay (UI-02)", () => {
+    const drop = [41_943_040, 41_943_040, 40_894_464, 0, 0, 20_971_520, 0];
+    const pts = drop.map((y, idx) => ({ x: idx * 10, y }));
+    const segs = computeMonotoneCubicSegments(pts, { min: 0, max: 41_943_040 });
+    expect(segs.length).toBe(drop.length - 1);
+
+    for (const seg of segs) {
+      const segMin = Math.min(seg.y0, seg.y1);
+      const segMax = Math.max(seg.y0, seg.y1);
+      expect(seg.cp1y).toBeGreaterThanOrEqual(0);
+      expect(seg.cp2y).toBeGreaterThanOrEqual(0);
+      expect(seg.cp1y).toBeGreaterThanOrEqual(segMin - 1e-6);
+      expect(seg.cp1y).toBeLessThanOrEqual(segMax + 1e-6);
+      expect(seg.cp2y).toBeGreaterThanOrEqual(segMin - 1e-6);
+      expect(seg.cp2y).toBeLessThanOrEqual(segMax + 1e-6);
+      for (let step = 0; step <= 20; step += 1) {
+        const y = evaluateCubicBezierY(seg, step / 20);
+        expect(y).toBeGreaterThanOrEqual(0);
+        expect(y).toBeLessThanOrEqual(41_943_040 + 1e-3);
+      }
+    }
+
+    // PeakHoldYAxis: instant upward expansion, 30-tick hold, then 0.94 decay when < 0.65 * peak
+    const axis = new PeakHoldYAxis();
+    expect(axis.peakBps).toBe(MIN_PEAK_BPS);
+    expect(axis.update(41_943_040)).toBe(41_943_040);
+
+    // 30 ticks at 10 MiB/s (< 0.65 * 40 MiB/s) MUST hold peak unchanged
+    for (let tick = 0; tick < 30; tick += 1) {
+      expect(axis.update(10_485_760)).toBe(41_943_040);
+    }
+    // Tick 31 triggers 0.94 smooth decay
+    const decayed = axis.update(10_485_760);
+    expect(decayed).toBeCloseTo(41_943_040 * 0.94, 3);
+    // Floor stays clamped at MIN_PEAK_BPS (1 MiB/s)
+    for (let i = 0; i < 200; i += 1) {
+      axis.update(0);
+    }
+    expect(axis.peakBps).toBe(MIN_PEAK_BPS);
+  });
+
+  it("SegmentBarCanvas renders single & multi-lane variants with RTL mirroring, DPR coalescing, and VortexLogo yields unique useId() gradients (UI-02)", async () => {
+    // 1. Bespoke 1.5px SVG icons & RTL directional flip classes
+    const extHtml = renderToStaticMarkup(createElement(IconExternalLink, { size: 16 }));
+    const queueHtml = renderToStaticMarkup(createElement(IconQueue, { size: 16 }));
+    const checkHtml = renderToStaticMarkup(createElement(IconCheck, { size: 16 }));
+    const shieldHtml = renderToStaticMarkup(createElement(IconShieldAlert, { size: 16 }));
+    const playHtml = renderToStaticMarkup(createElement(IconPlay, { size: 16 }));
+    expect(extHtml).toContain('stroke-width="1.5"');
+    expect(extHtml).toContain('aria-hidden="true"');
+    expect(extHtml).toContain('focusable="false"');
+    expect(extHtml).toContain("vtx-icon-rtl-flip");
+    expect(queueHtml).toContain("vtx-icon-rtl-flip");
+    expect(checkHtml).not.toContain("vtx-icon-rtl-flip");
+    expect(shieldHtml).not.toContain("vtx-icon-rtl-flip");
+    expect(playHtml).not.toContain("vtx-icon-rtl-flip");
+
+    // 2. Two simultaneously mounted VortexLogo instances MUST produce strictly disjoint gradient IDs
+    const dualLogoHtml = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        createElement(VortexLogo, { size: 32 }),
+        createElement(VortexLogo, { size: 48 }),
+      ),
+    );
+    const ids = Array.from(dualLogoHtml.matchAll(/<linearGradient[^>]*\sid="([^"]+)"/g)).map(
+      (m) => m[1],
+    );
+    expect(ids.length).toBe(10);
+    expect(new Set(ids).size).toBe(10);
+    expect(dualLogoHtml).toContain("#d95b26");
+
+    // 3. SegmentBarCanvas variant="single" & variant="lanes" under RTL + DPR resize coalescing + RingBuffer charts
+    const dom = new JSDOM(
+      `<!doctype html><html lang="ar" dir="rtl"><body><div id="root"></div></body></html>`,
+      { url: "http://tauri.localhost/" },
+    );
+    const actGlobal = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean | undefined };
+    const prevAct = actGlobal.IS_REACT_ACT_ENVIRONMENT;
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    actGlobal.IS_REACT_ACT_ENVIRONMENT = true;
+    Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true });
+    Object.defineProperty(globalThis, "document", {
+      value: dom.window.document,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "devicePixelRatio", { value: 2, configurable: true });
+
+    const rects: Array<readonly [number, number, number, number]> = [];
+    const arcs: Array<readonly [number, number, number]> = [];
+    const beziers: number[] = [];
+    let widthSets = 0;
+    const canvasProto = dom.window.HTMLCanvasElement.prototype;
+    const origWidthDesc = Object.getOwnPropertyDescriptor(canvasProto, "width");
+    let backingW = 0;
+    Object.defineProperty(canvasProto, "width", {
+      get() {
+        return backingW;
+      },
+      set(v: number) {
+        widthSets += 1;
+        backingW = v;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(canvasProto, "getContext", {
+      value: () => ({
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        fillRect: vi.fn((x: number, y: number, w: number, h: number) => rects.push([x, y, w, h])),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        bezierCurveTo: vi.fn(
+          (cp1x: number, cp1y: number, cp2x: number, cp2y: number, x: number, y: number) => {
+            beziers.push(cp1x, cp1y, cp2x, cp2y, x, y);
+          },
+        ),
+        arc: vi.fn((x: number, y: number, r: number) => arcs.push([x, y, r])),
+        closePath: vi.fn(),
+        stroke: vi.fn(),
+        fill: vi.fn(),
+        save: vi.fn(),
+        restore: vi.fn(),
+        createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        globalAlpha: 1,
+      }),
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "requestAnimationFrame", {
+      value: (cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      },
+      configurable: true,
+    });
+
+    try {
+      const container = dom.window.document.getElementById("root");
+      if (container === null) throw new Error("Missing #root");
+      const root = createRoot(container);
+
+      const bins = new Uint8Array(512);
+      // Lane 0: bins 0..31 completed, bin 32..39 active worker 2 (mirrored near right edge in RTL!)
+      for (let i = 0; i < 32; i += 1) bins[i] = 1;
+      for (let i = 32; i < 40; i += 1) bins[i] = 2;
+
+      const ring = new Float32RingBuffer(16);
+      ring.push(5_000_000);
+      ring.push(25_000_000);
+      ring.push(40_000_000);
+      ring.push(0);
+
+      await act(async () => {
+        root.render(
+          createElement(
+            "div",
+            null,
+            createElement(SegmentBarCanvas, {
+              bins,
+              theme: "dark",
+              ariaLabel: "Single bar",
+              variant: "single",
+            }),
+            createElement(SegmentBarCanvas, {
+              bins,
+              theme: "dark",
+              ariaLabel: "Multi-lane bar",
+              variant: "lanes",
+              activeWorkers: 6,
+            }),
+            createElement(SpeedChartCanvas, {
+              samplesBps: ring,
+              sampleVersion: ring.version,
+              theme: "dark",
+              ariaLabel: "Ring speed chart",
+            }),
+            createElement(SpeedSparkline, {
+              samples: ring,
+              sampleVersion: ring.version,
+            }),
+          ),
+        );
+      });
+
+      // Multi-lane RTL active frontier dot MUST appear near the right side (x > 256 on 512px width)
+      expect(arcs.some(([x]) => x > 256)).toBe(true);
+      // Monotone cubic Bezier curves emitted for RingBuffer charts with finite coords
+      expect(beziers.length).toBeGreaterThanOrEqual(12);
+      expect(beziers.every((n) => Number.isFinite(n))).toBe(true);
+
+      // Re-rendering SegmentBarCanvas alone with same dimensions/DPR causes 0 backing-store reallocs
+      await act(async () => {
+        root.render(
+          createElement(SegmentBarCanvas, {
+            bins,
+            theme: "dark",
+            ariaLabel: "Multi-lane bar",
+            variant: "lanes",
+            activeWorkers: 6,
+          }),
+        );
+      });
+      const setsBeforeTicks = widthSets;
+      for (let tick = 0; tick < 5; tick += 1) {
+        const nextBins = new Uint8Array(bins);
+        nextBins[40 + tick] = 2;
+        await act(async () => {
+          root.render(
+            createElement(SegmentBarCanvas, {
+              bins: nextBins,
+              theme: "dark",
+              ariaLabel: "Multi-lane bar",
+              variant: "lanes",
+              activeWorkers: 6,
+            }),
+          );
+        });
+      }
+      expect(widthSets).toBe(setsBeforeTicks);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      if (origWidthDesc !== undefined) {
+        Object.defineProperty(canvasProto, "width", origWidthDesc);
+      }
+      actGlobal.IS_REACT_ACT_ENVIRONMENT = prevAct;
+      Object.defineProperty(globalThis, "window", { value: prevWin, configurable: true });
+      Object.defineProperty(globalThis, "document", { value: prevDoc, configurable: true });
+    }
   });
 });

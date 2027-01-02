@@ -10,12 +10,17 @@
 
 import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, ExternalLink, Film, Trash2 } from "lucide-react";
 import {
   vortexApi,
   type ClipboardUrlDetectedDto,
   type StagedDownloadDto,
 } from "../../bindings/client.js";
+import {
+  IconAlertTriangle,
+  IconExternalLink,
+  IconFileVideo,
+  IconTrash,
+} from "../../shared/ui/icons.js";
 import { useFocusTrap } from "../../shared/ui/useFocusTrap.js";
 import {
   ConfirmModalFooter,
@@ -112,7 +117,7 @@ export function SmartConfirmModal({
         (st.activeStaged.burst_quarantined || stagedQueue.length > 1) && (
           <div role="alert" className="vtx-burst-banner">
             <div className="vtx-burst-text">
-              <AlertTriangle size={16} aria-hidden="true" />
+              <IconAlertTriangle size={16} />
               <span>{t("confirm.burstBanner")}</span>
             </div>
             {stagedQueue.length > 1 && (
@@ -129,7 +134,7 @@ export function SmartConfirmModal({
                   }
                 }}
               >
-                <Trash2 size={14} aria-hidden="true" />
+                <IconTrash size={14} />
                 <span>{t("confirm.discardAll", { count: stagedQueue.length })}</span>
               </button>
             )}
@@ -147,7 +152,7 @@ export function SmartConfirmModal({
         {st.isMediaClipboardMode && (
           <div role="status" className="vtx-shield-banner vtx-shield-safe">
             <div className="vtx-shield-icon">
-              <Film size={20} aria-hidden="true" />
+              <IconFileVideo size={20} />
             </div>
             <div className="vtx-shield-body">
               <div className="vtx-shield-title">{t("confirm.mediaModeTitle")}</div>
@@ -163,7 +168,7 @@ export function SmartConfirmModal({
         {st.isInteractiveViewer && HTTP_URL_RE.test(st.url.trim()) && (
           <div className="vtx-flex-end">
             <button type="button" className="vtx-btn" onClick={() => void st.handleOpenInBrowser()}>
-              <ExternalLink size={14} aria-hidden="true" />
+              <IconExternalLink size={14} />
               <span>{t("confirm.openInBrowser")}</span>
             </button>
           </div>

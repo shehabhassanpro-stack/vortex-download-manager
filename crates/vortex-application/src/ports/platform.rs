@@ -171,6 +171,13 @@ pub trait DesktopShellPort: Send + Sync {
     /// Queries free bytes available on the volume hosting `target_dir` (`GetDiskFreeSpaceExW` on Windows).
     fn free_disk_bytes(&self, target_dir: &Path, trace_id: TraceId) -> Option<u64>;
 
+    /// Queries `(free_bytes, total_bytes)` on the volume hosting `path` (`GetDiskFreeSpaceExW` on Windows — `UI-03`).
+    ///
+    /// Defaults to `None` so existing platform test mocks remain source-compatible.
+    fn volume_space_stats(&self, _path: &Path) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Opens the native OS folder picker dialog (`IFileOpenDialog` / `FOS_PICKFOLDERS` on Windows — `P1.5-T05`).
     ///
     /// # Errors
