@@ -1,8 +1,9 @@
 # ADR-021: محرك السرعة القصوى — التجميع المستقل لكل عامل بـ Overlapped IOCP، النقل الهجين HTTP/2 عالي الـ BDP، والتوسع التكيّفي الذكي
 
-- **Status:** Accepted (Implemented & Verified ✅ — Phase 1.7; extended by [ADR-022](./0022-zero-stall-pipelined-io-and-steady-line-rate.md) in Phase 1.8 for zero-stall steady line-rate)
-- **Date:** 2026-11-27
-- **Extends:** ADR-007, ADR-009
+- **Status:** Accepted & Implemented (`Phase 1.7` + Waves 2/3/5 ✅)
+- **Date:** 2026-11-27 (Updated: 2027-01-02)
+- **Extends:** [ADR-007](./0007-positional-writes-no-assembling.md), [ADR-009](./0009-dynamic-segmentation-endgame-aimd.md)
+- **Extended by:** [ADR-022](./0022-zero-stall-pipelined-io-and-steady-line-rate.md)
 
 ## Context
 
@@ -20,19 +21,19 @@
 
 ## Considered Options
 
-1. **الحل المتكامل المعتمد (`Per-Worker 2–4 MiB Aligned Coalescing + Concurrent Overlapped IOCP + Decoupled 512 KiB Read Buffer + High-BDP HTTP/2 + BBR/Gradient2 Auto-Scaler + Multi-IP Striping + Lock-Free Hot Path + End-Game Hedging`):**
-   - كل عامل يجمّع `2–4 MiB` محاذاة لـ `4 KiB` محلياً ثم يرسلها لكتابة موضعية متوازية عبر `FILE_FLAG_OVERLAPPED` مع Semaphore موزون بالبايتات (`32–64 MiB`).
-   - فصل فحص الترويسات (`≤ 64 KiB` / `≤ 100` ترويسة) عن مخزن قراءة البيانات (`256–512 KiB`)، وتفعيل `ALPN: ["h2", "http/1.1"]` مع نوافذ HTTP/2 ضخمة (`16 MiB` للتيار / `64 MiB` للاتصال) واتصالات H2 متعددة.
-   - قصر خفض التوازي الصارم على `403`/`429`/`503` فقط (دون `NetConnectionLost`)، وترقية الكاش إلى `SmartHostProfileCache` (`hard_cap` مع `Half-Open Probe` + `proven_optimal_workers`)، وتفعيل توسع ديناميكي `BBR/Gradient2` (`1..32` اتصالاً عبر `WSAIoctl(SIO_TCP_INFO)`), وتوزيع Round-Robin على كل Edge IPs، و`End-Game Hedged Requests` لآخر `2%`.
+1. **الحل المتكامل المعتمد (`Per-Worker 2 MiB AlignedSlabPool + Win32 IocpDispatcher + Global 32 MiB EngineWriteBudget + Decoupled 512 KiB Read Buffer + High-BDP HTTP/2 (.adaptive_window(false)) + BBR/Gradient2 Auto-Scaler + Multi-IP Striping + Lock-Free Hot Path + End-Game Hedging`):**
+   - كل عامل يجمّع شرائح `2 MiB` محاذاة لـ `4 KiB` من **`AlignedSlabPool`** (`crates/vortex-io/src/slab.rs`, `Bytes::from_owner`) ثم يرسلها لكتابة موضعية متوازية حقيقية عبر Win32 **`IocpDispatcher`** (`CreateIoCompletionPort` + `GetQueuedCompletionStatusEx` في `crates/vortex-io/src/iocp.rs`) محكومة بميزانية عالمية على مستوى العملية **`EngineWriteBudget`** (`32 MiB` مشتركة بين جميع التحميلات النشطة — `C2-038`/`C2-051`).
+   - فصل فحص الترويسات (`.max_header_size(64 KiB)` في `crates/vortex-net/src/connector/dial.rs` / `≤ 100` ترويسة — `TH-27`) عن مخزن قراءة البيانات (`512 KiB`) وتقييد `BufferedProbeStream` بـ `16 MiB`، وتفعيل `ALPN: ["h2", "http/1.1"]` مع نوافذ HTTP/2 ضخمة (`16 MiB` للتيار / `64 MiB` للاتصال) و**`.adaptive_window(false)`** صراحةً في `crates/vortex-net/src/connector/h2_pool.rs` (تحذير `C3-004`: استدعاء `.adaptive_window(true)` في `hyper 1.13` يطمس النوافذ ويُعيدها إلى `65,535 B`!).
+   - قصر خفض التوازي الصارم على `403`/`429`/`503` فقط (دون `NetConnectionLost`)، وترقية الكاش إلى `SmartHostProfileCache` (`hard_cap` مع `Half-Open Probe` + `proven_optimal_workers`)، وتفعيل توسع ديناميكي `BBR/Gradient2` (`1..32` اتصالاً عبر `WSAIoctl(SIO_TCP_INFO)` و`60s WindowedMinFilter`)، وتوزيع Round-Robin على كل Edge IPs، و`End-Game Hedged Requests` لآخر `2%`.
 2. **زيادة عدد الاتصالات الثابت عشوائياً إلى 32 مع الإبقاء على نفس مسار القرص و`hyper`:**
    - سيزيد تنافس الأقفال وتدمير التجميع في القرص ويسبّب Bufferbloat وحظر WAF على المواقع الحساسة.
 
 ## Decision
 
-اعتماد **الخيار (1)** بالكامل وتنفيذه في **`Phase 1.7`** وفق المواصفة المرجعية [Ultra-High-Throughput-Engine-Spec.md](../Ultra-High-Throughput-Engine-Spec.md) كمرحلة تسريع جوهرية قبل `Phase 2`.
+اعتماد **الخيار (1)** بالكامل وتنفيذه في **`Phase 1.7`** وتحصينه بالكامل في **`Waves 2–3`** وفق المواصفة المرجعية [Ultra-High-Throughput-Engine-Spec.md](../Ultra-High-Throughput-Engine-Spec.md).
 
 ## Consequences
 
-- **إيجابيات:** قفزة هائلة في سرعة التحميل واستقرارها على جميع أنواع المواقع والخطوط السريعة (100 Mbps – 10 Gbps)، تخفيض `> 99%` في استدعاءات نواة Windows للقرص، قضاء نهائي على تباطؤ `99%`، وحماية كاملة للخوادم المقيدة (`Pixeldrain`) ولطبقات الأمان `TH-26..TH-33`.
-- **سلبيات ومقايضات:** ارتفاع طفيف ومضبوط في ذاكرة التحميل النشط (`32–64 MiB` عبر Byte-Weighted Semaphore لكل تحميل نشط — يبقى أقل بكثير من ميزانية `< 150 MB` ولا يمس ذاكرة الخمول `< 45 MB` لأن كل الشرائح تُعاد للـ Pool وتُفرَّغ فور التوقف).
-- **التحقق والفرض:** اختبارات آلية في `tools/test-lab` و`tools/bench` تثبت: (أ) متوسط حجم كتابة `≥ 1.5 MiB` و`≤ 64` استدعاء لـ `64 MiB` بـ 8 عمال، (ب) عدم تسمم الكاش عند `NetConnectionLost` عابر، (ج) توسع `BBR/Gradient2` على `/per-conn-cap`، (د) عمل `End-Game Hedged Requests` على `/tail-straggler`، (هـ) عمل `HTTP/2` عالي الـ BDP مع رفض `Header Bomb` (`TH-27`)، (و) عدم تراجع اختبار `Pixeldrain` 1-stream وجميع اختبارات الأمان.
+- **إيجابيات:** قفزة هائلة في سرعة التحميل واستقرارها على جميع أنواع المواقع والخطوط السريعة (100 Mbps – 10 Gbps)، تخفيض `> 99%` في استدعاءات نواة Windows للقرص عبر `IocpDispatcher` و`AlignedSlabPool`، قضاء نهائي على تباطؤ `99%`، وحماية كاملة للخوادم المقيدة (`Pixeldrain`) ولطبقات الأمان `TH-26..TH-33`.
+- **سلبيات ومقايضات:** ارتفاع طفيف ومضبوط في ذاكرة التحميل النشط (`32 MiB` عبر `EngineWriteBudget` العالمي لكل العملية — يبقى أقل بكثير من ميزانية `< 150 MB` ولا يمس ذاكرة الخمول `< 45–60 MiB` لأن كل الشرائح تُعاد للـ `AlignedSlabPool` فور اكتمال الكتابة أو التوقف).
+- **التحقق والفرض:** اختبارات `tools/test-lab` ووظيفة **`mvp-budgets`** المُشغَّلة في `.github/workflows/ci.yml` (`tools/bench/tests/mvp_budgets.rs` شاملة قياس `< 5%` CPU عند `1 Gbps` عبر `GetProcessTimes` + تفريغ `20 GiB` + `3` حزم Criterion في `tools/bench/benches/`)، واختبارات `vortex-io` (`iocp.rs`, `slab.rs`) و`vortex-net` (`h2_pool.rs` نوافذ `16/64 MiB` بلا `.adaptive_window(true)` + رفض `Header Bomb` `TH-27`) و`vortex-engine` (`Pixeldrain` 1-stream و`r2_t06_remediation_harness.rs`).

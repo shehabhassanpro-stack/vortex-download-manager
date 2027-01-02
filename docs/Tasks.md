@@ -887,7 +887,7 @@ flowchart LR
   - **Defects (`6`):** `C5-035`, `C5-036`, `C5-037`, `C5-038`, `C5-039`, `C5-040`
   - **Blueprints & Gates:** `BP05 §2.6.3` (`D5-G07`..`D5-G11`, `BP05 §5.3`)
   - **Verify (PS 5.1):** `git grep -nE "UnsupportedCapability|cmd_confirm_staged_download|VortexConnector::call|ProgressPanel\.tsx" docs/Protocol-Spec.md docs/Threat-Model.md docs/Cybersecurity-Layers-And-Misuse-Prevention-Spec.md docs/Smart-Capture-And-Anti-Abuse-Spec.md docs/Host-Resilience-And-Contract-Integrity-Spec.md; if ($LASTEXITCODE -eq 0) { exit 1 } else { $global:LASTEXITCODE = 0 }`
-- [ ] **`R5-T14`** **Wave 5C `docs/adr/README.md` + `ADR-0001..0022` Truth Sync & Automated `scripts/check-docs-truth.ps1` Final CI Gate** *(Tier: `Neon high`)*
+- [x] **`R5-T14`** **Wave 5C `docs/adr/README.md` + `ADR-0001..0022` Truth Sync & Automated `scripts/check-docs-truth.ps1` Final CI Gate** *(Tier: `Neon high`)*
   - **Scope:** `docs/adr/README.md`, `docs/adr/0001-*.md` through `docs/adr/0022-*.md` *(canonical `crates/vortex-platform/src/lifecycle.rs:267-280` for `C5-045`/`ADR-017`)*, new `scripts/check-docs-truth.ps1`, wire into `justfile` & `.github/workflows/ci.yml`.
   - **Defects (`8`):** `C5-041`, `C5-042`, `C5-043`, `C5-044`, `C5-045`, `C5-046`, `C5-047`, `C5-048`
   - **Blueprints & Gates:** `BP05 §2.6.3, §2.6.4` (`D5-G12`..`D5-G18`, `BP05 §5.3`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 56 | 0 | 2 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 57 | 0 | 1 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **192** | **3** | **34** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **193** | **3** | **33** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

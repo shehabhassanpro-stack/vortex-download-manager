@@ -1,7 +1,7 @@
 # ADR-011: عدم دعم كسر حماية DRM أو تجاوز CAPTCHA نهائياً
 
-- **Status:** Accepted
-- **Date:** 2026-11-25
+- **Status:** Accepted & Implemented
+- **Date:** 2026-11-25 (Updated: 2027-01-02)
 
 ## Context
 بعض منصات البث المدفوعة تحمي محتواها بأنظمة DRM (مثل Widevine وPlayReady وFairPlay) أو بوابات CAPTCHA/مكافحة الروبوتات.

@@ -107,6 +107,9 @@ build-ext-all:
     pnpm build:ext
     pnpm build:ext:firefox
 
-# Note: R5-T14 adds the `check-docs-truth` recipe (`scripts/check-docs-truth.ps1`) and wires it into `ci`.
+# Verify 100% Zero-Stale-Docs, ErrorCode parity, Tasks.md arithmetic & ADR index parity (C5-027..C5-048 / R5-T14)
+check-docs-truth:
+    powershell -NoLogo -ExecutionPolicy Bypass -File scripts/check-docs-truth.ps1
+
 # Run full local CI parity gate
-ci: fmt-check check check-bindings lint test arch-check verify-ffmpeg-license build-ext-all audit
+ci: fmt-check check check-bindings lint test arch-check verify-ffmpeg-license check-docs-truth build-ext-all audit

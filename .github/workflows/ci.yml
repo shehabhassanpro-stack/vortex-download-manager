@@ -90,7 +90,9 @@ jobs:
         shell: pwsh
         run: ./tools/ffmpeg-min-build/verify-gpl-compliance.ps1
 
-      # Note: R5-T14 adds the `scripts/check-docs-truth.ps1` verification step here once created.
+      - name: Verify Zero-Stale-Docs, ErrorCode & ADR truth parity (C5-027..C5-048)
+        shell: pwsh
+        run: ./scripts/check-docs-truth.ps1
 
       - name: Run full workspace test suite (16 non-bench crates)
         run: cargo nextest run --workspace --all-features --exclude vortex-bench --locked
