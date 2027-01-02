@@ -1,8 +1,11 @@
 # 🎨 Vortex Download Manager — نظام التصميم وتجربة المستخدم (Design System & UI/UX Spec)
 
-> **الإصدار:** `1.1 (Synchronized with Phase 1.5 Creative UI & Phase 1.6 Misuse Prevention)` — **الإلهام:** Microsoft Fluent 2 × دقة Linear/Raycast × بساطة IDM الأيقونية.
-> **القاعدة الذهبية:** مستخدم جديد يثبّت Vortex ويحمّل أول ملف في **< 60 ثانية** دون فتح الإعدادات، مع دعم أصيل من الدرجة الأولى للعربية (**RTL**) والإنجليزية (**LTR**)، وبسلاسة **60 FPS** لقائمة من 10,000+ تحميل.
-> **المواصفات التكميلية:** [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md) · [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) · [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md).
+> **الإصدار:** `2.0 (Post-Wave-5 Hardened — Phase 1.5..1.8 + Wave 4/5 Shipped ✅; Remaining v1.0 Visual Overhaul Scoped to Stage PR-2 / P2-T17)` — **الإلهام:** Microsoft Fluent 2 × دقة Linear/Raycast × بساطة IDM الأيقونية.
+> **اللغة الافتراضية والقاعدة الذهبية:** لغة الواجهة الافتراضية في التطبيق والإضافة الثنائية (`chrome-mv3` & `firefox-mv3`) هي **الإنجليزية (`"en"` LTR — `P1.8-T11`)** مع دعم أصيل كامل وتبديل حي فوري للعربية (**`"ar"` RTL** بـ `100%` CSS Logical Properties) وسلاسة **60 FPS** لقائمة من `10,000+` تحميل.
+> **حدود `v0.1.1` المُنجَزة مقابل `Stage PR-2 (P2-T17)`:**
+> - **مُنجَز ومُتحقَّق منه حالياً (`Post-Wave-5` ✅):** `11` ملف CSS معياري (Vanilla CSS Logical Properties بديلاً عن الملف الموحّد السابق) + براميل FSD (`features/*/index.ts`) + React 19 `useId()` + صفر أنماط مضمّنة (`style-src 'self'`) + تباين **WCAG 2.2 AA `>= 4.5:1`** + ارتفاع صف موحّد **`56px`** (`--vtx-row-height` / `DOWNLOAD_ROW_HEIGHT_PX`) + زوايا موحّدة `8/10/14px` + جدول WAI-ARIA `role="grid"` باختيار متعدد و`tabIndex` متنقل + حوار الحذف الدائم `Shift+Delete` (`PermanentDeleteDialog`) + `LinkRefreshPanel` + `ClipboardBanner` + `InspectorIntegrityPanel` + `ExecutableLaunchDialog` (`56` امتداداً) + مظهر `"system"` / `"dark"` / `"light"` + الكبسولة العائمة (`Closed Shadow DOM`) في Chromium وFirefox.
+> - **مخطط لـ `Stage PR-2 (Charcoal/Copper Visual Overhaul + P2-T17)`:** تحديث لوحة الألوان Charcoal/Copper، خامات `Mica Alt` (`Effect::Tabbed`) / `Acrylic` وتتبع لون Accent لنظام Windows *(حالياً `Effect::Mica` فقط مع بديل صلب)*، نافذة تحميل YouTube/Playlist المكتبية، نافذة الدفعات بالأنماط (`Ctrl+Shift+N`)، صفحة الإعدادات الكاملة القابلة للبحث، معالج الترحيب (3 خطوات)، وكبسولة التقدم المكتبية المصغرة.
+> **المراجع المرتبطة:** [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md) · [Smart-Capture-And-Anti-Abuse-Spec.md](./Smart-Capture-And-Anti-Abuse-Spec.md) · [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md).
 
 ---
 
@@ -23,29 +26,28 @@
 - **توحيد السطوع الإدراكي عبر فضاء `OKLCH`:** تُعرَّف جميع ألوان الحالات بسطوع إدراكي متوازن حتى لا يصرخ أي لون في عين المستخدم، مع تحقيق تباين **WCAG 2.2 AA (≥ 4.5:1 للنصوص و≥ 3:1 للعناصر)**.
 - **الهدوء البصري (Single Focal Point & Progressive Action Reveal):** زر واحد فقط يحمل اللون الأساسي المشبع في كل نافذة؛ وصفوف التحميل غير النشطة تخفي أزرار الإجراءات الثانوية حتى مرور الماوس أو التركيز بلوحة المفاتيح.
 
-| Token | الوضع الفاتح (Light — Hex / OKLCH) | الوضع الداكن (Dark — Hex / OKLCH) | الاستخدام |
+| Token | الوضع الفاتح (Light — `tokens.css` الحي) | الوضع الداكن (Dark — `tokens.css` الحي) | الاستخدام |
 |---|---|---|---|
-| `--vtx-brand-primary` | `#4F46E5` (`oklch(0.51 0.23 277)`) | `#7C7BFF` (`oklch(0.66 0.19 277)`) | الزر الأساسي، مؤشر التحديد، شعار الإعصار |
-| `--vtx-brand-hover` | `#4338CA` (`oklch(0.46 0.22 277)`) | `#9190FF` (`oklch(0.71 0.17 277)`) | حالة التحويم (Hover) |
-| `--vtx-brand-subtle` | `rgba(79,70,229,0.10)` | `rgba(124,123,255,0.15)` | خلفية العنصر النشط في القائمة الجانبية |
-| `--vtx-bg-canvas` | `#F5F6F8` (أو شفاف مع Mica Alt) | `#13151A` (أو شفاف مع Mica Alt) | خلفية النافذة الرئيسية المريحة للعين |
+| `--vtx-brand-primary` | `#4F46E5` (`oklch(0.51 0.23 277)` عبر `@supports`) | `#8D8CFF` (`oklch(0.68 0.18 277)` عبر `@supports`؛ النص `--vtx-brand-on-primary: #0F1117`) | الزر الأساسي، مؤشر التحديد، شعار الإعصار |
+| `--vtx-brand-hover` | `#4338CA` (`oklch(0.46 0.22 277)`) | `#A09FFF` (`oklch(0.73 0.16 277)`) | حالة التحويم (Hover) |
+| `--vtx-brand-subtle` | `rgba(79,70,229,0.10)` | `rgba(141,140,255,0.15)` | خلفية العنصر النشط في القائمة الجانبية |
+| `--vtx-bg-canvas` | `#F5F6F8` (أو شفاف مع Mica) | `#13151A` (أو شفاف مع Mica) | خلفية النافذة الرئيسية المريحة للعين |
 | `--vtx-bg-surface` | `#FFFFFF` | `#1B1E26` | البطاقات، جدول التحميلات، النوافذ المنبثقة |
-| `--vtx-bg-rail` | `oklch(0.96 0.006 265)` | `oklch(0.17 0.015 265)` | الشريط الجانبي وشريط الحالة السفلي بتكامل ناعم مع Mica |
-| `--vtx-surface-glass` | `rgba(255,255,255,0.82)` + `blur(18px)` | `rgba(27,30,38,0.82)` + `blur(18px)` | النوافذ الحوارية (`SmartConfirmModal` / `SettingsModal`) والكبسولات العائمة |
+| `--vtx-bg-rail` | `#EEF1F6` | `#161922` | الشريط الجانبي وشريط الحالة السفلي بتكامل ناعم مع Mica |
+| `--vtx-surface-glass` | `rgba(255,255,255,0.84)` + `blur(18px)` | `rgba(27,30,38,0.82)` + `blur(18px)` | النوافذ الحوارية (`SmartConfirmModal` / `SettingsModal`) والكبسولات العائمة |
 | `--vtx-bg-elevated` | `#F9FAFB` | `#232732` | القوائم المنسدلة، شريط الأدوات، Hover الصفوف |
 | `--vtx-border-subtle` | `rgba(15,23,42,0.08)` | `rgba(255,255,255,0.08)` | الفواصل الدقيقة |
-| `--vtx-border-strong` | `rgba(15,23,42,0.18)` | `rgba(255,255,255,0.18)` | حقول الإدخال وحواف الأزرار الثانوية |
+| `--vtx-border-strong` | `rgba(15,23,42,0.16)` | `rgba(255,255,255,0.16)` | حقول الإدخال وحواف الأزرار الثانوية |
 | `--vtx-text-primary` | `#111827` | `#ECEFF4` | العناوين وأسماء الملفات (تباين > 12:1، ناعم على OLED) |
 | `--vtx-text-secondary` | `#475569` | `#A3ACB9` | الأحجام، النطاقات، التفاصيل الفرعية (تباين > 5.5:1) |
-| `--vtx-text-muted` | `#5E6D82` | `#8B95A5` | العلامات الثانوية (تباين ≥ 4.5:1 على كل الأسطح) |
-| `--vtx-status-active` | `#2563EB` | `#60A5FA` | 🔵 جاري التحميل |
-| `--vtx-status-success` | `#15803D` | `#4ADE80` | 🟢 مكتمل / التحقق ناجح |
-| `--vtx-status-warning` | `#B45309` | `#FBBF24` | 🟡 متوقف مؤقتاً / يحتاج تحديث رابط |
-| `--vtx-status-danger` | `#C81E1E` | `#F87171` | 🔴 فشل / خطأ قرص |
-| `--vtx-status-queued` | `#7C3AED` | `#C084FC` | 🟣 في الطابور / مجدول |
+| `--vtx-text-muted` | `#4E5B6E` | `#8B95A5` | العلامات الثانوية (تباين WCAG 2.2 AA `≥ 4.5:1` على كل الأسطح) |
+| `--vtx-status-active` | `#1D4ED8` | `#60A5FA` | جاري التحميل (`≥ 4.5:1`) |
+| `--vtx-status-success` | `#146C35` | `#4ADE80` | مكتمل / التحقق ناجح (`≥ 4.5:1`) |
+| `--vtx-status-warning` | `#9A4408` | `#FBBF24` | متوقف مؤقتاً / يحتاج تحديث رابط (`≥ 4.5:1`) |
+| `--vtx-status-danger` | `#C81E1E` (`on-danger: #FFFFFF`) | `#F87171` (`on-danger: #0F1117`) | فشل / خطأ قرص / حذف دائم (`≥ 4.5:1`) |
+| `--vtx-status-queued` | `#7C3AED` | `#C084FC` | في الطابور / مجدول (`≥ 4.5:1`) |
 
-- **مواد Windows 11:** تفعيل **Mica Alt** للنافذة الرئيسية و**Acrylic** للـ Popovers عبر Tauri مع تدهور نظيف إلى `--vtx-bg-canvas` الصلب على Windows 10 أو عند إيقاف الشفافية في إعدادات النظام.
-- خيار متابعة **لون Accent الخاص بـ Windows** في الإعدادات.
+- **مواد Windows 11:** يُفعّل التطبيق حالياً **`Effect::Mica`** (`apps/desktop/src-tauri/src/webview_policy.rs`) على نافذتي `main` و`confirm` مع تدهور نظيف إلى `--vtx-bg-canvas` الصلب على Windows 10 أو عند تعطيل الشفافية؛ بينما تُستكمل ترقيات **`Mica Alt` (`Effect::Tabbed`) و`Acrylic` وتتبع لون Windows Accent** ضمن **`Stage PR-2 (P2-T17)`**.
 
 ### 2.2 الطباعة والخطوط (Typography)
 
@@ -64,55 +66,48 @@
 
 ### 2.3 الشبكة، المسافات، الأيقونات الشعاعية، والزوايا (Spacing, Vector Icons & Radius)
 - وحدة الأساس: **4px** (`4, 8, 12, 16, 20, 24, 32`).
-- انحناء الزوايا: أزرار وحقول إدخال `8px`، بطاقات وشريط التقدم `10px`، نوافذ منبثقة زجاجية `14px`، شارات الحالة `9999px`.
-- **الأيقونات الشعاعية الموحدة (`lucide-react`):** يُمنع استخدام رموز الـ Emoji النصية داخل واجهة الإنتاج؛ تُستخدم حصراً أيقونات `lucide-react` بسماكة `strokeWidth={1.75}` وشارات أنواع الملفات الملونة (`FileTypeBadge`) مع شعار `VortexLogo` الشعاعي الرسمي.
-- ارتفاع صف التحميل في الجدول: **`56px`** في مساحة العمل الممتدة من الحافة للحافة (`Edge-to-Edge 100vw × 100vh`) لعرض شارة النوع واسم الملف وشريط التقدم المدمج براحة تامة.
+- انحناء الزوايا الموحّد (`packages/design-tokens/tokens.css`): أزرار وحقول إدخال `8px` (`--vtx-radius-control`)، بطاقات وشريط التقدم `10px` (`--vtx-radius-card`)، نوافذ منبثقة زجاجية `14px` (`--vtx-radius-modal`)، شارات الحالة `9999px` (`--vtx-radius-pill`).
+- **الأيقونات الشعاعية الموحدة (`lucide-react`):** يُمنع استخدام رموز الـ Emoji النصية داخل واجهة الإنتاج؛ تُستخدم حصراً أيقونات `lucide-react` بسماكة `strokeWidth={1.75}` وشارات أنواع الملفات الملونة (`apps/desktop/ui/src/shared/ui/FileTypeBadge.tsx` بأولوية أمنية لسجل الـ `56` امتداداً تنفيذياً: `Cpu`, `Film`, `Music`, `FileArchive`, `FileText`, `ImageIcon`, `FileBox`) مع شعار `VortexLogo.tsx` الشعاعي المتطابق 1:1 مع `assets/vortex-logo.svg`.
+- ارتفاع صف التحميل الموحّد في الجدول: **`56px`** (`--vtx-row-height: 56px` في `tokens.css` و`DOWNLOAD_ROW_HEIGHT_PX = 56` في `packages/design-tokens/src/index.ts` والمستهلك في `VirtualizedDownloadsTable.tsx`).
 
 ---
 
-## 3. قواعد العربية والـ RTL (First-Class Bidirectional Spec)
+## 3. قواعد الإنجليزية (الافتراضية LTR) والعربية (RTL — First-Class Bidirectional Spec)
 
-1. **Logical Properties فقط:** كل الهوامش والحشوات والحدود تُكتب بـ `inline-start` / `inline-end` (ممنوع `left`/`right`).
-2. **ماذا ينعكس في العربية (RTL) وماذا لا ينعكس:**
+1. **اللغة الافتراضية والتبديل الحي:** تبدأ الواجهة والإضافة افتراضياً بـ **الإنجليزية (`"en"` LTR)** مع تبديل حي فوري إلى **العربية (`"ar"` RTL)** (`shared/i18n/locales/{en,ar}.ts` و`extension/src/lib/i18n.ts`).
+2. **Logical Properties فقط (مفروضة آلياً في CI):** كل الهوامش والحشوات والحدود تُكتب بـ `inline-start` / `inline-end` (ممنوع `left`/`right` في `.ts`/`.tsx`/`.css` على كامل `apps/desktop/ui/` و`extension/` عبر `eslint.config.mjs` و`scripts/check-css-logical.mjs`!).
+3. **ماذا ينعكس في العربية (RTL) وماذا لا ينعكس:**
    - ✅ **ينعكس:** الشريط الجانبي (يصبح يميناً)، ترتيب الأعمدة، أيقونات الاتجاه (الأسهم، "رجوع/تالي"، شريط التقدم يمتد من اليمين لليسار).
-   - ❌ **لا ينعكس (`dir="ltr"` معزول):** عناوين URLs، مسارات الملفات (`D:\Downloads\file.zip`)، أكواد الأخطاء (`VTX-DISK-001`)، قيم Hash (`sha256:...`)، `trace_id`، ومخطط السرعة الزمني (الزمن يتقدم من اليسار لليمين كالمخططات العلمية).
-3. **صيغ الجمع العربية (ICU MessageFormat):** دعم كل الصيغ الست (صفر، مفرد، مثنى، جمع قلة 3–10، 11–99، مئات) في `i18next` (مثال: "ملف واحد"، "ملفان"، "5 ملفات"، "15 ملفاً").
+   - ❌ **لا ينعكس (`dir="ltr"` معزول بـ `.vtx-ltr-isolate`):** عناوين URLs، مسارات الملفات (`D:\Downloads\file.zip`)، أكواد الأخطاء (`VTX-DISK-001`)، قيم Hash (`sha256:...`)، `trace_id`، ومخطط السرعة الزمني.
+4. **صيغ الجمع العربية (ICU MessageFormat):** دعم كل الصيغ الست في `i18next`.
 
 ---
 
 ## 4. مواصفات المكونات الرئيسية (Component Specifications)
 
-### 4.1 صف التحميل (Virtualized Download Row)
-- **الحالات البصرية:** Default · Hover · Selected · Active Downloading (شريط تقدم ناعم مدمج) · Paused · NeedsAttention (يُبرز زر **[🔄 تحديث الرابط]** مباشرة داخل الصف!) · Failed (يعرض السبب المختصر + زر **[إعادة]** + **[تفاصيل]**).
-- **اختيار متعدد:** `Ctrl+Click`، `Shift+Click`، `Ctrl+A` لتنفيذ إيقاف/استئناف/حذف جماعي.
+### 4.1 صف التحميل والجدول الافتراضي (`VirtualizedDownloadsTable.tsx` — WAI-ARIA `role="grid"`)
+- **الحالات البصرية:** Default · Hover · Selected · Active Downloading (شريط تقدم ناعم مدمج) · Paused · NeedsAttention (زر **[تحديث الرابط]** المرتبط بـ `LinkRefreshPanel.tsx`) · Failed (يعرض السبب المختصر + إجراءات `VtxErrorCard`).
+- **اختيار متعدد وتنقّل لوحة المفاتيح (`C4-021` ✅):** `role="grid"` / `aria-multiselectable="true"` مع `tabIndex` متنقل واحد (`ArrowDown`/`ArrowUp`/`Home`/`End`)، `Ctrl+Click`، `Shift+Click`، `Ctrl+A`، و`Enter` محمي ضد الأزرار المتداخلة، بالإضافة لشريط `ClipboardBanner.tsx` ومفتش التحقق التشفيري `InspectorIntegrityPanel.tsx` (`BLAKE3`/`SHA-256`).
 
-### 4.2 خريطة الأجزاء المرئية (512-Bin Canvas Segment Bar)
-- المحرك يرسل `Uint8Array` (512 خانة) حيث كل خانة تحمل حالة: `0 = متبقٍ`، `1 = مكتمل`، `2..33 = نشط بواسطة Worker k`.
-- يُرسم على `<canvas>` بارتفاع `14px` وزوايا مستديرة:
-  - المكتمل: `--vtx-brand-primary`
-  - المتبقي: `--vtx-border-subtle`
-  - رؤوس الـ Workers النشطة: نبضة لونية مميزة (`--vtx-status-active`) توضّح للعين حركة الاتصالات المتوازية في الوقت الحقيقي (نفس المتعة البصرية لـ IDM لكن بدقة 60 FPS!).
+### 4.2 خريطة الأجزاء المرئية (`apps/desktop/ui/src/shared/ui/SegmentBarCanvas.tsx` — 512-Bin Canvas)
+- المحرك يرسل مصفوفة `512` خانة (`SEGMENT_MAP_BINS = 512`) تُرسم على `<canvas>` بارتفاع `14px` وزوايا مستديرة بدقة `60 FPS`.
 
 ### 4.3 نظام عرض الأخطاء (3-Tier Error UX)
 
 | المستوى | متى يُستخدم | الشكل |
 |---|---|---|
-| **Inline / Row Action** | خطأ مرتبط بتحميل واحد (`VTX-RES-002` رابط منتهي، `VTX-DISK-001` قرص ممتلئ) | شارة ملونة + رسالة قصيرة + زر الحل المباشر + سهم "تفاصيل تقنية" (`code` + `trace_id` + زر نسخ). |
-| **Toast Notification** | أحداث عابرة أو نتائج أوامر (حذف مع **تراجع**، بدء تحميل من المتصفح) | يظهر في الزاوية السفلية لمدة 5–6 ثوانٍ (تتوقف المدة عند التحويم). |
-| **Persistent Banner** | حالة عامة للنظام (انقطاع الإنترنت، Degraded Mode عند إعادة اتصال الـ Core، مساحة قرص حرجة < 256MB) | شريط علوي هادئ أعلى الجدول مع زر إجراء مباشر. |
+| **Inline / Row Action** | خطأ مرتبط بتحميل واحد (`VTX-RES-002` رابط منتهي، `VTX-DISK-001` قرص ممتلئ) | شارة ملونة + رسالة قصيرة + زر الحل المباشر + سهم "تفاصيل تقنية" (`code` + `trace_id` + زر نسخ `CopyDiagnostics`). |
+| **Toast Notification** | أحداث عابرة أو نتائج أوامر (`UndoToastStack` حتى `5` عناصر يتوقف مؤقتها عند التحويم/التركيز، `ActionErrorToast`) | يظهر في الزاوية السفلية مع تراجع فوري وحماية `PermanentDeleteDialog` (`Shift+Delete`) للحذف من القرص. |
+| **Persistent Banner** | حالة عامة للنظام (`DegradedModeBanner`, `PostActionBanner` للعدّ التنازلي `30s`, `ClipboardBanner`) | شريط علوي هادئ أعلى الجدول مع زر إجراء مباشر. |
 
-### 4.4 شاشة التشخيص والسجلات وحراس منع الارتباك (Diagnostics & Misuse Guards)
-- بطاقات صحة فورية (أخضر/أصفر/أحمر بأيقونات `lucide-react`): `Vortex Core` · `SQLite DB` · `Named Pipe` · `Brave/Browser Extension` · `Disk Space`.
-- زر واحد **[إصلاح ربط المتصفح]** يعيد تسجيل Native Host Manifests ويختبر `ping/pong`.
-- مفتاح **[وضع التشخيص المفصّل (30 دقيقة)]** يُبدّل مستوى الـ Log حياً إلى `DEBUG`.
-- زر **[تصدير حزمة التشخيص]** يفتح نافذة معاينة تعرض الملفات المنظفة قبل الحفظ.
-- **حراس منع أخطاء الاستخدام في النوافذ (`UX-M01`..`UX-M11`):**
-  - في `SmartConfirmModal`: تظليل جذر الاسم دون الامتداد تلقائياً عند التركيز، وإظهار شريحة استعادة فورية إذا مسح المستخدم امتداد الملف بالخطأ (`UX-M04`)، وقفل حماية النقرة `350ms` ضد النوافذ الإعلانية المباغتة (`TH-20`).
-  - عند لصق رابط صفحة ويب بدلاً من ملف مباشر (`UX-M01`): تحويل آمن للأنماط المعروفة أو زر مباشر **[فتح الصفحة في المتصفح لالتقاط الملف]** بدلاً من حفظ ملف `.html` مضلل.
+### 4.4 شاشة التشخيص والسجلات وحراس منع الارتباك (`DiagnosticsPanel.tsx` & `SmartConfirmModal.tsx`)
+- بطاقات صحة فورية (`HealthGrid.tsx`): `Vortex Core` · `SQLite DB` · `Named Pipe` · `Browser Extension (Chrome/Brave/Edge & Firefox)` · `Disk Space`.
+- زر **[إصلاح ربط المتصفح]**، مفتاح **[وضع التشخيص المفصّل (30 دقيقة)]**، عارض سجلات حي يتحدث كل `2s` (يتوقف عند التحويم/التمرير)، ومعاينة حزمة التشخيص (`BundlePreviewRegion.tsx`) قبل اختيار مجلد التصدير عبر `pickFolder`.
+- **حراس منع أخطاء الاستخدام (`ConfirmPathControls.tsx` & `useGraceLock.ts`):** تظليل جذر الاسم دون الامتداد (شاملاً `.tar.gz`/`.tar.zst`) مع زر استعادة فوري (`UX-M04`)، وقفل حماية النقرة `350ms` ضد النوافذ الإعلانية المباغتة (`TH-20`)، ومعرّفات React 19 `useId()`.
 
 ### 4.5 كبسولة الفيديو العائمة ونافذة تحميل YouTube (Video UX)
-- **الكبسولة العائمة (Floating Video Pill) في المتصفح:** تظهر في الزاوية العلوية لمشغّل الفيديو بخلفية زجاجية داكنة ناعمة (`backdrop-filter: blur(12px)` داخل Closed Shadow DOM)، وتختفي تماماً بعد 2.5 ثانية من سكون الماوس أو عند تفعيل ملء الشاشة (Fullscreen) لضمان صفر إزعاج أثناء المشاهدة.
-- **نافذة اختيار جودة الفيديو وقوائم التشغيل:** تعرض الصورة المصغّرة، العنوان، المدة، وبطاقات جودة واضحة بضغطة واحدة (`4K 60fps`، `1080p60`، `720p`، `MP3 صوت فقط`) مع حجم كل جودة، ومحدّد الترجمة (عربي/إنجليزي)، ودعم تحديد عناصر قائمة تشغيل كاملة (Playlist).
+- **الكبسولة العائمة في المتصفح (`P2-T10` + `P2-T12` — مُنفَّذة ومُشحونة ✅ في `chrome-mv3` و`firefox-mv3`):** تعمل داخل `Closed Shadow DOM` (`extension/src/lib/video-pill/`) بـ `event.isTrusted` و`100%` CSS Logical Properties واختيار الجودات والترجمات (`en`/`ar`) مع إخفاء تلقائي بعد `2.5s` وعند ملء الشاشة.
+- **نافذة اختيار جودة الفيديو وقوائم التشغيل المكتبية (`Stage PR-2 / P2-T17` — مخططة):** تعرض الصورة المصغّرة، العنوان، المدة، بطاقات الجودة، ومحدد عناصر قائمة التشغيل داخل تطبيق سطح المكتب (بينما البنية الخلفية `vortex-media` و`media.*` IPC مكتملة وجاهزة في `P2-T08`/`P2-T09` ✅).
 
 ---
 
@@ -122,25 +117,26 @@
 - **سريع (Micro):** `120ms` (`cubic-bezier(0.2, 0, 0, 1)`) — أزرار، Hover، Checkboxes.
 - **متوسط (UI):** `180ms` — فتح قوائم منسدلة، Toasts، تبديل التبويبات.
 - **توكيدي (Modal):** `220ms` — نوافذ الحوار.
-- عند تفعيل `prefers-reduced-motion: reduce` في Windows ← تُختصر كل الانتقالات إلى `0ms` / تلاشي بسيط فقط.
+- عند تفعيل `prefers-reduced-motion: reduce` في Windows ← تُختصر كل الانتقالات إلى `0ms`.
 
-### 5.2 اختصارات لوحة المفاتيح (Global Shortcuts)
+### 5.2 اختصارات لوحة المفاتيح (`useWorkspaceShortcuts.ts` & `VirtualizedDownloadsTable.tsx`)
 
-| الاختصار | الإجراء |
-|---|---|
-| `Ctrl+N` | إضافة رابط جديد |
-| `Ctrl+Shift+N` | تحميل مجمّع (Batch) |
-| `Space` | إيقاف مؤقت / استئناف العناصر المحددة |
-| `Ctrl+Shift+P` | إيقاف الكل |
-| `Enter` | فتح الملف (للمكتمل) / فتح نافذة التقدم (للجاري) |
-| `Delete` | حذف من القائمة (مع Undo) |
-| `Shift+Delete` | حذف من القائمة والقرص (مع تأكيد) |
-| `Ctrl+F` | التركيز على مربع البحث |
-| `Ctrl+,` | فتح الإعدادات |
-| `Ctrl+Shift+D` | فتح شاشة التشخيص والسجلات |
-| `Escape` | إغلاق النافذة المنبثقة / إلغاء التحديد |
+| الاختصار | الإجراء | الحالة |
+|---|---|---|
+| `Ctrl+N` | إضافة رابط جديد | مُنفّذ ✅ |
+| `Ctrl+Shift+N` | تحميل مجمّع بالأنماط (Batch Pattern Dialog) | مخطط (`Stage PR-2 / P2-T17`) |
+| `Space` | إيقاف مؤقت / استئناف العناصر المحددة | مُنفّذ ✅ |
+| `Ctrl+Shift+P` | إيقاف الكل | مُنفّذ ✅ |
+| `Enter` | فتح الملف (للمكتمل مع حارس `TH-23`) / فتح مفتش التقدم (للجاري) | مُنفّذ ✅ |
+| `Delete` | حذف من القائمة فقط (مع `UndoToastStack`) | مُنفّذ ✅ |
+| `Shift+Delete` | حذف دائم من القائمة والقرص (`PermanentDeleteDialog` الأحمر — `UX-M11`) | مُنفّذ ✅ |
+| `Ctrl+F` | التركيز على مربع البحث | مُنفّذ ✅ |
+| `Ctrl+,` | فتح الإعدادات (`SettingsModal`) | مُنفّذ ✅ |
+| `Ctrl+Shift+D` | فتح شاشة التشخيص والسجلات (`DiagnosticsPanel`) | مُنفّذ ✅ |
+| `Ctrl+A` / `Arrows` / `Home` / `End` | تحديد الكل والتنقل بالـ Roving Tabindex داخل الجدول | مُنفّذ ✅ |
+| `Escape` | إغلاق النافذة المنبثقة / إلغاء التحديد | مُنفّذ ✅ |
 
 ### 5.3 عقد إتاحة الوصول (WCAG 2.2 AA)
-- كل عنصر تفاعلي قابل للوصول بـ `Tab` / الأسهم (Roving Tabindex داخل الجدول).
+- كل عنصر تفاعلي قابل للوصول بـ `Tab` / الأسهم (Roving `tabIndex` داخل `role="grid"` + `useFocusTrap` داخل جميع الحوارات).
 - إعلانات قارئ الشاشة (`aria-live="polite"` لانتهاء التحميل، و`aria-live="assertive"` للأخطاء الحرجة).
-- اختبار آلي بـ **`axe-core`** في CI يمنع دمج أي واجهة تحتوي مخالفة حرجة أو خطيرة.
+- اختبارات آلية بـ **`axe-core`** (`a11y.test.tsx`, `clipboardBanner.test.tsx`, `settingsAndDiagnostics.test.tsx`) في CI تمنع دمج أي واجهة تحتوي مخالفة حرجة أو خطيرة.

@@ -1,26 +1,24 @@
 # 🛡️ Vortex Download Manager — مواصفة تأكيد الالتقاط الذكي والحماية الاستباقية من المواقع الإعلانية وسوء الاستخدام
 **(Smart Capture Confirmation, Anti-Ad-Trap Shield & Proactive Reliability Spec)**
 
-> **الإصدار:** `1.2` — **الحالة:** **مكتملة ومُنفّذة بالكامل في `Phase 1.5` ✅ ومُعزّزة بطبقات `TH-26` → `TH-33` و`UX-M01` → `UX-M12` في `Phase 1.6` ✅**
+> **الإصدار:** `2.0 (Post-Wave-5 Hardened)` — **الحالة:** **مكتملة ومُنفّذة بالكامل في `Phase 1.5` ✅ ومُعزّزة بطبقات `TH-26` → `TH-33` و`UX-M01` → `UX-M12` ودرع الـ `56` امتداداً (`TH-23`) عبر `Phase 1.6` و`Waves 1–5` ✅**
 > **المراجع المرتبطة:** [Vortex-Architecture-Design.md](./Vortex-Architecture-Design.md) (§8.2, §13.4, §15.4) · [Protocol-Spec.md](./Protocol-Spec.md) (§4) · [Threat-Model.md](./Threat-Model.md) · [Creative-UI-And-Brand-Overhaul-Spec.md](./Creative-UI-And-Brand-Overhaul-Spec.md) · [Cybersecurity-Layers-And-Misuse-Prevention-Spec.md](./Cybersecurity-Layers-And-Misuse-Prevention-Spec.md)
 
 ---
 
-## 1. التشخيص الجنائي الدقيق للمشكلة الحالية (Forensic Root-Cause Analysis)
+## 1. السياق التاريخي: التشخيص الجنائي لمسار الـ MVP الأولي (ما قبل `Phase 1.5` — تم إصلاحه بالكامل ✅)
 
-عند تجربة النسخة الأولية (MVP) عملياً على متصفح **Brave**، تبيّن أن النقر على أي رابط تحميل يبدأ التنزيل والكتابة على القرص فوراً بصمت دون سؤال المستخدم. الفحص الدقيق للكود كشف **سلسلة من 4 أسباب تقنية مترابطة** أدت إلى هذا السلوك، بالإضافة إلى ثغرات تجربة مستخدم استباقية عند تصفح المواقع المليئة بالإعلانات والنوافذ المنبثقة:
+عند تجربة النسخة الأولية (MVP قبل `Phase 1.5`) عملياً على متصفح **Brave**، كان النقر على أي رابط تحميل يبدأ التنزيل والكتابة على القرص فوراً بصمت دون سؤال المستخدم. كشف الفحص الجنائي آنذاك **سلسلة من 4 أسباب تقنية مترابطة** تم حلّها جذرياً ومُحكمة حالياً في الوحدات المفكّكة بعد `Wave 5`:
 
-### 1.1 الأسباب المباشرة في الكود الحالي
-1. **تثبيت `autoStart: true` خطأً في إضافة المتصفح (`extension/src/lib/live-handoff.ts:354`):**
-   - دالة `handleDeterminingFilename` ترسل حالياً `autoStart: true` داخل رسالة `download.handoff`، وهو ما يخالف المواصفة الأصلية في `Vortex-Architecture-Design.md` §13.4 (`"autoStart": false`) و§15.8 (*"Click any download link → Vortex dialog: press Enter → Fast multi-connection download"*).
-   - في `crates/vortex-application/src/use_cases.rs:569`، المعادلة `let should_auto_start = cmd.auto_start || cfg.auto_start_handoff;` تجعل `cmd.auto_start == true` يتجاوز إعداد المستخدم `cfg.auto_start_handoff == false` دائماً!
-2. **تجاهل رابط التجهيز `vortex://staged/<id>` في الواجهة (`apps/desktop/ui/src/App.tsx:78-86`):**
-   - عندما تكون `should_auto_start == false`، يقوم `handoff_from_browser` (`use_cases.rs:573-592`) بحفظ الدفق الدافئ (`16 MiB` RAM buffer) داخل `staged_probes` وبث الحدث `AppEvent::BringToFront { open_url: Some("vortex://staged/<id>") }`.
-   - لكن مستمع `onOpenUrl` في `App.tsx:80` يتحقق فقط من `http://` و`https://`، فيسقط `vortex://staged/<id>` في فرع `else { void refresh(); }` دون فتح نافذة التأكيد إطلاقاً!
-3. **سباق التوقيت عند الاستيقاظ من شريط المهام (`Tray Cold-Boot Event Race` في `apps/desktop/src-tauri/src/main.rs:238-242`):**
-   - لأن Vortex يدمّر `WebView2` عند الإغلاق لتوفير الذاكرة (`< 45 MB` Idle)، فإن استدعاء `open_or_focus_main_window(&fwd_handle)` متبوعاً فوراً في السطر التالي بـ `fwd_handle.emit("vortex://open-url", u)` يطلق الحدث قبل أن تكتمل تهيئة شجرة React داخل `WebView2` (`~180–350ms`)، فيضيع الحدث تماماً!
-4. **غياب أمر التخلص الفوري من الدفق المؤقت (`Missing Discard Staged Command`):**
-   - عند رفض المستخدم لتحميل غير مرغوب فيه (أو إغلاق نافذة التأكيد بـ `Esc`)، لا يوجد حالياً أمر `cmd_discard_staged_download(staged_id)` لإغلاق مقبس الشبكة فوراً وتفريغ مخزن الـ `16 MiB` ومسح الكوكيز المؤقتة، بل يبقى الاتصال معلقاً حتى انتهاء مهلة الـ TTL (`120s`).
+### 1.1 الأسباب التاريخية التي عُولجت بالكامل
+1. **تثبيت `autoStart: true` سابقاً في إضافة المتصفح (عُولج في `extension/src/lib/live-handoff/filename-hook.ts` و`firefox-capture.ts`):**
+   - كانت `handleDeterminingFilename` ترسل `autoStart: true` داخل `download.handoff`، متجاوزة إعداد `cfg.auto_start_handoff == false`. أصبحت الآن ترسل **`autoStart: false`** دائماً في المسار التلقائي، بينما يطبّق `crates/vortex-application/src/use_cases/handoff.rs` قاعدة أمان تمنع البدء التلقائي الصامت لأي ملف تنفيذي أو مشبوه.
+2. **تجاهل رابط التجهيز `vortex://staged/<id>` سابقاً في الواجهة (عُولج في `apps/desktop/src-tauri/src/events.rs` و`apps/desktop/ui/src/features/capture/`):**
+   - أصبح `events.rs` يفتح نافذة التأكيد المدمجة `confirm` (`580×520`, `?mode=confirm`) أو يفعّل `SmartConfirmModal` فوق النافذة الرئيسية فور استقبال `AppEvent::StagedDownloadsChanged` أو `vortex://staged/<id>`.
+3. **سباق التوقيت عند الاستيقاظ من شريط المهام (`Tray Cold-Boot Event Race` — عُولج عبر `cmd_list_staged_downloads` و`PendingOpenUrlBuffer` في `apps/desktop/src-tauri/src/command_helpers.rs`):**
+   - بدلاً من إطلاق حدث واحد يضيع قبل تهيئة شجرة React داخل `WebView2`، تعتمد الواجهة سحب طابور التأكيد (`cmd_list_staged_downloads` و`cmd_take_pending_open_urls`) فور الإقلاع.
+4. **غياب أمر التخلص الفوري من الدفق المؤقت سابقاً (عُولج عبر `cmd_discard_staged_download` و`cmd_discard_all_staged_downloads` في `apps/desktop/src-tauri/src/commands/capture.rs`):**
+   - أصبح الرفض (`Esc` / `تجاهل`) يغلق مقبس الشبكة فوراً ويحرر مخزن الـ `16 MiB` ويُصفّر الكوكيز بالذاكرة في `0ms`.
 
 ---
 
@@ -30,7 +28,7 @@
 
 ```mermaid
 sequenceDiagram
-    participant U as User in Brave
+    participant U as User in Brave/Firefox
     participant Ext as Vortex MV3 Extension
     participant Core as Vortex Core (Rust)
     participant Win as Confirmation Dialog (Tauri)
@@ -38,42 +36,39 @@ sequenceDiagram
     U->>Ext: Clicks download link (or ad redirect fires)
     Ext->>Core: download.handoff (autoStart: false)
     Core->>Core: probe_and_stream (1.4s budget) + Peek first 512B Magic Bytes
-    Core->>Core: Check Burst Guard & Inspect Masquerade/HTML Trap
-    Core-->>Ext: DownloadHandoffAck (accepted: true) -> Cancel Brave duplicate
+    Core->>Core: Check 4s Burst Guard & Inspect Masquerade/HTML Trap
+    Core-->>Ext: DownloadHandoffAck (accepted: true) -> Cancel browser duplicate
     Core->>Core: Push entry into StagedConfirmationQueue (16 MiB RAM warm stream)
-    Core->>Win: Spawn/Focus Compact Confirmation Modal (or Tray Popup 540x430)
+    Core->>Win: Spawn/Focus Compact Confirmation Modal (or Tray Popup 580x520)
     Win->>Core: Pull cmd_list_staged_downloads() (Zero Cold-Boot Race!)
     alt User presses Enter / [ابدأ التحميل]
-        Win->>Core: cmd_confirm_staged_download(id, dir, name, autoStart=true)
+        Win->>Core: cmd_add_download({ stagedId, url, saveDir, fileName, autoStart: true })
         Core->>Core: Promote warm 16 MiB stream to Worker #1 (0ms wasted latency!)
     else User presses Esc / [تجاهل]
-        Win->>Core: cmd_discard_staged_download(id)
+        Win->>Core: cmd_discard_staged_download(stagedId)
         Core->>Core: Drop ByteStream socket + Zeroize cookies in 0ms!
     else User clicks [حظر هذا الموقع دائماً]
-        Win->>Core: cmd_block_host_and_discard(id, host)
+        Win->>Core: cmd_block_capture_host(stagedId, host)
         Core-->>Ext: Push settings.changed (ReversedLabelRadixTrie updated live!)
     end
 ```
 
-### 2.1 المتطلبات التقنية الدقيقة للتنفيذ
+### 2.1 المتطلبات التقنية المنفّذة والتحقق منها
 1. **الإعداد الافتراضي الآمن (`Ask Before Download by Default`):**
-   - تعديل `extension/src/lib/live-handoff.ts` لإرسال `autoStart: false` في المسار التلقائي (`determining-filename`).
-   - إبقاء `auto_start_handoff: false` كقيمة افتراضية في `AppConfig`، مع توفير خيار صريح للمستخدمين المتقدمين (**"بدء التحميل تلقائياً للنطاقات الموثوقة فقط"** أو **"تلقائياً للملفات غير التنفيذية"**).
-   - **قاعدة أمان غير قابلة للتجاوز:** حتى لو فعّل المستخدم البدء التلقائي العام، **يُمنع منعاً باتاً البدء التلقائي الصامت لأي ملف تنفيذي أو مشبوه** (`.exe`, `.msi`, `.msix`, `.scr`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.hta`, `.lnk`, `.reg`, `.cpl`, `.jar`) أو عند اكتشاف عدم تطابق البصمة السحرية (`Magic Bytes`)!
+   - ترسل الإضافة (`extension/src/lib/live-handoff/filename-hook.ts` و`firefox-capture.ts`) `autoStart: false` دائماً في المسار التلقائي.
+   - يبقى `AppConfig::auto_start_handoff = false` كقيمة افتراضية في `crates/vortex-application/src/config.rs` (مع خيار صريح للمستخدمين المتقدمين لبدء التحميل تلقائياً للملفات غير التنفيذية السليمة).
+   - **قاعدة أمان غير قابلة للتجاوز:** حتى عند تفعيل `auto_start_handoff = true`، **يُمنع منعاً باتاً البدء التلقائي الصامت لأي ملف ينتمي لسجل الـ `56` امتداداً عالي الخطورة (`crates/vortex-domain/src/security/extensions.rs`) أو عند اكتشاف امتداد مزدوج خادع أو `RTLO` أو `HtmlTrap` أو عدم تطابق البصمة السحرية (`Magic Bytes`)!**
 2. **طابور التأكيد المقاوم لسباق التوقيت (`Pull-Based StagedQueue`):**
-   - توسيع `StagedProbeEntry` في `ApplicationService` ليحمل نموذج قراءة كامل `StagedDownloadDto`:
-     - `staged_id`, `display_url`, `origin_host`, `referrer_host`, `cross_origin_redirected: bool`
-     - `suggested_file_name`, `category_id`, `suggested_save_dir`, `total_size`, `supports_range`
-     - `security_assessment: ContentSecurityAssessment` (انظر القسم 3)
-     - `duplicate: Option<DuplicateMatchDto>`, `created_at_ms`, `expires_at_ms`
-   - إضافة 4 أوامر `tauri-specta` جديدة:
-     - `cmd_list_staged_downloads() -> Vec<StagedDownloadDto>` (تستدعيها الواجهة فور إقلاعها وعند استقبال حدث `vortex://staged-changed` — فيستحيل ضياع أي نافذة تأكيد عند الاستيقاظ من الـ Tray!).
-     - `cmd_discard_staged_download(staged_id: String) -> ()` (تغلق مقبس الـ HTTP فوراً، تصفّر `SecretCredentials` بـ `zeroize`، وتحرر الـ RAM).
+   - يحمل كل عنصر في `staged_probes` (`crates/vortex-application/src/use_cases/staging.rs`) نموذج القراءة `StagedDownloadDto` شاملاً `staged_id`, `display_url`, `suggested_file_name`, `category_id`, `suggested_save_dir`, `total_size`, `supports_range`, `free_disk_bytes`, `security: ContentSecurityAssessment`, `duplicate`, `source`, `burst_quarantined`, `created_at_ms`, `expires_at_ms`, و`server_checksum`.
+   - أوامر `tauri-specta` الفعليّة (في `apps/desktop/src-tauri/src/commands/{capture,downloads}.rs` مع فرض `authorize_window` بصلاحية `WindowRole::MainOrConfirm`):
+     - `cmd_list_staged_downloads() -> Vec<StagedDownloadDto>` (تستدعيها الواجهة فور إقلاعها وعند `vortex://staged-changed`).
+     - `cmd_add_download(req: AddDownloadRequestDto) -> DownloadSummaryDto` (يُقرّ الدفعة الدافئة عبر `staged_id`؛ وتُقيَّد نافذة `confirm` بتأكيد `staged_id` نشط التُقط من المتصفح حصراً — `C4-006`).
+     - `cmd_discard_staged_download(staged_id: String) -> bool` (تغلق مقبس الـ HTTP فوراً وتُصفّر `SecretCredentials` بـ `zeroize` وتحرر الـ RAM).
      - `cmd_discard_all_staged_downloads() -> u32` (زر **"رفض وإغلاق الكل"** عند التعرض لعاصفة إعلانات).
-     - `cmd_block_capture_host(host: String, discard_staged_id: Option<String>) -> AppConfig` (يضيف النطاق إلى `excluded_hosts` ويدفعه حياً للإضافة عبر `settings.changed`).
+     - `cmd_block_capture_host(staged_id: String, host: String) -> AppConfig` (يضيف النطاق إلى `excluded_hosts` ويدفعه حياً للإضافة عبر `settings.changed` ويتخلص من الدفعة `staged_id`).
 3. **وضع النافذة الذكي عند الخمول في الـ Tray (`Compact Confirmation Mode`):**
-   - إذا كانت النافذة الرئيسية مفتوحة: تفتح نافذة التأكيد كـ **Modal أنيق** فوقها مع التركيز الفوري على زر البدء (ما لم يكن الملف خطراً).
-   - إذا كانت النافذة الرئيسية مغلقة في الـ Tray: بدلاً من فتح النافذة الرئيسية العملاقة (`1120×720`) فوق متصفح المستخدم، يفتح Vortex نافذة تأكيد مدمجة وأنيقة (`580×520` في منتصف الشاشة بتأثير Mica عبر مسار `?mode=confirm` وصلاحية نافذة `confirm` في `capabilities/default.json`) وبمجرد اتخاذ القرار تعود للخلفية بهدوء!
+   - إذا كانت النافذة الرئيسية مفتوحة: تفتح نافذة التأكيد كـ `SmartConfirmModal` أنيق فوقها مع التركيز الفوري على زر البدء (ما لم يكن الملف خطراً).
+   - إذا كانت النافذة الرئيسية مغلقة في الـ Tray: يفتح Vortex نافذة تأكيد مدمجة ومحصنة (**`580×520`** بمسار `?mode=confirm` في `apps/desktop/src-tauri/src/webview_policy.rs` وصلاحية مقيدة مستقلة في `apps/desktop/src-tauri/capabilities/confirm.json`) وبمجرد اتخاذ القرار تعود للخلفية بهدوء!
 
 ---
 
@@ -95,39 +90,39 @@ sequenceDiagram
 - **المشكلة الواقعية:** في مواقع الإعلانات، ضغطة واحدة قد تفتح 4 تبويبات إعلانية ترسل 4 طلبات تحميل خلال ثانيتين، فيرتبك المستخدم من تعدد النوافذ أو يضغط `Enter` على النافذة الخاطئة!
 - **الحل الهندسي:**
   1. **منع سرقة التركيز أثناء الكتابة (`Anti-Focus-Stealing / Clickjacking Delay`):** عندما تظهر نافذة تأكيد جديدة لم يكن المستخدم يتوقعها، لا يُقبَل ضغط `Enter` أو النقر على زر **[ابدأ التحميل]** خلال أول **`350ms`** من ظهور النافذة (`Input Grace Lock` مثل متصفحات Chrome/Firefox عند ظهور مربعات حوار الأمان!)، حتى لو ضغط المستخدم بالصدفة في نفس لحظة انبثاق الإعلان فلن يبدأ التحميل بالخطأ أبداً!
-  2. **تجميع الدفعات المتلاحقة (`Stacked Queue Header`):** إذا وصل أكثر من طلب التقاط بينما نافذة التأكيد مفتوحة (أو وصل > 2 طلب خلال `3 ثوانٍ`)، **لا نفتح نوافذ متراكبة مبعثرة!** بل تُجمع في شريط علوي أنيق داخل نفس نافذة التأكيد:
+  2. **تجميع الدفعات المتلاحقة (`Stacked Queue Header`):** إذا وصل أكثر من طلب التقاط بينما نافذة التأكيد مفتوحة (أو وصلت طلبات متلاحقة ضمن نافذة **`4 ثوانٍ`** = `BURST_WINDOW_NS = 4_000_000_000` في `crates/vortex-application/src/use_cases/mod.rs`)، **لا نفتح نوافذ متراكبة مبعثرة!** بل تُجمع في شريط علوي أنيق داخل نفس نافذة التأكيد:
      `🔔 يوجد 3 طلبات تحميل معلّقة للمراجعة (1 من 3) — [رفض الكل ✕]`
-  3. **حد أقصى للدفعات المعلقة في الذاكرة (`Max 8 Staged Streams`):** لمنع موقع خبيث من فتح 100 اتصال `staged_probes` لاستنزاف الذاكرة (`100 × 16 MiB` — DoS `TH-14`)، نضع سقفاً صارماً: **أقصى عدد للدفعات المعلقة في آنٍ واحد = `8` دفعات** (وما زاد عنها من نفس النطاق يُرفض تلقائياً مع إرجاع `fallback_to_browser: false` أو إشعار حظر عاصفة).
+  3. **حد أقصى للدفعات المعلقة في الذاكرة (`Max 8 Staged Streams`):** لمنع موقع خبيث من فتح 100 اتصال `staged_probes` لاستنزاف الذاكرة (`100 × 16 MiB` — DoS `TH-14`)، نضع سقفاً صارماً: **أقصى عدد للدفعات المعلقة في آنٍ واحد = `8` دفعات (`MAX_STAGED_PROBES = 8`)** مع مهلة بقاء `120s` (`STAGED_PROBE_TTL_MS = 120_000`) وحاصد دوري كل `15s` يصفّر الأسرار ويغلق المقابس المنتهية.
 
 ### 3.3 التحكم السريع في المواقع المزعجة (`One-Click Site Exclusion & Alt-Key Bypass`)
 - داخل نافذة التأكيد، بجانب اسم نطاق الموقع (`referrer_host` أو `origin_host`)، توجد قائمة مصغّرة سريعة:
-  - **[🚫 عدم التقاط أي تحميل من `<domain>` مجدداً]**: يحدّث `excluded_hosts` فوراً في `config.toml` ويرسل التحديث للإضافة لحظياً.
+  - **[🚫 عدم التقاط أي تحميل من `<domain>` مجدداً]**: يستدعي `cmd_block_capture_host(staged_id, host)` الذي يحدّث `excluded_hosts` فوراً في `config.toml` ويرسل التحديث للإضافة لحظياً.
 - تذكير لطيف أسفل النافذة للمستخدم الجديد: *"💡 نصيحة: اضغط باستمرار على مفتاح `Alt` أثناء النقر في المتصفح لتجاوز Vortex مؤقتاً."*
 
-### 3.4 أمان فتح الملفات المكتملة في الواجهة (`Safe Post-Download Open Policy` — `TH-23`)
-- في جدول التحميلات الرئيسي:
-  - النقر المزدوج على صف **قيد التحميل أو متوقف** يفتح **لوحة التقدم وتفاصيل الأجزاء (`Live Inspector`)**.
-  - للملفات المكتملة ذات الامتدادات التنفيذية عالية الخطورة (`.exe`, `.msi`, `.bat`, `.cmd`, `.scr`, `.ps1`, `.vbs`, `.reg`)، الزر الأساسي الظاهر في الصف هو **[📂 عرض في المجلد]** (`SHOpenFolderAndSelectItems`)، بينما يتطلب تشغيلها المباشر من داخل Vortex نافذة تأكيد صغيرة تذكّر المستخدم بمصدر الملف، مع الاعتماد الكامل على `ShellExecuteW` حتى يفحصها Windows SmartScreen عبر وسم `:Zone.Identifier` (`TH-07`).
+### 3.4 أمان فتح الملفات المكتملة في الواجهة والخلفية (`Safe Post-Download Open Policy` — `TH-23`)
+- في جدول التحميلات الرئيسي (`VirtualizedDownloadsTable.tsx` + `DownloadGridRow.tsx`):
+  - النقر المزدوج (أو `Enter` على صف غير مكتمل) يفتح **لوحة التقدم وتفاصيل الأجزاء (`LiveInspectorDrawer.tsx`)**.
+  - للملفات المكتملة ذات الامتدادات التنفيذية عالية الخطورة (السجل الموحّد لـ **`56` امتداداً** في `crates/vortex-domain/src/security/extensions.rs` و`apps/desktop/ui/src/shared/security/executable-policy.ts` مع تطهير ADS والـ RTLO والنقاط الطرفية)، الإجراء الأساسي هو **[📂 عرض في المجلد]** (`SHOpenFolderAndSelectItems`)، بينما يتطلب تشغيلها المباشر من داخل Vortex تأكيداً صريحاً عبر **`ExecutableLaunchDialog.tsx`** يُمرِّر **`confirm_high_risk: true`** إلى `cmd_open_downloaded_file` (`apps/desktop/src-tauri/src/commands/system.rs` و`authz.rs::validate_open_downloaded_file_policy` — يرفض الخادم الفتح بـ `VTX-SEC-001` دون هذا التأكيد!)، مع المرور حصراً عبر `ShellExecuteW` لتفعيل فحص Windows SmartScreen عبر وسم `:Zone.Identifier` (`TH-07`).
 
 ---
 
-## 4. إصلاحات الأداء والاعتمادية وتجربة الاستخدام الاستباقية (Proactive Perf & UX Fixes)
+## 4. إصلاحات الأداء والاعتمادية وتجربة الاستخدام المُنجَزة (`Phase 1.5` → `Wave 5` ✅)
 
-أثناء الفحص الشامل للكود الحالي، رصدنا النقاط الإضافية التالية التي سنعالجها جذرياً ضمن نفس المرحلة (`Phase 1.5`) قبل الانتقال للمرحلة الثانية:
+تم إنجاز كافة التحسينات التالية والتحقق منها في الكود الحي:
 
-1. **إصلاح خطأ الإيقاف/الاستئناف على الصفوف غير المحددة (`App.tsx:357-359`):**
-   - الكود الحالي يستدعي `selectDownload(item.id); void pauseOrResumeSelected();`، وبما أن حالة Zustand/React لا تكون قد قرأت `selectedId` الجديد داخل نفس الإغلاق في بعض الحالات أو تغيّر تحديد المستخدم دون داعٍ، سنستبدلها بدالة مباشرة **`togglePauseResumeById(id: string)`** تعمل على العنصر المستهدف بدقة 100%.
-2. **إزالة القيم التوضيحية الثابتة من لوحة التقدم والإضافة (`ProgressPanel.tsx` & `AddDownloadPanel.tsx`):**
-   - إزالة النصوص والأرقام الوهمية الاحتياطية (`ubuntu-26.04-desktop-amd64.iso`، `D:/Downloads/Compressed`، وأرقام السرعة التجريبية) واستبدالها بقراءة المسار الافتراضي الحقيقي للمستخدم من `cmd_get_settings()` وحالة فارغة أنيقة عند عدم تحديد أي عنصر.
+1. **إصلاح الإيقاف/الاستئناف المباشر بالمعرّف (`togglePauseResumeById`):**
+   - استبدال السلوك القديم المعتمد على `selectedId` بدالة مباشرة `togglePauseResumeById(id: string)` تعمل على الصف المستهدف بدقة 100% دون تبديل التحديد (`apps/desktop/ui/src/features/downloads/store.ts`).
+2. **إزالة القيم التوضيحية الثابتة واستبدال اللوحات الأولية بـ `LiveInspectorDrawer.tsx` و`SmartConfirmModal.tsx`:**
+   - إزالة النصوص والأرقام الوهمية الاحتياطية واستبدال اللوحات الأولية بـ **`LiveInspectorDrawer.tsx`** و**`SmartConfirmModal.tsx`** / **`ConfirmPathControls.tsx`** التي تقرأ المسار الافتراضي الحقيقي من `cmd_get_settings()` وتعرض حالة فارغة نظيفة عند عدم تحديد أي عنصر.
 3. **منتقي مجلدات Windows الأصلي + فتح الملف/المجلد (`Native Win32 Shell Integration`):**
-   - إضافة 3 قدرات أصلية خفيفة جداً في `vortex-platform` (عبر `windows-sys` COM بدون أي مكتبات خارجية ثقيلة تحافظ على حجم المثبت `< 15 MB`):
-     - `cmd_pick_folder(initial_dir: Option<String>) -> Option<String>`: يفتح نافذة اختيار المجلدات الحديثة لنظام Windows 11 (`IFileOpenDialog` مع `FOS_PICKFOLDERS`).
-     - `cmd_reveal_in_folder(download_id: String) -> ()`: يفتح Windows Explorer مع تحديد الملف المحمّل مباشرةً (`SHOpenFolderAndSelectItems`).
-     - `cmd_open_downloaded_file(download_id: String) -> ()`: يفتح الملف المكتمل بأمان عبر `ShellExecuteW("open", ...)` بعد التحقق من وجوده على القرص.
-4. **تحجيم ديناميكي كامل لجدول الـ Virtualization (`ResizeObserver` + `flex: 1`):**
-   - استبدال الارتفاع الثابت `blockSize: "440px"` في `VirtualizedDownloadsTable.tsx` بحاوية مرنة تملأ كامل مساحة العمل المتاحة مهما كبر أو صغر حجم النافذة أو دقة الشاشة (`1080p` / `1440p` / `4K`) مع الحفاظ على ثبات `60 FPS`.
-5. **فحص المساحة الفورية داخل نافذة التأكيد قبل البدء (`Live Free-Space Preview`):**
-   - عرض المساحة الحرة الفعلية على القرص المختار داخل نافذة التأكيد نفسها (`متاح على C:\: 142.5 GB — بعد التحميل: 137.4 GB`)؛ وإذا غيّر المستخدم مسار الحفظ لقرص ممتلئ يظهر التحذير لحظياً قبل الضغط على **[ابدأ التحميل]**!
+   - تنفيذ 3 قدرات أصلية خفيفة جداً في `crates/vortex-platform/src/win32/` (عبر `windows-sys` COM STA بدون أي مكتبات خارجية ثقيلة):
+     - `cmd_pick_folder(initial_dir: Option<String>) -> Option<String>`: يفتح نافذة اختيار المجلدات الحديثة لنظام Windows 11 (`IFileOpenDialog` مع `FOS_PICKFOLDERS` و`FolderPickerGate` لمنع التداخل).
+     - `cmd_reveal_in_folder(id: String) -> ()`: يفتح Windows Explorer مع تحديد الملف المحمّل مباشرةً (`SHOpenFolderAndSelectItems`).
+     - `cmd_open_downloaded_file(id: String, confirm_high_risk: Option<bool>) -> ()`: يفتح الملف المكتمل بأمان عبر `ShellExecuteW("open", ...)` بعد التحقق من وجوده وتفويض `TH-23`.
+4. **تحجيم ديناميكي كامل لجدول الـ Virtualization (`VirtualizedDownloadsTable.tsx`):**
+   - استخدام حاوية مرنة (`flex: 1`) وارتفاع صف موحّد **`DOWNLOAD_ROW_HEIGHT_PX = 56`** مع WAI-ARIA `role="grid"` واختيار متعدد وحفاظ على `60 FPS`.
+5. **فحص المساحة الفورية داخل نافذة التأكيد قبل البدء (`ConfirmPathControls.tsx`):**
+   - استدعاء `cmd_free_disk_bytes` وعرض المساحة الحرة الفعلية على القرص المختار داخل نافذة التأكيد لحظياً قبل الضغط على **[ابدأ التحميل]**.
 
 ---
 
