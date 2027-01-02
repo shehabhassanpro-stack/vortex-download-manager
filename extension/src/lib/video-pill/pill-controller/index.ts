@@ -1,21 +1,15 @@
 /**
- * Floating Video Pill Lifecycle & Zero-Jank Geometry Controller (`P2-T10` / `C4-053` / `TH-13` / `SADD §8.8`).
+ * Floating Video Pill Lifecycle & Zero-Jank Geometry Controller (`P2-T10` / `C4-053` / `C4-056` / `TH-13`).
  *
- * Coordinates:
- * - Zero-polling `VideoCandidateTracker` (`>= 240x135`, open Shadow-Root traversal, `excludedHosts`).
- * - Deferred host mount until first trusted hover (`event.isTrusted === true`, zero premature DOM fingerprint).
- * - `requestAnimationFrame`-coalesced viewport-clamped positioning (`clientWidth`/`clientHeight` + `320x420` popover).
- * - `interactionEpoch` guards across URL transitions, video switches, and post-close `runDownload` settlements.
- * - Full listener detach on excluded sites & immediate hide on Fullscreen (`mozfullscreenchange`) / PiP.
+ * Coordinates deferred host mount until first trusted hover, `requestAnimationFrame`-coalesced
+ * viewport clamping, `interactionEpoch` guards, full listener detach on excluded sites, and
+ * immediate hide on Fullscreen / PiP with zero `as` casts.
  */
 
-import type {
-  CaptureRules,
-  MediaDownloadAck,
-  MediaInspectResp,
-  MediaStreamOption,
-} from "@vortex/protocol";
-import { DEFAULT_LOCALE, localeDirection, normalizeLocale, type ExtensionLocale } from "../i18n";
+import type { CaptureRules, MediaInspectResp, MediaStreamOption } from "@vortex/protocol";
+import { isPointerEventLike } from "../../dom-guards";
+import { DEFAULT_LOCALE, localeDirection, normalizeLocale, type ExtensionLocale } from "../../i18n";
+import { getNumberProp } from "../../runtime-guards";
 import {
   VideoCandidateTracker,
   computePillAnchorCoords,
@@ -25,8 +19,14 @@ import {
   isPageEligibleForPill,
   isQualifyingVideoRect,
   isRectInViewport,
-} from "./pill-geometry";
-import { ClosedShadowPillUi } from "./pill-ui";
+} from "../pill-geometry";
+import { ClosedShadowPillUi } from "../pill-ui";
+import {
+  requestPillDownload,
+  requestPillExcludeSite,
+  requestPillInspect,
+  type PillMessageTransport,
+} from "./actions";
 
 const PILL_DEFAULT_RULES: CaptureRules = {
   enabled: true,
@@ -40,29 +40,7 @@ const PILL_DEFAULT_RULES: CaptureRules = {
 export const IDLE_AUTO_HIDE_MS = 2_500;
 export const CONFIRM_COLLAPSE_MS = 1_600;
 
-export interface PillInspectReply {
-  readonly ok: boolean;
-  readonly result?: MediaInspectResp;
-  readonly error?: string;
-}
-
-export interface PillDownloadReply {
-  readonly ok: boolean;
-  readonly ack?: MediaDownloadAck;
-  readonly error?: string;
-}
-
-export interface PillStateReply {
-  readonly ok: boolean;
-  readonly rules?: CaptureRules;
-  readonly language?: ExtensionLocale;
-}
-
-export interface PillMessageTransport {
-  readonly sendMessage: (message: unknown) => Promise<unknown>;
-}
-
-export interface VideoPillControllerOptions {
+interface VideoPillControllerOptions {
   readonly win?: Window;
   readonly doc?: Document;
   readonly transport?: PillMessageTransport;
@@ -92,6 +70,7 @@ export class VideoPillController {
   private idleT: ReturnType<typeof setTimeout> | null = null;
   private colT: ReturnType<typeof setTimeout> | null = null;
   private rafId: number | null = null;
+  private rafFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private bound = false;
 
   public constructor(options: VideoPillControllerOptions = {}) {
@@ -148,7 +127,7 @@ export class VideoPillController {
 
   public start(): void {
     if (this.disposed || !this.eligible) return;
-    this.attach();
+    this.setBound(true);
     this.trk.start();
   }
 
@@ -164,7 +143,7 @@ export class VideoPillController {
       this.teardown();
       return;
     }
-    this.attach();
+    this.setBound(true);
     if (!this.trk.isRunning()) this.trk.start();
     else if (this.ui.isVisible() || this.ui.isPopoverOpen()) this.schedPos();
   }
@@ -182,7 +161,7 @@ export class VideoPillController {
       this.teardown();
       return;
     }
-    this.attach();
+    this.setBound(true);
     if (!this.trk.isRunning()) this.trk.start();
     else this.trk.scan();
   }
@@ -214,7 +193,7 @@ export class VideoPillController {
   }
 
   private teardown(): void {
-    this.detach();
+    this.setBound(false);
     this.trk.stop();
     this.clrTimers();
     this.overPill = false;
@@ -224,23 +203,17 @@ export class VideoPillController {
   }
 
   private vpDims(): { readonly w: number; readonly h: number } {
-    const de = this.doc.documentElement as
-      (HTMLElement & { readonly clientWidth?: number; readonly clientHeight?: number }) | null;
+    const cw = getNumberProp(this.doc.documentElement, "clientWidth");
+    const ch = getNumberProp(this.doc.documentElement, "clientHeight");
     return {
-      w:
-        typeof de?.clientWidth === "number" && de.clientWidth > 0
-          ? de.clientWidth
-          : this.win.innerWidth,
-      h:
-        typeof de?.clientHeight === "number" && de.clientHeight > 0
-          ? de.clientHeight
-          : this.win.innerHeight,
+      w: cw !== undefined && cw > 0 ? cw : this.win.innerWidth,
+      h: ch !== undefined && ch > 0 ? ch : this.win.innerHeight,
     };
   }
 
-  private readonly onMove = (ev: PointerEvent): void => {
-    if (!ev.isTrusted || !this.eligible || isFullscreenOrPipActive(this.doc) || this.overPill)
-      return;
+  private readonly onMove = (ev: Event): void => {
+    if (!ev.isTrusted || !isPointerEventLike(ev) || !this.eligible) return;
+    if (isFullscreenOrPipActive(this.doc) || this.overPill) return;
     const matched = this.trk.findQualifyingVideoNear(ev.clientX, ev.clientY);
     if (matched === null) return;
     if (this.activeVid !== matched) {
@@ -287,8 +260,7 @@ export class VideoPillController {
       if (on) target.addEventListener(type, fn, addOpts);
       else target.removeEventListener(type, fn, remOpts);
     };
-    const move = this.onMove as EventListener;
-    toggle(this.win, "pointermove", move, { passive: true });
+    toggle(this.win, "pointermove", this.onMove, { passive: true });
     toggle(this.win, "pointerdown", this.onOutDown, { capture: true }, { capture: true });
     toggle(this.win, "scroll", this.onVp, { capture: true, passive: true }, { capture: true });
     toggle(this.win, "resize", this.onVp, { passive: true });
@@ -302,14 +274,6 @@ export class VideoPillController {
     }
   }
 
-  private attach(): void {
-    this.setBound(true);
-  }
-
-  private detach(): void {
-    this.setBound(false);
-  }
-
   private mountIfOk(video: HTMLVideoElement): void {
     if (!this.eligible || this.ui.isMounted() || isFullscreenOrPipActive(this.doc)) return;
     if (!this.trk.isIntersecting(video) || !isElementVisuallyRendered(this.win, video)) return;
@@ -319,16 +283,24 @@ export class VideoPillController {
   }
 
   private schedPos(): void {
-    if (this.rafId !== null || (!this.ui.isVisible() && !this.ui.isPopoverOpen())) return;
-    const req =
-      typeof this.win.requestAnimationFrame === "function"
-        ? (cb: FrameRequestCallback) => this.win.requestAnimationFrame(cb)
-        : (cb: FrameRequestCallback) =>
-            this.win.setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    this.rafId = req(() => {
-      this.rafId = null;
-      this.pos();
-    });
+    if (
+      this.rafId !== null ||
+      this.rafFallbackTimer !== null ||
+      (!this.ui.isVisible() && !this.ui.isPopoverOpen())
+    ) {
+      return;
+    }
+    if (typeof this.win.requestAnimationFrame === "function") {
+      this.rafId = this.win.requestAnimationFrame(() => {
+        this.rafId = null;
+        this.pos();
+      });
+    } else {
+      this.rafFallbackTimer = setTimeout(() => {
+        this.rafFallbackTimer = null;
+        this.pos();
+      }, 0);
+    }
   }
 
   private pos(): void {
@@ -401,12 +373,7 @@ export class VideoPillController {
     });
     const videoSrc = extractDirectVideoSrc(this.activeVid);
     try {
-      const resp = (await this.tx.sendMessage({
-        kind: "vortex.pillInspect",
-        pageUrl: this.curUrl,
-        title: this.doc.title,
-        ...(videoSrc !== undefined ? { videoSrc } : {}),
-      })) as PillInspectReply | undefined;
+      const resp = await requestPillInspect(this.tx, this.curUrl, this.doc.title, videoSrc);
       if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen()) return;
       if (resp?.ok === true && resp.result !== undefined) {
         this.cached = resp.result;
@@ -433,16 +400,7 @@ export class VideoPillController {
       downloadingFormatId: option.formatId,
     });
     try {
-      const resp = (await this.tx.sendMessage({
-        kind: "vortex.pillDownload",
-        pageUrl: inspected.pageUrl,
-        mediaUrl: inspected.mediaUrl,
-        formatId: option.formatId,
-        subtitleLangs,
-        title: inspected.title,
-        mediaKind: inspected.resolvedKind,
-        isPlaylist: inspected.isPlaylist,
-      })) as PillDownloadReply | undefined;
+      const resp = await requestPillDownload(this.tx, inspected, option, subtitleLangs);
       if (this.disposed || ep !== this.epoch || !this.ui.isPopoverOpen() || !this.ui.isVisible()) {
         return;
       }
@@ -473,7 +431,7 @@ export class VideoPillController {
 
   private async excludeSite(): Promise<void> {
     try {
-      await this.tx.sendMessage({ kind: "vortex.pillExcludeSite" });
+      await requestPillExcludeSite(this.tx);
     } catch {
       // Dismiss cleanly
     }
@@ -509,10 +467,14 @@ export class VideoPillController {
     this.clrIdle();
     this.clrCol();
     if (this.rafId !== null) {
-      if (typeof this.win.cancelAnimationFrame === "function")
+      if (typeof this.win.cancelAnimationFrame === "function") {
         this.win.cancelAnimationFrame(this.rafId);
-      else clearTimeout(this.rafId as unknown as ReturnType<typeof setTimeout>);
+      }
       this.rafId = null;
+    }
+    if (this.rafFallbackTimer !== null) {
+      clearTimeout(this.rafFallbackTimer);
+      this.rafFallbackTimer = null;
     }
   }
 }

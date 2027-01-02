@@ -9,12 +9,13 @@
  * - Restores keyboard focus cleanly when a row is cancelled
  */
 
+import { isHtmlElement } from "./dom-guards";
 import type { ExtensionMessages } from "./i18n";
 import type { PendingLinkRefreshEntry } from "./link-refresh-state";
 
 const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
 
-export function stripBidiControls(input: string): string {
+function stripBidiControls(input: string): string {
   return input.replace(BIDI_CONTROL_RE, "");
 }
 
@@ -34,8 +35,8 @@ export function renderLinkRefreshBanner(
     cardEl.hidden = true;
     listEl.replaceChildren();
     if (focusRestoreIndex !== undefined) {
-      const fallback = doc.getElementById?.("capture-toggle") as HTMLElement | null | undefined;
-      fallback?.focus?.();
+      const fallback = doc.getElementById?.("capture-toggle");
+      if (isHtmlElement(fallback)) fallback.focus?.();
     }
     return;
   }

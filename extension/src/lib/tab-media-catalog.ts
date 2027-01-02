@@ -8,18 +8,19 @@
 
 import { isAllowedTransferUrl, type MediaKind } from "@vortex/protocol";
 import { canonicalizePageUrl, detectPageMedia, type DetectedMediaItem } from "./media-detector";
+import { isRecord } from "./runtime-guards";
 
-export const MAX_TRACKED_TABS = 32;
-export const MAX_MEDIA_ITEMS_PER_TAB = 12;
+const MAX_TRACKED_TABS = 32;
+const MAX_MEDIA_ITEMS_PER_TAB = 12;
 export const SESSION_MEDIA_CATALOG_KEY = "vortexTabMediaCatalog";
 
-export interface SerializedTabMediaBucket {
+interface SerializedTabMediaBucket {
   readonly pageUrl: string;
   readonly lastAccessMs: number;
   readonly items: readonly DetectedMediaItem[];
 }
 
-export interface TabMediaSessionState {
+interface TabMediaSessionState {
   readonly version: 1;
   readonly tabs: Readonly<Record<string, SerializedTabMediaBucket>>;
 }
@@ -181,31 +182,27 @@ export class TabMediaCatalog {
   }
 
   public hydrateFromSession(raw: unknown): void {
-    if (typeof raw !== "object" || raw === null || !("tabs" in raw)) return;
-    const rawTabs = (raw as { readonly tabs?: unknown }).tabs;
-    if (typeof rawTabs !== "object" || rawTabs === null) return;
+    if (!isRecord(raw) || !isRecord(raw["tabs"])) return;
+    const rawTabs = raw["tabs"];
 
     this.map.clear();
-    for (const [tabKey, bucketVal] of Object.entries(rawTabs as Record<string, unknown>)) {
+    for (const [tabKey, bucketVal] of Object.entries(rawTabs)) {
       const tabId = Number.parseInt(tabKey, 10);
-      if (
-        !Number.isInteger(tabId) ||
-        tabId < 0 ||
-        typeof bucketVal !== "object" ||
-        bucketVal === null
-      ) {
+      if (!Number.isInteger(tabId) || tabId < 0 || !isRecord(bucketVal)) {
         continue;
       }
-      const b = bucketVal as Partial<SerializedTabMediaBucket>;
+      const rawPageUrl = bucketVal["pageUrl"];
       const pageUrl =
-        typeof b.pageUrl === "string" && isAllowedTransferUrl(b.pageUrl) ? b.pageUrl : "";
+        typeof rawPageUrl === "string" && isAllowedTransferUrl(rawPageUrl) ? rawPageUrl : "";
+      const rawLastAccess = bucketVal["lastAccessMs"];
       const lastAccessMs =
-        typeof b.lastAccessMs === "number" && Number.isFinite(b.lastAccessMs) && b.lastAccessMs >= 0
-          ? this.normTs(b.lastAccessMs)
+        typeof rawLastAccess === "number" && Number.isFinite(rawLastAccess) && rawLastAccess >= 0
+          ? this.normTs(rawLastAccess)
           : 0;
       const safeItems: DetectedMediaItem[] = [];
-      if (Array.isArray(b.items)) {
-        for (const entry of b.items.slice(0, this.mItems)) {
+      const rawItems = bucketVal["items"];
+      if (Array.isArray(rawItems)) {
+        for (const entry of rawItems.slice(0, this.mItems)) {
           const parsed = validateRestoredItem(entry, tabId);
           if (parsed !== null) safeItems.push(parsed);
         }
@@ -283,10 +280,10 @@ function sanitizeForSession(item: DetectedMediaItem): DetectedMediaItem {
 }
 
 function validateRestoredItem(raw: unknown, fallbackTabId: number): DetectedMediaItem | null {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isRecord(raw)) {
     return null;
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   const id = typeof obj["id"] === "string" ? obj["id"] : "";
   const mediaUrl = typeof obj["mediaUrl"] === "string" ? obj["mediaUrl"] : "";
   const pageUrl = typeof obj["pageUrl"] === "string" ? obj["pageUrl"] : mediaUrl;

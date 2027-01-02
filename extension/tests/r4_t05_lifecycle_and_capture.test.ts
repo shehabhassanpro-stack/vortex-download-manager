@@ -20,7 +20,7 @@ import {
   requestRequiredHostPermissions,
   scanLinksInScope,
   syncHostPermissionBadge,
-} from "../src/index";
+} from "./test-barrel";
 import wxtConfig from "../wxt.config";
 
 async function flushMicrotasks(rounds = 12): Promise<void> {

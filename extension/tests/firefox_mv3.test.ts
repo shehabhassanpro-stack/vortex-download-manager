@@ -23,7 +23,7 @@ import {
   type FirefoxCaptureDeps,
   type FirefoxHeadersReceivedDetails,
   type FirefoxWebRequestApiLike,
-} from "../src/index";
+} from "./test-barrel";
 import wxtConfig, { VORTEX_EXTENSION_PUBLIC_KEY, VORTEX_FIREFOX_EXTENSION_ID } from "../wxt.config";
 
 const MAX_BUNDLE_BYTES = 200 * 1024;

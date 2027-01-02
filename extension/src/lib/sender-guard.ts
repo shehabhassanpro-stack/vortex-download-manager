@@ -10,7 +10,7 @@
 import { isAllowedTransferUrl } from "@vortex/protocol";
 import type { TabMediaCatalog } from "./tab-media-catalog";
 
-export interface BackgroundSenderTabLike {
+interface BackgroundSenderTabLike {
   readonly id?: number | undefined;
   readonly url?: string | undefined;
   readonly title?: string | undefined;
@@ -25,7 +25,7 @@ export interface BackgroundSenderLike {
   readonly tab?: BackgroundSenderTabLike | undefined;
 }
 
-export interface ContentScriptTabContext {
+interface ContentScriptTabContext {
   readonly tabId: number;
   readonly pageUrl: string;
   readonly tabTitle?: string;

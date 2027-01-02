@@ -1,29 +1,34 @@
 /**
- * Firefox MV3 Blocking `webRequest.onHeadersReceived` Live-Stream Hold Capture (`P2-T12` / `C4-039` / `C4-043` / `C4-044` / `C4-045` / `C4-050`).
+ * Firefox MV3 Blocking `webRequest.onHeadersReceived` Live-Stream Hold Capture (`P2-T12` / `C4-048` / `C4-049`).
  *
  * Implements `Protocol-Spec.md §4`:
  * - Tree-shaken completely out of `chrome-mv3` via `import.meta.env.BROWSER === "firefox"`.
  * - Preserves inline PDFs (`application/pdf`), `<video>`, and `<audio>` unless `Content-Disposition: attachment`.
  * - Parses quoted/escaped/RFC 5987 `Content-Disposition` in `O(n)` via `content-disposition.ts`.
- * - Gates cold-wake hydration (`waitForHydration`), fallback bypass, store-isolated cookies (`storeId`),
- *   shared `1,700ms` `AbortSignal` + late `discardStagedQuietly`, and `C4-050` LinkRefresh exclusions.
+ * - Gates cold-wake hydration, fallback bypass, store-isolated cookies (`storeId`), shared
+ *   `1,700ms` `AbortSignal` + late `discardStagedQuietly`, and `C4-050` LinkRefresh exclusions.
  */
 
 import {
   SAFE_SUGGEST_GUARD_TIMEOUT_MS,
   isAllowedTransferUrl,
+  type CaptureRules,
   type DownloadHandoff,
 } from "@vortex/protocol";
 import type { CaptureDecisionEngine } from "./capture-engine";
-import { HANDOFF_SHARED_DEADLINE_MS, type LiveHandoffBridgeLike } from "./chromium-handoff";
 import { parseContentDisposition, type ParsedContentDisposition } from "./content-disposition";
 import {
   collectIsolatedMergedCookies,
   deriveTopLevelSite,
   type CookiesApiWithStores,
 } from "./cookies";
-import type { LinkRefreshRegistry } from "./link-refresh-state";
+import type { LinkRefreshRegistry, PendingLinkRefreshEntry } from "./link-refresh-state";
+import {
+  HANDOFF_SHARED_DEADLINE_MS,
+  type LiveHandoffBridgeLike,
+} from "./live-handoff/filename-hook";
 import { ExtensionRingBuffer, generateUuidV7 } from "./ring-buffer";
+import { getProp, isRecord, normalizeMime } from "./runtime-guards";
 import type { BrowserFallbackBypass } from "./session-hydration";
 
 export { parseContentDisposition, type ParsedContentDisposition };
@@ -53,12 +58,12 @@ const NON_DOWNLOAD_DOCUMENT_MIMES = new Set<string>([
   "application/pdf",
 ]);
 
-export interface HttpHeaderLike {
+interface HttpHeaderLike {
   readonly name: string;
   readonly value?: string | undefined;
 }
 
-export interface FirefoxBlockingResponse {
+interface FirefoxBlockingResponse {
   readonly cancel?: boolean;
 }
 
@@ -104,20 +109,24 @@ export interface FirefoxCaptureDeps {
   readonly waitForHydration?: () => Promise<void>;
 }
 
-function normalizeMime(raw?: string): string {
-  return raw === undefined ? "" : (raw.split(";")[0] ?? "").trim().toLowerCase();
+interface MatchedFirefoxCandidate {
+  readonly rules: CaptureRules;
+  readonly referrer: string;
+  readonly contentType: string;
+  readonly contentLength: number;
+  readonly filename: string;
+  readonly isIncognito: boolean;
+  readonly matchedRefresh: PendingLinkRefreshEntry | null;
 }
 
-/** Parses a non-negative decimal `Content-Length` header value, returning `-1` when unknown. */
-export function parseContentLength(raw?: string): number {
+function parseContentLength(raw?: string): number {
   const trimmed = raw?.trim() ?? "";
   if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) return -1;
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : -1;
 }
 
-/** Returns `true` for HLS (`.m3u8`) and DASH (`.mpd`) manifests handled by `media-detector.ts`. */
-export function isMediaManifestResponse(url: string, normalizedMime: string): boolean {
+function isMediaManifestResponse(url: string, normalizedMime: string): boolean {
   if (MEDIA_MANIFEST_MIMES.has(normalizedMime)) return true;
   try {
     const pathname = new URL(url).pathname.toLowerCase();
@@ -150,19 +159,16 @@ function resolveReferrerUrl(
   return "";
 }
 
-function evaluateFirefoxHeadersReceived(
-  details: FirefoxHeadersReceivedDetails,
-  deps: FirefoxCaptureDeps,
-): FirefoxBlockingResponse | Promise<FirefoxBlockingResponse> {
-  if (details.statusCode !== 200 || details.method.toUpperCase() !== "GET") return {};
-  if (!isAllowedTransferUrl(details.url)) return {};
-  if (deps.browserFallbackBypass?.consumeIfBypassed(undefined, [details.url])) return {};
-
+function extractFirefoxHeaders(headers: readonly HttpHeaderLike[] | undefined): {
+  readonly contentType: string;
+  readonly disposition: ParsedContentDisposition;
+  readonly contentLength: number;
+} {
   let rawContentType: string | undefined;
   let rawContentDisposition: string | undefined;
   let rawContentLength: string | undefined;
-  if (details.responseHeaders !== undefined) {
-    for (const header of details.responseHeaders) {
+  if (headers !== undefined) {
+    for (const header of headers) {
       const lower = header.name.toLowerCase();
       if (lower === "content-type" && rawContentType === undefined) rawContentType = header.value;
       else if (lower === "content-disposition" && rawContentDisposition === undefined) {
@@ -172,26 +178,35 @@ function evaluateFirefoxHeadersReceived(
       }
     }
   }
+  return {
+    contentType: normalizeMime(rawContentType),
+    disposition: parseContentDisposition(rawContentDisposition),
+    contentLength: parseContentLength(rawContentLength),
+  };
+}
 
-  const contentType = normalizeMime(rawContentType);
-  const disposition = parseContentDisposition(rawContentDisposition);
-  const contentLength = parseContentLength(rawContentLength);
+function matchFirefoxCandidate(
+  details: FirefoxHeadersReceivedDetails,
+  deps: FirefoxCaptureDeps,
+): MatchedFirefoxCandidate | null {
+  if (details.statusCode !== 200 || details.method.toUpperCase() !== "GET") return null;
+  if (!isAllowedTransferUrl(details.url)) return null;
+  if (deps.browserFallbackBypass?.consumeIfBypassed(undefined, [details.url])) return null;
 
-  if (isMediaManifestResponse(details.url, contentType)) return {};
-  // `C4-045`: Preserve inline PDF viewer and `<video>`/`<audio>` frames unless `attachment`!
-  if (!disposition.isAttachment && isInlineRenderedMediaOrDocument(contentType)) return {};
+  const { contentType, disposition, contentLength } = extractFirefoxHeaders(
+    details.responseHeaders,
+  );
+  if (isMediaManifestResponse(details.url, contentType)) return null;
+  if (!disposition.isAttachment && isInlineRenderedMediaOrDocument(contentType)) return null;
 
   const rules = deps.engine.currentRules();
   const referrer = resolveReferrerUrl(details, deps.getTabUrl);
   const altBypass = deps.isAltBypassActive(details.tabId, referrer);
   const isIncognito = details.incognito === true || details.cookieStoreId === "firefox-private";
-  const incognitoBlocked = isIncognito && !rules.captureInIncognito;
-
-  // `C4-050`: Evaluate enabled, incognito, and redirect-chain exclusions BEFORE LinkRefresh!
   const refreshEligible =
     rules.enabled &&
     !altBypass &&
-    !incognitoBlocked &&
+    !(isIncognito && !rules.captureInIncognito) &&
     !deps.engine.isExcludedTransfer(details.url, details.url, referrer);
 
   const matchedRefresh =
@@ -221,11 +236,125 @@ function evaluateFirefoxHeadersReceived(
       method: details.method,
       altKeyBypassActive: altBypass,
     });
-    if (!decision.shouldCapture) return {};
+    if (!decision.shouldCapture) return null;
   }
 
+  return {
+    rules,
+    referrer,
+    contentType,
+    contentLength,
+    filename: disposition.filename,
+    isIncognito,
+    matchedRefresh,
+  };
+}
+
+function buildFirefoxHandoffPayload(
+  details: FirefoxHeadersReceivedDetails,
+  candidate: MatchedFirefoxCandidate,
+  userAgent: string,
+  cookies: string,
+  topLevelSite: string,
+): DownloadHandoff {
+  return {
+    url: details.url,
+    finalUrl: details.url,
+    referrer: candidate.referrer,
+    suggestedName: candidate.filename,
+    mimeType: candidate.contentType,
+    ...(candidate.contentLength > 0 ? { sizeBytes: candidate.contentLength } : {}),
+    userAgent,
+    cookies,
+    headers: {},
+    incognito: candidate.isIncognito,
+    source: "determining-filename",
+    autoStart: false,
+    topLevelSite,
+  };
+}
+
+async function performFirefoxHandoffRpc(
+  details: FirefoxHeadersReceivedDetails,
+  candidate: MatchedFirefoxCandidate,
+  deps: FirefoxCaptureDeps,
+  traceId: string,
+  sharedDeadlineMs: number,
+  signal: AbortSignal,
+  isSettled: () => boolean,
+  settle: (resp: FirefoxBlockingResponse) => boolean,
+): Promise<void> {
+  const logPrefix = candidate.matchedRefresh !== null ? "linkRefresh" : "handoff";
+  const topLevelSite = deriveTopLevelSite(candidate.referrer, details.url);
+  const mergedCookies = await collectIsolatedMergedCookies(
+    deps.cookiesApi,
+    candidate.rules,
+    details.url,
+    topLevelSite,
+    {
+      incognito: candidate.isIncognito,
+      explicitStoreId: details.cookieStoreId,
+      tabId: details.tabId,
+    },
+  );
+  if (isSettled() || signal.aborted) {
+    settle({});
+    return;
+  }
+  const handoff = buildFirefoxHandoffPayload(
+    details,
+    candidate,
+    deps.userAgent,
+    mergedCookies,
+    topLevelSite,
+  );
+  const ack =
+    candidate.matchedRefresh !== null
+      ? await deps.bridge.sendLinkRefreshCandidate(
+          { downloadId: candidate.matchedRefresh.downloadId, candidate: handoff },
+          traceId,
+          sharedDeadlineMs,
+          signal,
+        )
+      : await deps.bridge.sendDownloadHandoff(handoff, traceId, sharedDeadlineMs, signal);
+
+  if (isSettled()) {
+    if (ack.accepted && ack.downloadId.length > 0) {
+      deps.bridge.discardStagedQuietly?.(ack.downloadId, traceId);
+    }
+    return;
+  }
+  if (!ack.accepted || ack.fallbackToBrowser) {
+    deps.ring.push(
+      "WARN",
+      traceId,
+      `${logPrefix}.fallback_to_browser`,
+      `reason=${ack.fallbackReason || "declined"} url=${details.url}`,
+    );
+    settle({});
+    return;
+  }
+  if (settle({ cancel: true })) {
+    if (candidate.matchedRefresh !== null) {
+      deps.linkRefreshRegistry?.cancel(candidate.matchedRefresh.downloadId);
+      deps.onLinkRefreshChanged?.();
+    }
+    deps.ring.push(
+      "INFO",
+      traceId,
+      `${logPrefix}.accepted`,
+      `downloadId=${candidate.matchedRefresh?.downloadId ?? ack.downloadId} url=${details.url}`,
+    );
+  }
+}
+
+function executeFirefoxBlockingHandoff(
+  details: FirefoxHeadersReceivedDetails,
+  candidate: MatchedFirefoxCandidate,
+  deps: FirefoxCaptureDeps,
+): Promise<FirefoxBlockingResponse> {
   const traceId = generateUuidV7();
-  const logPrefix = matchedRefresh !== null ? "linkRefresh" : "handoff";
+  const logPrefix = candidate.matchedRefresh !== null ? "linkRefresh" : "handoff";
   const timeoutMs = deps.guardTimeoutMs ?? SAFE_SUGGEST_GUARD_TIMEOUT_MS;
   const sharedDeadlineMs = Math.min(HANDOFF_SHARED_DEADLINE_MS, Math.max(20, timeoutMs - 50));
 
@@ -240,11 +369,9 @@ function evaluateFirefoxHeadersReceived(
       resolve(response);
       return true;
     };
-
     const deadlineTimer = setTimeout(() => {
       deadlineController.abort(new Error(`Firefox shared deadline ${sharedDeadlineMs}ms elapsed`));
     }, sharedDeadlineMs);
-
     const timer = setTimeout(() => {
       deadlineController.abort(new Error(`Firefox guard timeout ${timeoutMs}ms elapsed`));
       if (settle({})) {
@@ -258,95 +385,37 @@ function evaluateFirefoxHeadersReceived(
       }
     }, timeoutMs);
 
-    void (async (): Promise<void> => {
-      try {
-        const topLevelSite = deriveTopLevelSite(referrer, details.url);
-        const mergedCookies = await collectIsolatedMergedCookies(
-          deps.cookiesApi,
-          rules,
-          details.url,
-          topLevelSite,
-          {
-            incognito: isIncognito,
-            explicitStoreId: details.cookieStoreId,
-            tabId: details.tabId,
-          },
-        );
-        if (settled || deadlineController.signal.aborted) {
-          settle({});
-          return;
-        }
-        const handoff: DownloadHandoff = {
-          url: details.url,
-          finalUrl: details.url,
-          referrer,
-          suggestedName: disposition.filename,
-          mimeType: contentType,
-          ...(contentLength > 0 ? { sizeBytes: contentLength } : {}),
-          userAgent: deps.userAgent,
-          cookies: mergedCookies,
-          headers: {},
-          incognito: isIncognito,
-          source: "determining-filename",
-          autoStart: false,
-          topLevelSite,
-        };
-
-        const ack =
-          matchedRefresh !== null
-            ? await deps.bridge.sendLinkRefreshCandidate(
-                { downloadId: matchedRefresh.downloadId, candidate: handoff },
-                traceId,
-                sharedDeadlineMs,
-                deadlineController.signal,
-              )
-            : await deps.bridge.sendDownloadHandoff(
-                handoff,
-                traceId,
-                sharedDeadlineMs,
-                deadlineController.signal,
-              );
-
-        if (settled) {
-          if (ack.accepted && ack.downloadId.length > 0) {
-            deps.bridge.discardStagedQuietly?.(ack.downloadId, traceId);
-          }
-          return;
-        }
-        if (!ack.accepted || ack.fallbackToBrowser) {
-          deps.ring.push(
-            "WARN",
-            traceId,
-            `${logPrefix}.fallback_to_browser`,
-            `reason=${ack.fallbackReason || "declined"} url=${details.url}`,
-          );
-          settle({});
-          return;
-        }
-        if (settle({ cancel: true })) {
-          if (matchedRefresh !== null) {
-            deps.linkRefreshRegistry?.cancel(matchedRefresh.downloadId);
-            deps.onLinkRefreshChanged?.();
-          }
-          deps.ring.push(
-            "INFO",
-            traceId,
-            `${logPrefix}.accepted`,
-            `downloadId=${matchedRefresh?.downloadId ?? ack.downloadId} url=${details.url}`,
-          );
-        }
-      } catch (err) {
+    void performFirefoxHandoffRpc(
+      details,
+      candidate,
+      deps,
+      traceId,
+      sharedDeadlineMs,
+      deadlineController.signal,
+      () => settled,
+      settle,
+    )
+      .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         deps.ring.push("WARN", traceId, `${logPrefix}.error_fallback`, `${msg} url=${details.url}`);
         settle({});
-      } finally {
+      })
+      .finally(() => {
         clearTimeout(timer);
         clearTimeout(deadlineTimer);
         settle({});
         deps.onStateChanged?.();
-      }
-    })();
+      });
   });
+}
+
+function evaluateFirefoxHeadersReceived(
+  details: FirefoxHeadersReceivedDetails,
+  deps: FirefoxCaptureDeps,
+): FirefoxBlockingResponse | Promise<FirefoxBlockingResponse> {
+  const candidate = matchFirefoxCandidate(details, deps);
+  if (candidate === null) return {};
+  return executeFirefoxBlockingHandoff(details, candidate, deps);
 }
 
 /**
@@ -363,17 +432,16 @@ export function handleFirefoxHeadersReceived(
   return evaluateFirefoxHeadersReceived(details, deps);
 }
 
-/** Resolves Gecko's Promise-aware `browser.webRequest` namespace first, falling back to `chrome`. */
-export function resolveFirefoxWebRequestApi(): FirefoxWebRequestApiLike | undefined {
-  const browserGlobal = (
-    globalThis as { readonly browser?: { readonly webRequest?: FirefoxWebRequestApiLike } }
-  ).browser;
-  if (browserGlobal?.webRequest?.onHeadersReceived !== undefined) {
-    return browserGlobal.webRequest;
-  }
-  if (typeof chrome !== "undefined" && chrome.webRequest?.onHeadersReceived !== undefined) {
-    return chrome.webRequest as unknown as FirefoxWebRequestApiLike;
-  }
+function isFirefoxWebRequestApi(value: unknown): value is FirefoxWebRequestApiLike {
+  const onHeaders = getProp(value, "onHeadersReceived");
+  return isRecord(onHeaders) && typeof onHeaders["addListener"] === "function";
+}
+
+function resolveFirefoxWebRequestApi(): FirefoxWebRequestApiLike | undefined {
+  const browserWebRequest = getProp(getProp(globalThis, "browser"), "webRequest");
+  if (isFirefoxWebRequestApi(browserWebRequest)) return browserWebRequest;
+  const chromeWebRequest: unknown = typeof chrome !== "undefined" ? chrome.webRequest : undefined;
+  if (isFirefoxWebRequestApi(chromeWebRequest)) return chromeWebRequest;
   return undefined;
 }
 

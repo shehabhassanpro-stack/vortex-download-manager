@@ -1,5 +1,5 @@
 /**
- * Pure DOM (`createElementNS`) inline SVG icon builders for the Floating Video Pill (`P2-T10`).
+ * Pure DOM (`createElementNS`) inline SVG icon builders for the Floating Video Pill (`P2-T10` / `C4-056`).
  *
  * Uses zero `innerHTML` and zero external URLs so strict YouTube Trusted Types CSP and
  * Brave Shields trigger zero console warnings or violations.
@@ -14,27 +14,16 @@ function createSvgElement(
   attrs: Readonly<Record<string, string>>,
 ): SVGElement {
   const el = doc.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    el.setAttribute(k, v);
-  }
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
   return el;
 }
 
-/** Compact Kinetic Vortex 3-blade emblem (matches `popup/index.html`, inline-only with unique IDs). */
-export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
-  nextVortexMarkId += 1;
-  const bgId = `vtx-pill-bg-${nextVortexMarkId}`;
-  const bladeId = `vtx-pill-blade-${nextVortexMarkId}`;
-  const pathId = `vtx-pill-p-${nextVortexMarkId}`;
-  const svg = createSvgElement(doc, "svg", {
-    class: "vtx-brand-icon",
-    viewBox: "0 0 512 512",
-    width: String(size),
-    height: String(size),
-    fill: "none",
-    "aria-hidden": "true",
-  });
-
+function createVortexMarkDefs(
+  doc: Document,
+  bgId: string,
+  bladeId: string,
+  pathId: string,
+): SVGElement {
   const defs = createSvgElement(doc, "defs", {});
   const bgGrad = createSvgElement(doc, "linearGradient", {
     id: bgId,
@@ -48,7 +37,6 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
     createSvgElement(doc, "stop", { offset: "0%", "stop-color": "#1E2438" }),
     createSvgElement(doc, "stop", { offset: "100%", "stop-color": "#0B0E18" }),
   );
-
   const bladeGrad = createSvgElement(doc, "linearGradient", {
     id: bladeId,
     x1: "0%",
@@ -71,16 +59,10 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
       fill: `url(#${bladeId})`,
     }),
   );
+  return defs;
+}
 
-  const bgRect = createSvgElement(doc, "rect", {
-    x: "20",
-    y: "20",
-    width: "472",
-    height: "472",
-    rx: "112",
-    fill: `url(#${bgId})`,
-  });
-
+function createVortexMarkGroup(doc: Document, pathId: string): SVGElement {
   const group = createSvgElement(doc, "g", { transform: "translate(256 256)" });
   group.append(
     createSvgElement(doc, "use", { href: `#${pathId}` }),
@@ -102,8 +84,36 @@ export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
       "stroke-linejoin": "round",
     }),
   );
+  return group;
+}
 
-  svg.append(defs, bgRect, group);
+/** Compact Kinetic Vortex 3-blade emblem (inline-only with unique gradient/path IDs). */
+export function createVortexMarkSvg(doc: Document, size = 18): SVGElement {
+  nextVortexMarkId += 1;
+  const bgId = `vtx-pill-bg-${nextVortexMarkId}`;
+  const bladeId = `vtx-pill-blade-${nextVortexMarkId}`;
+  const pathId = `vtx-pill-p-${nextVortexMarkId}`;
+  const svg = createSvgElement(doc, "svg", {
+    class: "vtx-brand-icon",
+    viewBox: "0 0 512 512",
+    width: String(size),
+    height: String(size),
+    fill: "none",
+    "aria-hidden": "true",
+  });
+  const bgRect = createSvgElement(doc, "rect", {
+    x: "20",
+    y: "20",
+    width: "472",
+    height: "472",
+    rx: "112",
+    fill: `url(#${bgId})`,
+  });
+  svg.append(
+    createVortexMarkDefs(doc, bgId, bladeId, pathId),
+    bgRect,
+    createVortexMarkGroup(doc, pathId),
+  );
   return svg;
 }
 
@@ -120,9 +130,7 @@ function createStrokeIcon(doc: Document, size: number, paths: readonly string[])
     "stroke-linejoin": "round",
     "aria-hidden": "true",
   });
-  for (const d of paths) {
-    svg.append(createSvgElement(doc, "path", { d }));
-  }
+  for (const d of paths) svg.append(createSvgElement(doc, "path", { d }));
   return svg;
 }
 

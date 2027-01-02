@@ -15,7 +15,7 @@ const AR_PLURAL_RULES = new Intl.PluralRules("ar");
 const VTX_CODE_RE = /\b(VTX-[A-Z]+-\d{3})\b/;
 
 /** Compact 29/29 ErrorCode EN/AR translation table (`[en, ar]`) eliminating duplicate key bloat. */
-export const ERROR_CODE_TRANSLATIONS: Readonly<Record<ErrorCode, readonly [string, string]>> =
+const ERROR_CODE_TRANSLATIONS: Readonly<Record<ErrorCode, readonly [string, string]>> =
   Object.freeze({
     "VTX-NET-001": ["DNS lookup failed.", "فشل تحليل DNS."],
     "VTX-NET-002": ["Connection lost or timed out.", "انقطع الاتصال أو انتهت مهلته."],
@@ -51,26 +51,25 @@ export const ERROR_CODE_TRANSLATIONS: Readonly<Record<ErrorCode, readonly [strin
     "VTX-BUG-001": ["Unexpected internal Vortex error.", "خطأ داخلي غير متوقع في Vortex."],
   });
 
-export function isKnownErrorCode(code: string): code is ErrorCode {
+function isKnownErrorCode(code: string): code is ErrorCode {
   return Object.hasOwn(ERROR_CODE_TRANSLATIONS, code);
 }
 
-export function getLocalizedErrorMessage(code: ErrorCode, locale: ExtensionLocale): string {
+function getLocalizedErrorMessage(code: ErrorCode, locale: ExtensionLocale): string {
   const pair = ERROR_CODE_TRANSLATIONS[code];
   return locale === "ar" ? pair[1] : pair[0];
 }
 
-export function formatLocalizedError(
+export function formatErrorWithMessages(
   rawError: string | undefined,
-  locale: ExtensionLocale,
+  msg: Pick<ExtensionMessages, "coreDisconnectedErr" | "mediaToolchainMissing" | "errorMessage">,
 ): string {
-  const msg = getMessages(locale);
   if (rawError === undefined || rawError.trim().length === 0) {
     return msg.coreDisconnectedErr;
   }
   const codeMatch = VTX_CODE_RE.exec(rawError);
   if (codeMatch?.[1] !== undefined && isKnownErrorCode(codeMatch[1])) {
-    return getLocalizedErrorMessage(codeMatch[1], locale);
+    return msg.errorMessage(codeMatch[1]);
   }
   if (rawError.toLowerCase().includes("not installed yet")) {
     return msg.mediaToolchainMissing;
@@ -79,6 +78,13 @@ export function formatLocalizedError(
     return msg.coreDisconnectedErr;
   }
   return rawError;
+}
+
+export function formatLocalizedError(
+  rawError: string | undefined,
+  locale: ExtensionLocale,
+): string {
+  return formatErrorWithMessages(rawError, getMessages(locale));
 }
 
 function formatArGrabPlural(count: number): string {
@@ -196,7 +202,6 @@ export interface ExtensionMessages {
   readonly pillInspecting: string;
   readonly pillRetryBtn: string;
   readonly pillAddedToast: string;
-  readonly pillAudioOnlyBadge: string;
   readonly pillNoFormats: string;
   readonly pillAutoSubTag: string;
   readonly errorMessage: (code: ErrorCode) => string;
@@ -301,7 +306,6 @@ const EN_MESSAGES: ExtensionMessages = {
   pillInspecting: "Inspecting video qualities...",
   pillRetryBtn: "Retry",
   pillAddedToast: "Added to Vortex ✓",
-  pillAudioOnlyBadge: "Audio",
   pillNoFormats: "No downloadable formats found for this video.",
   pillAutoSubTag: "auto",
   errorMessage: (code) => getLocalizedErrorMessage(code, "en"),
@@ -385,7 +389,6 @@ const AR_MESSAGES: ExtensionMessages = {
   pillInspecting: "جارٍ فحص جودات الفيديو...",
   pillRetryBtn: "إعادة المحاولة",
   pillAddedToast: "تمت الإضافة إلى Vortex ✓",
-  pillAudioOnlyBadge: "صوت",
   pillNoFormats: "لم يتم العثور على صيغ قابلة للتحميل لهذا الفيديو.",
   pillAutoSubTag: "تلقائي",
   errorMessage: (code) => getLocalizedErrorMessage(code, "ar"),
@@ -407,10 +410,6 @@ export function localeDirection(locale: ExtensionLocale): "ltr" | "rtl" {
 export function getMessages(locale: ExtensionLocale): ExtensionMessages {
   return DICTIONARY[locale];
 }
-
-type StringMessageKey = {
-  [K in keyof ExtensionMessages]: ExtensionMessages[K] extends string ? K : never;
-}[keyof ExtensionMessages];
 
 interface LocaleElementLike {
   readonly dataset?: Readonly<Record<string, string | undefined>>;
@@ -440,7 +439,7 @@ export function applyDocumentLocale(
     if (key === null || !Object.hasOwn(dict, key)) {
       return undefined;
     }
-    const val = dict[key as StringMessageKey];
+    const val: unknown = Reflect.get(dict, key);
     return typeof val === "string" ? val : undefined;
   };
 

@@ -9,7 +9,7 @@
  *   `clientWidth`/`clientHeight`, and `visualViewport`
  */
 
-import type { VideoRectLike } from "../src/index";
+import type { VideoRectLike } from "./test-barrel";
 
 const DEFAULT_COMPOSED_EVENTS = new Set([
   "click",

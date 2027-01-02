@@ -19,7 +19,7 @@ import {
   localeDirection,
   normalizeLocale,
   type ExtensionLocale,
-} from "../src/index";
+} from "./test-barrel";
 import { sanitizeFormatId, sanitizeSubtitleLangs } from "../src/lib/media-target-selector";
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -562,6 +562,14 @@ describe("C4-042 (W4-R4-24) — Popup & Options WCAG 2.2 AA Contrast, Focus-Visi
       "utf8",
     );
     const popupMain = readFileSync(resolve(__dirname, "../src/entrypoints/popup/main.ts"), "utf8");
+    const popupMediaList = readFileSync(
+      resolve(__dirname, "../src/entrypoints/popup/media-list.ts"),
+      "utf8",
+    );
+    const popupControls = readFileSync(
+      resolve(__dirname, "../src/entrypoints/popup/controls.ts"),
+      "utf8",
+    );
     const optionsMain = readFileSync(
       resolve(__dirname, "../src/entrypoints/options/main.ts"),
       "utf8",
@@ -597,14 +605,14 @@ describe("C4-042 (W4-R4-24) — Popup & Options WCAG 2.2 AA Contrast, Focus-Visi
     // 3. Semantic `<h1>` heading & accessible labels on `#lang-toggle` and `formatSelect`
     expect(popupHtml).toMatch(/<h1\b[^>]*class="brand-title"/);
     expect(popupHtml).toMatch(/id="lang-toggle"[^>]*data-i18n-aria=/);
-    expect(popupMain).toMatch(/formatSelect\.setAttribute\("aria-label"/);
+    expect(popupMediaList).toMatch(/formatSelect\.setAttribute\("aria-label"/);
 
     // 4. Bidi isolation on `dir="ltr"` elements in both Popup & Options
     expect(popupCss).toContain("unicode-bidi: isolate");
     expect(optionsCss).toContain("unicode-bidi: isolate");
 
     // 5. Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML` across Popup, Options & Banner
-    for (const src of [popupMain, optionsMain, bannerSrc]) {
+    for (const src of [popupMain, popupMediaList, popupControls, optionsMain, bannerSrc]) {
       expect(src).not.toMatch(/\.innerHTML\b|insertAdjacentHTML\b|outerHTML\b/);
     }
   });

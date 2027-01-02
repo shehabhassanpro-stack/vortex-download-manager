@@ -9,8 +9,8 @@
 import { truncateUtf8Safe, utf8ByteLength } from "@vortex/protocol";
 
 export const MAX_RING_BUFFER_EVENTS = 500;
-export const MAX_RING_DETAIL_BYTES = 1_024;
-export const MAX_RING_JSONL_ENTRY_BYTES = 2_048;
+const MAX_RING_DETAIL_BYTES = 1_024;
+const MAX_RING_JSONL_ENTRY_BYTES = 2_048;
 
 export interface ExtensionLogEvent {
   readonly tsMs: number;

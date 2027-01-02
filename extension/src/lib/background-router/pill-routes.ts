@@ -1,17 +1,16 @@
 /**
- * Content-Script Video Pill & Store-Isolated Media RPC Handlers (`C4-043` / `C4-046`).
+ * Content-Script Video Pill & Store-Isolated Media RPC Handlers (`C4-043` / `C4-046` / `C4-048`).
  *
- * Extracted cleanly from `background-router.ts` to keep every MV3 file modular (`<= 450` LOC)
- * while enforcing strict confused-deputy SOP authorization and `storeId`-isolated cookies.
+ * Enforces strict confused-deputy SOP authorization and `storeId`-isolated cookies while keeping
+ * every route handler concise (`<= 65` LOC).
  */
 
 import { isMediaKind, type MediaDownloadAck, type MediaInspectResp } from "@vortex/protocol";
-import type { BackgroundRouterDeps, ExtensionUiMessage } from "./background-router";
 import {
   collectIsolatedMergedCookies,
   deriveTopLevelSite,
   type CookieIsolationContext,
-} from "./cookies";
+} from "../cookies";
 import {
   extractLowerHostname,
   isTabEligibleForRules,
@@ -20,13 +19,14 @@ import {
   sanitizeSubtitleLangs,
   selectBestTabMediaTarget,
   type ResolvedMediaTarget,
-} from "./media-target-selector";
-import { generateUuidV7 } from "./ring-buffer";
+} from "../media-target-selector";
+import { generateUuidV7 } from "../ring-buffer";
 import {
   authorizeContentScriptMediaTarget,
   extractHardenedContentScriptTabContext,
   type BackgroundSenderLike,
-} from "./sender-guard";
+} from "../sender-guard";
+import type { BackgroundRouterDeps, ExtensionUiMessage } from "./index";
 
 const ERR_CROSS_ORIGIN = "VTX-SEC-001: Cross-origin media target rejected";
 const ERR_INCOGNITO_OFF = "VTX-SEC-001: Incognito capture disabled";
@@ -38,9 +38,7 @@ export async function resolvePopupTabContext(
   if (typeof tabId === "number" && tabId >= 0 && deps.getTabIsolationContext !== undefined) {
     try {
       const ctx = await deps.getTabIsolationContext(tabId);
-      if (ctx !== null) {
-        return ctx;
-      }
+      if (ctx !== null) return ctx;
     } catch {
       // Fall through to safe default
     }
@@ -51,114 +49,84 @@ export async function resolvePopupTabContext(
   };
 }
 
-export function handleContentPillMessage(
+function handlePillExcludeSite(
   deps: BackgroundRouterDeps,
-  msg: ExtensionUiMessage,
-  sender: BackgroundSenderLike,
+  pageUrl: string,
   sendResponse: (response: unknown) => void,
 ): boolean {
-  const ctx = extractHardenedContentScriptTabContext(sender);
-  if (ctx === null) {
+  const excludedHost = extractLowerHostname(pageUrl);
+  if (excludedHost === null) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Invalid page host" });
     return false;
   }
+  const cur = deps.engine.currentRules();
+  const alreadyExcluded = cur.excludedHosts.some(
+    (host) => host.trim().toLowerCase() === excludedHost,
+  );
+  if (!alreadyExcluded) {
+    const nextRules = { ...cur, excludedHosts: [...cur.excludedHosts, excludedHost] };
+    deps.engine.updateRules(nextRules);
+    const synced = deps.bridge.sendSettingsChangedIfConnected?.(nextRules, deps.getLanguage());
+    deps.persistLocalSettings?.(synced === false);
+    deps.persistSessionState();
+    deps.broadcastSettings?.();
+  }
+  sendResponse({
+    ok: true,
+    excludedHost,
+    enabled: deps.engine.currentRules().enabled,
+    siteExcluded: true,
+    tabExcluded: true,
+  });
+  return false;
+}
 
-  if (msg.kind === "vortex.pillGetState") {
-    const rules = deps.engine.currentRules();
-    const siteExcluded = deps.engine.isHostExcluded(ctx.pageUrl);
-    // `C4-046`: NEVER expose global `excludedHosts` to webpage content scripts!
-    sendResponse({
-      ok: true,
-      enabled: rules.enabled,
-      siteExcluded,
-      tabExcluded: siteExcluded,
-      language: deps.getLanguage(),
-      items: deps.catalog.getTabItems(ctx.tabId),
-    });
+function handlePillInspect(
+  deps: BackgroundRouterDeps,
+  msg: ExtensionUiMessage,
+  tabId: number,
+  senderPageUrl: string,
+  effectivePageUrl: string,
+  effectiveTitle: string | undefined,
+  cookieCtx: CookieIsolationContext,
+  sendResponse: (response: unknown) => void,
+): boolean {
+  const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
+  if (
+    rawVideoSrc.length > 0 &&
+    !authorizeContentScriptMediaTarget(tabId, senderPageUrl, rawVideoSrc, deps.catalog)
+  ) {
+    sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
     return false;
   }
-
-  if (msg.kind === "vortex.pillExcludeSite") {
-    const excludedHost = extractLowerHostname(ctx.pageUrl);
-    if (excludedHost === null) {
-      sendResponse({ ok: false, error: "VTX-SEC-001: Invalid page host" });
-      return false;
-    }
-    const cur = deps.engine.currentRules();
-    const alreadyExcluded = cur.excludedHosts.some(
-      (host) => host.trim().toLowerCase() === excludedHost,
-    );
-    if (!alreadyExcluded) {
-      const nextRules = {
-        ...cur,
-        excludedHosts: [...cur.excludedHosts, excludedHost],
-      };
-      deps.engine.updateRules(nextRules);
-      const synced = deps.bridge.sendSettingsChangedIfConnected?.(nextRules, deps.getLanguage());
-      deps.persistLocalSettings?.(synced === false);
-      deps.persistSessionState();
-      deps.broadcastSettings?.();
-    }
-    sendResponse({
-      ok: true,
-      excludedHost,
-      enabled: deps.engine.currentRules().enabled,
-      siteExcluded: true,
-      tabExcluded: true,
-    });
+  const target = selectBestTabMediaTarget(
+    tabId,
+    effectivePageUrl,
+    effectiveTitle,
+    deps.catalog,
+    rawVideoSrc.length > 0 ? rawVideoSrc : undefined,
+  );
+  if (
+    target === null ||
+    !authorizeContentScriptMediaTarget(tabId, senderPageUrl, target.mediaUrl, deps.catalog)
+  ) {
+    sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media URL" });
     return false;
   }
+  executeMediaInspect(deps, target, cookieCtx, sendResponse);
+  return true;
+}
 
-  const rules = deps.engine.currentRules();
-  // `C4-043`: Enforce `captureInIncognito` on content-script media inspect & download
-  if (ctx.incognito && !rules.captureInIncognito) {
-    sendResponse({ ok: false, error: ERR_INCOGNITO_OFF });
-    return false;
-  }
-
-  const effectivePageUrl = resolveSameOriginPageUrl(ctx.pageUrl, msg.pageUrl);
-  if (!isTabEligibleForRules(rules, effectivePageUrl)) {
-    sendResponse({ ok: false, error: "Site excluded or capture disabled" });
-    return false;
-  }
-  const effectiveTitle =
-    typeof msg.title === "string" && msg.title.trim().length > 0
-      ? msg.title.trim().slice(0, 200)
-      : ctx.tabTitle;
-
-  const cookieCtx: CookieIsolationContext = {
-    incognito: ctx.incognito,
-    explicitStoreId: ctx.cookieStoreId,
-    tabId: ctx.tabId,
-  };
-
-  if (msg.kind === "vortex.pillInspect") {
-    const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
-    if (
-      rawVideoSrc.length > 0 &&
-      !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
-    ) {
-      sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
-      return false;
-    }
-    const target = selectBestTabMediaTarget(
-      ctx.tabId,
-      effectivePageUrl,
-      effectiveTitle,
-      deps.catalog,
-      rawVideoSrc.length > 0 ? rawVideoSrc : undefined,
-    );
-    if (
-      target === null ||
-      !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, target.mediaUrl, deps.catalog)
-    ) {
-      sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media URL" });
-      return false;
-    }
-    executeMediaInspect(deps, target, cookieCtx, sendResponse);
-    return true;
-  }
-
-  // `vortex.pillDownload`
+function handlePillDownload(
+  deps: BackgroundRouterDeps,
+  msg: ExtensionUiMessage,
+  tabId: number,
+  senderPageUrl: string,
+  effectivePageUrl: string,
+  effectiveTitle: string | undefined,
+  cookieCtx: CookieIsolationContext,
+  sendResponse: (response: unknown) => void,
+): boolean {
   if (msg.mediaKind !== undefined && !isMediaKind(msg.mediaKind)) {
     sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media kind" });
     return false;
@@ -172,7 +140,7 @@ export function handleContentPillMessage(
   const explicitMediaUrl = typeof msg.mediaUrl === "string" ? msg.mediaUrl.trim() : "";
   if (
     explicitMediaUrl.length > 0 &&
-    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, explicitMediaUrl, deps.catalog)
+    !authorizeContentScriptMediaTarget(tabId, senderPageUrl, explicitMediaUrl, deps.catalog)
   ) {
     sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
     return false;
@@ -180,7 +148,7 @@ export function handleContentPillMessage(
   const rawVideoSrc = typeof msg.videoSrc === "string" ? msg.videoSrc.trim() : "";
   if (
     rawVideoSrc.length > 0 &&
-    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, rawVideoSrc, deps.catalog)
+    !authorizeContentScriptMediaTarget(tabId, senderPageUrl, rawVideoSrc, deps.catalog)
   ) {
     sendResponse({ ok: false, error: ERR_CROSS_ORIGIN });
     return false;
@@ -196,7 +164,7 @@ export function handleContentPillMessage(
           ...(effectiveTitle !== undefined ? { title: effectiveTitle } : {}),
         }
       : selectBestTabMediaTarget(
-          ctx.tabId,
+          tabId,
           effectivePageUrl,
           effectiveTitle,
           deps.catalog,
@@ -204,13 +172,83 @@ export function handleContentPillMessage(
         );
   if (
     target === null ||
-    !authorizeContentScriptMediaTarget(ctx.tabId, ctx.pageUrl, target.mediaUrl, deps.catalog)
+    !authorizeContentScriptMediaTarget(tabId, senderPageUrl, target.mediaUrl, deps.catalog)
   ) {
     sendResponse({ ok: false, error: "VTX-SEC-001: Invalid media download request" });
     return false;
   }
   executeMediaDownload(deps, target, formatId, subtitleLangs, cookieCtx, sendResponse);
   return true;
+}
+
+export function handleContentPillMessage(
+  deps: BackgroundRouterDeps,
+  msg: ExtensionUiMessage,
+  sender: BackgroundSenderLike,
+  sendResponse: (response: unknown) => void,
+): boolean {
+  const ctx = extractHardenedContentScriptTabContext(sender);
+  if (ctx === null) return false;
+
+  if (msg.kind === "vortex.pillGetState") {
+    const rules = deps.engine.currentRules();
+    const siteExcluded = deps.engine.isHostExcluded(ctx.pageUrl);
+    sendResponse({
+      ok: true,
+      enabled: rules.enabled,
+      siteExcluded,
+      tabExcluded: siteExcluded,
+      language: deps.getLanguage(),
+      items: deps.catalog.getTabItems(ctx.tabId),
+    });
+    return false;
+  }
+  if (msg.kind === "vortex.pillExcludeSite") {
+    return handlePillExcludeSite(deps, ctx.pageUrl, sendResponse);
+  }
+
+  const rules = deps.engine.currentRules();
+  if (ctx.incognito && !rules.captureInIncognito) {
+    sendResponse({ ok: false, error: ERR_INCOGNITO_OFF });
+    return false;
+  }
+  const effectivePageUrl = resolveSameOriginPageUrl(ctx.pageUrl, msg.pageUrl);
+  if (!isTabEligibleForRules(rules, effectivePageUrl)) {
+    sendResponse({ ok: false, error: "Site excluded or capture disabled" });
+    return false;
+  }
+  const effectiveTitle =
+    typeof msg.title === "string" && msg.title.trim().length > 0
+      ? msg.title.trim().slice(0, 200)
+      : ctx.tabTitle;
+  const cookieCtx: CookieIsolationContext = {
+    incognito: ctx.incognito,
+    explicitStoreId: ctx.cookieStoreId,
+    tabId: ctx.tabId,
+  };
+
+  if (msg.kind === "vortex.pillInspect") {
+    return handlePillInspect(
+      deps,
+      msg,
+      ctx.tabId,
+      ctx.pageUrl,
+      effectivePageUrl,
+      effectiveTitle,
+      cookieCtx,
+      sendResponse,
+    );
+  }
+  return handlePillDownload(
+    deps,
+    msg,
+    ctx.tabId,
+    ctx.pageUrl,
+    effectivePageUrl,
+    effectiveTitle,
+    cookieCtx,
+    sendResponse,
+  );
 }
 
 export function executeMediaInspect(

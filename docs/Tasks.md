@@ -872,7 +872,7 @@ flowchart LR
   - **Defects (`7`):** `C4-014`, `C4-015`, `C4-017`, `C4-026`, `C4-027`, `C4-036`, `C4-037`
   - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD03`, `INV-MOD04`)
   - **Verify (PS 5.1):** `cargo nextest run -p vortex-desktop --all-features --locked; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --dir apps/desktop/ui test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --filter @vortex/design-tokens test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm --filter @vortex/protocol test; if ($LASTEXITCODE -ne 0) { exit 1 }; pnpm build:ui`
-- [ ] **`R5-T11`** **Wave 5B `L4` `extension/` Modularization, Type-Guard Cleanup, `P3` Pruning & Final `0`-Entry `arch-check` `<= 650` Prod LOC Gate Activation** *(Tier: `Neon high`)*
+- [x] **`R5-T11`** **Wave 5B `L4` `extension/` Modularization, Type-Guard Cleanup, `P3` Pruning & Final `0`-Entry `arch-check` `<= 650` Prod LOC Gate Activation** *(Tier: `Neon high`)*
   - **Scope:** `extension/{package.json,wxt.config.ts,src/**,tests/test-barrel.ts}`, `tools/arch-check/src/size_gate.rs` (`GOD_FILE_ALLOWLIST = &[]`).
   - **Defects (`4`):** `C4-048`, `C4-049`, `C4-056`, `C4-057`
   - **Blueprints & Gates:** `BP05 §2.5.3, §2.5.4` (`BP05 §5.3` `INV-MOD01`, `INV-MOD04`)
@@ -1036,8 +1036,8 @@ flowchart LR
 | **Phase 1.6: Host Resilience & 5-Layer Security** | 17 | 17 | 0 | 0 | **Complete ✅** (`14` tasks `P1.6-T01..P1.6-T14` + `3` Exit Gates) |
 | **Phase 1.7: Ultra-High-Throughput Engine** | 15 | 15 | 0 | 0 | **Complete ✅** (`12` tasks `P1.7-T01..P1.7-T12` + `3` Exit Gates) |
 | **Phase 1.8: Steady Line-Rate (`v0.1.1`)** | 14 | 14 | 0 | 0 | **Complete ✅** (`11` tasks `P1.8-T01..P1.8-T11` + `3` Exit Gates) |
-| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 53 | 0 | 5 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
+| **Phase 1.9: Forensic Audit Remediation (`Waves 0–5`)** | 58 | 54 | 0 | 4 | **HARD BLOCKING GATE 🛑** (`52` shifts `R0-T01..R5-T14` covering `339/339` defects + `6` Wave Exit Gates) |
 | **Phase 2: `v1.0` Public** | 27 | 12 | 3 | 12 | **Blocked by Phase 1.9 ⏸️** (`12` done `P2-T03..T15`, `3` promoted `T01/T02/T05`, `8` remaining `P2-T16..T23` in Stages `PR-1..PR-4` + `4` Exit Gates) |
 | **Phase 3: `v1.x` Power Users & Extensibility** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P3-T01..P3-T08` + `2` Exit Gates) |
 | **Phase 4: `v2.0` Cross-Platform & Next-Gen** | 10 | 0 | 0 | 10 | **Planned** (`8` tasks `P4-T01..P4-T08` + `2` Exit Gates) |
-| **Grand Total** | **229** | **189** | **3** | **37** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |
+| **Grand Total** | **229** | **190** | **3** | **36** | **`195` Task/Shift Rows + `34` Exit Gate Checkboxes = `229` Checkboxes (`0` Discrepancy)** |

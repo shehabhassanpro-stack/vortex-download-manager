@@ -1,13 +1,27 @@
 /**
- * Trusted-event security guard (`TH-13`) and pure media quality / subtitle / error
- * formatters for the Closed Shadow DOM Floating Video Pill (`P2-T10` / `C4-052` / `C4-053`).
+ * Trusted-event security guard (`TH-13`) and media quality / subtitle ranking helpers
+ * for the Closed Shadow DOM Floating Video Pill (`P2-T10` / `C4-056`).
+ *
+ * Delegates shared size, duration, error, and media-kind formatting to `../format-utils`
+ * (zero duplication with Popup!).
  */
 
-import type { MediaKind, MediaStreamOption, MediaSubtitleOption } from "@vortex/protocol";
-import { isKnownErrorCode, type ExtensionMessages } from "../i18n";
+import type { MediaStreamOption, MediaSubtitleOption } from "@vortex/protocol";
+import {
+  formatFriendlyError,
+  formatOptionSize,
+  formatVideoDuration,
+  mediaKindLabel,
+} from "../format-utils";
+
+export {
+  formatFriendlyError as formatFriendlyPillError,
+  formatOptionSize,
+  formatVideoDuration,
+  mediaKindLabel,
+};
 
 const MAX_SUBTITLE_CHIPS = 6;
-const VTX_CODE_RE = /\b(VTX-[A-Z]+-\d{3})\b/;
 
 /**
  * Mandatory `TH-13` trusted-event gate: blocks any page-synthesized DOM event
@@ -22,38 +36,25 @@ export function guardTrustedEvent(event: Event): boolean {
   return true;
 }
 
-/**
- * Ranks quality options with highest video resolution & FPS first, followed by audio-only tracks.
- */
+/** Ranks quality options with highest video resolution & FPS first, followed by audio-only tracks. */
 export function rankMediaOptions(
   options: readonly MediaStreamOption[],
 ): readonly MediaStreamOption[] {
   return options
     .map((option, index) => ({ option, index }))
     .sort((a, b) => {
-      if (a.option.audioOnly !== b.option.audioOnly) {
-        return a.option.audioOnly ? 1 : -1;
-      }
+      if (a.option.audioOnly !== b.option.audioOnly) return a.option.audioOnly ? 1 : -1;
       const heightDiff = (b.option.height ?? 0) - (a.option.height ?? 0);
-      if (heightDiff !== 0) {
-        return heightDiff;
-      }
+      if (heightDiff !== 0) return heightDiff;
       const fpsDiff = (b.option.fps ?? 0) - (a.option.fps ?? 0);
-      if (fpsDiff !== 0) {
-        return fpsDiff;
-      }
+      if (fpsDiff !== 0) return fpsDiff;
       const sizeDiff = (b.option.approxSizeBytes ?? 0) - (a.option.approxSizeBytes ?? 0);
-      if (sizeDiff !== 0) {
-        return sizeDiff;
-      }
-      return a.index - b.index;
+      return sizeDiff !== 0 ? sizeDiff : a.index - b.index;
     })
     .map((entry) => entry.option);
 }
 
-/**
- * Prioritizes English (`en`) and Arabic (`ar`) subtitles first, non-auto before auto-generated.
- */
+/** Prioritizes English (`en`) and Arabic (`ar`) subtitles first, non-auto before auto-generated. */
 export function selectDisplaySubtitles(
   subtitles: readonly MediaSubtitleOption[],
 ): readonly MediaSubtitleOption[] {
@@ -75,71 +76,4 @@ export function selectDisplaySubtitles(
     })
     .slice(0, MAX_SUBTITLE_CHIPS)
     .map((entry) => entry.sub);
-}
-
-/** Formats byte sizes using honest IEC binary units (`KiB` / `MiB` / `GiB`) without 1024 rollover (`C4-053`). */
-export function formatOptionSize(bytes?: number): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
-    return "";
-  }
-  const kib = bytes / 1024;
-  if (kib < 1024) {
-    const rounded = Math.max(1, Math.round(kib));
-    return rounded >= 1024 ? "~1 MiB" : `~${rounded} KiB`;
-  }
-  const mib = kib / 1024;
-  if (mib < 1024) {
-    const rounded = Math.max(1, Math.round(mib));
-    return rounded >= 1024 ? "~1.0 GiB" : `~${rounded} MiB`;
-  }
-  return `~${(mib / 1024).toFixed(1)} GiB`;
-}
-
-export function formatVideoDuration(secs?: number): string {
-  if (secs === undefined || !Number.isFinite(secs) || secs <= 0) {
-    return "";
-  }
-  if (secs < 1) {
-    return "< 1s";
-  }
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = Math.floor(secs % 60);
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-}
-
-export function formatFriendlyPillError(
-  rawError: string | undefined,
-  msg: ExtensionMessages,
-): string {
-  if (rawError === undefined || rawError.trim().length === 0) {
-    return msg.coreDisconnectedErr;
-  }
-  const codeMatch = VTX_CODE_RE.exec(rawError);
-  if (codeMatch?.[1] !== undefined && isKnownErrorCode(codeMatch[1])) {
-    return msg.errorMessage(codeMatch[1]);
-  }
-  if (rawError.toLowerCase().includes("not installed yet")) {
-    return msg.mediaToolchainMissing;
-  }
-  if (rawError.toLowerCase().includes("disconnected")) {
-    return msg.coreDisconnectedErr;
-  }
-  return rawError;
-}
-
-export function mediaKindLabel(kind: MediaKind, msg: ExtensionMessages): string {
-  switch (kind) {
-    case "hls":
-      return msg.mediaKindHls;
-    case "dash":
-      return msg.mediaKindDash;
-    case "youtube":
-      return msg.mediaKindYoutube;
-    case "playlist":
-      return msg.mediaKindPlaylist;
-    case "direct":
-      return msg.mediaKindDirect;
-  }
 }

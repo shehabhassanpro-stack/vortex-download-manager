@@ -10,7 +10,7 @@
 
 import { truncateUtf8Safe } from "@vortex/protocol";
 
-export type DispositionType = "attachment" | "inline" | "other";
+type DispositionType = "attachment" | "inline" | "other";
 
 export interface ParsedContentDisposition {
   readonly dispositionType: DispositionType;

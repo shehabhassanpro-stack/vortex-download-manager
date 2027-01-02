@@ -27,30 +27,9 @@ const IGNORED_DIRS: &[&str] = &[
     "gen",
 ];
 
-/// Frozen Wave 0 grandfather allowlist (`17` audited non-generated `GOD-FILE`s).
-/// Every entry drops to `0` in Wave 5 (`R5-T02`..`R5-T11`); growth above baseline fails CI!
-pub(crate) const GOD_FILE_ALLOWLIST: &[(&str, usize)] = &[
-    ("tools/test-lab/src/lib.rs", 1922),
-    ("crates/vortex-application/src/use_cases.rs", 1839),
-    ("apps/desktop/ui/src/styles.css", 1510),
-    ("crates/vortex-media/src/toolchain.rs", 1325),
-    ("crates/vortex-platform/src/windows_os.rs", 1215),
-    ("apps/desktop/ui/src/bindings/client.ts", 1197),
-    ("crates/vortex-domain/src/download.rs", 1153),
-    ("crates/vortex-io/src/sink.rs", 1148),
-    ("crates/vortex-net/src/client.rs", 1136),
-    ("crates/vortex-application/src/ports.rs", 1031),
-    ("crates/vortex-domain/src/value_objects.rs", 961),
-    ("crates/vortex-proto-ftp/src/client.rs", 899),
-    ("crates/vortex-storage/src/repos.rs", 881),
-    ("apps/desktop/ui/src/App.tsx", 836),
-    ("crates/vortex-net/src/connector.rs", 774),
-    (
-        "apps/desktop/ui/src/features/capture/SmartConfirmModal.tsx",
-        701,
-    ),
-    ("crates/vortex-error/src/codes.rs", 665),
-];
+/// Wave 5B locked `<= 650` Prod LOC ratchet (`0` legacy exceptions remaining).
+/// Every non-generated production file must satisfy `<= MAX_PROD_LOC` (`650` Prod LOC).
+pub(crate) const GOD_FILE_ALLOWLIST: &[(&str, usize)] = &[];
 
 fn is_dedicated_test_or_bench(rel_path: &str) -> bool {
     let mut parts = rel_path.split('/');
@@ -181,15 +160,30 @@ mod tests {
     }
 
     #[test]
-    fn god_file_growth_rejects_allowlisted_file_exceeding_wave0_ceiling() {
-        let mut violations = Vec::new();
-        check_file_size("crates/vortex-error/src/codes.rs", 666, &mut violations);
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].rule, "GOD_FILE_GROWTH");
+    fn god_file_allowlist_is_locked_empty_at_zero_entries() {
+        assert!(
+            GOD_FILE_ALLOWLIST.is_empty(),
+            "Wave 5B must lock GOD_FILE_ALLOWLIST at 0 entries"
+        );
+        for legacy_path in [
+            "tools/test-lab/src/lib.rs",
+            "crates/vortex-application/src/use_cases.rs",
+            "apps/desktop/ui/src/styles.css",
+            "crates/vortex-error/src/codes.rs",
+        ] {
+            let mut violations = Vec::new();
+            check_file_size(legacy_path, 651, &mut violations);
+            assert_eq!(
+                violations.len(),
+                1,
+                "expected GOD_FILE_LIMIT for {legacy_path}"
+            );
+            assert_eq!(violations[0].rule, "GOD_FILE_LIMIT");
 
-        let mut ok = Vec::new();
-        check_file_size("crates/vortex-error/src/codes.rs", 665, &mut ok);
-        assert_eq!(ok, [] as [Violation; 0]);
+            let mut ok = Vec::new();
+            check_file_size(legacy_path, 650, &mut ok);
+            assert_eq!(ok, [] as [Violation; 0]);
+        }
     }
 
     #[test]

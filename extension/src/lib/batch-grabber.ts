@@ -1,13 +1,11 @@
 /**
- * Zero-Dependency Aho-Corasick Multi-Pattern Matcher & Single-Pass Batch Link Scanner (`P2-T11` / `C4-047`).
+ * Zero-Dependency Aho-Corasick Multi-Pattern Matcher & Single-Pass Batch Link Scanner (`P2-T11` / `C4-047` / `C4-048`).
  *
  * Implements:
  * - Compact bounded typed-array Aho-Corasick DFA (`<= 256` patterns / `<= 4,096` states).
  * - Single-pass matching of `http://` / `https://` prefixes AND `CaptureRules.extensions`.
- * - Strict `TH-03` `http:`/`https:` scheme allowlist (blocking `file:`, `javascript:`, `data:`,
- *   `blob:`, `mailto:`, and UNC `\\` paths while preserving RFC 3986 protocol-relative `//` links),
- *   UTF-8-safe `<= 512`-byte filename truncation with NUL/CTL stripping, `ReversedLabelRadixTrie`
- *   host exclusion, deduplication before `MAX_BATCH_LINKS = 500` capping (`TH-14`).
+ * - Strict `TH-03` `http:`/`https:` scheme allowlist, UTF-8-safe `<= 512`-byte filename truncation
+ *   with NUL/CTL stripping, `ReversedLabelRadixTrie` host exclusion, deduplication before `MAX_BATCH_LINKS = 500`.
  */
 
 import {
@@ -24,12 +22,13 @@ import {
   type AhoCorasickMatch,
 } from "./aho-corasick";
 import { DEFAULT_CAPTURE_RULES, ReversedLabelRadixTrie } from "./capture-engine";
+import { isRecord } from "./runtime-guards";
 
 export { AhoCorasickMatcher, MAX_AHO_PATTERNS, MAX_AHO_STATES, type AhoCorasickMatch };
 
 export const MAX_BATCH_LINKS = 500;
-export const MAX_BATCH_ENVELOPE_BYTES = 900 * 1024; // 900 KiB (< 1 MiB Native Messaging ceiling)
-export const MAX_PLAIN_TEXT_SCAN_CHARS = 512 * 1024;
+export const MAX_BATCH_ENVELOPE_BYTES = 900 * 1024;
+const MAX_PLAIN_TEXT_SCAN_CHARS = 512 * 1024;
 
 export type BatchScanScope = "page" | "selection";
 
@@ -73,7 +72,7 @@ interface BatchDocumentLike {
   querySelectorAll(selectors: string): ArrayLike<BatchElementLike>;
 }
 
-export interface ScanLinksOptions {
+interface ScanLinksOptions {
   readonly excludedHosts?: readonly string[];
   readonly maxLinks?: number;
   readonly win?: BatchWindowLike | null;
@@ -83,28 +82,34 @@ const HTTP_PREFIX_PAT_ID = 0;
 const HTTPS_PREFIX_PAT_ID = 1;
 const LINK_SELECTOR = "a[href], area[href], video[src], audio[src], source[src]";
 
+function isBatchWindowLike(value: unknown): value is BatchWindowLike {
+  return isRecord(value) && typeof value["getSelection"] === "function";
+}
+
+function isBatchElementLike(node: BatchNodeLike): node is BatchElementLike {
+  return (
+    node.nodeType === 1 &&
+    isRecord(node) &&
+    typeof node["tagName"] === "string" &&
+    typeof node["querySelectorAll"] === "function"
+  );
+}
+
 export function sanitizeBatchFilename(raw: string): string {
   let clean = "";
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      clean += raw[i] ?? "";
-    }
+    if (code >= 0x20 && code !== 0x7f) clean += raw[i] ?? "";
   }
   return truncateUtf8Safe(clean.trim(), MAX_SUGGESTED_NAME_BYTES);
 }
 
-/**
- * Compiles one unified Aho-Corasick automaton containing `http://` (id `0`), `https://` (id `1`),
- * and all normalized dot-prefixed downloadable extensions (ids `2..n`) from `CaptureRules`.
- */
+/** Compiles one unified Aho-Corasick automaton containing `http://`, `https://`, and extensions. */
 export function createBatchLinkMatcher(extensions: readonly string[]): AhoCorasickMatcher {
   const patterns: string[] = ["http://", "https://"];
   for (const rawExt of extensions) {
     const cleaned = rawExt.trim().toLowerCase().replace(/^\.+/, "");
-    if (cleaned.length > 0 && cleaned.length <= 16) {
-      patterns.push(`.${cleaned}`);
-    }
+    if (cleaned.length > 0 && cleaned.length <= 16) patterns.push(`.${cleaned}`);
   }
   return new AhoCorasickMatcher(patterns);
 }
@@ -114,9 +119,7 @@ function matchesSuffixExtension(
   text: string,
   minDotPos: number,
 ): boolean {
-  if (matcher.patternCount <= 2 || text.length === 0) {
-    return false;
-  }
+  if (matcher.patternCount <= 2 || text.length === 0) return false;
   let matched = false;
   matcher.scan(text, (patId, start, end) => {
     if (patId >= 2 && end === text.length && start >= minDotPos) {
@@ -128,58 +131,87 @@ function matchesSuffixExtension(
 }
 
 function matchesPathnameExtension(matcher: AhoCorasickMatcher, pathname: string): boolean {
-  const lastSlash = pathname.lastIndexOf("/");
-  // Require at least 1 filename character before `.ext` (rejects bare `/.zip` dotfiles)
-  return matchesSuffixExtension(matcher, pathname, lastSlash + 2);
+  return matchesSuffixExtension(matcher, pathname, pathname.lastIndexOf("/") + 2);
 }
 
 function isWordBoundaryBeforeUrl(text: string, idx: number): boolean {
-  if (idx <= 0) {
-    return true;
-  }
+  if (idx <= 0) return true;
   const c = text.charCodeAt(idx - 1);
-  const isAlphaNum =
-    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45;
-  return !isAlphaNum;
+  return !(
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 45
+  );
 }
 
 function isUrlStopChar(code: number): boolean {
   return (
     code <= 32 ||
-    code === 34 || // "
-    code === 39 || // '
-    code === 60 || // <
-    code === 62 || // >
-    code === 91 || // [
-    code === 93 || // ]
-    code === 96 || // `
-    code === 123 || // {
-    code === 125 // }
+    code === 34 ||
+    code === 39 ||
+    code === 60 ||
+    code === 62 ||
+    code === 91 ||
+    code === 93 ||
+    code === 96 ||
+    code === 123 ||
+    code === 125
   );
 }
 
 function isTrailingPunctuation(code: number): boolean {
-  return (
-    code === 44 || // ,
-    code === 46 || // .
-    code === 58 || // :
-    code === 59 || // ;
-    code === 33 || // !
-    code === 63 // ?
-  );
+  return code === 44 || code === 46 || code === 58 || code === 59 || code === 33 || code === 63;
 }
 
-/**
- * Extracts unique plain-text `http(s)://...` downloadable URLs in ONE linear Aho-Corasick pass (`O(n + matches)`).
- */
+function scanBoundedUrlEnd(text: string, startAfterScheme: number): number {
+  let cursor = startAfterScheme;
+  let openParens = 0;
+  let closeParens = 0;
+  while (cursor < text.length) {
+    const ch = text.charCodeAt(cursor);
+    if (isUrlStopChar(ch)) break;
+    if (ch === 40) {
+      openParens += 1;
+    } else if (ch === 41) {
+      if (closeParens >= openParens) break;
+      closeParens += 1;
+    }
+    cursor += 1;
+  }
+  while (cursor > startAfterScheme && isTrailingPunctuation(text.charCodeAt(cursor - 1))) {
+    cursor -= 1;
+  }
+  return cursor;
+}
+
+function findUrlPathBounds(
+  text: string,
+  startAfterScheme: number,
+  urlEnd: number,
+): { readonly pathStart: number; readonly pathEnd: number } {
+  let pathStart = -1;
+  let pathEnd = urlEnd;
+  for (let k = startAfterScheme; k < urlEnd; k += 1) {
+    const ch = text.charCodeAt(k);
+    if (pathStart === -1 && ch === 47) {
+      pathStart = k;
+    } else if (ch === 63 || ch === 35) {
+      pathEnd = k;
+      break;
+    }
+  }
+  return { pathStart, pathEnd };
+}
+
+/** Extracts unique plain-text `http(s)://...` downloadable URLs in ONE linear Aho-Corasick pass. */
 export function extractPlainTextDownloadUrls(
   text: string,
   matcher: AhoCorasickMatcher,
   maxUrls: number = MAX_BATCH_LINKS,
 ): readonly string[] {
-  if (text.length === 0 || matcher.patternCount <= 2 || maxUrls <= 0) {
-    return [];
-  }
+  if (text.length === 0 || matcher.patternCount <= 2 || maxUrls <= 0) return [];
   const boundedText =
     text.length > MAX_PLAIN_TEXT_SCAN_CHARS ? text.slice(0, MAX_PLAIN_TEXT_SCAN_CHARS) : text;
 
@@ -193,55 +225,17 @@ export function extractPlainTextDownloadUrls(
 
   matcher.scan(boundedText, (patId, start, end) => {
     if (patId === HTTP_PREFIX_PAT_ID || patId === HTTPS_PREFIX_PAT_ID) {
-      if (start < activeUrlEnd || !isWordBoundaryBeforeUrl(boundedText, start)) {
-        return;
-      }
-      let cursor = end;
-      let openParens = 0;
-      let closeParens = 0;
-      while (cursor < boundedText.length) {
-        const ch = boundedText.charCodeAt(cursor);
-        if (isUrlStopChar(ch)) {
-          break;
-        }
-        if (ch === 40) {
-          openParens += 1;
-        } else if (ch === 41) {
-          if (closeParens >= openParens) {
-            break;
-          }
-          closeParens += 1;
-        }
-        cursor += 1;
-      }
-      while (cursor > end && isTrailingPunctuation(boundedText.charCodeAt(cursor - 1))) {
-        cursor -= 1;
-      }
-      const candidateSlice = boundedText.slice(start, cursor);
-      if (cursor <= end || utf8ByteLength(candidateSlice) > MAX_URL_BYTES) {
-        return;
-      }
-
-      let pathStart = -1;
-      let pathEnd = cursor;
-      for (let k = end; k < cursor; k += 1) {
-        const ch = boundedText.charCodeAt(k);
-        if (pathStart === -1 && ch === 47) {
-          pathStart = k;
-        } else if (ch === 63 || ch === 35) {
-          pathEnd = k;
-          break;
-        }
-      }
-
+      if (start < activeUrlEnd || !isWordBoundaryBeforeUrl(boundedText, start)) return;
+      const cursor = scanBoundedUrlEnd(boundedText, end);
+      if (cursor <= end || utf8ByteLength(boundedText.slice(start, cursor)) > MAX_URL_BYTES) return;
+      const bounds = findUrlPathBounds(boundedText, end, cursor);
       activeUrlStart = start;
       activeUrlEnd = cursor;
-      activePathStart = pathStart;
-      activePathEnd = pathEnd;
+      activePathStart = bounds.pathStart;
+      activePathEnd = bounds.pathEnd;
       activeMatched = false;
       return;
     }
-
     if (
       activeUrlStart !== -1 &&
       !activeMatched &&
@@ -255,34 +249,19 @@ export function extractPlainTextDownloadUrls(
       if (!seen.has(url)) {
         seen.add(url);
         found.push(url);
-        if (found.length >= maxUrls) {
-          return false;
-        }
+        if (found.length >= maxUrls) return false;
       }
     }
   });
-
   return found;
 }
 
-/**
- * Checks whether a raw attribute URL declares a forbidden scheme or UNC `\\` prefix BEFORE
- * `new URL()` resolution (`TH-03`), while permitting RFC 3986 protocol-relative `//host/path`
- * URLs resolved safely against an `http:`/`https:` `baseUri` (`C4-047`).
- */
 function hasForbiddenRawPrefix(raw: string): boolean {
-  if (raw.startsWith("\\\\")) {
-    return true;
-  }
-  if (raw.startsWith("//")) {
-    // Allow protocol-relative `//host/path` (reject triple-slash `///` or `//\`)
-    return raw.length < 3 || raw[2] === "/" || raw[2] === "\\";
-  }
+  if (raw.startsWith("\\\\")) return true;
+  if (raw.startsWith("//")) return raw.length < 3 || raw[2] === "/" || raw[2] === "\\";
   for (let i = 0; i < raw.length; i += 1) {
     const c = raw.charCodeAt(i);
-    if (c === 47 || c === 63 || c === 35) {
-      return false; // Relative path (`/`, `?`, `#`) before any `:`
-    }
+    if (c === 47 || c === 63 || c === 35) return false;
     if (c === 58) {
       const scheme = raw.slice(0, i).toLowerCase();
       return scheme !== "http" && scheme !== "https";
@@ -296,9 +275,7 @@ export function deriveFilenameFromUrl(urlStr: string): string {
     const parsed = new URL(urlStr);
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
     const last = segments[segments.length - 1] ?? "";
-    if (last.length === 0) {
-      return "";
-    }
+    if (last.length === 0) return "";
     try {
       return sanitizeBatchFilename(decodeURIComponent(last));
     } catch {
@@ -331,56 +308,38 @@ function rangeIntersectsElement(
   return false;
 }
 
-/**
- * Extracts downloadable `http(s):` links from the whole document (`"page"`) or current selection
- * (`"selection"`), resolving relative and protocol-relative `//` URLs against `doc.baseURI`,
- * deduplicating & filtering excluded hosts BEFORE enforcing `MAX_BATCH_LINKS = 500` (`TH-14` / `C4-047`).
- */
-export function scanLinksInScope(
-  doc: BatchDocumentLike,
-  scope: BatchScanScope,
-  allowedExtensions?: readonly string[],
-  options?: ScanLinksOptions,
-): readonly ScannedBatchLink[] {
-  const extensions = allowedExtensions ?? DEFAULT_CAPTURE_RULES.extensions;
-  const matcher = createBatchLinkMatcher(extensions);
-  if (matcher.patternCount <= 2) {
-    return [];
-  }
+interface LinkCollector {
+  readonly results: ScannedBatchLink[];
+  readonly tryAccept: (rawUrl: string, explicitDownloadName?: string) => void;
+  readonly visitElement: (el: BatchElementLike) => void;
+}
 
-  const limit = Math.max(0, Math.min(options?.maxLinks ?? MAX_BATCH_LINKS, MAX_BATCH_LINKS));
-  if (limit === 0) {
-    return [];
-  }
-
-  const excludedTrie = new ReversedLabelRadixTrie(options?.excludedHosts ?? []);
-  const baseUri = doc.baseURI || doc.location?.href || "";
+function createLinkCollector(
+  matcher: AhoCorasickMatcher,
+  excludedTrie: ReversedLabelRadixTrie,
+  baseUri: string,
+  limit: number,
+): LinkCollector {
   const seen = new Set<string>();
   const results: ScannedBatchLink[] = [];
 
   const tryAccept = (rawUrl: string, explicitDownloadName = ""): void => {
-    if (results.length >= limit) {
-      return;
-    }
+    if (results.length >= limit) return;
     const trimmed = rawUrl.trim();
     if (
       trimmed.length === 0 ||
       utf8ByteLength(trimmed) > MAX_URL_BYTES ||
-      hasForbiddenRawPrefix(trimmed)
+      hasForbiddenRawPrefix(trimmed) ||
+      (trimmed.startsWith("//") && !isAllowedTransferUrl(baseUri))
     ) {
       return;
     }
-    if (trimmed.startsWith("//") && !isAllowedTransferUrl(baseUri)) {
-      return;
-    }
-
     let parsed: URL;
     try {
       parsed = baseUri.length > 0 ? new URL(trimmed, baseUri) : new URL(trimmed);
     } catch {
       return;
     }
-
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       utf8ByteLength(parsed.href) > MAX_URL_BYTES ||
@@ -389,15 +348,11 @@ export function scanLinksInScope(
     ) {
       return;
     }
-
     const dlName = sanitizeBatchFilename(explicitDownloadName);
     const matched =
       matchesPathnameExtension(matcher, parsed.pathname) ||
       (dlName.length > 0 && matchesSuffixExtension(matcher, dlName, 1));
-    if (!matched || seen.has(parsed.href)) {
-      return;
-    }
-
+    if (!matched || seen.has(parsed.href)) return;
     seen.add(parsed.href);
     results.push({
       url: parsed.href,
@@ -409,80 +364,84 @@ export function scanLinksInScope(
     const tag = el.tagName.toLowerCase();
     if (tag === "a" || tag === "area") {
       const href = el.getAttribute("href");
-      if (href !== null) {
-        tryAccept(href, el.getAttribute("download") ?? "");
-      }
+      if (href !== null) tryAccept(href, el.getAttribute("download") ?? "");
     } else if (tag === "video" || tag === "audio" || tag === "source") {
       const src = el.getAttribute("src");
-      if (src !== null) {
-        tryAccept(src);
-      }
+      if (src !== null) tryAccept(src);
     }
   };
 
-  if (scope === "page") {
-    const elements = doc.querySelectorAll(LINK_SELECTOR);
-    for (let i = 0; i < elements.length; i += 1) {
-      const el = elements[i];
-      if (el !== undefined) {
-        visitElement(el);
-      }
-      if (results.length >= limit) {
-        break;
-      }
-    }
-    return results;
-  }
+  return { results, tryAccept, visitElement };
+}
 
-  const globalWin = globalThis as unknown as Partial<BatchWindowLike>;
-  const fallbackWin =
-    typeof globalWin.getSelection === "function" ? (globalWin as BatchWindowLike) : null;
-  const winRef = options?.win ?? doc.defaultView ?? fallbackWin;
-  const selection = winRef?.getSelection?.() ?? null;
-  if (selection === null || selection === undefined) {
-    return results;
-  }
-
+function collectSelectionLinks(
+  selection: BatchSelectionLike,
+  matcher: AhoCorasickMatcher,
+  collector: LinkCollector,
+  limit: number,
+): void {
   const rangeCount = selection.rangeCount ?? 0;
-  for (let i = 0; i < rangeCount && results.length < limit; i += 1) {
+  for (let i = 0; i < rangeCount && collector.results.length < limit; i += 1) {
     const range = selection.getRangeAt(i);
     const ancestor = range.commonAncestorContainer;
-    const rootEl: BatchElementLike | null =
-      ancestor.nodeType === 1 ? (ancestor as BatchElementLike) : ancestor.parentElement;
-    if (rootEl === null) {
-      continue;
-    }
+    const rootEl = isBatchElementLike(ancestor) ? ancestor : ancestor.parentElement;
+    if (rootEl === null) continue;
     const closestLink = typeof rootEl.closest === "function" ? rootEl.closest(LINK_SELECTOR) : null;
-    if (closestLink !== null) {
-      visitElement(closestLink);
-    }
-    if (results.length >= limit) {
-      break;
-    }
+    if (closestLink !== null) collector.visitElement(closestLink);
+    if (collector.results.length >= limit) break;
     const candidates = rootEl.querySelectorAll(LINK_SELECTOR);
     for (let j = 0; j < candidates.length; j += 1) {
       const el = candidates[j];
       if (el !== undefined && rangeIntersectsElement(range, selection, el)) {
-        visitElement(el);
-        if (results.length >= limit) {
-          break;
-        }
+        collector.visitElement(el);
+        if (collector.results.length >= limit) break;
       }
     }
   }
-
-  if (results.length < limit) {
+  if (collector.results.length < limit) {
     const selectedText = selection.toString();
     if (selectedText.length > 0) {
-      const plainUrls = extractPlainTextDownloadUrls(selectedText, matcher, limit * 2);
-      for (const plainUrl of plainUrls) {
-        tryAccept(plainUrl);
-        if (results.length >= limit) {
-          break;
-        }
+      for (const plainUrl of extractPlainTextDownloadUrls(selectedText, matcher, limit * 2)) {
+        collector.tryAccept(plainUrl);
+        if (collector.results.length >= limit) break;
       }
     }
   }
+}
 
-  return results;
+/**
+ * Extracts downloadable `http(s):` links from the whole document (`"page"`) or current selection
+ * (`"selection"`), enforcing `TH-03` scheme checks, host exclusion & `MAX_BATCH_LINKS = 500`.
+ */
+export function scanLinksInScope(
+  doc: BatchDocumentLike,
+  scope: BatchScanScope,
+  allowedExtensions?: readonly string[],
+  options?: ScanLinksOptions,
+): readonly ScannedBatchLink[] {
+  const matcher = createBatchLinkMatcher(allowedExtensions ?? DEFAULT_CAPTURE_RULES.extensions);
+  const limit = Math.max(0, Math.min(options?.maxLinks ?? MAX_BATCH_LINKS, MAX_BATCH_LINKS));
+  if (matcher.patternCount <= 2 || limit === 0) return [];
+
+  const excludedTrie = new ReversedLabelRadixTrie(options?.excludedHosts ?? []);
+  const baseUri = doc.baseURI || doc.location?.href || "";
+  const collector = createLinkCollector(matcher, excludedTrie, baseUri, limit);
+
+  if (scope === "page") {
+    const elements = doc.querySelectorAll(LINK_SELECTOR);
+    for (let i = 0; i < elements.length && collector.results.length < limit; i += 1) {
+      const el = elements[i];
+      if (el !== undefined) collector.visitElement(el);
+    }
+    return collector.results;
+  }
+
+  const rawGlobal: unknown = globalThis;
+  const fallbackWin = isBatchWindowLike(rawGlobal) ? rawGlobal : null;
+  const winRef = options?.win ?? doc.defaultView ?? fallbackWin;
+  const selection = winRef?.getSelection?.() ?? null;
+  if (selection !== null && selection !== undefined) {
+    collectSelectionLinks(selection, matcher, collector, limit);
+  }
+  return collector.results;
 }

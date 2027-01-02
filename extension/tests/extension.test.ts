@@ -12,7 +12,7 @@ import {
   deriveTopLevelSite,
   generateUuidV7,
   handleDeterminingFilename,
-} from "../src/index";
+} from "./test-barrel";
 import { MockDomEvent, MockNode, createMockBrowserEnv } from "./video_pill_dom_mock";
 
 async function flushMicrotasks(rounds = 32): Promise<void> {

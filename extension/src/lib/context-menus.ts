@@ -12,9 +12,9 @@ export const CONTEXT_MENU_LINK_ID = "vortex-download-link";
 export const CONTEXT_MENU_GRAB_ALL_ID = "vortex-grab-all-links";
 export const CONTEXT_MENU_GRAB_SELECTED_ID = "vortex-grab-selected-links";
 
-export type VortexMenuContext = "link" | "video" | "audio" | "page" | "selection";
+type VortexMenuContext = "link" | "video" | "audio" | "page" | "selection";
 
-export interface ContextMenuCreateSpec {
+interface ContextMenuCreateSpec {
   readonly id: string;
   readonly title: string;
   readonly contexts: readonly [VortexMenuContext, ...VortexMenuContext[]];

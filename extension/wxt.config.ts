@@ -18,7 +18,7 @@ export const VORTEX_EXTENSION_PUBLIC_KEY =
  */
 export const VORTEX_FIREFOX_EXTENSION_ID = "vortex@vortex-dm.org";
 
-export const EXTENSION_PAGES_CSP =
+const EXTENSION_PAGES_CSP =
   "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';";
 
 function resolveBraveBinaryPath(): string | undefined {

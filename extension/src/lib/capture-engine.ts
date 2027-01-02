@@ -11,6 +11,7 @@
  */
 
 import type { CaptureRules } from "@vortex/protocol";
+import { normalizeMime } from "./runtime-guards";
 
 interface TrieNode {
   exactExcluded: boolean;
@@ -142,7 +143,7 @@ export class ReversedLabelRadixTrie {
   }
 }
 
-export interface DownloadCandidateInput {
+interface DownloadCandidateInput {
   readonly url: string;
   readonly finalUrl?: string;
   readonly referrer?: string;
@@ -154,7 +155,7 @@ export interface DownloadCandidateInput {
   readonly altKeyBypassActive: boolean;
 }
 
-export interface CaptureDecision {
+interface CaptureDecision {
   readonly shouldCapture: boolean;
   readonly reason:
     | "matched"
@@ -247,13 +248,6 @@ function extractExtension(urlStr: string, explicitFilename?: string): string {
   } catch {
     return "";
   }
-}
-
-function normalizeMime(rawMime?: string): string {
-  if (rawMime === undefined) {
-    return "";
-  }
-  return (rawMime.split(";")[0] ?? "").trim().toLowerCase();
 }
 
 function normalizeExtensionList(extensions: readonly string[]): Set<string> {

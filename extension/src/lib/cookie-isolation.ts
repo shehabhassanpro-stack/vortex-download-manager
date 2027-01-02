@@ -156,10 +156,9 @@ export async function resolveIsolatedCookieStoreId(
     try {
       const stores = await cookiesApi.getAllCookieStores();
       if (Array.isArray(stores)) {
-        if (ctx.tabId !== undefined && ctx.tabId >= 0) {
-          const tabStore = stores.find(
-            (s) => Array.isArray(s.tabIds) && s.tabIds.includes(ctx.tabId as number),
-          );
+        const tabId = ctx.tabId;
+        if (tabId !== undefined && tabId >= 0) {
+          const tabStore = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tabId));
           if (tabStore !== undefined && tabStore.id.length > 0) {
             if (ctx.incognito && NORMAL_DEFAULT_STORE_IDS.has(tabStore.id)) {
               return null;

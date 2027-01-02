@@ -2,7 +2,7 @@ import type { CaptureRules, Envelope } from "@vortex/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import backgroundEntry from "../src/entrypoints/background";
 import contentEntry from "../src/entrypoints/content";
-import { DEFAULT_CAPTURE_RULES, generateUuidV7 } from "../src/index";
+import { DEFAULT_CAPTURE_RULES, generateUuidV7 } from "./test-barrel";
 import { MockDomEvent, createMockBrowserEnv } from "./video_pill_dom_mock";
 
 interface RegisteredChromeHarness {

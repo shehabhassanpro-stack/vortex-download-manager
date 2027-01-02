@@ -5,11 +5,13 @@
  * fresh installs until explicitly granted inside a user gesture via `permissions.request(...)`.
  */
 
+import { getProp, isRecord } from "./runtime-guards";
+
 export const REQUIRED_HOST_ORIGINS: readonly string[] = ["http://*/*", "https://*/*"];
 export const HOST_PERMISSION_BADGE_TEXT = "!";
 export const HOST_PERMISSION_BADGE_BG = "#d97706";
 
-export interface PermissionsApiLike {
+interface PermissionsApiLike {
   contains(permissions: chrome.permissions.Permissions): Promise<boolean>;
   request(permissions: chrome.permissions.Permissions): Promise<boolean>;
   readonly onAdded?: {
@@ -20,7 +22,7 @@ export interface PermissionsApiLike {
   };
 }
 
-export interface ActionBadgeApiLike {
+interface ActionBadgeApiLike {
   setBadgeText(details: { readonly text: string; readonly tabId?: number }): Promise<void>;
   setBadgeBackgroundColor(details: {
     readonly color: string;
@@ -28,15 +30,21 @@ export interface ActionBadgeApiLike {
   }): Promise<void>;
 }
 
+function isPermissionsApi(value: unknown): value is PermissionsApiLike {
+  return (
+    isRecord(value) &&
+    typeof value["contains"] === "function" &&
+    typeof value["request"] === "function"
+  );
+}
+
 function resolveDefaultPermissionsApi(): PermissionsApiLike | undefined {
-  const browserGlobal = (
-    globalThis as { readonly browser?: { readonly permissions?: PermissionsApiLike } }
-  ).browser;
-  if (browserGlobal?.permissions !== undefined) {
-    return browserGlobal.permissions;
+  const browserPerms = getProp(getProp(globalThis, "browser"), "permissions");
+  if (isPermissionsApi(browserPerms)) {
+    return browserPerms;
   }
-  if (typeof chrome !== "undefined" && chrome.permissions !== undefined) {
-    return chrome.permissions as unknown as PermissionsApiLike;
+  if (typeof chrome !== "undefined" && isPermissionsApi(chrome.permissions)) {
+    return chrome.permissions;
   }
   return undefined;
 }

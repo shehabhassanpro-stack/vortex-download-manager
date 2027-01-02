@@ -36,7 +36,7 @@ import {
   updateVortexContextMenuTitles,
   type ContextMenusApiLike,
   type TabsApiLike,
-} from "../src/index";
+} from "./test-barrel";
 
 async function flushMicrotasks(rounds = 16): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {

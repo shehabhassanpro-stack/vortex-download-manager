@@ -1,18 +1,16 @@
 /**
- * Session-Persisted Pending Link-Refresh Registry & Anti-Hijack Candidate Matcher (`P2-T11` / `C4-050` / `SADD §8.7`).
+ * Session-Persisted Pending Link-Refresh Registry & Anti-Hijack Candidate Matcher (`P2-T11` / `C4-050` / `C4-056` / `C4-057`).
  *
  * Security invariants:
- * - Persists ONLY secret-free metadata (`downloadId`, `referrerUrl`, `expectedName`, `expectedMime`,
- *   `expectedSizeBytes`, `incognito`, timestamps) in `chrome.storage.session` — NEVER cookies (`TH-08` / `TH-28`).
+ * - Persists ONLY secret-free metadata in `chrome.storage.session` — NEVER cookies (`TH-08` / `TH-28`).
  * - Strictly allowlists `http:` / `https:` for `referrerUrl` tab open/focus (`TH-03`).
- * - Scopes entries by `incognito`, rejects `application/octet-stream` / empty wildcard MIME matches,
- *   requires non-empty matching extensions + filename stem on same-origin refresh, and requires exact
- *   `expectedSizeBytes > 0` + matching basename + non-HTML compatible type on cross-origin refresh (`C4-050`).
- * - Enforces `10-minute` TTL and `MAX_PENDING_LINK_REFRESHES = 16` bounded capacity.
+ * - Scopes entries by `incognito`, rejects wildcard MIME matches, enforces strict extension & stem
+ *   matching, and requires exact `expectedSizeBytes > 0` on cross-origin mirror refresh (`C4-050`).
  */
 
 import { isAllowedTransferUrl, isNonNilUuid, type LinkRefreshBegin } from "@vortex/protocol";
 import { deriveFilenameFromUrl } from "./batch-grabber";
+import { isRecord, normalizeMime } from "./runtime-guards";
 
 export const SESSION_LINK_REFRESH_KEY = "vortexLinkRefreshPending";
 export const LINK_REFRESH_TTL_MS = 10 * 60 * 1_000;
@@ -31,7 +29,7 @@ export interface PendingLinkRefreshEntry {
   readonly expiresAtMs: number;
 }
 
-export interface LinkRefreshMatchInput {
+interface LinkRefreshMatchInput {
   readonly url: string;
   readonly finalUrl?: string;
   readonly referrer?: string;
@@ -51,21 +49,14 @@ export interface TabsApiLike {
   create(createProperties: chrome.tabs.CreateProperties): Promise<chrome.tabs.Tab>;
 }
 
-export interface WindowsFocusApiLike {
+interface WindowsFocusApiLike {
   update(windowId: number, updateInfo: { readonly focused?: boolean }): Promise<unknown>;
 }
 
-export interface SanitizedNameParts {
+interface SanitizedNameParts {
   readonly base: string;
   readonly stem: string;
   readonly ext: string;
-}
-
-function normalizeMime(rawMime?: string): string {
-  if (rawMime === undefined) {
-    return "";
-  }
-  return (rawMime.split(";")[0] ?? "").trim().toLowerCase().slice(0, 128);
 }
 
 function isHtmlMime(mime: string): boolean {
@@ -77,15 +68,12 @@ function isSpecificNonWildcardMime(mime: string): boolean {
 }
 
 function extractHttpOrigin(rawUrl?: string): string {
-  if (rawUrl === undefined || rawUrl.trim().length === 0) {
-    return "";
-  }
+  if (rawUrl === undefined || rawUrl.trim().length === 0) return "";
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "";
-    }
-    return parsed.origin.toLowerCase();
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.origin.toLowerCase()
+      : "";
   } catch {
     return "";
   }
@@ -95,23 +83,18 @@ function stripControlChars(input: string): string {
   let out = "";
   for (let i = 0; i < input.length; i += 1) {
     const code = input.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      out += input[i] ?? "";
-    }
+    if (code >= 0x20 && code !== 0x7f) out += input[i] ?? "";
   }
   return out;
 }
 
-/**
- * Normalizes a filename or path into `{ base, stem, ext }`, stripping path prefixes, URI encoding,
- * and Chromium's duplicate-file ` (1)` / ` (2)` numeric suffix before the extension.
- */
-export function sanitizeMatchBasename(rawName?: string): SanitizedNameParts {
-  if (rawName === undefined || rawName.trim().length === 0) {
-    return { base: "", stem: "", ext: "" };
-  }
-  const normalizedSlashes = rawName.trim().replace(/\\/g, "/");
-  const segments = normalizedSlashes.split("/").filter((s) => s.length > 0);
+function sanitizeMatchBasename(rawName?: string): SanitizedNameParts {
+  if (rawName === undefined || rawName.trim().length === 0) return { base: "", stem: "", ext: "" };
+  const segments = rawName
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s.length > 0);
   let base = segments[segments.length - 1] ?? "";
   try {
     base = decodeURIComponent(base);
@@ -119,24 +102,17 @@ export function sanitizeMatchBasename(rawName?: string): SanitizedNameParts {
     // Keep original if percent-encoding is malformed
   }
   base = stripControlChars(base).trim().toLowerCase();
-  if (base.length === 0) {
-    return { base: "", stem: "", ext: "" };
-  }
+  if (base.length === 0) return { base: "", stem: "", ext: "" };
 
   const dotIdx = base.lastIndexOf(".");
   let stem = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(0, dotIdx) : base;
   const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1) : "";
-
-  // Strip trailing browser deduplication suffix like " (1)" or " (12)"
   stem = stem.replace(/\s*\(\d{1,3}\)$/, "").trim();
-  const canonicalBase = ext.length > 0 ? `${stem}.${ext}` : stem;
-  return { base: canonicalBase, stem, ext };
+  return { base: ext.length > 0 ? `${stem}.${ext}` : stem, stem, ext };
 }
 
 function isMimeCompatibleWithExtension(mime: string, ext: string): boolean {
-  if (!isSpecificNonWildcardMime(mime) || ext.length === 0) {
-    return false;
-  }
+  if (!isSpecificNonWildcardMime(mime) || ext.length === 0) return false;
   if (ext === "zip") return mime.includes("zip");
   if (ext === "pdf") return mime === "application/pdf";
   if (ext === "iso") return mime.includes("iso");
@@ -153,24 +129,14 @@ function isMimeCompatibleWithExtension(mime: string, ext: string): boolean {
   return false;
 }
 
-/**
- * Hardened `C4-050` MIME/extension compatibility check:
- * - Unconditionally rejects HTML/XHTML responses.
- * - Rejects `application/octet-stream` and empty strings as wildcard MIME matches.
- * - Accepts explicit matching non-empty extensions or explicit non-wildcard MIME compatibility.
- */
 function isExtensionOrMimeCompatible(
   expParts: SanitizedNameParts,
   expMime: string,
   candParts: SanitizedNameParts,
   candMime: string,
 ): boolean {
-  if (isHtmlMime(candMime)) {
-    return false;
-  }
-  if (expParts.ext.length > 0 && candParts.ext.length > 0) {
-    return expParts.ext === candParts.ext;
-  }
+  if (isHtmlMime(candMime)) return false;
+  if (expParts.ext.length > 0 && candParts.ext.length > 0) return expParts.ext === candParts.ext;
   if (isSpecificNonWildcardMime(expMime) && isSpecificNonWildcardMime(candMime)) {
     return expMime === candMime;
   }
@@ -183,41 +149,56 @@ function isExtensionOrMimeCompatible(
   return false;
 }
 
-/**
- * Hardened `C4-050` filename match:
- * When `expectedName` carries an extension, `candidate` MUST carry the exact same non-empty extension
- * (blocking extensionless hijack URLs such as `https://evil.example/ubuntu-26.04`).
- */
 function isNameMatch(expParts: SanitizedNameParts, candParts: SanitizedNameParts): boolean {
-  if (expParts.base.length === 0 || candParts.base.length === 0) {
+  if (expParts.base.length === 0 || candParts.base.length === 0) return false;
+  if (expParts.ext.length > 0 && (candParts.ext.length === 0 || expParts.ext !== candParts.ext)) {
     return false;
   }
-  if (expParts.ext.length > 0) {
-    if (candParts.ext.length === 0 || expParts.ext !== candParts.ext) {
-      return false;
-    }
-  }
-  if (expParts.base === candParts.base) {
-    return true;
-  }
+  if (expParts.base === candParts.base) return true;
   return (
     expParts.stem.length >= 3 && expParts.stem === candParts.stem && expParts.ext === candParts.ext
   );
 }
 
 function resolveCandidateSizeBytes(candidate: LinkRefreshMatchInput): number {
-  if (typeof candidate.fileSize === "number" && candidate.fileSize > 0) {
-    return candidate.fileSize;
-  }
+  if (typeof candidate.fileSize === "number" && candidate.fileSize > 0) return candidate.fileSize;
   if (typeof candidate.totalBytes === "number" && candidate.totalBytes > 0) {
     return candidate.totalBytes;
   }
   return -1;
 }
 
-/**
- * Bounded, TTL-expiring, secret-free registry of active `linkRefresh.begin` requests.
- */
+function parseSessionRefreshEntry(item: unknown, nowMs: number): PendingLinkRefreshEntry | null {
+  if (!isRecord(item)) return null;
+  const downloadId = typeof item["downloadId"] === "string" ? item["downloadId"].trim() : "";
+  const expiresAtMs = typeof item["expiresAtMs"] === "number" ? item["expiresAtMs"] : 0;
+  const createdAtMs = typeof item["createdAtMs"] === "number" ? item["createdAtMs"] : nowMs;
+  if (!isNonNilUuid(downloadId) || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    return null;
+  }
+  const rawRef = typeof item["referrerUrl"] === "string" ? item["referrerUrl"].trim() : "";
+  const expectedName =
+    typeof item["expectedName"] === "string" ? item["expectedName"].trim().slice(0, 255) : "";
+  const expectedMime =
+    typeof item["expectedMime"] === "string" ? normalizeMime(item["expectedMime"], 128) : "";
+  const rawSize = item["expectedSizeBytes"];
+  const size =
+    typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0
+      ? Math.floor(rawSize)
+      : undefined;
+  return {
+    downloadId: downloadId.slice(0, 128),
+    referrerUrl: isAllowedTransferUrl(rawRef) ? rawRef : "",
+    expectedName,
+    expectedMime,
+    ...(size !== undefined ? { expectedSizeBytes: size } : {}),
+    incognito: item["incognito"] === true,
+    createdAtMs,
+    expiresAtMs,
+  };
+}
+
+/** Bounded, TTL-expiring, secret-free registry of active `linkRefresh.begin` requests. */
 export class LinkRefreshRegistry {
   private readonly map = new Map<string, PendingLinkRefreshEntry>();
   private readonly ttl: number;
@@ -247,9 +228,6 @@ export class LinkRefreshRegistry {
     if (!isNonNilUuid(downloadId)) return null;
 
     const rawReferrer = req.referrerUrl.trim();
-    const referrerUrl = isAllowedTransferUrl(rawReferrer) ? rawReferrer : "";
-    const expectedName = req.expectedName.trim().slice(0, 255);
-    const expectedMime = normalizeMime(req.expectedMime);
     const size =
       typeof req.expectedSizeBytes === "number" &&
       Number.isFinite(req.expectedSizeBytes) &&
@@ -259,9 +237,9 @@ export class LinkRefreshRegistry {
 
     const entry: PendingLinkRefreshEntry = {
       downloadId,
-      referrerUrl,
-      expectedName,
-      expectedMime,
+      referrerUrl: isAllowedTransferUrl(rawReferrer) ? rawReferrer : "",
+      expectedName: req.expectedName.trim().slice(0, 255),
+      expectedMime: normalizeMime(req.expectedMime, 128),
       ...(size !== undefined ? { expectedSizeBytes: size } : {}),
       incognito,
       createdAtMs: nowMs,
@@ -270,13 +248,11 @@ export class LinkRefreshRegistry {
 
     this.map.delete(downloadId);
     this.map.set(downloadId, entry);
-
     while (this.map.size > this.max) {
       const oldestKey = this.map.keys().next().value;
       if (oldestKey === undefined) break;
       this.map.delete(oldestKey);
     }
-
     return entry;
   }
 
@@ -321,14 +297,6 @@ export class LinkRefreshRegistry {
     return soonest;
   }
 
-  /**
-   * Hardened anti-hijack matching (`C4-050`):
-   * 1. Enforces `incognito` scope isolation.
-   * 2. Hard-rejects size mismatch when both `expectedSizeBytes > 0` and candidate size `> 0` differ.
-   * 3. Same-origin refresh requires compatible non-wildcard MIME/ext AND `isNameMatch`.
-   * 4. Cross-origin mirror refresh requires `isNameMatch` AND exact `expectedSizeBytes > 0` match
-   *    AND explicit non-HTML compatible extension/MIME.
-   */
   public findMatchingEntry(
     candidate: LinkRefreshMatchInput,
     nowMs: number = this.clk(),
@@ -339,7 +307,7 @@ export class LinkRefreshRegistry {
     const candIncognito = candidate.incognito === true;
     const candSize = resolveCandidateSizeBytes(candidate);
     const candRefOrigin = extractHttpOrigin(candidate.referrer);
-    const candMime = normalizeMime(candidate.mime);
+    const candMime = normalizeMime(candidate.mime, 128);
     const effectiveUrl =
       candidate.finalUrl !== undefined && candidate.finalUrl.length > 0
         ? candidate.finalUrl
@@ -358,18 +326,15 @@ export class LinkRefreshRegistry {
       ) {
         continue;
       }
-
       const expParts = sanitizeMatchBasename(entry.expectedName);
       const entryOrigin = extractHttpOrigin(entry.referrerUrl);
       const nameMatch = isNameMatch(expParts, candFileParts) || isNameMatch(expParts, candUrlParts);
-      const typeCompatible = isExtensionOrMimeCompatible(
-        expParts,
-        entry.expectedMime,
-        primaryCandParts,
-        candMime,
-      );
-      if (!nameMatch || !typeCompatible) continue;
-
+      if (
+        !nameMatch ||
+        !isExtensionOrMimeCompatible(expParts, entry.expectedMime, primaryCandParts, candMime)
+      ) {
+        continue;
+      }
       if (entryOrigin.length > 0 && candRefOrigin === entryOrigin) return entry;
       if (
         entry.expectedSizeBytes !== undefined &&
@@ -379,13 +344,9 @@ export class LinkRefreshRegistry {
         return entry;
       }
     }
-
     return null;
   }
 
-  /**
-   * Serializes strictly secret-free pending entries for `chrome.storage.session` (`TH-08`/`TH-28`).
-   */
   public toSessionSnapshot(nowMs: number = this.clk()): readonly PendingLinkRefreshEntry[] {
     this.pruneExpired(nowMs);
     const out: PendingLinkRefreshEntry[] = [];
@@ -408,52 +369,19 @@ export class LinkRefreshRegistry {
     this.map.clear();
     if (!Array.isArray(raw)) return;
     for (const item of raw) {
-      if (typeof item !== "object" || item === null) continue;
-      const rec = item as Record<string, unknown>;
-      const downloadId = typeof rec["downloadId"] === "string" ? rec["downloadId"].trim() : "";
-      const expiresAtMs = typeof rec["expiresAtMs"] === "number" ? rec["expiresAtMs"] : 0;
-      const createdAtMs = typeof rec["createdAtMs"] === "number" ? rec["createdAtMs"] : nowMs;
-      if (!isNonNilUuid(downloadId) || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-        continue;
-      }
-      const rawRef = typeof rec["referrerUrl"] === "string" ? rec["referrerUrl"].trim() : "";
-      const referrerUrl = isAllowedTransferUrl(rawRef) ? rawRef : "";
-      const expectedName =
-        typeof rec["expectedName"] === "string" ? rec["expectedName"].trim().slice(0, 255) : "";
-      const expectedMime =
-        typeof rec["expectedMime"] === "string" ? normalizeMime(rec["expectedMime"]) : "";
-      const size =
-        typeof rec["expectedSizeBytes"] === "number" &&
-        Number.isFinite(rec["expectedSizeBytes"]) &&
-        rec["expectedSizeBytes"] > 0
-          ? Math.floor(rec["expectedSizeBytes"])
-          : undefined;
-
-      this.map.set(downloadId, {
-        downloadId: downloadId.slice(0, 128),
-        referrerUrl,
-        expectedName,
-        expectedMime,
-        ...(size !== undefined ? { expectedSizeBytes: size } : {}),
-        incognito: rec["incognito"] === true,
-        createdAtMs,
-        expiresAtMs,
-      });
-
+      const parsed = parseSessionRefreshEntry(item, nowMs);
+      if (parsed === null) continue;
+      this.map.set(parsed.downloadId, parsed);
       if (this.map.size >= this.max) break;
     }
   }
 }
 
 function normalizeTabMatchUrl(rawUrl?: string): string {
-  if (rawUrl === undefined) {
-    return "";
-  }
+  if (rawUrl === undefined) return "";
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "";
-    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
     const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
     return `${parsed.host.toLowerCase()}${cleanPath}${parsed.search}`;
   } catch {
@@ -461,28 +389,24 @@ function normalizeTabMatchUrl(rawUrl?: string): string {
   }
 }
 
-/**
- * Opens or focuses `referrerUrl` ONLY when it passes the `http:` / `https:` allowlist (`TH-03`).
- * Matches existing tabs via normalized URL (ignoring `http:`/`https:`, trailing slash, and `#hash`)
- * and brings background windows to focus (`C4-052`).
- */
+function isWindowsFocusApi(value: unknown): value is WindowsFocusApiLike {
+  return isRecord(value) && typeof value["update"] === "function";
+}
+
+/** Opens or focuses `referrerUrl` ONLY when it passes the `http:` / `https:` allowlist (`TH-03`). */
 export async function openOrFocusReferrerTab(
   tabsApi: TabsApiLike | undefined,
   referrerUrl: string,
   windowsApi?: WindowsFocusApiLike,
 ): Promise<boolean> {
   const trimmed = referrerUrl.trim();
-  if (tabsApi === undefined || !isAllowedTransferUrl(trimmed)) {
-    return false;
-  }
+  if (tabsApi === undefined || !isAllowedTransferUrl(trimmed)) return false;
   const targetNorm = normalizeTabMatchUrl(trimmed);
-  if (targetNorm.length === 0) {
-    return false;
-  }
+  if (targetNorm.length === 0) return false;
   const effectiveWindows =
     windowsApi ??
-    (typeof chrome !== "undefined" && typeof chrome.windows?.update === "function"
-      ? (chrome.windows as unknown as WindowsFocusApiLike)
+    (typeof chrome !== "undefined" && isWindowsFocusApi(chrome.windows)
+      ? chrome.windows
       : undefined);
 
   try {

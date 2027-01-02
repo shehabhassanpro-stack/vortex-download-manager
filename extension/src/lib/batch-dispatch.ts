@@ -1,13 +1,11 @@
 /**
- * Origin-Safe `download.batch` Builder & Dispatcher (`P2-T11` / `C4-043` / `C4-047` / `TH-04` / `TH-28` / `TH-14`).
+ * Origin-Safe `download.batch` Builder & Dispatcher (`P2-T11` / `C4-043` / `C4-047` / `C4-048`).
  *
  * Service-worker-only module (never bundled into content scripts):
  * - Re-validates every candidate URL against `isAllowedTransferUrl` (`TH-03`) & `excludedHosts`.
  * - Enforces `captureInIncognito` + `resolveIsolatedCookieStoreId` (`C4-043`), caching merged
- *   `normal + CHIPS` cookies per `(origin, topLevelSite, storeId)` (`O(unique_origins)` IPCs!).
- * - Sanitizes `suggestedName` with `truncateUtf8Safe` (`<= 512` UTF-8 bytes, zero NUL/CTLs).
- * - Enforces `MAX_BATCH_LINKS = 500` AND skips oversized items (`continue` instead of `break`)
- *   so subsequent smaller items fit cleanly beneath `MAX_BATCH_ENVELOPE_BYTES` (`900 KiB`).
+ *   `normal + CHIPS` cookies per `(origin, topLevelSite, storeId)`.
+ * - Enforces `MAX_BATCH_LINKS = 500` AND skips oversized items beneath `MAX_BATCH_ENVELOPE_BYTES`.
  */
 
 import {
@@ -33,7 +31,7 @@ import {
 
 const ENVELOPE_WRAPPER_OVERHEAD_BYTES = 512;
 
-export interface BuildBatchOptions {
+interface BuildBatchOptions {
   readonly tabUrl: string;
   readonly incognito: boolean;
   readonly userAgent: string;
@@ -46,7 +44,7 @@ export interface BuildBatchOptions {
   readonly rules?: CaptureRules;
 }
 
-export interface BuiltOriginSafeBatch {
+interface BuiltOriginSafeBatch {
   readonly items: readonly DownloadHandoff[];
   readonly estimatedEnvelopeBytes: number;
   readonly truncatedByCount: boolean;
@@ -54,7 +52,7 @@ export interface BuiltOriginSafeBatch {
   readonly skippedOversized: number;
 }
 
-export interface BatchBridgeLike {
+interface BatchBridgeLike {
   sendDownloadBatch(
     items: readonly DownloadHandoff[],
     traceId: string,
@@ -62,12 +60,81 @@ export interface BatchBridgeLike {
   ): Promise<DownloadHandoffAck>;
 }
 
-export interface BatchDispatchResult {
+interface BatchDispatchResult {
   readonly sent: number;
   readonly truncatedByCount: boolean;
   readonly truncatedBySize: boolean;
   readonly skippedOversized?: number;
   readonly ack?: DownloadHandoffAck;
+}
+
+async function resolveCachedOriginCookies(
+  cache: Map<string, string>,
+  cookiesApi: CookiesApiWithStores,
+  parsed: URL,
+  url: string,
+  topLevelSite: string,
+  resolvedStoreId: string | null,
+): Promise<string> {
+  if (resolvedStoreId === null) return "";
+  const originKey = `${parsed.origin}|${topLevelSite}|${resolvedStoreId}`;
+  const cached = cache.get(originKey);
+  if (cached !== undefined) return cached;
+  const fetched = await collectMergedCookies(
+    cookiesApi,
+    url,
+    topLevelSite,
+    resolvedStoreId.length > 0 ? resolvedStoreId : undefined,
+  );
+  cache.set(originKey, fetched);
+  return fetched;
+}
+
+function parseEligibleBatchEntry(
+  entry: ScannedBatchLink | string,
+  seen: Set<string>,
+  excludedTrie: ReversedLabelRadixTrie,
+): { readonly url: string; readonly rawName: string; readonly parsed: URL } | null {
+  const url = (typeof entry === "string" ? entry : entry.url).trim();
+  const rawName = typeof entry === "string" ? "" : entry.suggestedName;
+  if (!isAllowedTransferUrl(url) || seen.has(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      excludedTrie.isExcluded(parsed.hostname)
+    ) {
+      return null;
+    }
+    return { url, rawName, parsed };
+  } catch {
+    return null;
+  }
+}
+
+function createBatchHandoff(
+  url: string,
+  rawName: string,
+  referrer: string,
+  topLevelSite: string,
+  cookies: string,
+  options: BuildBatchOptions,
+): DownloadHandoff {
+  const cleanName = sanitizeBatchFilename(rawName);
+  return {
+    url,
+    finalUrl: url,
+    referrer,
+    suggestedName: cleanName.length > 0 ? cleanName : deriveFilenameFromUrl(url),
+    mimeType: "",
+    userAgent: options.userAgent,
+    cookies,
+    headers: {},
+    incognito: options.incognito,
+    source: "context-menu",
+    autoStart: false,
+    topLevelSite,
+  };
 }
 
 /**
@@ -98,14 +165,13 @@ export async function buildOriginSafeBatchItems(
   const topLevelSite = deriveTopLevelSite(referrer);
   const excludedTrie = new ReversedLabelRadixTrie(options.excludedHosts ?? []);
   const encoder = new TextEncoder();
-
   const resolvedStoreId = await resolveIsolatedCookieStoreId(options.cookiesApi, effectiveRules, {
     incognito: options.incognito,
     explicitStoreId: options.cookieStoreId,
     tabId: options.tabId,
   });
 
-  const cookieCacheByOrigin = new Map<string, string>();
+  const cookieCache = new Map<string, string>();
   const seen = new Set<string>();
   const items: DownloadHandoff[] = [];
   let runningBytes = ENVELOPE_WRAPPER_OVERHEAD_BYTES;
@@ -114,76 +180,35 @@ export async function buildOriginSafeBatchItems(
   let skippedOversized = 0;
 
   for (const entry of rawLinks) {
-    const rawUrl = typeof entry === "string" ? entry : entry.url;
-    const rawName = typeof entry === "string" ? "" : entry.suggestedName;
-    const url = rawUrl.trim();
-    if (!isAllowedTransferUrl(url) || seen.has(url)) {
-      continue;
-    }
-
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      continue;
-    }
-    if (
-      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-      excludedTrie.isExcluded(parsed.hostname)
-    ) {
-      continue;
-    }
-
+    const candidate = parseEligibleBatchEntry(entry, seen, excludedTrie);
+    if (candidate === null) continue;
     if (items.length >= maxLinks) {
       truncatedByCount = true;
       break;
     }
-
-    seen.add(url);
-
-    // Fetch isolated normal + CHIPS cookies cached per target origin (`C4-043` / `C4-047`)
-    let cookies = "";
-    if (resolvedStoreId !== null) {
-      const originKey = `${parsed.origin}|${topLevelSite}|${resolvedStoreId}`;
-      const cached = cookieCacheByOrigin.get(originKey);
-      if (cached !== undefined) {
-        cookies = cached;
-      } else {
-        cookies = await collectMergedCookies(
-          options.cookiesApi,
-          url,
-          topLevelSite,
-          resolvedStoreId.length > 0 ? resolvedStoreId : undefined,
-        );
-        cookieCacheByOrigin.set(originKey, cookies);
-      }
-    }
-
-    const cleanName = sanitizeBatchFilename(rawName);
-    const suggestedName = cleanName.length > 0 ? cleanName : deriveFilenameFromUrl(url);
-
-    const handoff: DownloadHandoff = {
-      url,
-      finalUrl: url,
-      referrer,
-      suggestedName,
-      mimeType: "",
-      userAgent: options.userAgent,
-      cookies,
-      headers: {},
-      incognito: options.incognito,
-      source: "context-menu",
-      autoStart: false,
+    seen.add(candidate.url);
+    const cookies = await resolveCachedOriginCookies(
+      cookieCache,
+      options.cookiesApi,
+      candidate.parsed,
+      candidate.url,
       topLevelSite,
-    };
-
+      resolvedStoreId,
+    );
+    const handoff = createBatchHandoff(
+      candidate.url,
+      candidate.rawName,
+      referrer,
+      topLevelSite,
+      cookies,
+      options,
+    );
     const itemBytes = encoder.encode(JSON.stringify(handoff)).byteLength + 1;
     if (runningBytes + itemBytes > maxBytes) {
       truncatedBySize = true;
       skippedOversized += 1;
       continue;
     }
-
     items.push(handoff);
     runningBytes += itemBytes;
   }

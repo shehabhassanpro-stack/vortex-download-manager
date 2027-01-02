@@ -21,7 +21,7 @@ import {
   generateUuidV7,
   selectBestTabMediaTarget,
   type ExtensionLocale,
-} from "../src/index";
+} from "./test-barrel";
 import { MockDomEvent, createMockBrowserEnv, type MockNode } from "./video_pill_dom_mock";
 
 const SAMPLE_INSPECT_RESP: MediaInspectResp = {
@@ -138,11 +138,13 @@ describe("P2-T10 Closed Shadow DOM Isolation, CSP Safety & Logical CSS (TH-13)",
     expect(allCss).not.toMatch(/@import/i);
     expect(allCss).not.toMatch(/url\(/i);
 
-    // Zero `.innerHTML` / `insertAdjacentHTML` / `outerHTML` across ALL 7/7 video-pill modules (`C4-055`)
+    // Zero `.innerHTML` / `insertAdjacentHTML` / `outerHTML` across ALL 9/9 video-pill modules (`C4-055` / `C4-056`)
     const pillFiles = [
       "index.ts",
-      "pill-controller.ts",
-      "pill-ui.ts",
+      "pill-controller/index.ts",
+      "pill-controller/actions.ts",
+      "pill-ui/index.ts",
+      "pill-ui/dom-builder.ts",
       "pill-styles.ts",
       "pill-icons.ts",
       "pill-geometry.ts",

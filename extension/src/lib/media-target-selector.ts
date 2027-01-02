@@ -1,6 +1,6 @@
 /**
  * Media target selection and strict `TH-19` / `TH-33` request sanitization for the
- * MV3 background message router (`P2-T09` / `P2-T10`).
+ * MV3 background message router (`P2-T09` / `P2-T10` / `C4-056` / `C4-057`).
  */
 
 import {
@@ -12,11 +12,12 @@ import {
   type CaptureRules,
   type MediaKind,
 } from "@vortex/protocol";
-import { ReversedLabelRadixTrie } from "./capture-engine";
+import { isUrlEligibleForCaptureRules } from "./format-utils";
 import {
   canonicalizePageUrl,
   detectPageMedia,
   isNoiseMediaSegment,
+  type DetectedMediaItem,
   type TabMediaCatalog,
 } from "./media-detector";
 
@@ -31,24 +32,7 @@ export interface ResolvedMediaTarget {
   readonly title?: string;
 }
 
-export interface TabSenderContext {
-  readonly tabId: number;
-  readonly pageUrl: string;
-  readonly tabTitle?: string;
-}
-
-export interface TabSenderLike {
-  readonly url?: string | undefined;
-  readonly tab?:
-    | {
-        readonly id?: number | undefined;
-        readonly url?: string | undefined;
-        readonly title?: string | undefined;
-      }
-    | undefined;
-}
-
-export interface MediaMessageFields {
+interface MediaMessageFields {
   readonly tabId?: number;
   readonly itemId?: string;
   readonly mediaUrl?: string;
@@ -77,10 +61,49 @@ function isLikelyMasterManifestUrl(rawUrl: string): boolean {
   return /(?:^|[/._-])(?:master|manifest|index|playlist)(?:\.|$)/i.test(rawUrl);
 }
 
+function compareCatalogMediaItems(a: DetectedMediaItem, b: DetectedMediaItem): number {
+  const prioDiff = mediaKindPriority(b.kind) - mediaKindPriority(a.kind);
+  if (prioDiff !== 0) return prioDiff;
+  if (a.kind === "hls" || a.kind === "dash") {
+    const masterDiff =
+      Number(isLikelyMasterManifestUrl(b.mediaUrl)) - Number(isLikelyMasterManifestUrl(a.mediaUrl));
+    if (masterDiff !== 0) return masterDiff;
+    return b.detectedAtMs - a.detectedAtMs;
+  }
+  const sizeDiff = (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
+  return sizeDiff !== 0 ? sizeDiff : b.detectedAtMs - a.detectedAtMs;
+}
+
+function buildDirectVideoTarget(
+  pageUrl: string,
+  pageTitle: string | undefined,
+  fallbackVideoSrc: string,
+): ResolvedMediaTarget | null {
+  try {
+    const parsed = new URL(fallbackVideoSrc);
+    if (isNoiseMediaSegment(parsed, "")) return null;
+    const lowerPath = parsed.pathname.toLowerCase();
+    const mediaKind: MediaKind = lowerPath.endsWith(".m3u8")
+      ? "hls"
+      : lowerPath.endsWith(".mpd")
+        ? "dash"
+        : "direct";
+    return {
+      pageUrl,
+      mediaUrl: fallbackVideoSrc,
+      isPlaylist: false,
+      mediaKind,
+      ...(pageTitle !== undefined ? { title: pageTitle } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Selects the highest-priority inspectable media target for a tab:
- * 1. Current YouTube watch/Shorts/`youtu.be`/playlist URL
- * 2. Highest-priority detected HLS (`.m3u8`) > DASH (`.mpd`) > largest direct stream in `catalog`
+ * 1. Current YouTube watch/Shorts/Live/`youtu.be`/playlist URL
+ * 2. Highest-priority detected HLS > DASH > largest direct stream in `catalog`
  * 3. Direct non-noise `http(s)` `<video src>` if present
  * 4. Valid `http(s)` page URL (for Vimeo/X/etc. yt-dlp inspection)
  */
@@ -91,9 +114,7 @@ export function selectBestTabMediaTarget(
   catalog: TabMediaCatalog,
   fallbackVideoSrc?: string,
 ): ResolvedMediaTarget | null {
-  if (!isAllowedTransferUrl(pageUrl)) {
-    return null;
-  }
+  if (!isAllowedTransferUrl(pageUrl)) return null;
 
   const pageDetected = detectPageMedia(tabId, pageUrl, pageTitle);
   if (pageDetected !== null) {
@@ -125,62 +146,20 @@ export function selectBestTabMediaTarget(
     }
   }
 
-  if (items.length > 0) {
-    const sorted = [...items].sort((a, b) => {
-      const prioDiff = mediaKindPriority(b.kind) - mediaKindPriority(a.kind);
-      if (prioDiff !== 0) {
-        return prioDiff;
-      }
-      if (a.kind === "hls" || a.kind === "dash") {
-        const masterDiff =
-          Number(isLikelyMasterManifestUrl(b.mediaUrl)) -
-          Number(isLikelyMasterManifestUrl(a.mediaUrl));
-        if (masterDiff !== 0) {
-          return masterDiff;
-        }
-        // `C4-051`: Prefer newest manifest over stale pre-roll ad streams
-        return b.detectedAtMs - a.detectedAtMs;
-      }
-      const sizeDiff = (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
-      if (sizeDiff !== 0) {
-        return sizeDiff;
-      }
-      return b.detectedAtMs - a.detectedAtMs;
-    });
-
-    const best = sorted[0];
-    if (best !== undefined && isAllowedTransferUrl(best.mediaUrl)) {
-      return {
-        pageUrl,
-        mediaUrl: best.mediaUrl,
-        isPlaylist: best.isPlaylist,
-        mediaKind: best.kind,
-        title: pageTitle ?? best.title,
-      };
-    }
+  const best = [...items].sort(compareCatalogMediaItems)[0];
+  if (best !== undefined && isAllowedTransferUrl(best.mediaUrl)) {
+    return {
+      pageUrl,
+      mediaUrl: best.mediaUrl,
+      isPlaylist: best.isPlaylist,
+      mediaKind: best.kind,
+      title: pageTitle ?? best.title,
+    };
   }
 
   if (typeof fallbackVideoSrc === "string" && isAllowedTransferUrl(fallbackVideoSrc)) {
-    try {
-      const parsed = new URL(fallbackVideoSrc);
-      if (!isNoiseMediaSegment(parsed, "")) {
-        const lowerPath = parsed.pathname.toLowerCase();
-        const mediaKind: MediaKind = lowerPath.endsWith(".m3u8")
-          ? "hls"
-          : lowerPath.endsWith(".mpd")
-            ? "dash"
-            : "direct";
-        return {
-          pageUrl,
-          mediaUrl: fallbackVideoSrc,
-          isPlaylist: false,
-          mediaKind,
-          ...(pageTitle !== undefined ? { title: pageTitle } : {}),
-        };
-      }
-    } catch {
-      // Fall through to page URL
-    }
+    const direct = buildDirectVideoTarget(pageUrl, pageTitle, fallbackVideoSrc);
+    if (direct !== null) return direct;
   }
 
   return {
@@ -188,29 +167,6 @@ export function selectBestTabMediaTarget(
     mediaUrl: pageUrl,
     isPlaylist: false,
     ...(pageTitle !== undefined ? { title: pageTitle } : {}),
-  };
-}
-
-export function extractContentScriptTabContext(sender: TabSenderLike): TabSenderContext | null {
-  const tabId = sender.tab?.id;
-  if (tabId === undefined || tabId < 0) {
-    return null;
-  }
-  const rawUrl =
-    typeof sender.tab?.url === "string" && isAllowedTransferUrl(sender.tab.url)
-      ? sender.tab.url
-      : typeof sender.url === "string" && isAllowedTransferUrl(sender.url)
-        ? sender.url
-        : "";
-  if (rawUrl.length === 0) {
-    return null;
-  }
-  return {
-    tabId,
-    pageUrl: rawUrl,
-    ...(typeof sender.tab?.title === "string" && sender.tab.title.length > 0
-      ? { tabTitle: sender.tab.title }
-      : {}),
   };
 }
 
@@ -228,9 +184,7 @@ export function resolveSameOriginPageUrl(tabUrl: string, reportedPageUrl?: strin
 export function extractLowerHostname(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     const host = parsed.hostname.trim().toLowerCase();
     return host.length > 0 ? host : null;
   } catch {
@@ -239,20 +193,11 @@ export function extractLowerHostname(rawUrl: string): string | null {
 }
 
 export function isTabEligibleForRules(rules: CaptureRules, pageUrl: string): boolean {
-  if (!rules.enabled) {
-    return false;
-  }
-  const host = extractLowerHostname(pageUrl);
-  if (host === null) {
-    return false;
-  }
-  return !new ReversedLabelRadixTrie(rules.excludedHosts).isExcluded(host);
+  return isUrlEligibleForCaptureRules(rules, pageUrl);
 }
 
 export function sanitizeFormatId(raw: unknown): string | null {
-  if (typeof raw !== "string") {
-    return null;
-  }
+  if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (
     trimmed.length === 0 ||
@@ -267,9 +212,7 @@ export function sanitizeFormatId(raw: unknown): string | null {
 }
 
 export function sanitizeSubtitleLangs(raw: unknown): readonly string[] {
-  if (!Array.isArray(raw)) {
-    return [];
-  }
+  if (!Array.isArray(raw)) return [];
   const clean: string[] = [];
   const seenLower = new Set<string>();
   for (const item of raw) {
@@ -279,9 +222,7 @@ export function sanitizeSubtitleLangs(raw: unknown): readonly string[] {
         seenLower.add(lower);
         clean.push(item);
       }
-      if (clean.length >= MAX_SUBTITLE_LANGS) {
-        break;
-      }
+      if (clean.length >= MAX_SUBTITLE_LANGS) break;
     }
   }
   return clean;
@@ -304,9 +245,7 @@ export function resolveTargetMediaItem(
     }
   }
   const mediaUrl = typeof msg.mediaUrl === "string" ? msg.mediaUrl.trim() : "";
-  if (!isAllowedTransferUrl(mediaUrl)) {
-    return null;
-  }
+  if (!isAllowedTransferUrl(mediaUrl)) return null;
   const pageUrl =
     typeof msg.pageUrl === "string" && isAllowedTransferUrl(msg.pageUrl) ? msg.pageUrl : mediaUrl;
   return {

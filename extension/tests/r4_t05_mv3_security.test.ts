@@ -20,7 +20,7 @@ import {
   handleFirefoxHeadersReceived,
   redactForExtensionLog,
   type NativeBridgeClient,
-} from "../src/index";
+} from "./test-barrel";
 
 const RUNTIME_ID = "mpmpknhplomcjbdkbaopakoihjmhpbop";
 

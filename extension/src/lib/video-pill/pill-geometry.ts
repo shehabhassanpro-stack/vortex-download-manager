@@ -1,16 +1,24 @@
 /**
  * Pure geometry, video-candidate filtering, fullscreen/PiP detection, and zero-polling
  * observer tracker (`MutationObserver` + `IntersectionObserver` + `ResizeObserver`) for
- * the Floating Video Pill (`P2-T10`).
+ * the Floating Video Pill (`P2-T10` / `C4-056` / `C4-057`).
  */
 
 import { isAllowedTransferUrl, type CaptureRules } from "@vortex/protocol";
-import { ReversedLabelRadixTrie } from "../capture-engine";
+import {
+  getElementChildren,
+  getElementShadowRoot,
+  getVendorFullscreenElement,
+  getWindowObservers,
+  hasQuerySelectorAll,
+  isVideoElement,
+} from "../dom-guards";
+import { isUrlEligibleForCaptureRules } from "../format-utils";
 import type { PillAnchorCoords } from "./pill-ui";
 
-export const MIN_VIDEO_WIDTH_PX = 240;
-export const MIN_VIDEO_HEIGHT_PX = 135;
-export const POINTER_PROXIMITY_PX = 24;
+const MIN_VIDEO_WIDTH_PX = 240;
+const MIN_VIDEO_HEIGHT_PX = 135;
+const POINTER_PROXIMITY_PX = 24;
 const POPOVER_MAX_WIDTH_PX = 320;
 const POPOVER_MAX_HEIGHT_PX = 420;
 const MIN_VISIBILITY_OPACITY = 0.05;
@@ -24,7 +32,7 @@ export interface VideoRectLike {
   readonly height: number;
 }
 
-export interface VideoTrackerCallbacks {
+interface VideoTrackerCallbacks {
   readonly getHostElement: () => Element;
   readonly onQualifyingVisible: (video: HTMLVideoElement) => void;
   readonly onVideoHiddenOrRemoved: (video: HTMLVideoElement) => void;
@@ -42,37 +50,21 @@ export function isQualifyingVideoRect(rect: VideoRectLike): boolean {
 }
 
 export function isPageEligibleForPill(rules: CaptureRules, locationHref: string): boolean {
-  if (!rules.enabled || !isAllowedTransferUrl(locationHref)) {
-    return false;
-  }
-  try {
-    const parsed = new URL(locationHref);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    return !new ReversedLabelRadixTrie(rules.excludedHosts).isExcluded(parsed.hostname);
-  } catch {
-    return false;
-  }
+  return isUrlEligibleForCaptureRules(rules, locationHref);
 }
 
 export function isFullscreenOrPipActive(doc: Document): boolean {
-  const extended = doc as Document & {
-    readonly webkitFullscreenElement?: Element | null;
-    readonly mozFullScreenElement?: Element | null;
-  };
   return (
     doc.fullscreenElement != null ||
-    extended.webkitFullscreenElement != null ||
-    extended.mozFullScreenElement != null ||
+    getVendorFullscreenElement(doc) !== null ||
     doc.pictureInPictureElement != null
   );
 }
 
 /**
  * Computes CSS Logical anchor coordinates (`inset-block-start` & `inset-inline-end`)
- * placing the floating pill neatly at the top-inline-end corner of the active `<video>` rect
- * in both LTR (`en`) and RTL (`ar`), clamping open `320x420` popovers inside viewport client bounds (`C4-053`).
+ * placing the floating pill at the top-inline-end corner of the active `<video>` rect
+ * in both LTR (`en`) and RTL (`ar`), clamping open `320x420` popovers inside viewport client bounds.
  */
 export function computePillAnchorCoords(
   rect: VideoRectLike,
@@ -92,29 +84,18 @@ export function computePillAnchorCoords(
 }
 
 export function extractDirectVideoSrc(video: HTMLVideoElement | null): string | undefined {
-  if (video === null) {
-    return undefined;
-  }
+  if (video === null) return undefined;
   const candidates: string[] = [];
   if (typeof video.currentSrc === "string" && video.currentSrc.length > 0) {
     candidates.push(video.currentSrc);
   }
-  if (typeof video.src === "string" && video.src.length > 0) {
-    candidates.push(video.src);
-  }
+  if (typeof video.src === "string" && video.src.length > 0) candidates.push(video.src);
   if (typeof video.querySelectorAll === "function") {
     for (const srcEl of video.querySelectorAll<HTMLSourceElement>("source[src]")) {
-      if (typeof srcEl.src === "string" && srcEl.src.length > 0) {
-        candidates.push(srcEl.src);
-      }
+      if (typeof srcEl.src === "string" && srcEl.src.length > 0) candidates.push(srcEl.src);
     }
   }
-  for (const candidate of candidates) {
-    if (isAllowedTransferUrl(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
+  return candidates.find((c) => isAllowedTransferUrl(c));
 }
 
 export function isRectInViewport(
@@ -128,9 +109,7 @@ export function isRectInViewport(
 }
 
 export function isElementVisuallyRendered(win: Window, el: Element): boolean {
-  if (typeof win.getComputedStyle !== "function") {
-    return true;
-  }
+  if (typeof win.getComputedStyle !== "function") return true;
   let cursor: Element | null = el;
   let hops = 0;
   while (cursor !== null && hops < 32) {
@@ -162,10 +141,7 @@ function isPointNearRect(x: number, y: number, rect: VideoRectLike, marginPx: nu
   );
 }
 
-/**
- * Zero-polling DOM tracker watching `<video>` lifecycle, viewport visibility, and size
- * changes via `MutationObserver`, `IntersectionObserver`, and `ResizeObserver`.
- */
+/** Zero-polling DOM tracker watching `<video>` lifecycle, visibility, and resize events. */
 export class VideoCandidateTracker {
   private readonly win: Window;
   private readonly doc: Document;
@@ -194,20 +170,18 @@ export class VideoCandidateTracker {
   public start(): void {
     if (this.active) return;
     this.active = true;
-    const w = this.win as unknown as {
-      readonly IntersectionObserver?: typeof IntersectionObserver;
-      readonly ResizeObserver?: typeof ResizeObserver;
-      readonly MutationObserver?: typeof MutationObserver;
-    };
-    if (typeof w.IntersectionObserver === "function") {
-      this.io = new w.IntersectionObserver((e) => this.onIo(e), { threshold: [0, 0.15, 0.5] });
+    const observers = getWindowObservers(this.win);
+    if (observers.IntersectionObserver !== undefined) {
+      this.io = new observers.IntersectionObserver((e) => this.onIo(e), {
+        threshold: [0, 0.15, 0.5],
+      });
     }
-    if (typeof w.ResizeObserver === "function") {
-      this.ro = new w.ResizeObserver((e) => this.onRo(e));
+    if (observers.ResizeObserver !== undefined) {
+      this.ro = new observers.ResizeObserver((e) => this.onRo(e));
     }
     const rootNode = this.doc.documentElement ?? this.doc.body;
-    if (typeof w.MutationObserver === "function" && rootNode !== null) {
-      this.mo = new w.MutationObserver((r) => this.onMo(r));
+    if (observers.MutationObserver !== undefined && rootNode !== null) {
+      this.mo = new observers.MutationObserver((r) => this.onMo(r));
       this.mo.observe(rootNode, { childList: true, subtree: true });
     }
     this.scan();
@@ -231,7 +205,9 @@ export class VideoCandidateTracker {
     if (rootNode !== null) {
       collectVideosFromNode(rootNode, (v) => this.track(v));
     } else if (typeof this.doc.querySelectorAll === "function") {
-      for (const el of this.doc.querySelectorAll("video")) this.track(el as HTMLVideoElement);
+      for (const el of this.doc.querySelectorAll("video")) {
+        if (isVideoElement(el)) this.track(el);
+      }
     }
   }
 
@@ -295,25 +271,27 @@ export class VideoCandidateTracker {
 
   private onIo(entries: readonly IntersectionObserverEntry[]): void {
     for (const e of entries) {
-      const v = e.target as HTMLVideoElement;
-      if (!this.tracked.has(v)) continue;
+      if (!isVideoElement(e.target) || !this.tracked.has(e.target)) continue;
       if (e.isIntersecting && e.intersectionRatio > 0) {
-        this.visible.add(v);
-        if (isQualifyingVideoRect(v.getBoundingClientRect())) this.cb.onQualifyingVisible(v);
+        this.visible.add(e.target);
+        if (isQualifyingVideoRect(e.target.getBoundingClientRect())) {
+          this.cb.onQualifyingVisible(e.target);
+        }
       } else {
-        this.visible.delete(v);
-        this.cb.onVideoHiddenOrRemoved(v);
+        this.visible.delete(e.target);
+        this.cb.onVideoHiddenOrRemoved(e.target);
       }
     }
   }
 
   private onRo(entries: readonly ResizeObserverEntry[]): void {
     for (const e of entries) {
-      const v = e.target as HTMLVideoElement;
-      if (!this.tracked.has(v)) continue;
-      const rect = v.getBoundingClientRect();
-      if (this.visible.has(v) && isQualifyingVideoRect(rect)) this.cb.onQualifyingVisible(v);
-      this.cb.onVideoResized(v, rect);
+      if (!isVideoElement(e.target) || !this.tracked.has(e.target)) continue;
+      const rect = e.target.getBoundingClientRect();
+      if (this.visible.has(e.target) && isQualifyingVideoRect(rect)) {
+        this.cb.onQualifyingVisible(e.target);
+      }
+      this.cb.onVideoResized(e.target, rect);
     }
   }
 }
@@ -323,37 +301,31 @@ function collectVideosFromNode(
   visit: (video: HTMLVideoElement) => void,
   depth = 0,
 ): void {
-  if (depth > 8) {
+  if (depth > 8) return;
+  if (isVideoElement(node)) {
+    visit(node);
     return;
   }
-  const elem = node as Partial<Element> & {
-    readonly shadowRoot?: ShadowRoot | null;
-    readonly children?: ArrayLike<Element>;
-  };
-  if (typeof elem.tagName === "string" && elem.tagName.toUpperCase() === "VIDEO") {
-    visit(node as HTMLVideoElement);
-    return;
-  }
-  if (typeof elem.querySelectorAll === "function") {
-    for (const nested of elem.querySelectorAll("video")) {
-      visit(nested as HTMLVideoElement);
+  if (hasQuerySelectorAll(node)) {
+    const list = node.querySelectorAll("video");
+    for (let i = 0; i < list.length; i += 1) {
+      const nested = list[i];
+      if (isVideoElement(nested)) visit(nested);
     }
   }
-  // `C4-053`: Traverse open Shadow Roots inside web components without touching closed shadow roots
-  if (elem.shadowRoot != null) {
-    collectVideosFromNode(elem.shadowRoot, visit, depth + 1);
-  }
-  if (elem.children !== undefined) {
-    for (let i = 0; i < elem.children.length; i += 1) {
-      const child = elem.children[i];
-      if (child !== undefined) {
-        const childShadow = (child as Element & { readonly shadowRoot?: ShadowRoot | null })
-          .shadowRoot;
-        if (childShadow != null) {
-          collectVideosFromNode(childShadow, visit, depth + 1);
-        } else if (child.children !== undefined && child.children.length > 0 && depth < 6) {
-          collectOpenShadowVideos(child, visit, depth + 1);
-        }
+  const ownShadow = getElementShadowRoot(node);
+  if (ownShadow !== null) collectVideosFromNode(ownShadow, visit, depth + 1);
+
+  const children = getElementChildren(node);
+  if (children !== undefined) {
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child === undefined) continue;
+      const childShadow = getElementShadowRoot(child);
+      if (childShadow !== null) {
+        collectVideosFromNode(childShadow, visit, depth + 1);
+      } else if (depth < 6) {
+        collectOpenShadowVideos(child, visit, depth + 1);
       }
     }
   }
@@ -364,16 +336,16 @@ function collectOpenShadowVideos(
   visit: (video: HTMLVideoElement) => void,
   depth: number,
 ): void {
-  if (depth > 8 || root.children === undefined) {
-    return;
-  }
-  for (let i = 0; i < root.children.length; i += 1) {
-    const child = root.children[i];
+  if (depth > 8) return;
+  const children = getElementChildren(root);
+  if (children === undefined) return;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
     if (child === undefined) continue;
-    const childShadow = (child as Element & { readonly shadowRoot?: ShadowRoot | null }).shadowRoot;
-    if (childShadow != null) {
+    const childShadow = getElementShadowRoot(child);
+    if (childShadow !== null) {
       collectVideosFromNode(childShadow, visit, depth + 1);
-    } else if (child.children !== undefined && child.children.length > 0) {
+    } else {
       collectOpenShadowVideos(child, visit, depth + 1);
     }
   }

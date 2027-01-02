@@ -12,14 +12,15 @@
 
 import { isAllowedTransferUrl } from "@vortex/protocol";
 import type { ExtensionLogEvent, ExtensionRingBuffer } from "./ring-buffer";
+import { isRecord } from "./runtime-guards";
 
-export const ALT_BYPASS_WINDOW_MS = 8_000;
-export const FALLBACK_BYPASS_TTL_MS = 10_000;
+const ALT_BYPASS_WINDOW_MS = 8_000;
+const FALLBACK_BYPASS_TTL_MS = 10_000;
 const MAX_PRE_HYDRATION_EVENTS = 128;
 const MAX_ALT_BYPASS_TABS = 64;
 const MAX_FALLBACK_BYPASS_ENTRIES = 64;
 
-export interface SessionStorageWriteApiLike {
+interface SessionStorageWriteApiLike {
   set(items: Record<string, unknown>): Promise<void>;
 }
 
@@ -188,7 +189,7 @@ export class BrowserFallbackBypass {
   }
 }
 
-export interface SerializedAltBypassEntry {
+interface SerializedAltBypassEntry {
   readonly tabId: number;
   readonly expiresAtMs: number;
   readonly pageOrigin?: string;
@@ -279,11 +280,10 @@ export class AltBypassTracker {
     }
     const now = this.clock();
     for (const item of raw) {
-      if (typeof item !== "object" || item === null) continue;
-      const rec = item as Record<string, unknown>;
-      const tabId = rec["tabId"];
-      const expiresAtMs = rec["expiresAtMs"];
-      const pageOrigin = typeof rec["pageOrigin"] === "string" ? rec["pageOrigin"] : "";
+      if (!isRecord(item)) continue;
+      const tabId = item["tabId"];
+      const expiresAtMs = item["expiresAtMs"];
+      const pageOrigin = typeof item["pageOrigin"] === "string" ? item["pageOrigin"] : "";
       if (
         typeof tabId === "number" &&
         Number.isInteger(tabId) &&
